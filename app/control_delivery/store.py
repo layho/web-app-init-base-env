@@ -36,6 +36,10 @@ class Journal:
             if info.st_uid != os.getuid() or info.st_mode & 0o022:
                 raise ValueError("unsafe journal root")
             self._root_identity = (info.st_dev, info.st_ino)
+            # Provision the stable lock once, before exposing this Journal to
+            # worker threads. Never race O_CREAT on every transaction.
+            with _Lock(root_fd, initialize=True) as lock:
+                self._lock_identity = lock.identity
         finally:
             os.close(root_fd)
         self._local = threading.local()
@@ -101,7 +105,7 @@ class Journal:
             if ((info.st_dev, info.st_ino) != self._root_identity
                     or info.st_uid != os.getuid() or info.st_mode & 0o022):
                 raise ValueError("journal root changed or unsafe")
-            with _Lock(root_fd):
+            with _Lock(root_fd, expected_identity=self._lock_identity):
                 self._local.root_fd = root_fd
                 try:
                     self._recover_pending()
@@ -275,20 +279,43 @@ class _View:
 
 
 class _Lock:
-    def __init__(self, root_fd):
+    def __init__(self, root_fd, *, initialize=False, expected_identity=None):
         self.root_fd = root_fd
+        self.initialize = initialize
+        self.expected_identity = expected_identity
         self.handle = None
+        self.identity = None
 
     def __enter__(self):
         if fcntl is None:
             raise RuntimeError("journal locking unavailable")
-        fd = os.open(".journal.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW |
-                     os.O_NONBLOCK | os.O_CLOEXEC, 0o600, dir_fd=self.root_fd)
+        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        created = False
+        if self.initialize:
+            try:
+                fd = os.open(".journal.lock", flags | os.O_CREAT | os.O_EXCL,
+                             0o600, dir_fd=self.root_fd)
+                created = True
+            except FileExistsError:
+                fd = os.open(".journal.lock", flags, dir_fd=self.root_fd)
+        else:
+            # A missing or replaced lock is a safety failure, not permission
+            # to create a second lock while another writer may hold the first.
+            fd = os.open(".journal.lock", flags, dir_fd=self.root_fd)
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid() or info.st_mode & 0o022:
                 raise RuntimeError("unsafe journal lock")
             fcntl.flock(fd, fcntl.LOCK_EX)
+            info = os.fstat(fd)
+            named = os.lstat(".journal.lock", dir_fd=self.root_fd)
+            self.identity = (info.st_dev, info.st_ino)
+            if (info.st_nlink != 1 or (named.st_dev, named.st_ino) != self.identity
+                    or (self.expected_identity is not None and self.identity != self.expected_identity)):
+                raise RuntimeError("journal lock identity changed")
+            if created:
+                os.fsync(fd)
+                os.fsync(self.root_fd)
             self.handle = os.fdopen(fd, "a+")
         except BaseException:
             os.close(fd)
