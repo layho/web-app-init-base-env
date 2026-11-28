@@ -2852,7 +2852,7 @@ def _copy_output_tree(src_root: int, dst_root: int) -> None:
 
 
 def _copy_dir(src: int, dst: int) -> None:
-    for name in sorted(os.listdir(f"/proc/self/fd/{src}")):
+    for name in sorted(os.listdir(src)):
         if name in {".", ".."} or name.startswith("."):
             continue
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=src)
@@ -2899,7 +2899,7 @@ def _retained_file_records(root_fd: int) -> list[dict]:
 
 
 def _record_tree(dir_fd: int, prefix: str, records: list[dict]) -> None:
-    for name in sorted(os.listdir(f"/proc/self/fd/{dir_fd}")):
+    for name in sorted(os.listdir(dir_fd)):
         if name in {".", ".."} or name.startswith("."):
             continue
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
@@ -2937,7 +2937,7 @@ def _output_digest_fd(ws_fd: int) -> str:
 
 
 def _collect_output(dir_fd: int, prefix: str, lines: list[str]) -> None:
-    for name in sorted(os.listdir(f"/proc/self/fd/{dir_fd}")):
+    for name in sorted(os.listdir(dir_fd)):
         if name in {".", ".."} or name.startswith("."):
             continue
         try:
