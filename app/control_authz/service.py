@@ -113,6 +113,9 @@ class AuthzService:
         return binding_for(principal, operation, body)
 
     def consume_nonce(self, state: dict, principal: Principal, proof: dict, now: int, *, max_nonces: int) -> None:
+        # Authentication may precede the write lock. Recheck the proof window
+        # at the transactional nonce boundary before any mutation.
+        self._window(proof, now)
         nonce = str(proof.get("nonce") or "")
         slot = idempotency_digest(
             principal_id=principal.principal_id, kind="nonce", repo_id=principal.repo_id,
