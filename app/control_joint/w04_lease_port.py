@@ -71,6 +71,29 @@ class IsolatedLeasePort:
             require_sha(value, "sha")
         return self._identity.register_candidate(repo=repo, task=task, head=head, base=base, merge=merge, tree=tree)
 
+    def inspect_test_report(self, engine, report, *, task_id, run_id, head, base, merge, tree):
+        """Read-only diagnostics for an isolated scheduler candidate.
+
+        The caller is server-side code, not a public request handler.
+        Never promote this result into verified_record or release authority.
+        """
+        from app.control_joint.w03_report_evidence import inspect_signed_test_report
+        from app.control_scheduler.candidate import candidate_id
+
+        if (task_id not in self._tasks or getattr(engine, "repo_id", None) != self._repo
+                or self._identity.isolated is not True):
+            raise _denied()
+        for value in (head, base, merge, tree):
+            require_sha(value, "sha")
+        candidate = candidate_id(self._repo, task_id, head, base, merge, tree)
+        registered = self._identity.store.read()["candidates"].get(candidate)
+        expected = {"repo_id": self._repo, "task_id": task_id,
+                    "head": head, "base": base, "merge": merge, "tree": tree}
+        if registered != expected:
+            raise SchedulerError("CANDIDATE_STALE", "report candidate is not registered")
+        return inspect_signed_test_report(engine, report, app_id=self._app, task_id=task_id,
+                                          run_id=run_id, head=head, base=base, merge=merge, tree=tree)
+
     def verified_record(self, kind, **binding):
         raise SchedulerError("EVIDENCE_MISSING", "independent evidence authority is not connected")
 
