@@ -8,10 +8,11 @@ treat the text ``/tmp`` as proof of isolation.
 from __future__ import annotations
 
 import os
+import stat
 import sys
 from pathlib import Path
 
-from app.control_diagnostics.safe_io import UnsafePath, proc_fd_path, read_bounded
+from app.control_diagnostics.safe_io import UnsafePath, proc_fd_path, read_bounded, resolved_fd_path
 from app.control_joint.root import temporary_root
 from app.control_joint.safe_root import BoundRoot
 from app.control_joint.w07_driver import IsolatedDeploy, public_line
@@ -40,7 +41,26 @@ def main(argv=None) -> int:
             return _status(root)
         child = root.mkdir("w07")
         try:
-            drive = IsolatedDeploy(Path(proc_fd_path(child)))
+            if sys.platform == "darwin":
+                # Darwin /dev/fd/N is not a directory pathname. The existing
+                # path-based isolated engine may use only this private child.
+                # This does not protect against an untrusted same-UID peer.
+                info = os.fstat(child)
+                location = Path(resolved_fd_path(child))
+                if (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700
+                        or location != Path(resolved_fd_path(root.fd)) / "w07"):
+                    raise UnsafePath("isolated deploy directory binding changed")
+                for base, directories, files in os.walk(location, followlinks=False):
+                    for name in directories + files:
+                        entry = (Path(base) / name).lstat()
+                        if (stat.S_ISLNK(entry.st_mode) or entry.st_uid != os.getuid()
+                                or entry.st_mode & 0o022
+                                or not (stat.S_ISDIR(entry.st_mode) or
+                                        (stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1))):
+                            raise UnsafePath("unsafe isolated deploy entry")
+                drive = IsolatedDeploy(location)
+            else:
+                drive = IsolatedDeploy(Path(proc_fd_path(child)))
             try:
                 if command == "plan":
                     result = drive.call("plan", "idem-w11-plan")
