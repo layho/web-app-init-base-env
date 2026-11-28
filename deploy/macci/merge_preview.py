@@ -399,7 +399,17 @@ def replacement_allowed(token, number, base, head, merge):
 
 def gate_block(number, reason):
     # Fixed reason codes only: never print API payloads, credentials or git output.
-    print(f"PR #{number}: preview gate blocked: {reason}", flush=True)
+    # Preserve the established summary code for existing status consumers;
+    # publish the specific reason separately for new diagnostic consumers.
+    if reason in {
+        "test_candidate_invalid", "test_status_response_invalid", "test_receipt_missing",
+        "test_receipt_creator_missing", "test_receipt_creator_untrusted",
+        "test_receipt_not_success", "test_receipt_candidate_mismatch", "test_status_request_failed",
+    }:
+        print(f"PR #{number}: preview gate blocked: exact_test_receipt_missing_or_invalid", flush=True)
+        print(f"PR #{number}: preview gate detail: {reason}", flush=True)
+    else:
+        print(f"PR #{number}: preview gate blocked: {reason}", flush=True)
     return None
 
 
