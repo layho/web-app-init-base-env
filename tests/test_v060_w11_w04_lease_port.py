@@ -18,22 +18,23 @@ PRINCIPAL = "w04-scheduler"
 VERSION = "0.6.0"
 
 
-def setup(tmp_path):
+def setup(tmp_path, *, repo_id=REPO, events=None):
     identity = ControlIdentityService(tmp_path / "identity", isolated=True, clock=lambda: 1700000000)
     private = Ed25519PrivateKey.generate()
     identity.register_principal(principal_id=PRINCIPAL, kind="agent", key_id="scheduler-key",
         public_key_hex=private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex(),
-        test_identity=True, repo_id=REPO, app_id=APP, producer_id=PRINCIPAL,
+        test_identity=True, repo_id=repo_id, app_id=APP, producer_id=PRINCIPAL,
         stream_id=PRINCIPAL + ":task", task_ids=[TASK], scopes=["run"])
     def signer(operation, body):
         return sign_request(private, signer_id=PRINCIPAL, key_id="scheduler-key",
             operation=operation, body=body, declared_kind="test", declared_id=PRINCIPAL,
             declared_proof_ref="test-proof://w04/lease", issued_at=1699999995,
             expires_at=1700000300, nonce=secrets.token_hex(16))
-    port = IsolatedLeasePort(identity, repo_id=REPO, app_id=APP, task_ids={TASK}, signer=signer)
+    port = IsolatedLeasePort(identity, repo_id=repo_id, app_id=APP, task_ids={TASK}, signer=signer)
     (tmp_path / "scheduler").mkdir(mode=0o700)
-    scheduler = Scheduler(tmp_path / "scheduler", port, PendingEventPort(),
-                          repo_id=REPO, clock=lambda: 1700000000)
+    scheduler = Scheduler(tmp_path / "scheduler", port, events or PendingEventPort(),
+                          repo_id=repo_id, clock=lambda: 1700000000,
+                          event_authority="app_service" if events is not None else "agent")
     scheduler.open_version(VERSION, baseline="a"*40)
     scheduler.open_task(task_id=TASK, version=VERSION, app_id=APP, worktree="wt/w04")
     return identity, port, scheduler
@@ -89,3 +90,55 @@ def test_real_candidate_binding_and_unconnected_phases(tmp_path):
     with pytest.raises(SchedulerError):
         port.trusted_fence("run_other", fenced=True, effect_known=True)
     assert identity.store.read()["runs"] == {}
+
+
+def test_real_scheduler_outbox_signed_w01_receipt_and_recovery(tmp_path):
+    import json
+    import time
+    from app.control_events.engine import Engine
+    from app.control_events.auth_state import save_state
+    from app.control_events.auth_bind import document_for_event
+    from app.control_events.trusted_read import query_exact_event
+    from app.control_joint.w04_event_port import SchedulerIntentPort
+
+    eng = Engine.open(tmp_path / "events", "scheduler-event-test")
+    event_key = Ed25519PrivateKey.generate()
+    principal = {"principal_id": PRINCIPAL, "kind": "app_service", "repo_id": eng.repo_id,
+                 "app_id": APP, "producer_id": PRINCIPAL, "stream_id": PRINCIPAL + ":task",
+                 "key_id": "event-key", "public_key": event_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex(),
+                 "test_identity": True, "scopes": ["event.append", "scheduler.intent", "task:" + TASK]}
+    save_state(eng.auth_path, {"policy": {"revision": 1}, "principals": {PRINCIPAL: principal},
+                              "nonces": {}, "revoked_signers": []})
+    eng.reload_auth_state()
+
+    def signer(body):
+        doc = document_for_event(body, operation="event.append", authorizer=PRINCIPAL,
+                                 path="/api/v1/control/events")
+        now = int(time.time())
+        envelope = sign_request(event_key, signer_id=PRINCIPAL, key_id="event-key",
+            operation="event.append", body=doc, declared_kind="test", declared_id=PRINCIPAL,
+            declared_proof_ref="test-proof://w04/event", issued_at=now-5, expires_at=now+300,
+            nonce=secrets.token_hex(16))
+        return {**body, "actor": envelope["actor"], "proof": envelope["proof"]}
+
+    events = SchedulerIntentPort(eng, app_id=APP, task_ids={TASK}, signer=signer)
+    identity, port, scheduler = setup(tmp_path, repo_id=eng.repo_id, events=events)
+    claimed = scheduler.claim_next(version=VERSION, phase="claim", caller={"task_id": TASK})
+    assert claimed["claimed"] is True
+    with scheduler._write() as db:
+        row = db.execute("SELECT * FROM event_intents").fetchone()
+        payload = json.loads(row["payload_json"])
+        assert row["status"] == "DELIVERED"
+        db.execute("UPDATE event_intents SET status='PENDING' WHERE event_id=?", (row["event_id"],))
+    verified = query_exact_event(eng.root, event_id=payload["event_id"], repo_id=eng.repo_id,
+                                 app_id=APP, task_id=TASK)
+    assert verified["read_receipt"]["evidence"] == "verified"
+    assert verified["event_type"] == "scheduler.intent.recorded"
+    assert eng.fact("task:" + claimed["run_id"]) is None
+    assert eng.store.count("events") == 1
+    assert events.deliver_intent({**payload, "task_id": "foreign"}) is None
+    assert events.deliver_intent({**payload, "stage": "publish"}) is None
+    restarted = Scheduler(tmp_path / "scheduler", port, events, repo_id=eng.repo_id,
+                          event_authority="app_service", clock=lambda: 1700000000)
+    assert restarted._flush_events()["delivered"] == [payload["event_id"]]
+    assert eng.store.count("events") == 1
