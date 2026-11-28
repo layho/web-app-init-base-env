@@ -21,7 +21,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from app.control_diagnostics.safe_io import UnsafePath, lstat_at, open_root, proc_fd_path
+from app.control_diagnostics.safe_io import UnsafePath, lstat_at, open_root, resolved_fd_path
 from app.control_joint.sqlite_backup import SnapshotBudget, SnapshotTimeout, backup_consistent
 
 _MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024
@@ -63,13 +63,15 @@ def verified_sqlite_copy(directory, name: str):
             or current.st_dev != info.st_dev
         ):
             raise UnsafePath("database descriptor changed", "blocked")
-        directory_path = os.path.realpath(proc_fd_path(root_fd))
+        directory_path = resolved_fd_path(root_fd)
         source = os.path.join(directory_path, name)
         if os.path.dirname(os.path.realpath(source)) != directory_path or os.path.basename(os.path.realpath(source)) != name:
             raise UnsafePath("database path escapes the directory", "blocked")
         private = tempfile.TemporaryDirectory(prefix="sqlite-read-")
         os.chmod(private.name, 0o700)
         destination = os.path.join(private.name, name)
+        if resolved_fd_path(db_fd) != source:
+            raise UnsafePath("database path identity changed", "blocked")
         _backup(
             source,
             destination,
