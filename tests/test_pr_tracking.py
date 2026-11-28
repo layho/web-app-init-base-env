@@ -99,7 +99,9 @@ def test_collect_normal_app_prs_exact_main_without_cross_repo():
     rows = p.collect(github, repo, "main")
     assert len(rows) == 1
     assert rows[0]["url"] == "https://github.com/" + repo + "/pull/9"
-    assert rows[0]["test"]["state"] == "success"
+    assert rows[0]["test"]["state"] == "success"  # historical signal stays compatible
+    assert rows[0]["test"]["receipt_diagnostic"]["reason"] == "test_receipt_creator_missing"
+    assert not rows[0]["test"]["receipt_diagnostic"]["matches"]
     assert all("/repos/" + repo + "/" in u for u in calls)
 
 
@@ -254,3 +256,25 @@ def test_advisory_progress_is_exact_and_never_replaces_terminal_evidence():
     assert p.advisory_progress([row],B,H,receipt,"layho",now) is None
     assert p.advisory_progress([row],B,M,{"state":"success"},"layho",now) is None
     assert p.advisory_progress([row],B,M,receipt,"outsider",now) is None
+
+
+def test_receipt_diagnostic_latest_identity_and_exact_candidate():
+    good = {**status("success", "2026-11-22T03:15:20Z"), "creator": {"login": "layho"}}
+    for rows, candidate, reason in [
+        ([], M, "test_receipt_missing"),
+        ([None], M, "test_status_response_invalid"),
+        ([{**good, "creator": None}], M, "test_receipt_creator_missing"),
+        ([{**good, "creator": {"login": "other"}}], M, "test_receipt_creator_untrusted"),
+        ([{**good, "state": "pending"}, good], M, "test_receipt_not_success"),
+        ([good], H, "test_receipt_candidate_mismatch"),
+        ([good], None, "test_candidate_invalid"),
+        ([{**good, "created_at": "invalid"}], M, "test_status_response_invalid"),
+        ([{**good, "context": "github-ci"}], M, "test_receipt_missing"),
+    ]:
+        diagnostic = p.receipt_diagnostic(rows, B, candidate, "layho")
+        assert diagnostic["reason"] == reason
+        assert diagnostic["matches"] is False
+    result = p.receipt_diagnostic([good], B, M, "layho")
+    assert result == {"reason": None, "matches": True, "source": "github_raw_statuses",
+                      "at": "2026-11-22T03:15:20+00:00"}
+    assert "layho" not in str(result)
