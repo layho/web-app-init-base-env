@@ -2452,7 +2452,8 @@ def _run_fixture_exercises() -> dict:
             raise IsolationError("POLICY_DENIED", "PERMISSION_DENIED", 403, "execute")
         if capability.evidence.get("capture_output_unbounded") is not False:
             raise IsolationError("POLICY_DENIED", "ISOLATION_BLOCKED", 403, "execute")
-        if "macOS" not in str(capability.evidence.get("macci_runtime_reason")):
+        expected_gap = "macci_launch_not_performed" if sys.platform == "darwin" else "macos_host"
+        if expected_gap not in capability.evidence.get("macci_missing_capabilities", ()):
             raise IsolationError("POLICY_DENIED", "ISOLATION_BLOCKED", 403, "execute")
         worked = _unshare_works()
         if worked and capability.status != "available":
