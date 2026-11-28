@@ -2,6 +2,7 @@ import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {boardRows, emptyBecauseNoRows, enabledActions, failureRows, historyRows} from './controlBoardView.ts'
 import {workspaceTheme} from './workspace-theme.ts'
+import {receiptPresentation} from './macciReceiptView.ts'
 
 test('an unconfigured board has no invented rows', () => {
   const body = {state: 'not_configured', items: [], history: [], failures: [], tests: [], actions: []}
@@ -48,4 +49,26 @@ test('the shared shell uses the dark compact bar', () => {
   assert.equal(workspaceTheme.headerHeight, 48)
   assert.equal(workspaceTheme.token.colorBgLayout, '#0f1419')
   assert.notEqual(workspaceTheme.token.colorBgContainer, '#ffffff')
+})
+
+
+test('receipt display never promotes stale, untrusted or legacy success signals', () => {
+  const good = {source:'github_raw_statuses', at:'2026-11-28T01:00:00Z', reason:null, matches:true}
+  assert.equal(receiptPresentation(good,false).matched,true)
+  assert.equal(receiptPresentation(good,true).matched,false)
+  assert.equal(receiptPresentation(undefined,false).matched,false)
+  for (const [reason,label] of [
+    ['test_receipt_creator_missing','回执身份缺失'],
+    ['test_receipt_creator_untrusted','回执身份不可信'],
+    ['test_receipt_candidate_mismatch','回执与当前候选不一致'],
+    ['test_receipt_missing','缺少 MacCI 回执'],
+    ['test_status_request_failed','回执请求失败'],
+  ]) {
+    const result = receiptPresentation({...good, reason, matches:false},false)
+    assert.equal(result.matched,false)
+    assert.equal(result.label,label)
+    assert.ok(result.hint.length>0)
+  }
+  assert.equal(receiptPresentation({...good,source:'untrusted'},false).matched,false)
+  assert.equal(receiptPresentation({...good,reason:'__proto__'},false).matched,false)
 })
