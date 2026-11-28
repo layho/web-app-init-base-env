@@ -80,6 +80,19 @@ def pr_linked_issues(pr: dict) -> list[int]:
     return sorted({int(n) for n in refs if type(n) is int and 0 < n <= 1000000})
 
 
+def display_test_state(pr: dict) -> str:
+    """Do not promote an explicit failed receipt check to a passed task."""
+    test = pr.get("test") or {}
+    state = test.get("state", "unknown")
+    diagnostic = test.get("receipt_diagnostic")
+    if (pr.get("merge_state") in {"open", "draft"} and state == "success"
+            and isinstance(diagnostic, dict)
+            and not (diagnostic.get("source") == "github_raw_statuses"
+                     and diagnostic.get("matches") is True and diagnostic.get("reason") is None)):
+        return "unknown"
+    return state
+
+
 def pr_stage(pr: dict) -> tuple[str, str]:
     test = pr.get("test") or {}
     merge = pr.get("merge_state") or "unknown"
@@ -107,6 +120,8 @@ def pr_stage(pr: dict) -> tuple[str, str]:
     if test.get("state") == "pending":
         return "测试进行中", "开发中"
     if test.get("state") == "success":
+        if display_test_state(pr) != "success":
+            return "MacCI 回执待核实", "开发中"
         return "测试通过 · 待合并", "待验收"
     return "等待测试", "开发中"
 
@@ -151,7 +166,7 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
         # Closed, unmerged attempts remain in the drawer but no longer
         # participate in active delivery gates.
         active = [p for p in linked if p.get("merge_state") != "closed"]
-        tests = [p.get("test", {}).get("state", "unknown") for p in active]
+        tests = [display_test_state(p) for p in active]
         merges = [p.get("merge_state", "unknown") for p in active]
         deploys = [(p.get("deployment") or {}).get("state", "unverified") for p in active]
         if task.get("issue_missing"):
@@ -211,7 +226,7 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
             "status": status, "delivery_status": stage,
             "completed_steps": 0, "total_steps": 0,
             "updated_at": pr.get("merged_at") or test.get("finished_at") or test.get("started_at"),
-            "note": stage, "test_state": test.get("state", "unknown"),
+            "note": stage, "test_state": display_test_state(pr),
             "test_failures": test_failures([pr]) if pr.get("merge_state") != "closed" else [],
             "historical_test_failures": test_failures([pr]) if pr.get("merge_state") == "closed" else [],
             "merge_state": pr.get("merge_state", "unknown"),
