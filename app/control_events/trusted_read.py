@@ -320,18 +320,23 @@ def _verdict(connection, row, payload, registry, digest):
         return None
     principal_id = signed["signer_id"]
     record = registry.get(principal_id) if isinstance(principal_id, str) and principal_id else None
-    if not isinstance(record, dict):
+    if not isinstance(record, dict) or not isinstance(record.get("kind"), str):
         return None
     server_source = SOURCE_BY_KIND.get(record.get("kind"))
     if not isinstance(server_source, str) or not server_source or server_source == "authoritative":
         return None
     if payload.get("event_type") == "delivery.intent.recorded":
+        scopes = record.get("scopes")
         if (record.get("kind") != "app_service" or record.get("producer_id") != "w05"
+                or record.get("principal_id") != principal_id or record.get("test_identity") is not True
+                or signed["declared_kind"] != "test"
+                or not signed["declared_proof_ref"].startswith("test-proof://")
                 or record.get("repo_id") != payload.get("repo_id")
                 or record.get("app_id") != payload.get("app_id")
                 or record.get("stream_id") != payload.get("stream_id")
-                or "delivery.intent" not in (record.get("scopes") or [])
-                or "task:" + str(payload.get("task_id")) not in (record.get("scopes") or [])):
+                or not isinstance(scopes, (list, tuple, set, frozenset))
+                or any(not isinstance(item, str) or not item for item in scopes)
+                or not {"event.append", "delivery.intent", "task:" + str(payload.get("task_id"))} <= set(scopes)):
             return None
     public = record.get("public_key")
     if signed["key_id"] != record.get("key_id") or signed["declared_id"] != principal_id or not isinstance(public, str):
