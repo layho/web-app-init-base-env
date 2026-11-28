@@ -2090,19 +2090,27 @@ class Scheduler:
         for intent in pending:
             payload = _load(intent["payload_json"])
             try:
-                request = self._event_request(payload)
-                signed = self.events.sign(dict(request))
-                self._assert_signed_same(request, signed)
-                result = self.events.append(signed)
+                bridge = getattr(self.events, "deliver_intent", None)
+                if callable(bridge):
+                    # A configured evidence bridge owns conversion and exact
+                    # W01 read-back; no synthetic original event is returned.
+                    observed = bridge(payload)
+                    if observed != self.event_authority:
+                        observed = None
+                else:
+                    request = self._event_request(payload)
+                    signed = self.events.sign(dict(request))
+                    self._assert_signed_same(request, signed)
+                    result = self.events.append(signed)
+                    if self._event_rejected(result):
+                        with self._write() as db:
+                            db.execute("UPDATE event_intents SET status='REJECTED' WHERE event_id=?", (intent["event_id"],))
+                        rejected.append(intent["event_id"])
+                        break
+                    observed = self._reconcile_event(payload)
             except Exception:
                 waiting.append(intent["event_id"])
                 break
-            if self._event_rejected(result):
-                with self._write() as db:
-                    db.execute("UPDATE event_intents SET status='REJECTED' WHERE event_id=?", (intent["event_id"],))
-                rejected.append(intent["event_id"])
-                break
-            observed = self._reconcile_event(payload)
             if observed is None:
                 waiting.append(intent["event_id"])
                 break
