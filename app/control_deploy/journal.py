@@ -14,6 +14,7 @@ import errno
 import fcntl
 import json
 import os
+import stat
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -98,6 +99,19 @@ def _corrupt(diagnosis):
     )
 
 
+def _open_journal_file(path, flags):
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.getuid() or info.st_mode & 0o022):
+            raise PermissionError("unsafe deployment journal file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 class Journal:
     def __init__(self, root):
         self.root = Path(root)
@@ -105,7 +119,7 @@ class Journal:
         self.log_path = self.root / "deploy.log.jsonl"
         self.quarantine_path = self.root / "deploy.log.quarantine"
         self._lock_path = self.root / "journal.lock"
-        self._fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        self._fd = _open_journal_file(self._lock_path, os.O_CREAT | os.O_RDWR)
         with _FENCE_GUARD:
             guard = _JOURNAL_GUARDS.get(str(self._lock_path))
             if guard is None:
@@ -139,9 +153,12 @@ class Journal:
                     fcntl.flock(self._fd, fcntl.LOCK_UN)
 
     def _split_durable(self):
-        if not self.log_path.exists():
+        try:
+            fd = _open_journal_file(self.log_path, os.O_RDONLY)
+        except FileNotFoundError:
             return b"", b""
-        data = self.log_path.read_bytes()
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read()
         if not data:
             return b"", b""
         if data.endswith(b"\n"):
@@ -238,13 +255,15 @@ class Journal:
                 "prefix_seq": problem.get("prefix_seq"),
                 "removed_text": removed.decode("utf-8", errors="replace"),
             }
-            with self.quarantine_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record, sort_keys=True) + "\n")
+            temporary = self.log_path.with_suffix(".jsonl.recovering")
+            with os.fdopen(_open_journal_file(temporary, os.O_WRONLY | os.O_CREAT), "wb") as handle:
+                handle.truncate(0)
+                handle.write(problem.get("kept_prefix") or b"")
                 handle.flush()
                 os.fsync(handle.fileno())
-            temporary = self.log_path.with_suffix(".jsonl.recovering")
-            with temporary.open("wb") as handle:
-                handle.write(problem.get("kept_prefix") or b"")
+            with os.fdopen(_open_journal_file(self.quarantine_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND),
+                           "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, sort_keys=True) + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, self.log_path)
@@ -277,7 +296,8 @@ class Journal:
             line = dict(record)
             line["seq"] = store["seq"] + 1
             _apply(store, line)
-            with self.log_path.open("a", encoding="utf-8") as handle:
+            with os.fdopen(_open_journal_file(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND),
+                           "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(line, sort_keys=True, separators=(",", ":")) + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())

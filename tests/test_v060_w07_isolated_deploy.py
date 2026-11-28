@@ -805,6 +805,39 @@ class IsolatedDeployTransactionTest(unittest.TestCase):
                 journal.commit({"type": "note", "name": "stale writer"})
             self.assertFalse(journal.log_path.exists())
 
+    def test_journal_rejects_linked_and_special_files_directly(self):
+        for name in ("journal.lock", "deploy.log.jsonl", "deploy.log.jsonl.recovering", "deploy.log.quarantine"):
+            for kind in ("symlink", "hardlink", "fifo"):
+                with self.subTest(name=name, kind=kind), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory) / "deploy"
+                    root.mkdir()
+                    outside = Path(directory) / "outside"
+                    outside.write_bytes(b"untouched")
+                    target = root / name
+                    if kind == "symlink":
+                        target.symlink_to(outside)
+                    elif kind == "hardlink":
+                        os.link(outside, target)
+                    else:
+                        os.mkfifo(target)
+                    if name == "journal.lock":
+                        with self.assertRaises(OSError):
+                            Journal(root)
+                    else:
+                        journal = Journal(root)
+                        try:
+                            if name == "deploy.log.jsonl":
+                                with self.assertRaises(OSError):
+                                    journal.commit({"type": "note", "name": "unsafe write"})
+                            else:
+                                journal.log_path.write_bytes(b"torn")
+                                with self.assertRaises(OSError):
+                                    journal.recover_torn_tail()
+                                self.assertEqual(journal.log_path.read_bytes(), b"torn")
+                        finally:
+                            journal.close()
+                    self.assertEqual(outside.read_bytes(), b"untouched")
+
     def test_r03_journal_lock_and_inventory_survive_restart(self):
         session = open_session(self)
         session.call("plan", "idem-w07-plan")
