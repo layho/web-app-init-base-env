@@ -123,6 +123,38 @@ def advisory_progress(statuses, base, candidate, test, owner, now=None):
             "elapsed_seconds":max(0,int((now-started).total_seconds()))}
 
 
+def receipt_diagnostic(statuses, base, candidate, owner):
+    """Read-only assessment of the newest raw status, not merge authority.
+
+    GitHub returns raw statuses newest first. Never fall back to an older
+    success or expose arbitrary status descriptions or actor names.
+    """
+    result = {"source": "github_raw_statuses", "at": None,
+              "reason": "test_receipt_missing", "matches": False}
+    if not isinstance(statuses, list) or any(not isinstance(row, dict) for row in statuses):
+        return {**result, "reason": "test_status_response_invalid"}
+    latest = next((row for row in statuses if row.get("context") == CONTEXT), None)
+    if latest is None:
+        return result
+    stamp = instant(latest.get("created_at"))
+    if stamp:
+        result["at"] = stamp.isoformat()
+    creator = latest.get("creator")
+    if not isinstance(creator, dict) or not isinstance(creator.get("login"), str) or not creator["login"]:
+        return {**result, "reason": "test_receipt_creator_missing"}
+    if creator["login"] != owner:
+        return {**result, "reason": "test_receipt_creator_untrusted"}
+    if latest.get("state") != "success":
+        return {**result, "reason": "test_receipt_not_success"}
+    if not valid_sha(base) or not valid_sha(candidate):
+        return {**result, "reason": "test_candidate_invalid"}
+    if latest.get("description") != f"base={base} merge={candidate} passed":
+        return {**result, "reason": "test_receipt_candidate_mismatch"}
+    if stamp is None:
+        return {**result, "reason": "test_status_response_invalid"}
+    return {**result, "reason": None, "matches": True}
+
+
 def head_status_diagnostic(statuses):
     """Describe latest GitHub MacCI signal separately from exact-base evidence.
 
@@ -338,6 +370,7 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
         test = evidence(statuses, base) if valid_sha(base) else {"state": "unknown"}
         if pr.get("state") == "open":
             test["progress"] = advisory_progress(statuses,base,pr.get("merge_commit_sha"),test,repo.split("/")[0])
+            test["receipt_diagnostic"] = receipt_diagnostic(statuses, base, pr.get("merge_commit_sha"), repo.split("/")[0])
         log = log_summary(number, head, base, test, repo)
         if test.get("state") in {"failure","error"} and test.get("tested_merge"):
             comments = github("GET", prefix + "/issues/" + str(number) + "/comments?per_page=100")
