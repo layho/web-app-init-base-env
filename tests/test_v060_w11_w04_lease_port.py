@@ -142,3 +142,24 @@ def test_real_scheduler_outbox_signed_w01_receipt_and_recovery(tmp_path):
                           event_authority="app_service", clock=lambda: 1700000000)
     assert restarted._flush_events()["delivered"] == [payload["event_id"]]
     assert eng.store.count("events") == 1
+
+
+def test_w04_inspects_only_registered_signed_test_report_without_granting_test_phase(tmp_path):
+    from tests.test_v060_w01_events import engine, report
+
+    eng = engine(tmp_path)
+    identity, port, scheduler = setup(tmp_path, repo_id=eng.repo_id)
+    binding = dict(head="a"*40, base="b"*40, merge="c"*40, tree="d"*40)
+    registered = port.register_candidate(repo=eng.repo_id, task=TASK, **binding)
+    # The W01 fixture MacCI is scoped to tsk_w01, not this W04 task.
+    run_id = "be"*16
+    signed = report(eng, run_id, outcome="success", phase="passed", candidate_id=registered)
+    verdict = port.inspect_test_report(eng, signed, task_id=TASK, run_id=run_id, **binding)
+    assert verdict["report_verified"] is False
+    assert verdict["macci_proof"] is False
+    with pytest.raises(SchedulerError) as stale:
+        port.inspect_test_report(eng, signed, task_id=TASK, run_id=run_id,
+                                 **{**binding, "tree": "e"*40})
+    assert stale.value.code == "CANDIDATE_STALE"
+    with pytest.raises(SchedulerError):
+        port.verified_record("test", candidate_id=registered)
