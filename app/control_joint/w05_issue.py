@@ -86,7 +86,23 @@ def verify_feedback_submit_proof(authz, state, *, repo_id, signed, scope, payloa
     import time
     from app.control_authz import AuthnError, AuthzError
 
-    if not isinstance(signed, dict) or scope.get("repo") != repo_id:
+    # A correct signature is not a substitute for a valid business request.
+    # Match the isolated base scope and the journal's actual feedback schema.
+    import re
+    if (not isinstance(signed, dict) or not isinstance(scope, dict)
+            or set(scope) - {"repo", "task_id", "app_id"}
+            or not isinstance(repo_id, str) or not repo_id
+            or scope.get("repo") != repo_id
+            or not isinstance(scope.get("task_id"), str) or not scope["task_id"]
+            or scope.get("app_id", "base") != "base"
+            or not isinstance(idempotency_key, str) or not idempotency_key
+            or type(expected_revision) is not int or expected_revision < 0
+            or not isinstance(payload, dict)
+            or set(payload) != {"author_id", "feedback_id", "category", "body"}
+            or any(not isinstance(value, str) for value in payload.values())
+            or not payload["author_id"] or not payload["category"]
+            or re.fullmatch(r"[A-Za-z0-9_.:-]{1,190}", payload["feedback_id"]) is None
+            or payload["feedback_id"] in {".", ".."}):
         return None
     try:
         actor, proof = signed["actor"], signed["proof"]
