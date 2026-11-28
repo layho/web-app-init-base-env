@@ -54,7 +54,11 @@ jobs:
         run: python -c "import cryptography; assert cryptography.__version__ == '41.0.7', cryptography.__version__"
       - name: Python full regression
         shell: bash
-        run: python -m pytest -q --junitxml=ci-reports/pytest.xml
+        run: |
+          # macOS exposes /var as an alias of /private/var. Use a real,
+          # runner-owned temporary root rather than weaken O_NOFOLLOW checks.
+          export TMPDIR="$(python -c 'import os,tempfile; print(os.path.realpath(tempfile.mkdtemp(prefix="v060-ci-")))')"
+          python -m pytest -q --junitxml=ci-reports/pytest.xml
       - name: Compile Python
         if: "!cancelled()"
         run: python -m compileall -q app
