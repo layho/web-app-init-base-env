@@ -18,6 +18,6 @@ export function receiptPresentation(diagnostic: ReceiptDiagnostic | undefined, s
   if (diagnostic?.source === 'github_raw_statuses' && diagnostic.matches === true && diagnostic.reason === null)
     return {matched: true, label: '回执字段匹配', hint: '最新原始状态的身份、基线和候选匹配；不代表其他合并或发布门禁已满足。'}
   const reason = diagnostic?.source === 'github_raw_statuses' ? diagnostic.reason : null
-  const [label, hint] = reason && Object.hasOwn(guidance, reason) ? guidance[reason] : ['可信回执待核实', '请立即同步当前 PR，核对最新 MacCI 原始回执。']
+  const [label, hint] = reason && Object.prototype.hasOwnProperty.call(guidance, reason) ? guidance[reason] : ['可信回执待核实', '请立即同步当前 PR，核对最新 MacCI 原始回执。']
   return {matched: false, label, hint}
 }
