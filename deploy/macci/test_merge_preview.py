@@ -135,6 +135,38 @@ class MergeTests(unittest.TestCase):
         self.assertFalse(m.tested([{**s,"state":"pending"},s],H,B,C))
         self.assertFalse(m.tested([{**s,"creator":{"login":"stranger"}}],H,B,C))
 
+    def test_receipt_reason_never_accepts_missing_identity_or_old_candidate(self):
+        s = success()
+        for rows, reason in [
+            ([], "test_receipt_missing"),
+            ([None], "test_status_response_invalid"),
+            ({"statuses": [s]}, "test_status_response_invalid"),
+            ([{**s, "creator": None}], "test_receipt_creator_missing"),
+            ([{**s, "creator": []}], "test_receipt_creator_missing"),
+            ([{**s, "creator": {"login": "stranger"}}], "test_receipt_creator_untrusted"),
+            ([{**s, "state": "pending"}, s], "test_receipt_not_success"),
+            ([{**s, "description": f"base={B} merge={D} passed"}], "test_receipt_candidate_mismatch"),
+            ([{**s, "context": "GitHub CI"}], "test_receipt_missing"),
+        ]:
+            with self.subTest(reason=reason):
+                self.assertEqual(m.test_receipt_reason(rows, H, B, C), reason)
+                self.assertFalse(m.tested(rows, H, B, C))
+        self.assertIsNone(m.test_receipt_reason([s], H, B, C))
+        self.assertTrue(m.tested([s, {**s, "state": "pending"}], H, B, C))
+
+    @patch.object(m,"all_pages",return_value=[comment()])
+    @patch.object(m,"api")
+    def test_receipt_api_failure_and_null_creator_block_with_reason(self, api, pages):
+        for status, reason in [
+            (OSError("private request detail"), "test_status_request_failed"),
+            ([{**success(), "creator": None}], "test_receipt_creator_missing"),
+        ]:
+            api.side_effect = [pr(), {"commit":{"sha":B}},
+                               {"parents":[{"sha":B},{"sha":H}]}, status]
+            with patch.object(m, "gate_block", return_value=None) as blocked:
+                self.assertIsNone(m.authorization("fake", 7))
+                blocked.assert_called_once_with(7, reason)
+
     @patch.object(m,"all_pages",return_value=[comment()])
     @patch.object(m,"api")
     def test_actual_preview_over_stale_pr_base(self,api,pages):
