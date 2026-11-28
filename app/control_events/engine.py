@@ -249,6 +249,7 @@ class Engine:
             raise ControlError("NOT_AUTHORIZED", 403, "production protocol is disabled")
         self._authorize_report(report)
         principal, proof, replay_only = self._authenticate_report(report)
+        self._bind_report_signer(principal, report)
         digest = report_business_digest(report)
 
         def nonce_commit(conn) -> None:
@@ -773,6 +774,20 @@ class Engine:
             stream_id=event.get("stream_id") if isinstance(event.get("stream_id"), str) else "",
             task_id=task_id,
             scope_name="event.append",
+        )
+
+    def _bind_report_signer(self, principal, report: dict) -> None:
+        """The authenticated signer must be the configured MacCI executor."""
+        if (principal.kind != "macci"
+                or principal.producer_id != report.get("executor_id")
+                or report.get("producer_id", report.get("executor_id")) != principal.producer_id):
+            raise ControlError("NOT_AUTHORIZED", 403, "report signer does not match the MacCI executor")
+        self.identity.assert_same(report.get("repo_id"))
+        self._bind(
+            principal, "report.submit", repo_id=report.get("repo_id"),
+            app_id=report.get("app_id"), host_id=report.get("host_id"),
+            producer_id=principal.producer_id, stream_id=report.get("stream_id"),
+            task_id=report.get("task_id"), scope_name="report.submit",
         )
 
     def _authorize_report(self, report: dict) -> None:
