@@ -754,6 +754,11 @@ class Engine:
             if (principal.kind != "app_service" or principal.producer_id != "w05"
                     or "delivery.intent" not in principal.scopes):
                 raise ControlError("NOT_AUTHORIZED", 403, "isolated W05 intent requires a dedicated server grant")
+        if event["event_type"] == "scheduler.intent.recorded":
+            if (principal.kind != "app_service" or principal.principal_id != "w04-scheduler"
+                    or principal.producer_id != "w04-scheduler"
+                    or "scheduler.intent" not in principal.scopes):
+                raise ControlError("NOT_AUTHORIZED", 403, "isolated W04 intent requires a dedicated server grant")
         if event["event_class"] == "authorization" and event["event_type"] != "authorization.epoch_closed":
             business = event.get("operation")
             if not isinstance(business, str) or business not in principal.scopes:
