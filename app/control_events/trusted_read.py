@@ -142,23 +142,12 @@ def query_exact_event(root: Path, *, event_id: str, repo_id: str, app_id: str, t
 
 
 def _registry(root: Path) -> dict:
-    root_fd = open_root(root)
+    from app.control_events.auth_state import load_state
+
     try:
-        try:
-            info = lstat_at(root_fd, "auth-state.json")
-        except FileNotFoundError:
-            return {}
-        if stat.S_ISLNK(info.st_mode) or stat.S_ISFIFO(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise TrustedReadError("registry")
-        document = json.loads(read_bounded(root_fd, "auth-state.json", 1_000_000).decode("utf-8"))
-    except (UnicodeError, ValueError, UnsafePath) as exc:
+        return load_state(Path(root) / "auth-state.json")["principals"]
+    except ControlError as exc:
         raise TrustedReadError("registry") from exc
-    finally:
-        import os
-        os.close(root_fd)
-    if not isinstance(document, dict) or not isinstance(document.get("principals"), dict):
-        raise TrustedReadError("registry")
-    return document["principals"]
 
 
 def _collect(connection, *, registry, repo_id, app_id, task_ids, stream_id, limit, after_rowid):
