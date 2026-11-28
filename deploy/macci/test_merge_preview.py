@@ -283,6 +283,8 @@ class MergeTests(unittest.TestCase):
             with patch.object(m, 'api', side_effect=[pr(), {'commit': {'sha': B}}, {'parents': [{'sha': B}, {'sha': H}]}, statuses]), patch.object(m, 'all_pages', return_value=reviews), patch.object(m, 'automatic_paths', return_value=frozenset()), redirect_stdout(output):
                 self.assertIsNone(m.authorization('fake', 7))
             self.assertIn(reason, output.getvalue())
+            if reviews:
+                self.assertIn('preview gate detail: test_receipt_missing', output.getvalue())
 
 
     def test_advisory_pending_requires_exact_owner_candidate(self):
