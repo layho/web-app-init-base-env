@@ -147,13 +147,29 @@ def automatic_diff_allowed(folder, base, merge, allowed):
     return True
 
 
-def tested(statuses, head, base, merge):
+def test_receipt_reason(statuses, head, base, merge):
+    """Check the newest raw MacCI status, never an advisory CI success."""
     if not all(valid(x) for x in (head, base, merge)):
-        return False
-    latest = next((s for s in statuses if s.get("context") == CONTEXT), None)
-    return bool(latest and latest.get("creator", {}).get("login") == OWNER
-                and latest.get("state") == "success"
-                and latest.get("description") == f"base={base} merge={merge} passed")
+        return "test_candidate_invalid"
+    if not isinstance(statuses, list) or any(not isinstance(row, dict) for row in statuses):
+        return "test_status_response_invalid"
+    latest = next((row for row in statuses if row.get("context") == CONTEXT), None)
+    if latest is None:
+        return "test_receipt_missing"
+    creator = latest.get("creator")
+    if not isinstance(creator, dict) or not isinstance(creator.get("login"), str) or not creator["login"]:
+        return "test_receipt_creator_missing"
+    if creator["login"] != OWNER:
+        return "test_receipt_creator_untrusted"
+    if latest.get("state") != "success":
+        return "test_receipt_not_success"
+    if latest.get("description") != f"base={base} merge={merge} passed":
+        return "test_receipt_candidate_mismatch"
+    return None
+
+
+def tested(statuses, head, base, merge):
+    return test_receipt_reason(statuses, head, base, merge) is None
 
 
 def advisory_only(statuses, base, merge):
@@ -407,9 +423,13 @@ def authorization(token, number):
         if not automatic_paths():
             return gate_block(number, "owner_review_missing_or_revoked")
         required = "automatic-path-policy"
-    statuses = api(token, f"/commits/{head}/statuses?per_page=100")
-    if not tested(statuses, head, base, merge):
-        return gate_block(number, "exact_test_receipt_missing_or_invalid")
+    try:
+        statuses = api(token, f"/commits/{head}/statuses?per_page=100")
+    except (OSError, ValueError, RuntimeError):
+        return gate_block(number, "test_status_request_failed")
+    receipt_reason = test_receipt_reason(statuses, head, base, merge)
+    if receipt_reason is not None:
+        return gate_block(number, receipt_reason)
     if pr.get("mergeable_state") == "unstable":
         if len(statuses) >= 100 or not advisory_only(statuses, base, merge):
             return gate_block(number, "github_non_advisory_check_blocked")
