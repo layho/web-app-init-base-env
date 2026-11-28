@@ -25,6 +25,6 @@
 - [ ] 拒绝的验收记录不会被 `_block_publish` 当成已接受。
 - [ ] `/api/v1/control/board` 需要登录。未配置控制根时 `state` 为 `not_configured` 且 `items` 为空。配置了授权范围后，列表只含该范围内的真实记录；没有记录才为空。`side_effect` 为 false。
 - [ ] F11、U09、S10、D10、A12、I12、R10 仍是 BLOCKED，并写明缺少的环境。
-- [ ] 没有新增 GitHub Actions workflow。
+- [ ] 仅允许 Owner 于 2026-11-28 授权的开发测试 GitHub Actions workflow；不得接入生产凭据、生产数据库、自动合并、发布或部署。记录精确候选 HEAD 对应的 Linux/macOS CI 结果和失败日志。GitHub CI 通过不等于 MacCI 回执、宿主验收或发布授权。
 - [ ] `preview` 和 `main` 的 SHA 没有被这次推送改变。
 - [ ] 没有伪造 Owner 验收、MacCI 回执或公网运行 SHA。
