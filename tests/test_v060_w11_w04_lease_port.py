@@ -31,6 +31,7 @@ def setup(tmp_path):
             declared_proof_ref="test-proof://w04/lease", issued_at=1699999995,
             expires_at=1700000300, nonce=secrets.token_hex(16))
     port = IsolatedLeasePort(identity, repo_id=REPO, app_id=APP, task_ids={TASK}, signer=signer)
+    (tmp_path / "scheduler").mkdir(mode=0o700)
     scheduler = Scheduler(tmp_path / "scheduler", port, PendingEventPort(),
                           repo_id=REPO, clock=lambda: 1700000000)
     scheduler.open_version(VERSION, baseline="a"*40)
