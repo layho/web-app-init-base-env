@@ -295,7 +295,8 @@ class FlagAndIsolationTests(LifecycleCase):
         )
         self.assertEqual(names, INIT_NAMES)
         workflows = sorted(path.name for path in (ROOT / ".github/workflows").iterdir())
-        self.assertEqual(workflows, ["temporary-fallback-tests.yml"])
+        # Owner-approved development-only regression workflow; no deployment.
+        self.assertEqual(workflows, ["temporary-fallback-tests.yml", "v060-regression.yml"])
         for path in (ROOT / "app/control_lifecycle").rglob("*.py"):
             text = path.read_text(encoding="utf-8")
             self.assertNotIn("subprocess", text, path.name)
