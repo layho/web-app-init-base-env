@@ -518,8 +518,9 @@ def resolve_contained(workspace: Path, relative: str) -> Path:
 def create_temporary_database(workspace: Path, app_id: str, *, root_fd: int | None = None) -> Path:
     """Create a sqlite file inside ``workspace`` through a directory fd.
 
-    This is not a host cluster. The connection uses the open fd, not a later
-    path open.
+    This is not a host cluster. Linux uses the open fd; Darwin uses its
+    kernel-resolved, inode-checked path within the exclusive workspace.
+    Same-UID peers remain outside the isolation guarantee.
     """
     if not _APP_ID.fullmatch(app_id):
         raise IsolationError("SCHEMA_UNSUPPORTED", "SCHEMA_INVALID", 422, "validate")
@@ -537,7 +538,19 @@ def create_temporary_database(workspace: Path, app_id: str, *, root_fd: int | No
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
                     raise IsolationError("POLICY_DENIED", "DATABASE_DENIED", 403, "execute")
-                connection = sqlite3.connect(f"file:/proc/self/fd/{fd}?mode=rw", uri=True)
+                if sys.platform == "darwin":
+                    import fcntl
+                    raw = fcntl.fcntl(fd, getattr(fcntl, "F_GETPATH", 50), bytes(1024))
+                    actual = Path(os.fsdecode(raw.split(b"\x00", 1)[0]))
+                    expected = workspace.resolve() / "db" / "app.sqlite"
+                    if actual != expected:
+                        raise IsolationError("POLICY_DENIED", "DATABASE_DENIED", 403, "execute")
+                    current = os.stat(actual, follow_symlinks=False)
+                    if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                        raise IsolationError("POLICY_DENIED", "DATABASE_DENIED", 403, "execute")
+                    connection = sqlite3.connect(actual.as_uri() + "?mode=rw", uri=True)
+                else:
+                    connection = sqlite3.connect(f"file:/proc/self/fd/{fd}?mode=rw", uri=True)
                 try:
                     connection.execute("create table probe(app_id text primary key)")
                     connection.execute("insert into probe(app_id) values (?)", (app_id,))
