@@ -78,7 +78,7 @@ class MergeTests(unittest.TestCase):
         candidate = {"sha": B, "tree": {"sha": tree}}
         main = {"sha": C, "tree": {"sha": tree},
                 "parents": [{"sha": D}, {"sha": B}],
-                "message": "Merge pull request #194 from layho/preview"}
+                "message": "Merge pull request #194 from layho/preview\n\nRelease V0.4.0 安全与稳定性整改"}
         def api(token, path):
             if path == "/branches/preview":
                 return {"commit": {"sha": B}}
@@ -91,6 +91,10 @@ class MergeTests(unittest.TestCase):
                     "/pulls/194": released}[path]
         with patch.object(m, "api", side_effect=api):
             self.assertFalse(m.preview_frozen("fake"))
+            message = main["message"]
+            main["message"] = message.replace("layho/preview", "layho/preview-other", 1)
+            self.assertTrue(m.preview_frozen("fake"))
+            main["message"] = message
             released["merged"] = False
             self.assertTrue(m.preview_frozen("fake"))
             released["merged"] = True

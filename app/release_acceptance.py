@@ -14,6 +14,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 REPO = "layho/web-app-init-base-env"
+OWNER = REPO.split("/", 1)[0]
 CONTEXT = "macmini/isolated-tests-v1"
 RECEIPTS = Path(__file__).resolve().parents[1] / "logs" / "release-acceptance"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
@@ -134,10 +135,21 @@ def test_evidence(candidate):
         raise AcceptanceError("当前版本缺少经过 MacCI 验证的合并候选")
     base, head = parents
     statuses = api(f"/commits/{head}/statuses?per_page=100")
+    if not isinstance(statuses, list) or any(not isinstance(status, dict) for status in statuses):
+        raise AcceptanceError("MacCI 原始状态响应无效，请刷新后重试")
     latest = next((s for s in statuses if s.get("context") == CONTEXT), None)
-    if not latest or latest.get("state") != "success":
+    if not latest:
         raise AcceptanceError("当前候选尚无有效 MacCI 成功回执")
-    match = re.fullmatch(r"base=([0-9a-f]{40}) merge=([0-9a-f]{40}) passed", latest.get("description", ""))
+    creator = latest.get("creator")
+    login = creator.get("login") if isinstance(creator, dict) else None
+    if not isinstance(login, str) or not login:
+        raise AcceptanceError("MacCI 回执缺少创建者身份，请核对原始状态和 MacCI 凭据")
+    if login != OWNER:
+        raise AcceptanceError("MacCI 回执创建者不可信，请使用可信 MacCI 身份重新测试")
+    if latest.get("state") != "success":
+        raise AcceptanceError("当前候选尚无有效 MacCI 成功回执")
+    description = latest.get("description")
+    match = re.fullmatch(r"base=([0-9a-f]{40}) merge=([0-9a-f]{40}) passed", description) if isinstance(description, str) else None
     if not match or match[1] != base:
         raise AcceptanceError("测试回执与候选基线不一致")
     tested = api(f"/git/commits/{match[2]}")

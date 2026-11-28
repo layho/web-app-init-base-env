@@ -250,7 +250,7 @@ def published_preview_equivalent(read, preview, main):
             or parents[1].get("sha") != preview):
         return False
     message = published.get("message")
-    match = re.match(r"Merge pull request #([1-9][0-9]{0,8}) from layho/preview(?:\\n|$)",
+    match = re.match(r"Merge pull request #([1-9][0-9]{0,8}) from layho/preview(?:\n|$)",
                      message) if isinstance(message, str) else None
     if not match:
         return False
