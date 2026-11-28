@@ -123,10 +123,16 @@ def test_real_scheduler_outbox_signed_w01_receipt_and_recovery(tmp_path):
 
     events = SchedulerIntentPort(eng, app_id=APP, task_ids={TASK}, signer=signer)
     identity, port, scheduler = setup(tmp_path, repo_id=eng.repo_id, events=events)
+    scheduler.register_chain(chain_id="chain-w04", task_id=TASK, pr_line="pr-w04",
+                             files=["app/core.py"], worktree="wt/w04")
+    scheduler.bind_candidate("chain-w04", head="a"*40, base="b"*40, merge="c"*40, tree="d"*40)
     claimed = scheduler.claim_next(version=VERSION, phase="claim", caller={"task_id": TASK})
     assert claimed["claimed"] is True
     with scheduler._write() as db:
-        row = db.execute("SELECT * FROM event_intents").fetchone()
+        pending_candidate = db.execute("SELECT * FROM event_intents WHERE stream_id=?",
+                                       (PRINCIPAL + ":candidate",)).fetchone()
+        assert pending_candidate["status"] == "PENDING"
+        row = db.execute("SELECT * FROM event_intents WHERE stream_id=?", (PRINCIPAL + ":task",)).fetchone()
         payload = json.loads(row["payload_json"])
         assert row["status"] == "DELIVERED"
         db.execute("UPDATE event_intents SET status='PENDING' WHERE event_id=?", (row["event_id"],))
@@ -140,7 +146,8 @@ def test_real_scheduler_outbox_signed_w01_receipt_and_recovery(tmp_path):
     assert events.deliver_intent({**payload, "stage": "publish"}) is None
     restarted = Scheduler(tmp_path / "scheduler", port, events, repo_id=eng.repo_id,
                           event_authority="app_service", clock=lambda: 1700000000)
-    assert restarted._flush_events()["delivered"] == [payload["event_id"]]
+    assert restarted._flush_events() == {"delivered": [payload["event_id"]], "rejected": [],
+                                         "pending": [pending_candidate["event_id"]]}
     assert eng.store.count("events") == 1
 
 

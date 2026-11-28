@@ -2081,13 +2081,17 @@ class Scheduler:
     def _flush_events(self) -> dict:
         with self._write() as db:
             rows = db.execute(
-                "SELECT * FROM event_intents WHERE status='PENDING' ORDER BY stream_id, producer_seq, event_id"
+                "SELECT * FROM event_intents WHERE status='PENDING' ORDER BY stream_id, stream_epoch, producer_seq, event_id"
             ).fetchall()
             pending = [_materialize(row) for row in rows]
         delivered = []
         rejected = []
         waiting = []
+        blocked_streams = set()
         for intent in pending:
+            stream = (intent["stream_id"], intent["stream_epoch"])
+            if stream in blocked_streams:
+                continue
             payload = _load(intent["payload_json"])
             try:
                 bridge = getattr(self.events, "deliver_intent", None)
@@ -2106,14 +2110,15 @@ class Scheduler:
                         with self._write() as db:
                             db.execute("UPDATE event_intents SET status='REJECTED' WHERE event_id=?", (intent["event_id"],))
                         rejected.append(intent["event_id"])
-                        break
+                        blocked_streams.add(stream)
+                        continue
                     observed = self._reconcile_event(payload)
             except Exception:
-                waiting.append(intent["event_id"])
-                break
+                observed = None
             if observed is None:
                 waiting.append(intent["event_id"])
-                break
+                blocked_streams.add(stream)
+                continue
             with self._write() as db:
                 db.execute(
                     "UPDATE event_intents SET status='DELIVERED', trusted_source=? WHERE event_id=?",
