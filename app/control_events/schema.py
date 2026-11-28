@@ -29,6 +29,7 @@ STRUCTURAL_TYPES = {
     "authorization.epoch_closed": "authorization",
     # Isolated W11 bridge; evidence only, never a run-state transition.
     "delivery.intent.recorded": "evidence",
+    "scheduler.intent.recorded": "evidence",
 }
 _SHA = set("0123456789abcdef")
 
@@ -70,13 +71,14 @@ def split_request(body: dict) -> dict:
         raise _schema("expected_revision must be an integer")
     if type(body["idempotency_key"]) is not str:
         raise _schema("idempotency_key must be a string")
-    if body.get("event_type") == "delivery.intent.recorded":
+    if body.get("event_type") in {"delivery.intent.recorded", "scheduler.intent.recorded"}:
+        producer = "w05" if body["event_type"] == "delivery.intent.recorded" else "w04-scheduler"
         allowed = set(event_spec()["always_required"]) | {"evidence_ref", "run_id", "app_id", "task_id",
                                                          "note", "actor", "proof", "authorizer", "scope",
                                                          "expected_revision"}
         if (set(body) - allowed or body["expected_revision"] != 0
                 or body["scope"] != {"repo": body.get("repo_id"), "task_id": body.get("task_id")}
-                or body.get("authorizer") != "w05"):
+                or body.get("authorizer") != producer):
             raise _schema("invalid isolated W05 request envelope")
     event = _extract(body)
     validate_event(event)
@@ -137,9 +139,11 @@ def validate_event(event: dict) -> None:
         raise _schema("event_type does not match its class")
     _strict_types(event)
     _known_event_type(event)
-    if event["event_type"] == "delivery.intent.recorded":
+    if event["event_type"] in {"delivery.intent.recorded", "scheduler.intent.recorded"}:
         note = event.get("note")
-        prefix = "w05-intent-v1:"
+        is_delivery = event["event_type"] == "delivery.intent.recorded"
+        prefix = "w05-intent-v1:" if is_delivery else "w04-intent-v1:"
+        producer = "w05" if is_delivery else "w04-scheduler"
         allowed = set(spec["always_required"]) | {"evidence_ref", "run_id", "app_id", "task_id", "note"}
         if (set(event) - allowed
                 or len(event["idempotency_key"]) != 64
@@ -147,7 +151,7 @@ def validate_event(event: dict) -> None:
                 or not isinstance(note, str) or not note.startswith(prefix)
                 or len(note) != len(prefix) + 64 or any(c not in _SHA for c in note[len(prefix):])
                 or event.get("evidence_ref") != note
-                or channel != "task" or event.get("producer_id") != "w05"
+                or channel != "task" or event.get("producer_id") != producer
                 or not isinstance(event.get("app_id"), str) or not event["app_id"]
                 or not isinstance(event.get("task_id"), str) or not event["task_id"]
                 or not isinstance(event.get("run_id"), str) or not event["run_id"]):
@@ -255,7 +259,7 @@ def authorize_source(event: dict, server_source: str | None = None) -> bool:
         return server_source == "agent"
     if event_type == "authorization.epoch_closed":
         return server_source == "policy_service"
-    if event_type == "delivery.intent.recorded":
+    if event_type in {"delivery.intent.recorded", "scheduler.intent.recorded"}:
         return server_source == "app_service"
     if registered is None:
         return False
