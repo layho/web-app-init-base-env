@@ -1276,6 +1276,14 @@ class IsolatedDeliveryTest(unittest.TestCase):
                 else:
                     continue
                 for name in names:
+                    # W11 explicitly joins the isolated W05 transaction to the
+                    # real W01 engine; storage uses the shared safe fd helpers.
+                    # Keep the exception limited to these exact file/module pairs.
+                    if (path.name, name) in {
+                        ("service.py", "app.control_events.engine"),
+                        ("store.py", "app.control_diagnostics.safe_io"),
+                    }:
+                        continue
                     for item in banned:
                         self.assertNotIn(item, name)
 
