@@ -233,7 +233,7 @@ def _mint(connection, row, payload, registry):
     if any(payload.get(key) != row[key] for key in
            ("event_id", "stream_id", "stream_epoch", "producer_seq")):
         return None
-    if payload.get("event_type") == "delivery.intent.recorded":
+    if payload.get("event_type") in {"delivery.intent.recorded", "scheduler.intent.recorded"}:
         if type(payload.get("expected_revision")) is not int or payload["expected_revision"] != 0:
             return None
         candidate = {key: value for key, value in payload.items()
@@ -314,9 +314,13 @@ def _verdict(connection, row, payload, registry, digest):
     server_source = SOURCE_BY_KIND.get(record.get("kind"))
     if not isinstance(server_source, str) or not server_source or server_source == "authoritative":
         return None
-    if payload.get("event_type") == "delivery.intent.recorded":
+    if payload.get("event_type") in {"delivery.intent.recorded", "scheduler.intent.recorded"}:
         scopes = record.get("scopes")
-        if (record.get("kind") != "app_service" or record.get("producer_id") != "w05"
+        is_delivery = payload["event_type"] == "delivery.intent.recorded"
+        producer = "w05" if is_delivery else "w04-scheduler"
+        grant = "delivery.intent" if is_delivery else "scheduler.intent"
+        if (record.get("kind") != "app_service" or record.get("producer_id") != producer
+                or (not is_delivery and principal_id != producer)
                 or record.get("principal_id") != principal_id or record.get("test_identity") is not True
                 or signed["declared_kind"] != "test"
                 or not signed["declared_proof_ref"].startswith("test-proof://")
@@ -325,7 +329,7 @@ def _verdict(connection, row, payload, registry, digest):
                 or record.get("stream_id") != payload.get("stream_id")
                 or not isinstance(scopes, (list, tuple, set, frozenset))
                 or any(not isinstance(item, str) or not item for item in scopes)
-                or not {"event.append", "delivery.intent", "task:" + str(payload.get("task_id"))} <= set(scopes)):
+                or not {"event.append", grant, "task:" + str(payload.get("task_id"))} <= set(scopes)):
             return None
     public = record.get("public_key")
     if signed["key_id"] != record.get("key_id") or signed["declared_id"] != principal_id or not isinstance(public, str):
