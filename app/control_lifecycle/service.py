@@ -6,9 +6,10 @@ import json
 import os
 import re
 import stat
+import sys
 from pathlib import Path
 
-from app.control_diagnostics.safe_io import UnsafePath, open_root, proc_fd_path
+from app.control_diagnostics.safe_io import UnsafePath, open_root, resolved_fd_path
 from app.control_lifecycle.flags import HOST_MUTATION, REAL_INSTALL, REAL_UNINSTALL
 from app.control_lifecycle.errors import LifecycleError
 from app.control_lifecycle.fdpath import containment_holds, fd_namespace, string_map_is_safe_path_resolution
@@ -835,6 +836,8 @@ class LifecycleService:
         relative = payload.get("relative")
         if not _inside(self.workspace, directory) or not isinstance(relative, str) or RELATIVE_NAME.fullmatch(relative) is None:
             return _outcome("PATH_OUTSIDE_AUTHORIZATION", 403, False, "fd directory is outside the workspace", {"contained": False, "commands": []})
+        if not sys.platform.startswith("linux"):
+            return _outcome("PLATFORM_UNSUPPORTED", 409, False, "Linux fd observation requires a Linux host", {"contained": False, "prefix": "/proc/self/fd", "commands": []})
         contained, prefix = _linux_fd_contains(directory, relative)
         if not contained:
             return _outcome("PATH_ESCAPED", 409, False, "file descriptor escaped the directory", {"contained": False, "prefix": prefix, "commands": []})
@@ -968,8 +971,8 @@ class LifecycleService:
             if current.st_ino != inode or current.st_dev != device:
                 return "unsafe"
             try:
-                base = os.path.realpath(proc_fd_path(directory))
-                located = os.path.realpath(proc_fd_path(fd))
+                base = resolved_fd_path(directory)
+                located = resolved_fd_path(fd)
             except UnsafePath:
                 return "unsafe"
             if not containment_holds(base, located):
