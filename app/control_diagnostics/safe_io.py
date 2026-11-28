@@ -35,6 +35,31 @@ def proc_fd_path(fd, platform_name=None):
     raise UnsafePath("platform file-descriptor path is not available", "blocked")
 
 
+def resolved_fd_path(fd):
+    """Resolve a live descriptor using the native kernel interface, not a
+    synthetic /dev/fd path. Refuse stale or replaced pathname identities."""
+    try:
+        if sys.platform == "darwin":
+            import fcntl
+            # Darwin F_GETPATH (50), MAXPATHLEN (1024) from <sys/fcntl.h>.
+            raw = fcntl.fcntl(fd, getattr(fcntl, "F_GETPATH", 50), bytes(1024))
+            name = os.fsdecode(raw.split(b"\x00", 1)[0])
+        elif sys.platform.startswith("linux"):
+            name = os.readlink(proc_fd_path(fd))
+        else:
+            raise UnsafePath("platform file-descriptor resolution unavailable", "blocked")
+        if not os.path.isabs(name):
+            raise UnsafePath("descriptor has no absolute path")
+        resolved = os.path.realpath(name)
+        held = os.fstat(fd)
+        current = os.stat(resolved, follow_symlinks=False)
+        if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
+            raise UnsafePath("descriptor path identity changed")
+        return resolved
+    except OSError as exc:
+        raise UnsafePath("descriptor path resolution refused") from exc
+
+
 def open_root(path):
     """Return a directory fd by walking each component with O_NOFOLLOW.
 
@@ -105,8 +130,8 @@ def read_bounded(dir_fd, name, max_bytes):
             raise UnsafePath("hard link")
         if info.st_size > max_bytes:
             raise UnsafePath("bounded read exceeded", "bound")
-        directory = os.path.realpath(proc_fd_path(dir_fd))
-        located = os.path.realpath(proc_fd_path(fd))
+        directory = resolved_fd_path(dir_fd)
+        located = resolved_fd_path(fd)
         prefix = directory.rstrip("/") + "/"
         if not located.startswith(prefix):
             raise UnsafePath("escaped directory")
@@ -223,7 +248,7 @@ class SafeRoot:
         except OSError as exc:
             raise UnsafePath("application log directory is not a real directory") from exc
         try:
-            app_real = os.path.realpath(proc_fd_path(app_fd))
+            app_real = resolved_fd_path(app_fd)
             data = _read_relative(app_fd, parts, max_bytes, app_real)
         finally:
             os.close(app_fd)
@@ -254,7 +279,7 @@ def _read_relative(dir_fd, parts, max_bytes, expected_root):
             nxt = open_directory(current, part)
             owned.append(nxt)
             current = nxt
-        current_real = os.path.realpath(proc_fd_path(current))
+        current_real = resolved_fd_path(current)
         prefix = expected_root.rstrip("/") + "/"
         if current_real != expected_root.rstrip("/") and not current_real.startswith(prefix):
             raise UnsafePath("escaped directory")
