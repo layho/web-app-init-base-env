@@ -2000,3 +2000,60 @@ def test_report_workers_cannot_claim_across_a_state_change(tmp_path):
     assert len(receipts) == 1 and receipts[0]["state"] == "DELIVERED"
     assert report_binds(receipts[0], "github_comment", local)
     assert fresh.outbox._channel_state(local_id, "github_comment") == "DELIVERED"
+
+
+def test_w03_report_signer_must_be_the_registered_macci_executor(tmp_path):
+    from app.control_authz.proof import sign_request
+    from app.control_events.auth_bind import document_for_report
+
+    eng = engine(tmp_path)
+    payload = report(eng, "ab"*16, outcome="success", phase="passed")
+    payload["authorizer"] = "fixture"
+    keys = ensure_principals(eng)
+    now = int(time.time())
+    signed = sign_request(keys["fixture"], signer_id="fixture", key_id="fixture-key",
+        operation="report.submit", body=document_for_report(payload), declared_kind="test",
+        declared_id="fixture", declared_proof_ref="test-proof://w03/agent",
+        issued_at=now-5, expires_at=now+300, nonce="ef"*16)
+    payload.update(actor=signed["actor"], proof=signed["proof"])
+    with pytest.raises(ControlError) as refused:
+        eng.submit_report(payload, channels=["commit_status"])
+    assert refused.value.code == "NOT_AUTHORIZED"
+    assert eng.store.count("reports") == 0
+    assert eng.store.count("consumed_nonces") == 0
+
+
+def test_w03_scheduler_checks_original_signed_report_and_committed_nonce(tmp_path):
+    import sqlite3
+    from app.control_joint.w03_report_evidence import inspect_signed_test_report
+    from app.control_scheduler.candidate import candidate_id
+    from app.control_events.auth_state import load_state, save_state
+
+    eng = engine(tmp_path)
+    args = dict(app_id="base", task_id="tsk_w01", run_id="ac"*16,
+                head=SHA, base=SHA_B, merge=SHA_C, tree=SHA_D)
+    candidate = candidate_id(eng.repo_id, args["task_id"], SHA, SHA_B, SHA_C, SHA_D)
+    signed = report(eng, args["run_id"], outcome="success", phase="passed", candidate_id=candidate)
+    def inspect(body=signed, **overrides):
+        return inspect_signed_test_report(eng, body, **{**args, **overrides})
+    assert inspect()["status"] == "unknown"
+    eng.submit_report(signed, channels=["commit_status"], remote=None)
+    verified = inspect()
+    assert verified["status"] == "verified_isolated_report", verified
+    assert verified["report_verified"] is True
+    assert verified["outcome"] == "success"
+    assert verified["macci_proof"] is False
+    assert verified["production_effective"] is False
+    assert inspect(tree="e"*40)["status"] == "unknown"
+    assert inspect(task_id="foreign")["status"] == "unknown"
+    assert inspect({**signed, "outcome": "failure", "phase": "test-failed"})["status"] == "unknown"
+    assert inspect({k:v for k,v in signed.items() if k != "proof"})["status"] == "unknown"
+    state = load_state(eng.auth_path)
+    save_state(eng.auth_path, {**state, "revoked_signers": ["macci-isolated"]})
+    assert inspect()["status"] == "unknown"
+    save_state(eng.auth_path, state)
+    assert inspect()["report_verified"] is True
+    with sqlite3.connect(eng.root / "events.sqlite3") as db:
+        db.execute("UPDATE reports SET payload_json='{}' WHERE run_id=?", (args["run_id"],))
+    assert inspect()["status"] == "unknown"
+    assert eng.store.count("reports") == 1
