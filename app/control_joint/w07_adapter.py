@@ -27,6 +27,10 @@ def main(argv=None) -> int:
     if command not in {"status", "plan", "record"}:
         print("BLOCKED: command is not in the isolated allowlist", file=sys.stderr)
         return 2
+    caller = os.environ.get("V060_JOINT_CALLER") or "adapter"
+    if command == "record" and caller not in {"adapter", "manage.sh"}:
+        print("BLOCKED: caller is not in the isolated allowlist", file=sys.stderr)
+        return 2
     checked = temporary_root()
     if not checked["ok"]:
         print("BLOCKED: " + checked["reason"], file=sys.stderr)
@@ -41,26 +45,7 @@ def main(argv=None) -> int:
             return _status(root)
         child = root.mkdir("w07")
         try:
-            if sys.platform == "darwin":
-                # Darwin /dev/fd/N is not a directory pathname. The existing
-                # path-based isolated engine may use only this private child.
-                # This does not protect against an untrusted same-UID peer.
-                info = os.fstat(child)
-                location = Path(resolved_fd_path(child))
-                if (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700
-                        or location != Path(resolved_fd_path(root.fd)) / "w07"):
-                    raise UnsafePath("isolated deploy directory binding changed")
-                for base, directories, files in os.walk(location, followlinks=False):
-                    for name in directories + files:
-                        entry = (Path(base) / name).lstat()
-                        if (stat.S_ISLNK(entry.st_mode) or entry.st_uid != os.getuid()
-                                or entry.st_mode & 0o022
-                                or not (stat.S_ISDIR(entry.st_mode) or
-                                        (stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1))):
-                            raise UnsafePath("unsafe isolated deploy entry")
-                drive = IsolatedDeploy(location)
-            else:
-                drive = IsolatedDeploy(Path(proc_fd_path(child)))
+            drive = IsolatedDeploy(_checked_deploy_path(root.fd, child))
             try:
                 if command == "plan":
                     result = drive.call("plan", "idem-w11-plan")
@@ -76,10 +61,6 @@ def main(argv=None) -> int:
             print("BLOCKED: isolated deploy machine did not reach a closed state", file=sys.stderr)
             return 2
         if command == "record":
-            caller = os.environ.get("V060_JOINT_CALLER") or "adapter"
-            if caller not in {"adapter", "manage.sh"} or "\n" in caller:
-                print("BLOCKED: caller is not in the isolated allowlist", file=sys.stderr)
-                return 2
             root.append_line("control-journal.tsv", public_line(result if isinstance(result, dict) else {"state": "PLAN", "code": None}, caller))
         sys.stdout.write(command + "\n")
         return 0
@@ -88,6 +69,34 @@ def main(argv=None) -> int:
         return 2
     finally:
         root.close()
+
+
+def _checked_deploy_path(root_fd, child):
+    """Reject unsafe pre-existing entries on both supported platforms.
+
+    This is a preflight for a private, cooperating-user directory, not a
+    defense against a malicious same-UID process changing paths afterwards.
+    """
+    info = os.fstat(child)
+    location = Path(resolved_fd_path(child))
+    if (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700
+            or location != Path(resolved_fd_path(root_fd)) / "w07"):
+        raise UnsafePath("isolated deploy directory binding changed")
+
+    def refuse_scan_error(error):
+        raise UnsafePath("isolated deploy directory scan failed") from error
+
+    for base, directories, files in os.walk(location, followlinks=False, onerror=refuse_scan_error):
+        for name in directories + files:
+            entry = (Path(base) / name).lstat()
+            if (stat.S_ISLNK(entry.st_mode) or entry.st_uid != os.getuid()
+                    or entry.st_mode & 0o022
+                    or not (stat.S_ISDIR(entry.st_mode) or
+                            (stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1))):
+                raise UnsafePath("unsafe isolated deploy entry")
+    # Preserve the existing Linux descriptor-based path. On Darwin a native
+    # path is needed because /dev/fd/N is not a traversable directory path.
+    return location if sys.platform == "darwin" else Path(proc_fd_path(child))
 
 
 def _status(root: BoundRoot) -> int:

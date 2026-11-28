@@ -1063,11 +1063,32 @@ def test_routes_reject_unbound_proofs_and_redact_receipts(tmp_path):
     clear_binding()
     proc = subprocess.run(
         [sys.executable, "-c",
-         "import os,sys\n"
+         "import os,re\n"
          f"os.environ['DATABASE_URL']='sqlite:///{tmp_path / 'app.db'}'\n"
          "from app.main import app\n"
-         "paths=[getattr(route,'path','') for route in app.routes]\n"
-         "assert not any(path.startswith('/api/v1/control') for path in paths)\n"],
+         "from fastapi import FastAPI\n"
+         "from fastapi.testclient import TestClient\n"
+         "from app.control_routes_w01 import router as w01\n"
+         "from app.control_routes_w02 import router as w02\n"
+         "allowed={'/api/v1/control/board': {'get'}, '/api/v1/control/board/actions': {'post'}}\n"
+         "methods={'get','post','put','patch','delete','head','options','trace'}\n"
+         "actual={path: set(ops) & methods for path,ops in app.openapi()['paths'].items() if path.startswith('/api/v1/control')}\n"
+         "assert actual == allowed, actual\n"
+         "isolated=FastAPI()\n"
+         "isolated.include_router(w01)\n"
+         "isolated.include_router(w02)\n"
+         "client=TestClient(app)\n"
+         "for path,ops in isolated.openapi()['paths'].items():\n"
+         "    concrete=re.sub(r'\\{[^}]+\\}', 'example', path)\n"
+         "    for method in set(ops) & methods:\n"
+         "        response=client.request(method,concrete)\n"
+         # A built frontend mounts StaticFiles at / and handles POST as 405.
+         "        static_rejection=(method == 'post' and response.status_code == 405\n"
+         "                          and response.headers.get('allow') == 'GET, HEAD')\n"
+         "        assert response.status_code == 404 or static_rejection, (method,concrete,response.status_code)\n"
+         "for path,ops in allowed.items():\n"
+         "    for method in ops:\n"
+         "        assert client.request(method,path).status_code == 401, (method,path)\n"],
         cwd=ROOT, capture_output=True, text=True,
     )
     assert proc.returncode == 0, proc.stderr
