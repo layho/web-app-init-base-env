@@ -54,6 +54,11 @@ class AuthzService:
 
     def authenticate(self, *, operation: str, body: dict, route_class: str, now: int, state: dict, write: bool) -> Principal:
         self._route_gate(body, route_class)
+        if (not isinstance(state, dict) or not isinstance(state.get("principals"), dict)
+                or not isinstance(state.get("nonces"), dict)
+                or not isinstance(state.get("revoked_signers"), list)
+                or any(not isinstance(item, str) or not item for item in state["revoked_signers"])):
+            raise AuthnError("NOT_AUTHORIZED", 403, "invalid server authorization state", reason="registry_corrupt")
         proof = body.get("proof") if isinstance(body, dict) else None
         if not isinstance(proof, dict):
             actor = body.get("actor") if isinstance(body, dict) and isinstance(body.get("actor"), dict) else {}
@@ -68,7 +73,7 @@ class AuthzService:
             raise AuthnError("SCHEMA_UNSUPPORTED", 422, "canonical encoding rejected", reason="canonical") from exc
         signer_id = str(proof.get("signer_id") or "")
         record = state.get("principals", {}).get(signer_id) if isinstance(state.get("principals"), dict) else None
-        if not isinstance(record, dict) or not record.get("test_identity"):
+        if not isinstance(record, dict) or record.get("test_identity") is not True:
             raise AuthnError("NOT_AUTHORIZED", 403, f"rejected {body.get('authorizer')}", reason="unknown_signer")
         if not self.registry.test_identities_enabled or not self.isolated or route_class != "isolated":
             raise AuthnError("NOT_AUTHORIZED", 403, "test identity rejected", reason="test_identity_rejected")
@@ -126,7 +131,11 @@ class AuthzService:
         nonces[slot] = {"principal_id": principal.principal_id, "expires_at": int(proof["expires_at"])}
 
     def _principal_from_record(self, record: dict) -> Principal:
-        scopes = frozenset(str(item) for item in record.get("scopes") or [])
+        raw_scopes = record.get("scopes")
+        if (not isinstance(raw_scopes, (list, tuple, set, frozenset))
+                or any(not isinstance(item, str) or not item for item in raw_scopes)):
+            raise AuthnError("NOT_AUTHORIZED", 403, "invalid server principal scopes", reason="registry_corrupt")
+        scopes = frozenset(raw_scopes)
         return Principal(
             principal_id=str(record.get("principal_id") or ""),
             kind=str(record.get("kind") or ""),
@@ -162,9 +171,9 @@ class AuthzService:
             raise AuthnError("PROOF_EXPIRED", 403, "proof is outside its validity window", reason="expired")
 
     def _revision(self, body: dict, state: dict) -> None:
-        durable = self.policy_revision
         policy = state.get("policy")
-        if isinstance(policy, dict) and "revision" in policy:
-            durable = policy["revision"]
+        if not isinstance(policy, dict) or type(policy.get("revision")) is not int:
+            raise AuthnError("NOT_AUTHORIZED", 403, "invalid server policy revision", reason="registry_corrupt")
+        durable = policy["revision"]
         if durable != self.policy_revision or body.get("policy_revision") != durable:
             raise AuthnError("NOT_AUTHORIZED", 403, "policy revision mismatch", reason="policy_revision")
