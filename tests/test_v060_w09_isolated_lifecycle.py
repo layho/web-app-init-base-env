@@ -8,6 +8,7 @@ or prove Darwin, systemd, MacCI, merge, deploy, or acceptance.
 import ast
 import hashlib
 import threading
+import sys
 import unittest
 from pathlib import Path
 
@@ -1036,10 +1037,14 @@ class PlatformFdAndFenceTests(LifecycleCase):
             directory=str(note),
             relative="note.txt",
         )
-        self.assertEqual(contained.code, "OK")
-        self.assertTrue(contained.plan["contained"])
+        if sys.platform.startswith("linux"):
+            self.assertEqual(contained.code, "OK")
+            self.assertTrue(contained.plan["contained"])
+            self.assertEqual(contained.plan["observation"], "linux-proc-self-fd")
+        else:
+            self.assertEqual(contained.code, "PLATFORM_UNSUPPORTED")
+            self.assertFalse(contained.plan["contained"])
         self.assertEqual(contained.plan["prefix"], "/proc/self/fd")
-        self.assertEqual(contained.plan["observation"], "linux-proc-self-fd")
         self.assertFalse(contained.macci_proof)
         self.assertFalse(contained.host_capability_proof)
         forged = self.call(
