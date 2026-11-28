@@ -166,6 +166,37 @@ class JournalLockTraceTest(unittest.TestCase):
         self.assertFalse((old / ".journal.pending.json").exists())
         self.assertEqual(json.loads((old / "trace.jsonl").read_text()), {"action": "test"})
 
+    def test_missing_or_replaced_lock_does_not_create_new_transaction_lock(self):
+        lock = self.root / ".journal.lock"
+        self.assertTrue(lock.is_file())
+        held = self.root / ".old-lock"
+        lock.rename(held)
+        with self.assertRaises((OSError, ValueError, RuntimeError)):
+            self.j.write("task", "x", {"revision": 1})
+        self.assertFalse(lock.exists())
+        lock.touch(mode=0o600)
+        with self.assertRaises((OSError, ValueError, RuntimeError)):
+            self.j.write("task", "x", {"revision": 1})
+        self.assertFalse((self.root / "task").exists())
+
+    def test_concurrent_journal_instances_share_one_lock(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from app.control_delivery.store import Journal
+
+        root = self.root.parent / "fresh-journal"
+        def advance(_):
+            journal = Journal(root)
+            def mutate(view):
+                row = view.read("task", "x") or {"revision": 0}
+                view.stage("task", "x", {"revision": row["revision"] + 1})
+            journal.mutate(mutate)
+            return journal._lock_identity
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            identities = list(pool.map(advance, range(32)))
+        self.assertEqual(len(set(identities)), 1)
+        self.assertEqual(Journal(root).read("task", "x"), {"revision": 32})
+
     def test_concurrent_mutations(self):
         from concurrent.futures import ThreadPoolExecutor
 
