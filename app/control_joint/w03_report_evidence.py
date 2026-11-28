@@ -6,6 +6,7 @@ and the same W01 transaction must contain its consumed nonce and report.
 This verifies a report submission, NOT real host execution or MacCI release
 authority. Expired or unavailable original proofs remain unknown.
 """
+from contextlib import closing
 from pathlib import Path
 import json
 import sqlite3
@@ -63,7 +64,7 @@ def inspect_signed_test_report(engine, report, *, app_id, task_id, run_id,
             object_id="", operation="nonce", idempotency_key=doc["proof"]["nonce"],
             target_app_id="")
         with verified_sqlite_copy(engine.root, "events.sqlite3") as copied:
-            with sqlite3.connect(Path(copied).as_uri() + "?mode=ro", uri=True) as conn:
+            with closing(sqlite3.connect(Path(copied).as_uri() + "?mode=ro", uri=True)) as conn:
                 conn.execute("PRAGMA query_only=ON")
                 row = conn.execute("SELECT payload_hash,payload_json FROM reports WHERE run_id=?",
                                    (run_id,)).fetchone()
