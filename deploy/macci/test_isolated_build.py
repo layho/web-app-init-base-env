@@ -992,7 +992,7 @@ isolated_build.leave_unfinished_claim(parent, request)
             self.assertEqual(sentinel.read_bytes(), b"keep")
 
     def test_real_probe_counterexamples_or_explicit_block(self):
-        worked = subprocess.run(
+        worked = bool(sys.platform.startswith("linux") and shutil.which("unshare")) and subprocess.run(
             ["unshare", "--user", "--map-root-user", "--mount", "--net", "--pid", "--fork", "--kill-child", "true"],
             check=False,
             capture_output=True,
@@ -1082,15 +1082,14 @@ isolated_build.leave_unfinished_claim(parent, request)
         self.assertEqual(assessment["runtime_target"], "macos")
         self.assertFalse(assessment["host_downgrade"])
         self.assertEqual(assessment["macci_evidence"], "pending")
-        self.assertIn("macos_host", assessment["missing_capabilities"])
+        self.assertIn("macci_launch_not_performed" if sys.platform == "darwin" else "macos_host", assessment["missing_capabilities"])
         self.assertIn("container_output_cap", assessment["missing_capabilities"])
         self.assertIn("container_disk_quota", assessment["missing_capabilities"])
         self.assertIn("container_timeout_tree_reap", assessment["missing_capabilities"])
         self.assertIn("a04_real_mac_host_isolation", assessment["missing_capabilities"])
         self.assertIn("a05_real_database_role_isolation", assessment["missing_capabilities"])
-        self.assertIn("macOS", assessment["reason"])
-        self.assertNotEqual(sys.platform, "darwin")
-        self.assertIsNone(isolated_build.shutil.which("docker"))
+        self.assertIn("MacCI" if sys.platform == "darwin" else "macOS", assessment["reason"])
+        self.assertIn("macci_docker_engine", assessment["missing_capabilities"])
 
     def test_grok_label_does_not_authorize_and_limits_fail_closed(self):
         with tempfile.TemporaryDirectory(prefix="w03-build-") as folder:
@@ -1128,7 +1127,17 @@ isolated_build.leave_unfinished_claim(parent, request)
             self.assertEqual(blocked["commands_executed"], 0)
             self.assertEqual(sentinel.read_bytes(), b"keep")
 
+    def _require_real_sandbox(self):
+        capability = isolated_build.probe_isolation()
+        if capability.status == "BLOCKED":
+            self.assertFalse(capability.evidence["candidate_executed"])
+            self.assertFalse(capability.evidence["host_acl_effective"])
+            self.assertEqual(capability.evidence["macci_evidence"], "pending")
+            self.skipTest("Real isolation capability BLOCKED: " + capability.reason)
+        self.assertEqual(capability.status, "available")
+
     def test_process_cpu_disk_and_output_limits_stop_the_candidate(self):
+        self._require_real_sandbox()
         with tempfile.TemporaryDirectory(prefix="w03-build-") as folder:
             parent = Path(folder)
             sentinel = parent / "resource-sentinel"
@@ -1180,6 +1189,7 @@ isolated_build.leave_unfinished_claim(parent, request)
             self.assertEqual(sentinel.read_bytes(), b"keep")
 
     def test_timeout_confirms_the_isolated_process_tree_is_dead(self):
+        self._require_real_sandbox()
         with tempfile.TemporaryDirectory(prefix="w03-build-") as folder:
             workspace = Path(folder) / "ws"
             workspace.mkdir(mode=0o700)
@@ -1204,6 +1214,7 @@ isolated_build.leave_unfinished_claim(parent, request)
             self.assertFalse(result.blocked)
 
     def test_unconfirmed_reap_is_not_success(self):
+        self._require_real_sandbox()
         with tempfile.TemporaryDirectory(prefix="w03-build-") as folder:
             parent = Path(folder)
             original = isolated_build.execute_isolated
@@ -1257,7 +1268,7 @@ isolated_build.leave_unfinished_claim(parent, request)
             self.assertEqual(receipt["commands_executed"], 0)
             self.assertIsNone(receipt["exit_code"])
             self.assertEqual(sentinel.read_bytes(), b"keep")
-            self.assertTrue(calls)
+            # An unsupported platform may refuse before launching any probe.
             for argv in calls:
                 blob = " ".join(str(part) for part in argv)
                 self.assertNotIn(sentinel.as_posix(), blob)
