@@ -134,8 +134,8 @@ class DeployEngine:
         self._engine_id = id(self)
 
     def close(self):
-        self.fence.crash(self._engine_id)
         self.journal.close()
+        self.fence.crash(self._engine_id)
 
     def transitions(self, deployment_id):
         store = self.journal.replay()

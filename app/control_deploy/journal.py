@@ -114,24 +114,29 @@ class Journal:
         self._guard = guard
 
     def close(self):
-        if self._fd is not None:
+        with self._guard.thread:
+            if self._fd is None:
+                return
+            if getattr(self._guard.depth, "n", 0):
+                raise RuntimeError("cannot close the deployment journal during a transaction")
             os.close(self._fd)
             self._fd = None
 
     @contextmanager
     def exclusive(self):
-        self._guard.thread.acquire()
-        depth = getattr(self._guard.depth, "n", 0)
-        if depth == 0 and self._fd is not None:
-            fcntl.flock(self._fd, fcntl.LOCK_EX)
-        self._guard.depth.n = depth + 1
-        try:
-            yield
-        finally:
-            self._guard.depth.n -= 1
-            if self._guard.depth.n == 0 and self._fd is not None:
-                fcntl.flock(self._fd, fcntl.LOCK_UN)
-            self._guard.thread.release()
+        with self._guard.thread:
+            if self._fd is None:
+                raise RuntimeError("deployment journal is closed")
+            depth = getattr(self._guard.depth, "n", 0)
+            if depth == 0:
+                fcntl.flock(self._fd, fcntl.LOCK_EX)
+            self._guard.depth.n = depth + 1
+            try:
+                yield
+            finally:
+                self._guard.depth.n = depth
+                if depth == 0:
+                    fcntl.flock(self._fd, fcntl.LOCK_UN)
 
     def _split_durable(self):
         if not self.log_path.exists():

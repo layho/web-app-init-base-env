@@ -15,6 +15,7 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from app.control_deploy import (
     MANAGES_REAL_DEPLOY_ENTRY,
@@ -31,7 +32,7 @@ from app.control_deploy.contract_machine import (
     load_contract,
 )
 from app.control_deploy.engine import Request
-from app.control_deploy.journal import JournalCorrupt
+from app.control_deploy.journal import Journal, JournalCorrupt
 from app.control_deploy.ports import Effect, EventRejected, NotOccurred, fact_digest
 
 
@@ -776,6 +777,33 @@ class IsolatedDeployTransactionTest(unittest.TestCase):
         left = candidate(task="tsk_left")
         right = candidate(task="tsk_right")
         self.assertNotEqual(cid(left), cid(right))
+
+    def test_journal_flock_failure_releases_thread_guard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Journal(directory)
+            with patch("app.control_deploy.journal.fcntl.flock", side_effect=OSError("lock unavailable")):
+                with self.assertRaisesRegex(OSError, "lock unavailable"):
+                    journal.replay()
+
+            finished = threading.Event()
+
+            def read_journal():
+                journal.replay()
+                finished.set()
+
+            retry = threading.Thread(target=read_journal, daemon=True)
+            retry.start()
+            self.assertTrue(finished.wait(5))
+            retry.join()
+            journal.close()
+
+    def test_journal_rejects_mutation_after_close(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Journal(directory)
+            journal.close()
+            with self.assertRaisesRegex(RuntimeError, "journal is closed"):
+                journal.commit({"type": "note", "name": "stale writer"})
+            self.assertFalse(journal.log_path.exists())
 
     def test_r03_journal_lock_and_inventory_survive_restart(self):
         session = open_session(self)
