@@ -48,7 +48,8 @@ jobs:
           node-version: '22'
       - name: Install locked Python dependencies
         shell: bash
-        run: python -m pip install --require-hashes --only-binary=:all: -r requirements.txt
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r requirements.txt
       - name: Verify cryptography pin
         run: python -c "import cryptography; assert cryptography.__version__ == '41.0.7', cryptography.__version__"
       - name: Python full regression
