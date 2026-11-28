@@ -10,11 +10,17 @@ not derive a credential, verify a proof, or authorize a request.
 from __future__ import annotations
 
 import json
+import os
+import stat
 from pathlib import Path
+
+from app.control_diagnostics.safe_io import open_root
 
 from .atomic import atomic_write
 from .auth_bind import POLICY_REVISION
 from .errors import ControlError
+
+_MAX_REGISTRY_BYTES = 4 * 1024 * 1024
 
 
 def empty_state() -> dict:
@@ -36,10 +42,26 @@ def _corrupt(exc: Exception | None = None) -> ControlError:
 def load_state(path: Path) -> dict:
     """Load a registry. Absence is empty. Corruption does not become empty."""
 
-    if not path.exists():
-        return empty_state()
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
+        parent_fd = open_root(path.parent)
+        try:
+            try:
+                fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                             dir_fd=parent_fd)
+            except FileNotFoundError:
+                return empty_state()
+            with os.fdopen(fd, "rb") as handle:
+                info = os.fstat(handle.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or info.st_uid != os.getuid() or info.st_mode & 0o022
+                        or info.st_size > _MAX_REGISTRY_BYTES):
+                    _corrupt()
+                raw = handle.read(_MAX_REGISTRY_BYTES + 1)
+                if len(raw) > _MAX_REGISTRY_BYTES:
+                    _corrupt()
+                loaded = json.loads(raw.decode("utf-8"))
+        finally:
+            os.close(parent_fd)
     except (OSError, UnicodeError, ValueError) as exc:
         _corrupt(exc)
     if not isinstance(loaded, dict):
