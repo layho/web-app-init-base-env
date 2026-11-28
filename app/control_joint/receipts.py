@@ -264,10 +264,12 @@ def verify_isolated_business_commit(root: Path, *, events_root: Path, event_id: 
                            "operation": "feedback.submit", "key": envelope["idempotency_key"]}) != commit["idem_key"]:
                     return unknown
                 events_fd = held(open_root(events_root))
-                state = json.loads(read_bounded(events_fd, "auth-state.json", 1048576).decode("utf-8"))
-                if (not isinstance(state, dict) or not isinstance(state.get("principals"), dict)
-                        or not isinstance(state.get("policy"), dict)
-                        or not isinstance(state.get("revoked_signers"), list)):
+                from app.control_events.auth_state import load_state_at
+                from app.control_events.errors import ControlError
+
+                try:
+                    state = load_state_at(events_fd, "auth-state.json")
+                except ControlError:
                     return unknown
                 authz = AuthzService(registry=PrincipalRegistry(isolated=True),
                                      isolated=True, policy_revision=POLICY_REVISION)
