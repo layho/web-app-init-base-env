@@ -24,12 +24,13 @@ After provisioning, invoke only the fixed path, as the MacCI user (not with `sud
 /usr/bin/python3 -I /usr/local/libexec/macmini-pr-tests/runtime-installer.py --source <independent-checkout> --sha <reviewed-SHA> --runner-sha256 <independent-runner-digest> --merge-sha256 <independent-merge-digest> --journal-sha256 <independent-journal-digest> --apply
 ```
 
-The installer uses the existing lock files, rejects concurrent jobs, backs up existing runtime files, replaces each file atomically under the existing locks, and does not install a LaunchAgent, change credentials, or stop processes. The next existing scheduled invocation reads the new script. If a service is busy, it exits without replacing files; retry once idle. Afterward verify actual MacCI statuses and preview branch advancement, not only process registration. Do not install unreviewed code or execute arbitrary issue text.
+The installer takes the existing workload locks, stages and validates reviewed modules in a private content-addressed version directory, and activates the verified generation using one atomic pointer replacement. The original generation remains available. A process pins one generation on its first dispatcher import. LaunchAgent labels and script paths remain the same.
 
+For the first migration only, arrange a maintenance window with all consumers of the old entry scripts quiesced, including the publisher, before installing the dispatcher entry scripts. A process that imported a legacy script before lock acquisition cannot pin a generation retroactively. Subsequent generation activation uses the existing locks. Confirm rollback readiness and validate the fixed installer and the independent pin before the window.
+
+Roll back only with explicit authorization, using `/usr/bin/python3 -I /usr/local/libexec/macmini-pr-tests/runtime-installer.py --rollback <exact-active-generation>`. The fixed installer verifies the active and previous generation contents under the same workload locks before swapping the pointer. Check exact MacCI statuses after activation.
 
 Use a regular standalone clone for the reviewed source. The installer rejects linked worktrees and local Git configuration outside the built-in allowlist, including includes, executable filters, fsmonitor and submodule configuration. Obtain a clean clone with ordinary origin and branch tracking settings if the development checkout requires custom configuration.
-
-The current installer backs up the modules and can recover from a caught write error. Its per-file replacements do not form a durable multi-file transaction. An abrupt process exit or power loss can leave a mixed runtime after locks are released. Host installation remains pending a reviewed activation or recovery mechanism that prevents services from starting against a mixed generation.
 
 ## Manual test lock handoff (PR #95)
 

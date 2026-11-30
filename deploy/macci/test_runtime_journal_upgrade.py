@@ -65,3 +65,55 @@ class RuntimeDigestTests(unittest.TestCase):
                             installer.verify_source_git_config(checkout)
                     finally:
                         config.write_bytes(original)
+
+
+class RuntimeGenerationTests(unittest.TestCase):
+    def setUp(self):
+        from tempfile import TemporaryDirectory
+
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.old = {name: b"version = 'old'\n" for name in installer.REQUIRED_EXISTING}
+        for name, body in self.old.items():
+            installer.replace_file(self.root / name, body)
+        self.new = {name: b"version = 'new'\n" for name in installer.NAMES}
+
+    def test_interrupted_dispatcher_migration_keeps_legacy_active(self):
+        from unittest.mock import patch
+
+        write = installer.replace_file
+
+        def interrupt(path, data):
+            if path == self.root / "merge_preview.py" and data == installer.DISPATCH:
+                raise KeyboardInterrupt
+            write(path, data)
+
+        with patch.object(installer, "replace_file", side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                installer.activate_generation(self.root, self.new)
+        pointer = installer.read_pointer(self.root)
+        self.assertEqual(installer.read_generation(self.root, pointer["active"]), self.old)
+        self.assertEqual((self.root / "merge_preview.py").read_bytes(), self.old["merge_preview.py"])
+        self.assertEqual(installer.activate_generation(self.root, self.new), installer.generation_id(self.new))
+        installed = installer.read_pointer(self.root)
+        self.assertEqual(installer.read_generation(self.root, installed["active"]), self.new)
+        self.assertEqual(installer.read_generation(self.root, installed["previous"]), self.old)
+        installer.activate_generation(self.root, self.new)
+        self.assertEqual(installer.read_pointer(self.root), installed)
+
+    def test_corrupt_staged_generation_never_becomes_active(self):
+        first = installer.activate_generation(self.root, self.new)
+        second = {**self.new, "runner.py": b"version = 'next'\n"}
+        staged = installer.stage_generation(self.root, second)
+        installer.replace_file(self.root / "runtime-generations" / staged / "runner.py", b"corrupt")
+        with self.assertRaisesRegex(ValueError, "generation digest mismatch"):
+            installer.activate_generation(self.root, second)
+        self.assertEqual(installer.read_pointer(self.root)["active"], first)
+
+    def test_rollback_restores_legacy_and_rejects_stale_replay(self):
+        active = installer.activate_generation(self.root, self.new)
+        legacy = installer.rollback_generation(self.root, active)
+        self.assertEqual(installer.read_generation(self.root, legacy), self.old)
+        with self.assertRaisesRegex(ValueError, "exact active generation"):
+            installer.rollback_generation(self.root, active)
