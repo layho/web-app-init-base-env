@@ -320,14 +320,20 @@ def ledger():
     raw = sys.stdin.buffer.read(16 * 1024 * 1024 + 1)
     if len(raw) > 16 * 1024 * 1024:
         return 1
-    with sqlite3.connect(":memory:") as db:
-        db.deserialize(raw)
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("PRAGMA query_only=ON")
-        rows = db.execute("SELECT operation, binding, expected, previous, state FROM deploy ORDER BY rowid DESC LIMIT 1").fetchall()
-        if not rows or len(json.dumps(rows[0])) > 8192:
-            return 1
-        print(json.dumps(rows[0]))
+    # The macOS system Python can predate sqlite3.Connection.deserialize.
+    # Read the bounded copied bytes using the same read-only URI on both hosts.
+    with tempfile.TemporaryDirectory(prefix="basepreview-ledger-") as directory:
+        snapshot = Path(directory) / "snapshot.sqlite3"
+        snapshot.write_bytes(raw)
+        with sqlite3.connect(snapshot.as_uri() + "?mode=ro&immutable=1", uri=True) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA query_only=ON")
+            row = db.execute(
+                "SELECT operation, binding, expected, previous, state FROM deploy ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()
+            if not row or len(json.dumps(row)) > 8192:
+                return 1
+            print(json.dumps(row))
     return 0
 
 

@@ -159,3 +159,17 @@ def test_macos_launch_never_enters_preview_checkout_before_drop(monkeypatch):
     with pytest.raises(PermissionError, match="drop privileges"):
         observer.launch_macos(target)
     assert not any(step[0] in {"cwd", "exec"} for step in calls)
+
+
+def test_ledger_child_reads_bounded_snapshot_with_system_sqlite(tmp_path, monkeypatch, capsys):
+    import io
+    import sqlite3
+    from types import SimpleNamespace
+
+    path = tmp_path / "ledger.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE deploy (operation, binding, expected, previous, state)")
+        db.execute("INSERT INTO deploy VALUES (?, ?, ?, ?, ?)", (OPERATION, "[]", FAILED, RESTORED, "ROLLED_BACK"))
+    monkeypatch.setattr(observer.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(path.read_bytes())))
+    assert observer.ledger() == 0
+    assert json.loads(capsys.readouterr().out) == [OPERATION, "[]", FAILED, RESTORED, "ROLLED_BACK"]
