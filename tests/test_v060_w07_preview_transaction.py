@@ -128,6 +128,7 @@ def test_local_entry_uses_server_manifest_and_never_accepts_request_principal(tm
     approval = dict(executor_uid=1001, environment="preview", repository=preview_execute.REPOSITORY,
                     host_id="host", expires_at=120, candidate=candidate)
     monkeypatch.setattr(preview_execute, "read_approval", lambda: (approval, "digest"))
+    monkeypatch.setattr(preview_execute, "read_host_id", lambda: "host")
     monkeypatch.setattr(preview_execute.os, "getuid", lambda: 1001)
     monkeypatch.setattr(preview_execute.time, "time", lambda: 100)
     monkeypatch.setattr(preview_execute.Path, "home", lambda: tmp_path)
@@ -165,13 +166,45 @@ def test_fault_manifest_requires_exact_preview_candidate_and_unprivileged_uid(mo
     monkeypatch.setattr(preview_execute.os, "getuid", lambda: 1001)
     monkeypatch.setattr(preview_execute.os, "getgid", lambda: 1001)
     monkeypatch.setattr(preview_execute.os, "getgroups", lambda: [1001])
+    monkeypatch.setattr(preview_execute, "read_host_id", lambda: "host-a")
     monkeypatch.setattr(preview_execute.grp, "getgrnam", lambda _: SimpleNamespace(gr_gid=80))
     approval = dict(executor_uid=1001, environment="preview", repository=preview_execute.REPOSITORY,
-                    fault="reject_healthy_switch", expires_at=101, candidate={"merge": NEW})
+                    host_id="host-a", fault="reject_healthy_switch", expires_at=101,
+                    candidate={"merge": NEW})
     assert preview_execute.verify_fault(approval, NEW, 100)
     assert not preview_execute.verify_fault(approval, OLD, 100)
     assert not preview_execute.verify_fault(approval, NEW, 101)
+    assert not preview_execute.verify_fault({**approval, "host_id": "host-b"}, NEW, 100)
     assert not preview_execute.verify_fault({**approval, "environment": "main"}, NEW, 100)
     assert not preview_execute.verify_fault({**approval, "fault": None}, NEW, 100)
     monkeypatch.setattr(preview_execute.os, "getgroups", lambda: [80, 1001])
     assert not preview_execute.verify_fault(approval, NEW, 100)
+
+
+def test_root_approval_cannot_be_replayed_on_another_host(monkeypatch):
+    from deploy.hostops import preview_execute
+
+    monkeypatch.setattr(preview_execute, "read_approval", lambda: ({
+        "executor_uid": 1001, "environment": "preview",
+        "repository": preview_execute.REPOSITORY, "host_id": "host-a",
+        "expires_at": 120, "candidate": {},
+    }, "digest"))
+    monkeypatch.setattr(preview_execute, "read_host_id", lambda: "host-b")
+    monkeypatch.setattr(preview_execute.os, "getuid", lambda: 1001)
+    monkeypatch.setattr(preview_execute.os, "getgid", lambda: 1001)
+    monkeypatch.setattr(preview_execute.os, "getgroups", lambda: [1001])
+    with pytest.raises(PermissionError, match="different host"):
+        preview_execute.main(["status"])
+
+
+def test_local_host_identity_requires_root_owned_readonly_file(tmp_path, monkeypatch):
+    from deploy.hostops import preview_execute
+
+    path = tmp_path / "host-id"
+    path.write_text("host-a\n", encoding="ascii")
+    path.chmod(0o444)
+    monkeypatch.setattr(preview_execute, "HOST_ID_FILE", path)
+    assert preview_execute.read_host_id() == "host-a"
+    path.chmod(0o644)
+    with pytest.raises(PermissionError, match="read-only administrator file"):
+        preview_execute.read_host_id()
