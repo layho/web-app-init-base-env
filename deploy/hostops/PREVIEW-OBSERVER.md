@@ -77,8 +77,15 @@ Use the files in `preview-observer-systemd/`.
    The `+` prefix makes it run outside the Web unit's per-process sandbox.
    Review the composed unit before activation, including inherited environment,
    environment files, working directory, explicit root/Preview identities and
-   capability behavior. The Python entry uses isolated mode, enters `/`
-   immediately and consults only the pinned contract and invocation ID.
+   capability behavior. Both units remove loader and interpreter overrides
+   with `UnsetEnvironment=` before exec. A Python check rejects leftover
+   loader variables as defense in depth after exec. Inspect the final composed
+   list for resets and inspect the manager environment by variable name only.
+   Verify root ownership, modes and ACLs of the fragment, all drop-ins,
+   environment files, interpreter and loader configuration. Do not use any
+   Preview-writable environment file in the Web unit that inherits this
+   privileged prestart. Python isolated mode is independent of the loader.
+   The entry moves to `/` and reads only the pinned contract and invocation ID.
 3. Run `systemd-analyze verify` and enable the timer after approval. In the
    authorized Preview window, reload systemd and start a fresh Web invocation.
    Verify its UID, PID, fixed port and protected launch witness.

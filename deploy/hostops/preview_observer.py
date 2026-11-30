@@ -30,6 +30,7 @@ UNIT = "system/com.layho.basepreview.web" if sys.platform == "darwin" else "base
 CLEAN_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 INVOCATION = re.compile(r"[0-9a-f]{32}\Z")
+LINUX_LOADER_ENV = {"GLIBC_TUNABLES", "GCONV_PATH", "LOCPATH", "NLSPATH"}
 FAILURES = {"update_test_build_failed", "update_restart_failed", "update_dependencies_failed"}
 
 
@@ -462,6 +463,10 @@ def observe(target, now):
     }
 
 
+def loader_environment_present(environment):
+    return any(name.startswith("LD_") or name in LINUX_LOADER_ENV for name in environment)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("start", "start-macos", "observe", "ledger"))
@@ -469,6 +474,9 @@ def main():
     if args.action == "ledger":
         return ledger() if os.getuid() != 0 else 2
     if os.getuid() != 0 or os.geteuid() != 0:
+        return 2
+    if sys.platform == "linux" and loader_environment_present(os.environ):
+        print("Privileged Preview observer refuses an unexpected loader environment", file=sys.stderr)
         return 2
     os.chdir("/")
     if Path(__file__) != PROGRAM:

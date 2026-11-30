@@ -268,3 +268,17 @@ def test_observer_rejects_nonregular_input_without_waiting(tmp_path):
     os.mkfifo(pipe)
     with pytest.raises(PermissionError):
         observer.read(pipe, os.getuid(), 128)
+
+
+def test_observer_loader_environment_is_defense_in_depth():
+    from pathlib import Path
+
+    units = Path(observer.__file__).parent / "preview-observer-systemd"
+    required = {"LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH", "GLIBC_TUNABLES", "GCONV_PATH"}
+    for file in ("10-observer.conf", "basepreview-observer.service"):
+        line, = [entry for entry in (units / file).read_text().splitlines()
+                 if entry.startswith("UnsetEnvironment=")]
+        assert required <= set(line.split("=", 1)[1].split())
+    assert all(observer.loader_environment_present({name: ""}) for name in required)
+    assert observer.loader_environment_present({"LD_FUTURE_LOADER_VARIABLE": "1"})
+    assert not observer.loader_environment_present({"INVOCATION_ID": AFTER})

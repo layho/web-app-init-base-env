@@ -7,7 +7,7 @@
 1. 通过任务看板、MacCI 回执和 GitHub 核对发布候选的 HEAD、base、测试 merge、Owner 授权和预期 Preview ref。候选变化时重新走对应评审及测试门禁。Linux 用现有 Lima VM，核查本地 HEAD 到官方 Preview ref 的快进关系。
 2. 用系统内 HostOps 的 `host.health`、`service.inventory`、`agent.snapshot` 和系统日志采集基线。记录实际 Preview UID、注册服务、端口、运行 SHA、数据库角色和证据路径。未知的证据由宿主预检补齐。
 3. 核对 Preview 私有数据目录、数据库身份及备份目标。将 Preview 数据和配置备份到仅维护人员可读的独立路径，在隔离位置演练恢复。记录 plist、systemd 配置、有效 ACL 和各 Preview 调度任务的原始启用状态。
-4. 取得精确观察器源码、plist、unit 和 drop-in 的独立批准，保存逐文件摘要。核对系统解释器、配置、启动项、日志目标及每层祖先的所有权、mode 和实际 ACL。macOS 使用 `/private/etc/basepreview/observer/preview-observer.py`，不调整 Homebrew 目录权限。Linux 检查合成后的 Web unit 包括 `ExecStartPre=+` 的环境来源、工作目录、权限和沙箱例外。
+4. 取得精确观察器源码、plist、unit 和 drop-in 的独立批准，保存逐文件摘要。核对系统解释器、配置、启动项、日志目标及每层祖先的所有权、mode 和实际 ACL。macOS 使用 `/private/etc/basepreview/observer/preview-observer.py`，不调整 Homebrew 目录权限。Linux 检查合成后的 Web unit 包括 `ExecStartPre=+` 的环境来源、工作目录、权限和沙箱例外。实际生效的 `UnsetEnvironment` 需包含随候选交付的加载器变量清单，且无后置 drop-in 重置。所有环境配置文件都须由管理员控制。macOS 以 `/usr/bin/python3 -I` 只读确认实际解析到的解释器和 Framework 路径，再检查整条路径的 owner、mode、ACL 及代码签名。
 
 ## 同一维护窗口内
 
