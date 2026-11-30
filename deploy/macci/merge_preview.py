@@ -5,6 +5,7 @@ Owner review or an explicit host administrator path policy authorizes preview.
 """
 import argparse
 import base64
+from contextlib import ExitStack
 import fcntl
 import json
 import os
@@ -29,6 +30,7 @@ SHA = re.compile(r"[0-9a-f]{40}\Z")
 CONTEXT = "macmini/isolated-tests-v1"
 MARKER = "[BASE_PREVIEW_REVIEW] "
 PREVIEW_TARGET_CONFIG = Path("/etc/basepreview/macci-target.json")
+RECOVERY_SOCKET = Path("/etc/basepreview/recovery/broker.sock")
 DEPLOYMENT_FAILURES = {"update_test_build_failed", "update_restart_failed",
                        "update_dependencies_failed", "host_test_failed",
                        "frontend_build_failed"}
@@ -685,7 +687,7 @@ class LocalPushRefused(subprocess.CalledProcessError):
     """The invocation-specific trusted pre-push hook refused before sending."""
 
 
-def exact_push(folder, base, candidate, *, refusal=None):
+def exact_push(folder, base, candidate, *, refusal=None, fence_fd=None):
     """Require the receiver's advertised old OID and use normal fast-forward push."""
     if not valid(base) or not valid(candidate) or base == candidate:
         raise ValueError("invalid exact Preview push")
@@ -707,7 +709,8 @@ def exact_push(folder, base, candidate, *, refusal=None):
         return subprocess.run(
             ["git", "-C", str(folder), "-c", f"core.hooksPath={hooks}",
              "-c", "push.followTags=false", "push", "--porcelain", REMOTE, candidate + ":" + TARGET],
-            env=env, text=True, capture_output=True, check=True, timeout=90).stdout
+            env=env, text=True, capture_output=True, check=True, timeout=90,
+            pass_fds=() if fence_fd is None else (fence_fd,)).stdout
     except subprocess.CalledProcessError as error:
         # A remote or SSH diagnostic cannot substitute for the hook's local
         # proof. A timeout, killed client, missing or incomplete proof is unknown.
@@ -742,7 +745,7 @@ def verify_candidate(folder, base, head, candidate, required):
         git(folder, "merge-base", "--is-ancestor", required, base)
 
 
-def definitive_push_rejection(exc):
+def definitive_push_rejection(exc, candidate=None):
     """Only parse a single stdout porcelain status for the exact target ref.
 
     Never infer rejection from generic stderr, transport failure or timeout.
@@ -754,21 +757,57 @@ def definitive_push_rejection(exc):
         return False
     statuses=[line.split("\t") for line in output.splitlines() if len(line)>1 and line[1]=="\t"]
     return (len(statuses)==1 and len(statuses[0])==3 and statuses[0][0]=="!"
-            and statuses[0][1].endswith(":"+TARGET)
+            and (statuses[0][1] == candidate + ":" + TARGET if candidate is not None
+                 else statuses[0][1].endswith(":" + TARGET))
             and statuses[0][2] in ("[remote rejected] (pre-receive hook declined)",
                                    "[rejected] (non-fast-forward)", "[rejected] (fetch first)"))
 
 
-def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
+def automatic_recovery_request(token, number, base, head, merge):
+    from preview_recovery_ipc import RecoveryRequest
+
+    if sys.platform != "linux":
+        return None
+    target = preview_target()
+    if target is None:
+        return None
+    main = api(token, "/branches/main")["commit"]["sha"]
+    if not valid(main) or main == base:
+        return None
+    before = read_rollback_observation()
+    if not isinstance(before, dict) or not deployment_replacement_allowed(token, number, base, head, merge, main):
+        return None
+    after = read_rollback_observation()
+    # The observer may refresh the same transaction while the network is read.
+    identity = ("host_id", "transaction", "failed_sha", "running_sha")
+    if (not isinstance(after, dict) or any(after.get(key) != before.get(key) for key in identity)
+            or (after.get("host_id"), after.get("failed_sha"), after.get("running_sha"))
+            != (target["host_id"], base, main)):
+        return None
+    return RecoveryRequest(target["host_id"], after["transaction"], number, head, base, merge, main)
+
+
+def merge_one(token, number, dry_run=False, journal=None, managed_queue=False, automatic_recovery=False):
     frozen = preview_frozen(token)
     gate = authorization(token, number)
     if gate is None:
         return False
     head, base, merge, required = gate
-    if frozen and (required == "automatic-path-policy" or not replacement_allowed(token, number, base, head, merge)):
-        gate_block(number, "acceptance_freeze")
+    recovery = None
+    if automatic_recovery and not frozen:
         return False
-    with TemporaryDirectory(prefix="macci-preview-") as folder:
+    if frozen:
+        if required == "automatic-path-policy":
+            gate_block(number, "acceptance_freeze")
+            return False
+        if automatic_recovery:
+            # An automated repair is its own exact Owner-authorized lane.
+            recovery = automatic_recovery_request(token, number, base, head, merge)
+        if ((automatic_recovery and recovery is None)
+                or (not automatic_recovery and not replacement_allowed(token, number, base, head, merge))):
+            gate_block(number, "acceptance_freeze")
+            return False
+    with TemporaryDirectory(prefix="macci-preview-") as folder, ExitStack() as boundary:
         git(folder, "init", "--bare", "--template=")
         git(folder, "fetch", "--no-tags", REMOTE,
             f"refs/pull/{number}/merge:refs/macci/tested",
@@ -778,13 +817,21 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
         except (ValueError, subprocess.CalledProcessError):
             print(f"PR #{number}: candidate or dependency changed; no push", flush=True)
             return False
+        grant = None
+        if recovery is not None and not dry_run:
+            from preview_recovery_ipc import request_fence
+            grant = boundary.enter_context(request_fence(RECOVERY_SOCKET, recovery))
+            if automatic_recovery_request(token, number, base, head, merge) != recovery:
+                gate_block(number, "protected_recovery_evidence_changed")
+                return False
         if authorization(token, number) != gate:
             print(f"PR #{number}: gate changed; no push", flush=True)
             return False
         if required == "automatic-path-policy" and not automatic_diff_allowed(folder, base, merge, automatic_paths()):
             gate_block(number, "automatic_path_policy_changed")
             return False
-        if preview_frozen(token) and (required == "automatic-path-policy" or not replacement_allowed(token, number, base, head, merge)):
+        if (recovery is None and preview_frozen(token)
+                and (required == "automatic-path-policy" or not replacement_allowed(token, number, base, head, merge))):
             print(f"PR #{number}: preview acceptance freeze; no authorized replacement", flush=True)
             return False
         if dry_run:
@@ -811,20 +858,26 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
         nonce = secrets.token_hex(32)
         proof = journal.refusal_path(nonce)
         journal.prepare(number, head, base, merge, changed_files=changed_files, refusal_nonce=nonce)
+        if grant is not None and not grant.valid():
+            journal.reject_proven_push(number, head, base, merge)
+            gate_block(number, "protected_recovery_grant_expired")
+            return True
         try:
-            exact_push(folder, base, merge, refusal=(proof, nonce))
+            exact_push(folder, base, merge, refusal=(proof, nonce),
+                       fence_fd=None if grant is None else grant.fd)
         except LocalPushRefused:
-            journal.reject_local_push(number, head, base, merge)
+            journal.reject_proven_push(number, head, base, merge)
             proof.unlink(missing_ok=True)
             print(f"PR #{number}: advertised ref changed before push; fresh gates required", flush=True)
             return True  # End the tick. The next one must fetch and authorize again.
         except subprocess.CalledProcessError as exc:
-            if definitive_push_rejection(exc):
-                actual=api(token,"/branches/preview")["commit"]["sha"]
-                if journal.reject_without_push(number,head,base,merge,actual):
-                    print(f"PR #{number}: definitive push rejection recorded; fresh gates required",flush=True)
-                    return False
-            raise
+            if not definitive_push_rejection(exc, merge):
+                raise
+            # A completed Git invocation produced a definitive disposition for
+            # its exact ref update. A later ref movement cannot change that.
+            journal.reject_proven_push(number, head, base, merge)
+            print(f"PR #{number}: definitive Git rejection recorded; fresh gates required", flush=True)
+            return True
         actual = api(token, "/branches/preview")["commit"]["sha"]
         if actual != merge:
             print(f"PR #{number}: preview changed after push; reconcile before further release", flush=True)
@@ -868,6 +921,7 @@ def read_token():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--automatic-recovery", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -894,7 +948,7 @@ def main():
                     if local_refusal_proven(proof, nonce):
                         # The hook creates proof only on a branch that exits
                         # before Git can send, even if the parent was killed.
-                        journal.reject_local_push(*attempt)
+                        journal.reject_proven_push(*attempt)
                         proof.unlink(missing_ok=True)
                         print("Preview coordinator: local refusal reconciled; fresh gates required", flush=True)
                         return 0
@@ -924,7 +978,8 @@ def main():
                 if managed_queue and number!=int(active_pr):
                     continue
                 try:
-                    if merge_one(token, number, args.dry_run, journal=journal, managed_queue=managed_queue):
+                    if merge_one(token, number, args.dry_run, journal=journal, managed_queue=managed_queue,
+                                 automatic_recovery=args.automatic_recovery):
                         return 0  # New base requires fresh tests for following PRs.
                 except (ValueError, KeyError, TypeError, OSError, URLError, subprocess.SubprocessError, sqlite3.Error) as exc:
                     print(f"PR #{number}: gate/push blocked: {type(exc).__name__}", flush=True)

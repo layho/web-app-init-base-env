@@ -235,11 +235,11 @@ class PreviewJournal:
         """
         if _sha(actual)!=_sha(base):
             return False
-        self.reject_local_push(number,head,base,candidate)
+        self.reject_proven_push(number,head,base,candidate)
         return True
 
-    def reject_local_push(self,number,head,base,candidate):
-        """Close only the exact attempt after the caller proves it was not sent."""
+    def reject_proven_push(self,number,head,base,candidate):
+        """Close only the exact attempt after the caller proves it was unsent or rejected."""
         with self.tx() as db:
             row=db.execute("SELECT * FROM preview_attempts WHERE state='PENDING'").fetchone()
             if row is None or (row["pr"],row["head"],row["base"],row["candidate"])!=(number,head,base,candidate):

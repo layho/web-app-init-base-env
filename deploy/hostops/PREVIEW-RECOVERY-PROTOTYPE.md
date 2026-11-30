@@ -37,3 +37,31 @@ the broker to the coordinator, all service writers and the observer use the
 same protected fence, and the trusted launcher uses the immutable image.
 A local broker test or an ordinary successful Preview push does not establish
 any of those host properties.
+
+## Linux integrated candidate
+
+The opt-in recovery lane requires the existing exact Owner reviews, formal
+test and deployment receipts, a frozen Preview, an independent current
+rollback observation and a short-lived root broker grant. The Unix socket
+exchanges the exact host/operation/PR/head/base/merge/restored tuple with
+kernel UID checks. The coordinator receives the same locked file description
+and passes it to Git. The periodic observer and exact updater participate
+when the protected Linux directory is provisioned. Definitive local refusal
+and an exact Git rejection both close the exact pending attempt. Missing
+confirmation continues to block coordinator dispatch.
+
+The activation verifier checks a protected launch record and complete
+immutable image, then matches kernel UID, cwd, executable inode, start ticks
+and fixed service invocation. Deployment still needs a reviewed launcher
+that writes the protected record and actually starts the application from
+the protected slot with reviewed imports and assets.
+
+Do not provision this automatic lane on a real deployment yet. On an
+ambiguous remote dispatch, the coordinator journal currently maintains the
+logical barrier. The broker and the deployer still need a durable protected
+pending record that survives the last lock descriptor closing and prevents
+new service switches. Revoke the direct Preview service restart permission
+before enabling the path. macOS also needs a reviewed platform-equivalent
+peer identity and ACL contract, and the installed coordinator needs a
+separately reviewed runtime generation containing the matching IPC module.
+See [the consolidated maintenance window](PREVIEW-MAINTENANCE.md).

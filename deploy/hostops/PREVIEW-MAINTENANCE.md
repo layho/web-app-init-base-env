@@ -18,3 +18,15 @@
 5. 若隔离、证据或服务切换不符合预检，停止 Preview 切换，按记录撤销本次 Preview 审批，恢复原启动注册、权限及 Preview 服务。确认恢复前的健康、运行 SHA、证据通道及启用状态后关闭窗口。
 
 正式验收需要保存授权、安装摘要、各平台实际服务状态及测试回执。隔离 Git、测试夹具以及只读诊断只作为各自层级的证据。
+
+## 恢复集成候选附加验收
+
+新恢复通道独立于 PR #227。首次批准前，依照 [观察器安装契约](PREVIEW-OBSERVER.md) 和 [管理员操作手册](../../docs/v060/handoff/MACOS-ADMIN-OPERATIONS.md) 审核权限和服务。普通切换及回滚先验收，自动恢复单独记录证据。
+
+- **只读预检。** Linux 用 `systemctl show basepreview-web.service -p FragmentPath -p DropInPaths -p User -p Group -p WorkingDirectory -p EnvironmentFiles -p UnsetEnvironment` 检查实际合成 unit。核对系统解释器、配置和启动材料所有祖先的 owner、mode、ACL。macOS 用 `launchctl print system/com.layho.basepreview.web` 核实注册和 PID，通过 `codesign --verify --strict` 核验实际解释器和启动材料。管理员认证后运行已有 ACL 探针，以两个实际 UID 验证访问范围。归档时去除环境值和凭据。
+- **备份和撤销。** 依照管理员操作手册备份 Preview-only 数据库、service 定义、配置和 ACL，隔离恢复演练通过后才切换。故障注入使用绑定精确 SHA 的 Preview 审批，结束时撤销。恢复时按原注册和权限顺序，核对原运行 SHA、健康和调度任务状态。
+- **普通切换证据。** 分平台记录精确三元组、官方 Preview ref、实际 checkout、PID/UID/启动身份、监听、健康、事务、held SHA 和恢复 SHA。Linux 当前 VM 检出 `0bfd87d01be6bf43d7cb1489482512db99a34544` 是已测试 merge `895199cbb5ee9ca040063e24cf82ebaf9f2b74d6` 的祖先。待官方 Preview 到达该授权候选后按现有门禁快进。
+- **自动替换预检。** 已审查的 root 启动器必须实际从只读代际启动 Web，并独立记录 Git SHA、完整镜像摘要、PID/启动身份和解释器。让观察器、全部服务切换入口和代理使用同一受保护锁，收回可绕过它的旧定时任务和直接服务写权限。验证 Linux Unix socket 实际 UID 权限。macOS 仍需独立验证对端内核凭据和 ACL。新 IPC 模块须经过可信 MacCI 代际安装审查。
+- **中断验收。** 结果未知时同时阻止后续远端写入和本机部署。跨进程的 root 持久待决记录和精确对账是自动恢复的启用前置条件。验证网络中断、进程退出及重复请求，只有精确成功或可证明未发送、拒绝才恢复调度。root 监听服务和实际服务重注册放在批准后的同一次维护窗口。
+
+自动恢复保留精确 Owner 授权、正式 MacCI 和 Preview 非强制推送门禁。

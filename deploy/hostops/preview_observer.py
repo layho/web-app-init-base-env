@@ -6,6 +6,7 @@ Install independently of the Preview checkout. See PREVIEW-OBSERVER.md.
 import argparse
 from contextlib import ExitStack, contextmanager
 import fcntl
+import grp
 import hashlib
 from datetime import datetime, timezone
 from http.client import HTTPConnection, HTTPException
@@ -403,6 +404,27 @@ def transaction_fence(target):
             yield verify_lock
 
 
+@contextmanager
+def deployment_recovery_fence():
+    """Serialize periodic observation with a provisioned Linux recovery broker."""
+    directory = CONFIG / "recovery"
+    try:
+        directory.lstat()
+    except FileNotFoundError:
+        yield
+        return
+    if sys.platform != "linux":
+        raise PermissionError("Preview recovery fence requires reviewed platform isolation")
+    protected_directory(directory)
+    reader_gid = grp.getgrnam("basepreview-fence").gr_gid
+    with anchored_directory(directory, 0) as parent:
+        with regular_file("transaction.lock", 0, mask=0o137, parent=parent) as (fd, info):
+            if reader_gid == 0 or info.st_gid != reader_gid or stat.S_IMODE(info.st_mode) != 0o640:
+                raise PermissionError("unexpected protected recovery fence group")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+
+
 def updater_busy(root, uid):
     with anchored_directory(root, uid) as checkout:
         try:
@@ -500,12 +522,15 @@ def main():
     target = None
     try:
         target = load_target()
-        with transaction_fence(target) as verify_lock:
+        with deployment_recovery_fence(), transaction_fence(target) as verify_lock:
             observation = observe(target, int(time.time()))
             verify_lock()
             atomic_write(output, observation, 0o444)
     except (OSError, ValueError, KeyError, TypeError, IndexError, HTTPException, subprocess.SubprocessError) as error:
-        output.unlink(missing_ok=True)
+        # A holder can still be using the last positive snapshot. It is
+        # bounded by its original time; do not revoke it on lock contention.
+        if not isinstance(error, BlockingIOError):
+            output.unlink(missing_ok=True)
         result = ("busy" if isinstance(error, BlockingIOError) else
                   "probe-failed" if isinstance(error, (HTTPException, subprocess.SubprocessError)) else
                   "unverified")
