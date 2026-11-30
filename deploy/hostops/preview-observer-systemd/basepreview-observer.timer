@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh base Preview rollback evidence
+
+[Timer]
+OnBootSec=5s
+OnUnitInactiveSec=8s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

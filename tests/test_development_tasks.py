@@ -559,3 +559,19 @@ def test_force_request_survives_cooldown_and_recovery(tmp_path, monkeypatch, ori
     assert sync_development_tasks.refresh_status()["force_requested"] is False
     assert sync_development_tasks.run_refresh() == 0
     assert calls == ["health", False]
+
+
+def test_unverified_receipt_success_is_not_a_passed_active_task():
+    pr = {"number": 81, "merge_state": "open", "test": {"state": "success",
+          "receipt_diagnostic": {"source": "github_raw_statuses", "matches": False,
+                                 "reason": "test_receipt_creator_missing"}}}
+    row = development_tasks.unified_tasks([], {"prs": [pr]})[0]
+    assert row["test_state"] == "unknown"
+    assert row["delivery_status"] == "MacCI 回执待核实"
+    assert row["prs"][0]["test"]["state"] == "success"
+    issue = development_tasks.parse_issue(ISSUE, "owner/repo")
+    linked = development_tasks.unified_tasks([issue], {"prs": [{**pr, "linked_issues": [42]}]})[0]
+    assert linked["test_state"] is None
+    assert development_tasks.display_test_state({**pr, "merge_state": "merged"}) == "success"
+    pr["test"]["receipt_diagnostic"] = {"source": "github_raw_statuses", "matches": True, "reason": None}
+    assert development_tasks.unified_tasks([], {"prs": [pr]})[0]["test_state"] == "success"

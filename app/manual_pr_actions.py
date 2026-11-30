@@ -5,15 +5,19 @@ or web-facing GitHub tokens. A 202 response means triggered, not succeeded.
 """
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import os
+import pwd
 from pathlib import Path
 import re
 import stat
 import subprocess
 import sys
+import time
+import uuid
 
-from . import pr_tracking, release_acceptance
+from . import pr_tracking, release_acceptance, preview_macci_target
 
 REPO = "layho/web-app-init-base-env"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
@@ -108,22 +112,110 @@ def trusted_runner(path):
 
 
 def runner_supports_lock_handoff(path):
-    """Recognize only the reviewed host runner protocol, not a guessed version."""
+    """Recognize protocol support in the active generation, never in its shim.
+
+    Generation dispatchers are deliberately capability-neutral: rollback may
+    select a legacy generation. Resolve the protected active pointer and inspect
+    that generation's runner instead of putting a permanent capability marker
+    on the stable shim.
+    """
     try:
-        info = path.stat()
-        if info.st_size > 512 * 1024:
+        if (_trusted_directory(path.parent) is None
+                or _trusted_regular(path) is None):
+            return False
+        source = path.read_bytes()
+        if source == (b"from _runtime_dispatch import execute as _execute_runtime\n"
+                     b"_execute_runtime(globals())\n"):
+            root = path.parent
+            if _trusted_directory(root) is None:
+                return False
+            pointer_path = root / "runtime-active.json"
+            if _trusted_regular(pointer_path, 4096) is None:
+                return False
+            pointer = json.loads(pointer_path.read_bytes())
+            if (not isinstance(pointer, dict)
+                    or set(pointer) != {"active", "previous"}
+                    or not isinstance(pointer["active"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", pointer["active"])
+                    or (pointer["previous"] is not None
+                        and (not isinstance(pointer["previous"], str)
+                             or not re.fullmatch(r"[0-9a-f]{64}", pointer["previous"])) )):
+                return False
+            store = root / "runtime-generations"
+            if _trusted_directory(store) is None:
+                return False
+            generation = store / pointer["active"]
+            if _trusted_directory(generation) is None:
+                return False
+            modules = {}
+            for module_path in generation.iterdir():
+                if (module_path.name not in {"runner.py", "merge_preview.py",
+                                             "preview_journal.py"}
+                        or _trusted_regular(module_path, 1024 * 1024) is None):
+                    return False
+                modules[module_path.name] = module_path.read_bytes()
+            if not {"runner.py", "merge_preview.py"} <= modules.keys():
+                return False
+            manifest = {name: hashlib.sha256(body).hexdigest()
+                        for name, body in modules.items()}
+            generation_id = hashlib.sha256(
+                json.dumps(manifest, sort_keys=True).encode("ascii")).hexdigest()
+            if generation_id != pointer["active"]:
+                return False
+            source = modules["runner.py"]
+        if len(source) > 512 * 1024:
             return False
         return re.search(r"(?m)^LOCK_HANDOFF_PROTOCOL = 1(?:[ \t]*#.*)?$",
-                         path.read_text(encoding="utf-8")) is not None
-    except (OSError, UnicodeError):
+                         source.decode("utf-8")) is not None
+    except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError):
         return False
 
 
+def _trusted_directory(path):
+    try:
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o022):
+            return None
+        return info
+    except OSError:
+        return None
+
+
+def _trusted_regular(path, max_size=None):
+    try:
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o022
+                or (max_size is not None and info.st_size > max_size)):
+            return None
+        return info
+    except OSError:
+        return None
+
+
 def request_test(number, head, base):
+    if action_scope() == (REPO, "preview"):
+        target_path = preview_macci_target.CONFIG
+        if os.path.lexists(target_path):
+            try:
+                target = preview_macci_target.read_target()
+            except preview_macci_target.PreviewTargetError:
+                raise ManualActionError("Preview 与 MacCI 的管理员目标配置无效，未提交测试") from None
+            if os.getuid() == target["service_uid"]:
+                return queue_preview_test(number, head, base, target)
+            if os.getuid() != target["reader_uid"]:
+                raise ManualActionError("当前服务身份不在 Preview/MacCI 目标配置中")
+        else:
+            try:
+                account = pwd.getpwuid(os.getuid()).pw_name
+            except KeyError:
+                raise ManualActionError("无法确认本机 Preview 服务身份") from None
+            if account in {"_basepreview", "basepreview"}:
+                raise ManualActionError("跨 UID MacCI 请求通道尚未配置，未提交测试")
     _, merge = current_pr(number, head, base)
     repo, _ = action_scope()
     trusted_runner(TEST_RUNNER)
-    handoff = runner_supports_lock_handoff(TEST_RUNNER)
     lockfile = ROOT / "worker.lock"
     command = [sys.executable, str(TEST_RUNNER), "--repo", repo,
                "--pr", str(number), "--force"]
@@ -140,6 +232,10 @@ def request_test(number, head, base):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise ManualActionError("已有测试正在运行，请在其结束后点击重新测试") from None
+            # Generation activation and rollback take this same worker lock.
+            # Resolve the protocol only after acquiring it, so the capability
+            # decision cannot race an active-pointer change before spawn.
+            handoff = runner_supports_lock_handoff(TEST_RUNNER)
             if handoff:
                 # The same file description remains locked in the child.
                 # No gap exists between the test for a busy runner and spawn.
@@ -163,6 +259,122 @@ def request_test(number, head, base):
                         if handoff else
                         "已调用旧版 MacCI Runner（兼容模式，可能被并行测试抢锁），"
                         "请升级本机 Runner 并核对实际测试回执")}
+
+
+def manual_request_started(path, reader_uid, request):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != reader_uid
+                    or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 2048):
+                return False
+            marker = json.loads(stream.read(2049))
+    except (OSError, ValueError):
+        return False
+    return (isinstance(marker, dict) and marker.get("schema") == 2
+            and marker.get("request_id") == request["request_id"]
+            and marker.get("created_at") == request.get("created_at")
+            and marker.get("state") == "started"
+            and isinstance(marker.get("candidate"), list)
+            and marker["candidate"][:2] == [request["head"], request["base"]])
+
+
+def queue_preview_test(number, head, base, target):
+    """Queue exact refs for MacCI to revalidate with its own private credential."""
+    if (type(number) is not int or not 1 <= number <= 1000000
+            or not all(isinstance(ref, str) and SHA.fullmatch(ref) for ref in (head, base))):
+        raise ManualActionError("PR 参数无效，请刷新页面")
+    checkout = Path(__file__).resolve().parents[1]
+    if checkout != Path(target["checkout"]):
+        raise ManualActionError("Preview Web checkout does not match the administrator-pinned target")
+    try:
+        evidence = preview_macci_target.checked_evidence_dir(target)
+        results = preview_macci_target.checked_result_dir(target)
+        queue = evidence / "manual-requests"
+        info = queue.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != target["service_uid"]
+                or info.st_mode & 0o022):
+            raise ValueError("unsafe manual request queue")
+        lock_path = queue / ".writer.lock"
+        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW |
+                          os.O_NONBLOCK, 0o600)
+        with os.fdopen(lock_fd, "a+b") as lock_stream:
+            lock_info = os.fstat(lock_stream.fileno())
+            if (not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid != target["service_uid"]
+                    or lock_info.st_mode & 0o022):
+                raise ValueError("unsafe manual request lock")
+            fcntl.flock(lock_stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            now = int(time.time())
+            request_files = []
+            for path in queue.iterdir():
+                if not re.fullmatch(r"[0-9a-f]{32}\.json", path.name):
+                    continue
+                info = path.lstat()
+                if (stat.S_ISREG(info.st_mode) and info.st_uid == target["service_uid"]
+                        and info.st_nlink == 1 and info.st_mtime < now - 1800):
+                    path.unlink()
+                else:
+                    request_files.append(path)
+            started = False
+            for existing in request_files:
+                if not re.fullmatch(r"[0-9a-f]{32}\.json", existing.name):
+                    continue
+                existing_info = existing.lstat()
+                if (not stat.S_ISREG(existing_info.st_mode)
+                        or existing_info.st_uid != target["service_uid"]
+                        or existing_info.st_nlink != 1 or existing_info.st_mode & 0o022
+                        or existing_info.st_size > 2048):
+                    continue
+                read_fd = os.open(existing, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(read_fd, "rb") as stream:
+                    opened = os.fstat(stream.fileno())
+                    if (opened.st_dev, opened.st_ino) != (existing_info.st_dev, existing_info.st_ino):
+                        continue
+                    old = json.loads(stream.read(2049))
+                if (isinstance(old, dict) and old.get("schema") == 1
+                        and old.get("request_id") == existing.stem
+                        and old.get("repository") == REPO
+                        and old.get("environment") == "preview"
+                        and old.get("host_id") == target["host_id"]
+                        and old.get("pr") == number and old.get("head") == head
+                        and old.get("base") == base and type(old.get("expires_at")) is int
+                        and old["expires_at"] > now):
+                    result_path = results / (old["request_id"] + ".json")
+                    if os.path.lexists(result_path):
+                        started = manual_request_started(result_path, target["reader_uid"], old)
+                        if not started:
+                            continue
+                    request_id = old["request_id"]
+                    break
+            else:
+                if len(request_files) >= 100:
+                    raise ValueError("manual request queue is full")
+                request_id = uuid.uuid4().hex
+                payload = {
+                    "schema": 1, "request_id": request_id,
+                    "repository": REPO, "environment": "preview",
+                    "host_id": target["host_id"], "pr": number,
+                    "head": head, "base": base,
+                    "created_at": now, "expires_at": now + 900,
+                }
+                request_path = queue / (request_id + ".json")
+                fd = os.open(request_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                             os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii"))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+    except (OSError, ValueError, TypeError, KeyError):
+        raise ManualActionError("Preview 手动测试请求通道不可用，未提交测试") from None
+    return {
+        "accepted": True, "action": "manual-test-queued",
+        "request_id": request_id, "head": head, "base": base,
+        "lock_handoff": None, "queue_state": "started" if started else "queued",
+        "message": ("MacCI 已开始处理该候选；中断时会自动重试一次。请刷新查看正式回执。"
+                    if started else "请求已排队。MacCI 将重新核对精确候选并执行；请求有效期为 15 分钟。"
+                    "请刷新查看正式回执。"),
+    }
 
 
 def latest_status(head):

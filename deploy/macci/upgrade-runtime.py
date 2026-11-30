@@ -7,16 +7,15 @@ import os
 from pathlib import Path
 import re
 import hashlib
+import json
 import stat
 import subprocess
 import sys
-from tempfile import NamedTemporaryFile
-from datetime import datetime, timezone
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 INSTALL_ROOT = Path("/usr/local")
 TRUSTED_INSTALLER = INSTALL_ROOT / "libexec/macmini-pr-tests/runtime-installer.py"
 TRUSTED_INSTALLER_PIN = INSTALL_ROOT / "etc/macmini-pr-tests/runtime-installer.sha256"
-SOURCE = Path.home() / "web-app-init-base-env-preview"
 ROOT = Path.home() / ".local/share/macmini-pr-tests"
 REQUIRED_EXISTING = ("runner.py", "merge_preview.py")
 NAMES = (*REQUIRED_EXISTING, "preview_journal.py")
@@ -92,7 +91,8 @@ def git(source, *args):
            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
            "GIT_TERMINAL_PROMPT": "0"}
     return subprocess.check_output(
-        ["/usr/bin/git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-C", str(source), *args],
+        ["/usr/bin/git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null",
+         "-c", "core.fsmonitor=false", "-C", str(source), *args],
         env=env, timeout=30,
     )
 
@@ -115,6 +115,151 @@ def replace_file(path, content):
             os.replace(temp, path)
         finally:
             temp.unlink(missing_ok=True)
+
+
+DISPATCH = b"""from _runtime_dispatch import execute as _execute_runtime
+_execute_runtime(globals())
+"""
+
+DISPATCH_HELPER = b"""import json
+from pathlib import Path
+import re
+
+_root = Path(__file__).parent
+_pointer = json.loads((_root / "runtime-active.json").read_bytes())
+_generation = _pointer["active"]
+if not re.fullmatch(r"[0-9a-f]{64}", _generation):
+    raise RuntimeError("Invalid MacCI runtime pointer")
+_directory = _root / "runtime-generations" / _generation
+
+def execute(namespace):
+    source = _directory / Path(namespace["__file__"]).name
+    if not source.is_file():
+        raise ModuleNotFoundError(source.name)
+    exec(compile(source.read_bytes(), str(source), "exec"), namespace)
+"""
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def generation_id(modules):
+    manifest = {name: hashlib.sha256(body).hexdigest() for name, body in modules.items()}
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode("ascii")).hexdigest()
+
+
+def stage_generation(root, modules):
+    if not set(REQUIRED_EXISTING) <= set(modules) <= set(NAMES):
+        raise ValueError("Invalid MacCI generation contents")
+    store = root / "runtime-generations"
+    store.mkdir(mode=0o700, exist_ok=True)
+    if not owned_private(store, False):
+        raise ValueError("Unsafe MacCI generation store")
+    sync_directory(root)
+    generation = generation_id(modules)
+    target = store / generation
+    if not os.path.lexists(target):
+        with TemporaryDirectory(prefix=".staging-", dir=store) as temporary:
+            staging = Path(temporary) / "generation"
+            staging.mkdir(mode=0o700)
+            for name, body in modules.items():
+                replace_file(staging / name, body)
+            sync_directory(staging)
+            os.rename(staging, target)
+            sync_directory(store)
+    if not owned_private(target, False) or set(entry.name for entry in target.iterdir()) != set(modules):
+        raise ValueError("Invalid MacCI generation directory")
+    for name, body in modules.items():
+        path = target / name
+        if not owned_private(path) or path.read_bytes() != body:
+            raise ValueError("MacCI generation digest mismatch")
+    return generation
+
+
+def read_generation(root, generation):
+    if not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{64}", generation):
+        raise ValueError("Invalid MacCI generation identifier")
+    directory = root / "runtime-generations" / generation
+    if not owned_private(directory, False):
+        raise ValueError("Unsafe MacCI generation directory")
+    modules = {}
+    for path in directory.iterdir():
+        if path.name not in NAMES or not owned_private(path):
+            raise ValueError("Unsafe MacCI generation module")
+        modules[path.name] = path.read_bytes()
+    if not set(REQUIRED_EXISTING) <= set(modules) or generation_id(modules) != generation:
+        raise ValueError("MacCI generation digest mismatch")
+    return modules
+
+
+def read_pointer(root):
+    path = root / "runtime-active.json"
+    if not os.path.lexists(path):
+        return None
+    if not owned_private(path):
+        raise ValueError("Unsafe MacCI pointer")
+    pointer = json.loads(path.read_bytes())
+    if not isinstance(pointer, dict) or set(pointer) != {"active", "previous"}:
+        raise ValueError("Invalid MacCI pointer")
+    return pointer
+
+
+def set_pointer(root, active, previous):
+    replace_file(root / "runtime-active.json", json.dumps(
+        {"active": active, "previous": previous}, sort_keys=True
+    ).encode("ascii"))
+    sync_directory(root)
+
+
+def activate_generation(root, desired):
+    """Called under all existing workload locks."""
+    pointer = read_pointer(root)
+    if pointer is None:
+        previous = {
+            name: (root / name).read_bytes()
+            for name in NAMES if os.path.lexists(root / name)
+        }
+        if DISPATCH in previous.values():
+            raise ValueError("MacCI dispatcher present without a generation pointer")
+        legacy = stage_generation(root, previous)
+        set_pointer(root, legacy, None)
+        pointer = {"active": legacy, "previous": None}
+    active = pointer["active"]
+    read_generation(root, active)
+    if pointer["previous"] is not None:
+        read_generation(root, pointer["previous"])
+    candidate = stage_generation(root, desired)
+    helper = root / "_runtime_dispatch.py"
+    if os.path.lexists(helper) and (
+        not owned_private(helper) or helper.read_bytes() != DISPATCH_HELPER
+    ):
+        raise ValueError("Unexpected MacCI dispatcher helper")
+    if not helper.exists():
+        replace_file(helper, DISPATCH_HELPER)
+        sync_directory(root)
+    for name in NAMES:
+        path = root / name
+        if not path.exists() or path.read_bytes() != DISPATCH:
+            replace_file(path, DISPATCH)
+            sync_directory(root)
+    if candidate != active:
+        set_pointer(root, candidate, active)
+    return candidate
+
+
+def rollback_generation(root, expected_active):
+    pointer = read_pointer(root)
+    if pointer is None or pointer["active"] != expected_active or pointer["previous"] is None:
+        raise ValueError("Rollback requires the exact active generation and an existing predecessor")
+    read_generation(root, pointer["active"])
+    read_generation(root, pointer["previous"])
+    set_pointer(root, pointer["previous"], pointer["active"])
+    return pointer["previous"]
 
 
 def read_candidate_modules(source, sha):
@@ -148,31 +293,70 @@ def verify_reviewed_digests(modules, runner_digest, merge_digest, journal_digest
             raise ValueError("Reviewed module digest mismatch: " + name)
 
 
+def verify_source_git_config(source):
+    """Reject execution-capable repository config before querying the checkout."""
+    git_dir = source / ".git"
+    config = git_dir / "config"
+    for path, kind in ((git_dir, stat.S_ISDIR), (config, stat.S_ISREG)):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            raise SystemExit("MacCI source must be the checkout root") from None
+        if not kind(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise SystemExit("Unsafe MacCI Git metadata")
+    if os.path.lexists(git_dir / "commondir"):
+        raise SystemExit("Linked MacCI Git metadata is not accepted")
+    keys = git(Path("/"), "config", "--file", str(config.resolve()), "--no-includes",
+               "--null", "--name-only", "--list").split(b"\0")
+    core = {
+        b"core.repositoryformatversion", b"core.filemode", b"core.bare",
+        b"core.logallrefupdates", b"core.ignorecase", b"core.precomposeunicode",
+        b"core.symlinks",
+    }
+    for key in filter(None, keys):
+        if key in core or re.fullmatch(rb"remote\.origin\.(url|fetch)", key):
+            continue
+        if re.fullmatch(rb"branch\.[A-Za-z0-9_./-]+\.(remote|merge)", key):
+            continue
+        raise SystemExit("Unsupported MacCI source Git configuration")
+
+
+def verify_source_checkout(source, sha):
+    source_info = source.lstat()
+    if not stat.S_ISDIR(source_info.st_mode) or source_info.st_uid != os.getuid() or source_info.st_mode & 0o022:
+        raise SystemExit("Unsafe MacCI source checkout")
+    verify_source_git_config(source)
+    root = Path(os.fsdecode(git(source, "rev-parse", "--show-toplevel").rstrip(b"\n")))
+    if root != source.resolve():
+        raise SystemExit("MacCI source must be the checkout root")
+    actual = git(source, "rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
+    if actual != sha:
+        raise SystemExit("Checkout is not the exact reviewed SHA")
+    if git(source, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=all"):
+        raise SystemExit("MacCI source checkout contains changes; refuse upgrade")
+    return actual
+
+
 def main():
     if not sys.flags.isolated:
         raise SystemExit("Invoke the fixed installer with /usr/bin/python3 -I")
     verify_trusted_installer()
     parser = argparse.ArgumentParser()
-    parser.add_argument("--sha", required=True, help="exact reviewed source commit")
+    parser.add_argument("--source", type=Path, help="independent reviewed checkout root")
+    parser.add_argument("--sha", help="exact reviewed source commit")
     parser.add_argument("--runner-sha256", help="independently reviewed runner.py digest")
     parser.add_argument("--merge-sha256", help="independently reviewed merge_preview.py digest")
     parser.add_argument("--journal-sha256", help="independently reviewed preview_journal.py digest")
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--check", action="store_true")
     modes.add_argument("--apply", action="store_true")
+    modes.add_argument("--rollback", metavar="ACTIVE_GENERATION")
     args = parser.parse_args()
     os.umask(0o077)
-    if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
-        raise SystemExit("Invalid SHA")
-    source_info = SOURCE.lstat()
-    if not stat.S_ISDIR(source_info.st_mode) or source_info.st_uid != os.getuid() or source_info.st_mode & 0o022:
-        raise SystemExit("Unsafe MacCI source checkout")
-    actual = git(SOURCE,"rev-parse","HEAD").decode("ascii").strip()
-    if actual != args.sha:
-        raise SystemExit("Checkout is not the exact reviewed SHA")
-    changes = git(SOURCE,"status","--porcelain","--untracked-files=all","--ignored=no","--ignore-submodules=all","--",".").decode("utf-8").strip()
-    if changes:
-        raise SystemExit("MacCI source checkout contains changes; refuse upgrade")
+    if args.rollback is None:
+        if args.source is None or not re.fullmatch(r"[0-9a-f]{40}", args.sha or ""):
+            parser.error("--check and --apply require --source and an exact --sha")
+        actual = verify_source_checkout(args.source, args.sha)
     if not owned_private(ROOT, False):
         raise SystemExit("Existing private MacCI data directory required")
     for name in (*REQUIRED_EXISTING, "publish_main.py", "github-token"):
@@ -181,13 +365,12 @@ def main():
     optional = ROOT / "preview_journal.py"
     if os.path.lexists(optional) and not owned_private(optional):
         raise SystemExit("Unsafe existing journal module")
-    desired = read_candidate_modules(SOURCE, args.sha)
-    if args.check:
-        print("Candidate module syntax checked only; no runtime changes or test approval")
-        return 0
-    # This explicit gate is not a substitute for independent MacCI evidence or authorization.
-    # Only a locally trusted installer and independently reviewed digests may be used.
-    verify_reviewed_digests(desired, args.runner_sha256, args.merge_sha256, args.journal_sha256)
+    if args.rollback is None:
+        desired = read_candidate_modules(args.source, args.sha)
+        if args.check:
+            print("Candidate module syntax checked only; no runtime changes or test approval")
+            return 0
+        verify_reviewed_digests(desired, args.runner_sha256, args.merge_sha256, args.journal_sha256)
     if sys.platform != "darwin":
         raise SystemExit("Apply is restricted to existing macOS runtime")
     with ExitStack() as stack:
@@ -206,28 +389,13 @@ def main():
                 raise SystemExit("Runtime changed before lock acquisition")
         if os.path.lexists(optional) and not owned_private(optional):
             raise SystemExit("Unsafe existing journal module")
-        previous={name:(ROOT/name).read_bytes() for name in NAMES if os.path.lexists(ROOT/name)}
-        if previous == desired:
-            print("Runtime already matches reviewed source; no changes")
-            return 0
-        stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        backup=ROOT/("runtime-backup-"+stamp)
-        backup.mkdir(mode=0o700)
-        for name,content in previous.items():
-            replace_file(backup/name, content)
-        try:
-            # Install the dependency before its callers; existing services are locked.
-            for name in ("preview_journal.py", *REQUIRED_EXISTING):
-                replace_file(ROOT/name, desired[name])
-        except OSError:
-            for name in NAMES:
-                if name in previous:
-                    replace_file(ROOT/name,previous[name])
-                else:
-                    (ROOT/name).unlink(missing_ok=True)
-            raise
-        print("Runtime updated to reviewed SHA",actual)
-        print("Backup:",backup)
+        if args.rollback is not None:
+            generation = rollback_generation(ROOT, args.rollback)
+            print("Runtime restored to previous generation")
+        else:
+            generation = activate_generation(ROOT, desired)
+            print("Runtime updated to reviewed SHA", actual)
+        print("Active generation:", generation)
         print("Existing launchd services will use new scripts on their next invocation.")
     return 0
 

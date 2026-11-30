@@ -394,7 +394,15 @@ def system_logs(request: Request, response: Response, db: Session = Depends(get_
 @app.get("/api/v1/deploy/status", dependencies=[Depends(authorize)])
 def deployment_status(response: Response):
     response.headers["Cache-Control"] = "no-store"
-    return operations.deploy_status(os.getenv("APP_RUNNING_SHA", "unknown"))
+    from . import preview_macci_target
+
+    status = operations.deploy_status(os.getenv("APP_RUNNING_SHA", "unknown"))
+    if status["state"] in {"update_held", "update_restart_failed",
+                           "update_dependencies_failed", "update_test_build_failed"}:
+        status["rollback_observer"] = preview_macci_target.rollback_observer_status()
+        if os.getenv("APP_BASE_PREVIEW") == "1":
+            status["automatic_deployment_replacement"] = "disabled"
+    return status
 
 
 @app.get("/api/v1/deploy/check", dependencies=[Depends(authorize)])
@@ -429,6 +437,9 @@ def version(response: Response):
 
 from .hostops import router as hostops_router
 app.include_router(hostops_router)
+
+from .control_routes_w11 import router as control_w11_router
+app.include_router(control_w11_router)
 
 from .module_sdk import mount_modules
 from app_modules.registry import MODULES

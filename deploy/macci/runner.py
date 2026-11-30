@@ -13,7 +13,7 @@ import stat
 import tarfile
 import time
 import threading
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 import uuid
 
@@ -30,12 +30,14 @@ DOCKERFILE = '''FROM node:22-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv git && rm -rf /var/lib/apt/lists/*
 WORKDIR /work
 COPY requirements.txt /work/requirements.txt
-RUN python3 -m venv /opt/testenv && /opt/testenv/bin/python -m pip --isolated install --no-cache-dir --only-binary=:all: -r requirements.txt
+RUN python3 -m venv /opt/testenv \\
+ && /opt/testenv/bin/python -m pip --isolated download --no-cache-dir --only-binary=:all: --dest /opt/macci-wheels -r requirements.txt \\
+ && /opt/testenv/bin/python -m pip --isolated install --no-index --find-links /opt/macci-wheels --only-binary=:all: -r requirements.txt
 COPY frontend/package.json frontend/package-lock.json /work/frontend/
 RUN cd frontend && npm ci --ignore-scripts --no-audit --no-fund
 COPY --chown=node:node . /work
 RUN chown -R node:node /work
-ENV PATH=/opt/testenv/bin:$PATH DATABASE_URL=sqlite:////tmp/macmini-ci.sqlite3 PYTHONDONTWRITEBYTECODE=1
+ENV PATH=/opt/testenv/bin:$PATH DATABASE_URL=sqlite:////tmp/macmini-ci.sqlite3 PYTHONDONTWRITEBYTECODE=1 MACCI_TEST_WHEELHOUSE=/opt/macci-wheels
 USER node
 CMD ["bash", "-c", "python -m pytest -q || exit 41; python -m compileall -q app || exit 42; npm --prefix frontend run build || exit 43"]
 '''
@@ -562,6 +564,13 @@ def inherited_lock(fd):
             or (info.st_dev, info.st_ino) != (expected.st_dev, expected.st_ino)):
         raise ValueError('Unsafe inherited worker lock')
     with os.fdopen(fd, 'a', closefd=True):
+        try:
+            # `pass_fds` preserves identity, not proof that the parent held flock.
+            # Acquire/check the shared open-file description before any work begins.
+            # A competing process with a separate description makes this fail closed.
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError('Inherited worker lock is busy') from None
         yield
 
 
@@ -590,6 +599,78 @@ DEPLOY_CONTEXT = "macmini/deployment-v1"
 DEPLOY_TERMINAL = {"update_ok","update_test_build_failed","update_restart_failed",
                    "update_dependencies_failed","update_schema_failed","update_preflight_failed",
                    "install_failed"}
+PREVIEW_TARGET_CONFIG = Path("/etc/basepreview/macci-target.json")
+
+
+def preview_target():
+    """Read the administrator-pinned cross-UID Preview target; no home fallback."""
+    try:
+        parent = PREVIEW_TARGET_CONFIG.parent.resolve(strict=True)
+        for directory in (parent, *parent.parents):
+            info = directory.stat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError("Unsafe Preview MacCI target directory")
+        fd = os.open(parent / PREVIEW_TARGET_CONFIG.name,
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                    or info.st_nlink != 1 or info.st_mode & 0o222 or info.st_size > 4096):
+                raise ValueError("Unsafe Preview MacCI target file")
+            raw = stream.read(4097)
+    except (OSError, ValueError):
+        return None
+    if len(raw) > 4096:
+        return None
+    try:
+        data = json.loads(raw)
+    except (UnicodeError, ValueError):
+        return None
+    required = {"schema", "repository", "environment", "host_id", "service_uid",
+                "reader_uid", "checkout", "evidence_dir", "result_dir"}
+    if (not isinstance(data, dict) or set(data) != required
+            or type(data["schema"]) is not int or data["schema"] != 1
+            or data["repository"] != "layho/web-app-init-base-env"
+            or data["environment"] != "preview"
+            or not isinstance(data["host_id"], str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}", data["host_id"])
+            or type(data["service_uid"]) is not int or data["service_uid"] <= 0
+            or type(data["reader_uid"]) is not int or data["reader_uid"] != os.getuid()
+            or any(not isinstance(data[field], str) or not data[field].startswith("/")
+                   or ".." in Path(data[field]).parts or str(Path(data[field])) != data[field]
+                   for field in ("checkout", "evidence_dir", "result_dir"))):
+        return None
+    try:
+        fd = os.open(parent / "host-id", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                    or info.st_mode & 0o222 or not 1 <= info.st_size <= 97
+                    or stream.read(98).decode("ascii").strip() != data["host_id"]):
+                return None
+    except (OSError, ValueError):
+        return None
+    try:
+        evidence = Path(data["evidence_dir"])
+        if evidence.resolve(strict=True) != evidence:
+            return None
+        info = evidence.lstat()
+    except OSError:
+        return None
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != data["service_uid"]
+            or info.st_mode & 0o022):
+        return None
+    try:
+        results = Path(data["result_dir"])
+        if results.resolve(strict=True) != results:
+            return None
+        result_info = results.lstat()
+    except OSError:
+        return None
+    if (not stat.S_ISDIR(result_info.st_mode) or result_info.st_uid != data["reader_uid"]
+            or result_info.st_mode & 0o022):
+        return None
+    return data
 
 
 def deployment_events(raw):
@@ -625,17 +706,198 @@ def deployment_events(raw):
     return reports
 
 
+def pending_preview_manual_requests(now=None):
+    """Read only service-owned, short-lived requests from the pinned Preview channel."""
+    target = preview_target()
+    if target is None:
+        return {}
+    queue = Path(target["evidence_dir"]) / "manual-requests"
+    try:
+        info = queue.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != target["service_uid"]
+                or info.st_mode & 0o022):
+            return {}
+        entries = sorted(queue.iterdir(), key=lambda path: path.name)
+    except OSError:
+        return {}
+    if sum(bool(re.fullmatch(r"[0-9a-f]{32}\.json", path.name)) for path in entries) > 100:
+        return {}
+    now = int(time.time()) if now is None else now
+    ack_root = ROOT / "manual-request-acks"
+    for directory in (ack_root, Path(target["result_dir"])):
+        if not macci_private(directory, directory=True):
+            continue
+        for marker in directory.glob("*.json"):
+            if not re.fullmatch(r"[0-9a-f]{32}\.json", marker.name):
+                continue
+            try:
+                if macci_private(marker) and marker.stat().st_mtime < now - 86400:
+                    marker.unlink()
+            except OSError:
+                continue
+    requests = {}
+    for path in entries:
+        if not re.fullmatch(r"[0-9a-f]{32}\.json", path.name):
+            continue
+        request_id = path.stem
+        try:
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != target["service_uid"]
+                    or info.st_nlink != 1 or info.st_mode & 0o022 or info.st_size > 2048):
+                continue
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if ((opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+                        or opened.st_uid != target["service_uid"] or opened.st_nlink != 1):
+                    continue
+                data = json.loads(stream.read(2049))
+        except (OSError, ValueError, TypeError):
+            continue
+        required = {"schema", "request_id", "repository", "environment", "host_id",
+                    "pr", "head", "base", "created_at", "expires_at"}
+        if (not isinstance(data, dict) or set(data) != required
+                or type(data["schema"]) is not int or data["schema"] != 1
+                or data["request_id"] != request_id
+                or data["repository"] != "layho/web-app-init-base-env"
+                or data["environment"] != "preview" or data["host_id"] != target["host_id"]
+                or type(data["pr"]) is not int or not 1 <= data["pr"] <= 1000000
+                or not SHA.fullmatch(str(data["head"]))
+                or not SHA.fullmatch(str(data["base"]))
+                or type(data["created_at"]) is not int
+                or type(data["expires_at"]) is not int
+                or data["expires_at"] <= now or data["created_at"] > now + 30
+                or data["expires_at"] <= data["created_at"]
+                or data["expires_at"] - data["created_at"] > 900):
+            continue
+        ack = ack_root / (request_id + ".json")
+        marker = read_manual_marker(ack)
+        if marker is not None and (marker.get("schema") != 2 or marker.get("state") != "started"):
+            continue
+        if marker is None and (os.path.lexists(ack)
+                or os.path.lexists(Path(target["result_dir"]) / ack.name)):
+            continue
+        requests.setdefault((data["pr"], data["head"], data["base"]), data)
+    return requests
+
+
+def macci_private(path, *, directory=False):
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return ((stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))
+            and info.st_uid == os.getuid() and not (info.st_mode & 0o077))
+
+
+def read_manual_marker(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 2048):
+                return None
+            value = json.loads(stream.read(2049))
+            return value if isinstance(value, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_manual_marker(path, marker):
+    with NamedTemporaryFile(dir=path.parent, prefix=".manual-", delete=False) as stream:
+        staged = Path(stream.name)
+        try:
+            stream.write(json.dumps(marker, sort_keys=True).encode("ascii"))
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(staged, path)
+            fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            staged.unlink(missing_ok=True)
+
+
+def save_manual_marker(request, marker):
+    target = preview_target()
+    if target is None or not macci_private(ROOT, directory=True):
+        return False
+    try:
+        directory = ROOT / "manual-request-acks"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        if not macci_private(directory, directory=True):
+            return False
+        name = request["request_id"] + ".json"
+        write_manual_marker(directory / name, marker)
+        # The private marker drives recovery. Mirror only the diagnostic state.
+        try:
+            write_manual_marker(Path(target["result_dir"]) / name, marker)
+        except OSError:
+            print("Preview manual test marker mirror unavailable", flush=True)
+        return True
+    except OSError:
+        return False
+
+
+def claim_preview_manual_request(request, candidate, statuses=None):
+    """Called under the worker lock. Recover one abandoned exact test at most."""
+    path = ROOT / "manual-request-acks" / (request["request_id"] + ".json")
+    marker = read_manual_marker(path)
+    if marker is None and os.path.lexists(path):
+        return False
+    _, base, merge = candidate
+    prefix = f"base={base} merge={merge} "
+    receipts = [row for row in (statuses or ()) if row.get("context") == CONTEXT
+                and (row.get("creator") or {}).get("login") == "layho"
+                and row.get("description", "").startswith(prefix)
+                and type(row.get("id")) is int]
+    baseline = max((row["id"] for row in receipts), default=0)
+    if marker is not None:
+        if (statuses is None or marker.get("schema") != 2 or marker.get("state") != "started"
+                or marker.get("request_id") != request["request_id"]
+                or marker.get("candidate") != list(candidate)
+                or marker.get("created_at") != request["created_at"]
+                or type(marker.get("baseline")) is not int
+                or marker.get("attempts") not in (1, 2)):
+            return False
+        latest = max(receipts, key=lambda row: row["id"], default=None)
+        if (latest and latest["id"] > marker["baseline"]
+                and latest.get("state") in {"success", "failure", "error"}):
+            save_manual_marker(request, {**marker, "state": "finished"})
+            return False
+        if marker["attempts"] == 2:
+            save_manual_marker(request, {**marker, "state": "interrupted"})
+            return False
+        return save_manual_marker(request, {**marker, "attempts": 2})
+    return save_manual_marker(request, {
+        "schema": 2, "request_id": request["request_id"], "candidate": list(candidate),
+        "created_at": request["created_at"], "state": "started",
+        "attempts": 1, "baseline": baseline,
+    })
+
+
+def finish_preview_manual_request(request):
+    marker = read_manual_marker(ROOT / "manual-request-acks" / (request["request_id"] + ".json"))
+    if marker is not None and marker.get("schema") == 2:
+        save_manual_marker(request, {**marker, "state": "finished"})
+
+
 def report_base_deployments(token):
-    # Scope initial rollout to the known foundation preview checkout.
-    # A future registry is needed for downstream installations.
-    repo="layho/web-app-init-base-env"
-    checkout=Path.home()/"web-app-init-base-env-preview"
-    path=checkout/"logs/operations.tsv"
+    target = preview_target()
+    if target is None:
+        print("Administrator-pinned Preview evidence target is unavailable; will retry", flush=True)
+        return False
+    repo = target["repository"]
+    path = Path(target["evidence_dir"]) / "operations.tsv"
     try:
         fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
         with os.fdopen(fd,"rb") as stream:
             info=os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode&0o022:
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != target["service_uid"]
+                    or info.st_nlink != 1 or info.st_mode & 0o022 or info.st_size > 64 * 1024 * 1024):
                 raise ValueError("Unsafe deployment journal")
             stream.seek(max(0,info.st_size-1048576))
             raw=stream.read(1048576).decode("utf-8",errors="replace")
@@ -722,7 +984,16 @@ def main():
     parser.add_argument('--pr', type=int)
     parser.add_argument('--force', action='store_true')
     parser.add_argument('--lock-fd', type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--candidate', nargs=3, metavar=('HEAD', 'BASE', 'MERGE'))
     args = parser.parse_args()
+    if args.candidate is not None and (
+        not args.repo or args.pr is None or not args.force or args.configure
+        or not all(SHA.fullmatch(sha) for sha in args.candidate)
+    ):
+        parser.error('--candidate requires an explicit forced PR test and exact HEAD BASE MERGE')
+    if (args.repo == 'layho/web-app-init-base-env' and args.pr is not None
+            and args.lock_fd is None and args.candidate is None):
+        parser.error('Preview targeted tests require a verified lock handoff or exact --candidate HEAD BASE MERGE')
     if args.receipts_only and (args.configure or args.repo or args.pr is not None or args.force or args.lock_fd is not None):
         parser.error('--receipts-only cannot be combined with test or configuration options')
     os.umask(0o077)
@@ -762,6 +1033,7 @@ def main():
             except (OSError, RuntimeError, subprocess.SubprocessError):
                 print('Docker unavailable; tests deferred, receipt delivery attempted', flush=True)
                 return 1
+            manual_requests = pending_preview_manual_requests() if args.pr is None else {}
             for repo in ([args.repo] if args.repo else REPOS):
                 if args.pr:
                     prs = [api(token, f'/repos/{repo}/pulls/{args.pr}')]
@@ -772,12 +1044,21 @@ def main():
                         prs.extend(batch)
                         if len(batch) < 100:
                             break
+                    if repo == "layho/web-app-init-base-env":
+                        numbers = {pr.get("number") for pr in prs}
+                        for number in sorted({number for number, _, _ in manual_requests}):
+                            if number in numbers:
+                                continue
+                            try:
+                                prs.append(api(token, f'/repos/{repo}/pulls/{number}'))
+                            except (OSError, ValueError, KeyError, TypeError):
+                                continue
                 for pr in prs:
                     if not eligible(repo, pr):
                         continue
                     pr = api(token, f'/repos/{repo}/pulls/{pr["number"]}')
                     explicit = bool(args.repo == repo and args.pr == pr.get("number") and args.force)
-                    if not eligible(repo, pr) or not test_requested(pr, explicit=explicit):
+                    if not eligible(repo, pr):
                         continue
                     try:
                         candidate = current_candidate(token, repo, pr)
@@ -787,16 +1068,31 @@ def main():
                     if candidate is None:
                         print(f'PR #{pr["number"]}: waiting for current merge candidate', flush=True)
                         continue
+                    if args.candidate is not None and tuple(args.candidate) != candidate:
+                        print(f'PR #{pr["number"]}: supplied candidate changed; no test dispatched', flush=True)
+                        return 1
                     head, base, expected_merge = candidate
+                    request = manual_requests.get((pr.get("number"), head, base)) if repo == "layho/web-app-init-base-env" else None
+                    request_matches = bool(request and (pr.get("user") or {}).get("login") == "layho"
+                                           and request["head"] == head
+                                           and request["base"] == base
+                                           and request["expires_at"] > int(time.time()))
+                    if not test_requested(pr, explicit=explicit or request_matches):
+                        continue
                     pr = {**pr, 'base': {**pr['base'], 'sha': base}, 'merge_commit_sha': expected_merge}
                     statuses = api(token, f'/repos/{repo}/commits/{head}/statuses?per_page=100')
-                    if completed(statuses, base, expected_merge) and not args.force:
+                    if completed(statuses, base, expected_merge) and not args.force and not request_matches:
                         reconcile_progress(token, repo, head, base, expected_merge, statuses)
                         continue
                     # Recheck the live state and exact candidate immediately before
                     # dispatch. A development hold or moving ref invalidates dispatch.
                     latest = api(token, f'/repos/{repo}/pulls/{pr["number"]}')
-                    if not test_requested(latest, explicit=explicit) or current_candidate(token, repo, latest) != candidate:
+                    if not test_requested(latest, explicit=explicit or request_matches) or current_candidate(token, repo, latest) != candidate:
+                        continue
+                    if request_matches and ((latest.get("user") or {}).get("login") != "layho"
+                                            or request["expires_at"] <= int(time.time())
+                                            or not claim_preview_manual_request(request, candidate, statuses)):
+                        print(f'PR #{pr["number"]}: manual request already claimed or local claim unavailable', flush=True)
                         continue
                     print(f'Testing {repo} PR #{pr["number"]}: {head} against {base}', flush=True)
                     status(token, repo, head, base, None, 'pending')
@@ -813,7 +1109,7 @@ def main():
                         diagnostic=failure_summary(stream.read(262144).decode("utf-8",errors="replace"),detail)
                     try:
                         latest = api(token, f'/repos/{repo}/pulls/{pr["number"]}')
-                        unchanged = (test_requested(latest, explicit=explicit) and current_candidate(token, repo, latest) == candidate)
+                        unchanged = (test_requested(latest, explicit=explicit or request_matches) and current_candidate(token, repo, latest) == candidate)
                     except (OSError, ValueError, KeyError, TypeError):
                         unchanged = False
                     if not unchanged or (state == 'success' and merge != expected_merge):
@@ -821,6 +1117,8 @@ def main():
                     status(token, repo, head, base, expected_merge, state, detail)
                     # The heartbeat thread is stopped before the terminal status.
                     finish_progress(token, repo, head, base, expected_merge, state)
+                    if request_matches:
+                        finish_preview_manual_request(request)
                     if state != "success":
                         report={"schema":1,"repository":repo,"pr":pr["number"],"head":head,"base":base,"merge":expected_merge,
                                 "run_id":run_id,"state":state,"phase":detail,"started_at":int(started),

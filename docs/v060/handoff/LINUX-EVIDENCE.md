@@ -1,0 +1,21 @@
+# Isolated Linux W07 environment
+
+Lima 2.3.0 ARM64 archive was verified against GitHub release SHA-256 b7af444bd8f91d3c307477e562f2cf3bd7595d62b9429185e4fa841563578cfc. The v060-preview instance uses VZ, Ubuntu 24.04 ARM64, 2 CPUs, 2 GiB RAM and 20 GiB disk. Plain mode disables host filesystem mounts, optional guest port forwards and containerd setup. The cloud image has an explicit SHA-256 pin in the local VM configuration. No production keys, databases, tunnel or credentials are used.
+
+After boot, require aarch64, systemd PID 1, the configured capacity and an empty list of host-user mounts. Guest provisioning can install Git, Python/venv, a supported Node.js release and PostgreSQL and create a separate basepreview account. Use a dedicated database cluster and socket /run/basepreview-postgres, a fixed basepreview-web.service, a user-bound working directory, and narrowly permit restarting only that service. The guest executor may not have administrator groups, and the root-owned approval must name its UID and the exact approved deployment candidate. A successful VM boot is infrastructure evidence. W07 must still record real service SHA, health, restart, fault and rollback results for a separately approved exact candidate.
+
+## Actual evidence
+
+The VZ guest booted as aarch64 with systemd PID 1, 2 CPUs, 1.9 GiB reported memory and a 20 GiB disk. No virtiofs/9p host mount was present. A PostgreSQL 16 cluster activated on /run/basepreview-postgres with no TCP listener. The Web unit came up on guest loopback using non-admin UID 1000, with healthy running SHA 0bfd87d01be6bf43d7cb1489482512db99a34544. An actual restart by that account changed the Web PID and returned to healthy at the same SHA. The polkit grant covers only Web restart and did not grant SSH or database unit restart. This is baseline and service permission evidence. No remotely approved version transition or fault rollback is claimed.
+
+## Resume verification, 2026-11-30
+
+Host-context Lima reported `v060-preview` Running; the earlier sandbox-only Broken status was an access limitation, not a guest failure. Current guest `basepreview-db.service` and `basepreview-web.service` are active. The Web unit runs as `basepreview`, listens only on `127.0.0.1:18000`, `/api/health` is `ok`, and `/api/version` reports the exact running SHA above. The checkout is protected by its service UID; no host filesystem mount is present. No service restart or candidate deployment was done in this resume pass.
+
+The W07 change adding a root-controlled `/etc/basepreview/host-id` was tested in an isolated `/tmp` source copy using the VM's existing test dependencies: `tests/test_v060_w07_preview_transaction.py` → **10 passed**. The test checks cross-host approval rejection and requires a root-owned read-only, single-link identity file. The VM now has `/etc/basepreview/host-id` containing `v060-preview`, owned by root:root, mode 0444, one link. No deployment approval file was installed; the live checkout and services do not yet consume this changed code.
+
+## Candidate-switch blocker
+
+GitHub's official `preview` branch remains at `db19bff19307fa763fd50e94b4cedfda7181a141`; the isolated guest currently runs the unpromoted W07 development SHA `0bfd87d01be6bf43d7cb1489482512db99a34544`. The real updater fetches only the fixed `origin/preview`, requires the exact approved SHA to equal that fetched ref, and requires a fast-forward from the current checkout. The current guest is ahead of the published Preview base, so it cannot safely deploy a candidate through this path. Repointing refs, substituting a remote or bypassing the updater would invalidate the candidate gate and was not done.
+
+Consequently no real candidate cutover, injected health rejection, automatic rollback or transaction-recovery evidence is claimed. To finish Linux host acceptance, the isolated service must first be placed on a supported healthy base for the exact promoted candidate, and that candidate must be available through the supported Preview update chain. Then repeat the real switch and fault rollback under a root-owned, exact-SHA approval. This Linux blocker does not change the separate Runner review candidate or its evidence.

@@ -1,11 +1,25 @@
 import os
+import json
+from pathlib import Path
+import importlib.util
 from types import SimpleNamespace
 import pytest
 from app import manual_pr_actions as m
 
+_installer_spec = importlib.util.spec_from_file_location(
+    "manual_actions_runtime_installer",
+    os.path.join(os.path.dirname(__file__), "..", "deploy", "macci", "upgrade-runtime.py"))
+_installer = importlib.util.module_from_spec(_installer_spec)
+_installer_spec.loader.exec_module(_installer)
+
 HEAD = "a" * 40
 BASE = "b" * 40
 MERGE = "c" * 40
+
+
+def write_runner(path, content):
+    path.write_text(content)
+    path.chmod(0o600)
 
 
 def setup(monkeypatch, *, draft=False, base=BASE, mergeable=True, status="success", main=BASE, published=False):
@@ -92,7 +106,7 @@ def test_manual_test_targets_exact_pr_without_force_merging(monkeypatch, tmp_pat
     setup(monkeypatch)
     monkeypatch.setattr(m, "ROOT", tmp_path)
     monkeypatch.setattr(m, "TEST_RUNNER", tmp_path / "runner.py")
-    (tmp_path / "runner.py").write_text("LOCK_HANDOFF_PROTOCOL = 1\n")
+    write_runner(tmp_path / "runner.py", "LOCK_HANDOFF_PROTOCOL = 1\n")
     monkeypatch.setattr(m, "trusted_runner", lambda path: None)
     launched = []
     def launch(args, **kwargs):
@@ -113,7 +127,7 @@ def test_manual_test_refuses_busy_worker(monkeypatch, tmp_path):
     setup(monkeypatch)
     monkeypatch.setattr(m, "ROOT", tmp_path)
     monkeypatch.setattr(m, "TEST_RUNNER", tmp_path / "runner.py")
-    (tmp_path / "runner.py").write_text("x")
+    write_runner(tmp_path / "runner.py", "x")
     monkeypatch.setattr(m, "trusted_runner", lambda path: None)
     import fcntl
     original = m.fcntl.flock
@@ -130,9 +144,17 @@ def test_manual_worker_lock_remains_held_through_spawn(monkeypatch, tmp_path):
     setup(monkeypatch)
     monkeypatch.setattr(m, "ROOT", tmp_path)
     monkeypatch.setattr(m, "TEST_RUNNER", tmp_path / "runner.py")
-    (tmp_path / "runner.py").write_text("LOCK_HANDOFF_PROTOCOL = 1\n")
+    write_runner(tmp_path / "runner.py", "LOCK_HANDOFF_PROTOCOL = 1\n")
     monkeypatch.setattr(m, "trusted_runner", lambda path: None)
     observed = []
+
+    def detect_protocol(path):
+        with (tmp_path / "worker.lock").open("a") as competing:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+
+    monkeypatch.setattr(m, "runner_supports_lock_handoff", detect_protocol)
 
     def launch(args, **kwargs):
         fd = kwargs["pass_fds"][0]
@@ -153,7 +175,7 @@ def test_failed_spawn_releases_worker_lock(monkeypatch, tmp_path):
     setup(monkeypatch)
     monkeypatch.setattr(m, "ROOT", tmp_path)
     monkeypatch.setattr(m, "TEST_RUNNER", tmp_path / "runner.py")
-    (tmp_path / "runner.py").write_text("# trusted fixture")
+    write_runner(tmp_path / "runner.py", "# trusted fixture")
     monkeypatch.setattr(m, "trusted_runner", lambda path: None)
 
     def fail_launch(args, **kwargs):
@@ -170,7 +192,7 @@ def test_old_worker_still_receives_compatible_arguments(monkeypatch, tmp_path):
     setup(monkeypatch)
     monkeypatch.setattr(m, "ROOT", tmp_path)
     monkeypatch.setattr(m, "TEST_RUNNER", tmp_path / "runner.py")
-    (tmp_path / "runner.py").write_text("# legacy runner")
+    write_runner(tmp_path / "runner.py", "# legacy runner")
     monkeypatch.setattr(m, "trusted_runner", lambda path: None)
     launched = []
     monkeypatch.setattr(m.subprocess, "Popen",
@@ -205,12 +227,111 @@ def test_stale_github_merge_candidate_reports_actual_old_and_new_base(monkeypatc
 
 def test_protocol_comment_cannot_impersonate_upgraded_runner(tmp_path):
     script = tmp_path / "runner.py"
-    script.write_text("# LOCK_HANDOFF_PROTOCOL = 1\n# legacy mode\n")
+    write_runner(script, "# LOCK_HANDOFF_PROTOCOL = 1\n# legacy mode\n")
     assert m.runner_supports_lock_handoff(script) is False
-    script.write_text("LOCK_HANDOFF_PROTOCOL = 1  # trusted runner capability\n")
+    write_runner(script, "LOCK_HANDOFF_PROTOCOL = 1  # trusted runner capability\n")
     assert m.runner_supports_lock_handoff(script) is True
-    script.write_text("LOCK_HANDOFF_PROTOCOL = 0\n")
+    write_runner(script, "LOCK_HANDOFF_PROTOCOL = 0\n")
     assert m.runner_supports_lock_handoff(script) is False
+
+
+def test_preview_web_queues_exact_manual_request_without_runner_or_token(monkeypatch, tmp_path):
+    setup(monkeypatch)
+    config = tmp_path / "macci-target.json"
+    config.touch()
+    monkeypatch.setattr(m.preview_macci_target, "CONFIG", config)
+    evidence = tmp_path / "evidence"
+    evidence.mkdir(mode=0o700)
+    evidence.chmod(0o700)
+    queue = evidence / "manual-requests"
+    queue.mkdir(mode=0o700)
+    queue.chmod(0o700)
+    results_dir = tmp_path / "macci-results"
+    results_dir.mkdir(mode=0o700)
+    results_dir.chmod(0o700)
+    target = {"schema": 1, "repository": m.REPO, "environment": "preview",
+              "host_id": "test-preview", "service_uid": os.getuid(),
+              "reader_uid": 501, "checkout": str(Path(m.__file__).resolve().parents[1]),
+              "evidence_dir": str(evidence), "result_dir": str(results_dir)}
+    monkeypatch.setattr(m.preview_macci_target, "read_target", lambda **_: target)
+    monkeypatch.setattr(m.preview_macci_target, "checked_evidence_dir", lambda _: evidence)
+    monkeypatch.setattr(m.preview_macci_target, "checked_result_dir", lambda _: results_dir)
+    monkeypatch.setattr(m, "api", lambda *_: pytest.fail("Preview must not use a GitHub credential"))
+    monkeypatch.setattr(m.subprocess, "Popen", lambda *_args, **_kwargs: pytest.fail("Preview must not spawn the MacCI Runner"))
+
+    result = m.request_test(71, HEAD, BASE)
+    assert result["accepted"] is True
+    assert result["action"] == "manual-test-queued"
+    assert result["lock_handoff"] is None
+    repeated = m.request_test(71, HEAD, BASE)
+    assert repeated["request_id"] == result["request_id"]
+    claimed = results_dir / (result["request_id"] + ".json")
+    claimed.write_text(json.dumps({"schema": 1, "request_id": result["request_id"],
+                                   "candidate": [HEAD, BASE, MERGE], "state": "started"}))
+    claimed.chmod(0o600)
+    retry = m.request_test(71, HEAD, BASE)
+    assert retry["request_id"] != result["request_id"]
+    files = list(queue.iterdir())
+    request_files = [path for path in files if path.name.endswith(".json")]
+    assert len(request_files) == 2
+    first_request = queue / (result["request_id"] + ".json")
+    assert first_request.stat().st_mode & 0o777 == 0o600
+    payload = json.loads(first_request.read_text())
+    assert payload == {
+        "schema": 1, "request_id": result["request_id"],
+        "repository": m.REPO, "environment": "preview", "host_id": "test-preview",
+        "pr": 71, "head": HEAD, "base": BASE,
+        "created_at": payload["created_at"], "expires_at": payload["created_at"] + 900,
+    }
+
+
+def test_preview_cross_uid_queue_fails_closed_on_invalid_target(monkeypatch, tmp_path):
+    setup(monkeypatch)
+    config = tmp_path / "macci-target.json"
+    config.touch()
+    monkeypatch.setattr(m.preview_macci_target, "CONFIG", config)
+    monkeypatch.setattr(m.preview_macci_target, "read_target",
+                        lambda **_: (_ for _ in ()).throw(m.preview_macci_target.PreviewTargetError("bad")))
+    monkeypatch.setattr(m, "api", lambda *_: pytest.fail("must not fall back to web GitHub credentials"))
+    with pytest.raises(m.ManualActionError, match="管理员目标配置无效"):
+        m.request_test(71, HEAD, BASE)
+
+
+def test_generation_dispatcher_tracks_active_protocol_and_rollback(tmp_path):
+    legacy = {name: b"# legacy generation\n" for name in _installer.REQUIRED_EXISTING}
+    for name, body in legacy.items():
+        _installer.replace_file(tmp_path / name, body)
+    candidate = {
+        "runner.py": b"LOCK_HANDOFF_PROTOCOL = 1\n",
+        "merge_preview.py": b"# reviewed merged worker\n",
+        "preview_journal.py": b"# reviewed journal\n",
+    }
+    active = _installer.activate_generation(tmp_path, candidate)
+    dispatcher = tmp_path / "runner.py"
+    assert dispatcher.read_bytes() == _installer.DISPATCH
+    assert m.runner_supports_lock_handoff(dispatcher) is True
+
+    previous = _installer.rollback_generation(tmp_path, active)
+    assert previous == _installer.generation_id(legacy)
+    assert m.runner_supports_lock_handoff(dispatcher) is False
+
+
+def test_generation_dispatcher_rejects_untrusted_or_invalid_pointer(tmp_path):
+    legacy = {name: b"# legacy generation\n" for name in _installer.REQUIRED_EXISTING}
+    for name, body in legacy.items():
+        _installer.replace_file(tmp_path / name, body)
+    candidate = {
+        "runner.py": b"LOCK_HANDOFF_PROTOCOL = 1\n",
+        "merge_preview.py": b"# worker\n",
+        "preview_journal.py": b"# journal\n",
+    }
+    _installer.activate_generation(tmp_path, candidate)
+    dispatcher = tmp_path / "runner.py"
+    pointer = tmp_path / "runtime-active.json"
+    pointer.write_text('{"active":"not-a-generation","previous":null}')
+    assert m.runner_supports_lock_handoff(dispatcher) is False
+    pointer.write_text('{"active":"' + "0" * 64 + '","previous":null}')
+    assert m.runner_supports_lock_handoff(dispatcher) is False
 
 
 def _setup_panel(monkeypatch, *, draft=False, status="success"):
@@ -244,7 +365,7 @@ def test_panel_app_scoped_manual_test_preserves_exact_repo_and_head(monkeypatch,
     assert m.configured()
     monkeypatch.setattr(m, "ROOT", tmp_path)
     monkeypatch.setattr(m, "TEST_RUNNER", tmp_path / "runner.py")
-    (tmp_path / "runner.py").write_text("LOCK_HANDOFF_PROTOCOL = 1\n")
+    write_runner(tmp_path / "runner.py", "LOCK_HANDOFF_PROTOCOL = 1\n")
     monkeypatch.setattr(m, "trusted_runner", lambda path: None)
     launched = []
     monkeypatch.setattr(m.subprocess, "Popen",
@@ -299,3 +420,12 @@ def test_manual_merge_recognizes_exact_published_preview(monkeypatch):
     monkeypatch.setattr(m.subprocess, "run", lambda args, **kw: commands.append(args))
     assert m.request_merge(71, HEAD, BASE)["accepted"] is True
     assert len(commands) == 1
+
+
+def test_dedicated_preview_without_target_does_not_read_github(monkeypatch, tmp_path):
+    setup(monkeypatch)
+    monkeypatch.setattr(m.preview_macci_target, "CONFIG", tmp_path / "missing.json")
+    monkeypatch.setattr(m.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_name="_basepreview"))
+    monkeypatch.setattr(m, "api", lambda *_: pytest.fail("missing pin must stop before GitHub"))
+    with pytest.raises(m.ManualActionError, match="请求通道尚未配置"):
+        m.request_test(71, HEAD, BASE)

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Application deployment and maintenance on macOS.
 set -euo pipefail
+umask 077
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 cd "$ROOT"
@@ -46,16 +47,27 @@ UPDATER="$LABEL_PREFIX.updater"
 FEEDBACK="$LABEL_PREFIX.feedback"
 LOCK="$ROOT/.webapp-deploy.lock"
 mkdir -p "$ROOT/logs"
+PREVIEW_EVIDENCE_LOG=""
+if test "${TRACK_BRANCH:-}" = preview; then
+  PREVIEW_EVIDENCE_LOG="$(python3 "$ROOT/app/preview_macci_target.py" --print-evidence-log "$ROOT" 2>/dev/null || true)"
+  if test -z "$PREVIEW_EVIDENCE_LOG"; then
+    echo "$(date '+%F %T') [web-app] trusted MacCI evidence channel is not configured; cross-UID receipts are unavailable" >&2
+  fi
+fi
 record_operation() {
-  local code="$1" sha="$2" stamp detail="${3:-}"
+  local code="$1" sha="$2" stamp detail="${3:-}" line
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 0
   stamp="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   if test -n "$detail"; then
-    printf '%s\t%s\t%s\t%s\n' "$stamp" "$code" "$sha" "$detail" >> logs/operations.tsv || log 'Could not write operation detail'
-    return 0
+    line="$(printf '%s\t%s\t%s\t%s' "$stamp" "$code" "$sha" "$detail")"
+  else
+    line="$(printf '%s\t%s\t%s' "$stamp" "$code" "$sha")"
   fi
-  printf '%s\t%s\t%s\n' "$stamp" "$code" "$sha" >> logs/operations.tsv ||
-    log "Could not write operation record: $code"
+  printf '%s\n' "$line" >> logs/operations.tsv || log "Could not write operation record: $code"
+  if test "${TRACK_BRANCH:-}" = preview && test -n "$PREVIEW_EVIDENCE_LOG"; then
+    printf '%s\n' "$line" >> "$PREVIEW_EVIDENCE_LOG" ||
+      log "Could not write trusted MacCI evidence event: $code"
+  fi
 }
 log() { echo "$(date '+%F %T') [web-app] $*"; }
 load_env() {
@@ -385,6 +397,13 @@ feedback() {
   return "$tasks_rc"
 }
 restart_web() {
+  if [[ "$OSTYPE" == linux* ]] && test "${TRACK_BRANCH:-}" = preview; then
+    test "$WEB" = com.layho.basepreview.web &&
+      test "$( /usr/bin/systemctl show basepreview-web.service --property=WorkingDirectory --value)" = "$ROOT" ||
+      return 1
+    /usr/bin/systemctl --no-ask-password restart basepreview-web.service
+    return
+  fi
   if test "${APP_INIT_SYSTEM_SERVICE:-}" != "1"; then
     launchctl kickstart -k "gui/$(id -u)/$WEB"
     return
@@ -500,12 +519,52 @@ finish_update() {
   fi
   rmdir "$LOCK" 2>/dev/null || true
 }
+control_journal() {
+  local adapter="$ROOT/deploy/macmini/control_journal_adapter.sh"
+  test -x "$adapter" || { echo "BLOCKED: control journal adapter is missing" >&2; return 2; }
+  V060_JOINT_CALLER=manage.sh "$adapter" "${1:-status}"
+}
+preview_exact_target() {
+  local expected="$1"
+  [[ "$expected" =~ ^[0-9a-f]{40}$ ]] &&
+    test "${TRACK_BRANCH:-}" = preview &&
+    test "${WEB:-}" = com.layho.basepreview.web &&
+    test "${APP_BASE_PREVIEW:-}" = 1 &&
+    test "$ROOT" = "$HOME/web-app-init-base-env-preview" &&
+    test ! -L "$HOME/web-app-init-base-env-preview" &&
+    test "$(git remote get-url origin)" = git@github.com:layho/web-app-init-base-env.git
+}
 update() {
-  local old new
+  local old new expected="${1:-}" fault="${2:-}"
+  if [ "${V060_JOINT_EXECUTE:-}" = "isolated" ]; then
+    test -z "$expected$fault" || return 2
+    control_journal record
+    log "isolated control journal recorded; refusing host service switch"
+    exit 0
+  fi
+  if test -n "$fault"; then
+    test "$fault" = --reject-healthy-switch &&
+      preview_exact_target "$expected" &&
+      python3 -m deploy.hostops.preview_execute verify-fault "$expected" ||
+      { log 'Preview fault approval is missing or invalid'; return 2; }
+  fi
+  if [[ "$OSTYPE" == linux* ]] && test "${TRACK_BRANCH:-}" = preview && test -z "$expected"; then
+    log 'Linux Preview writes require an exact deployment target'
+    return 2
+  fi
+  if test -n "$expected" && ! preview_exact_target "$expected"; then
+    log 'Exact update requires the dedicated Preview checkout and service'
+    return 2
+  fi
+  if [ -x "$ROOT/deploy/macmini/control_journal_adapter.sh" ]; then
+    control_journal status >/dev/null 2>&1 || log "control journal adapter denied; existing update path is unchanged"
+  fi
   old="$(git rev-parse HEAD)"
   if ! mkdir "$LOCK" 2>/dev/null; then
     record_operation update_locked "$old"
-    log 'Update locked'; exit 0
+    log 'Update locked'
+    test -z "$expected" || exit 75
+    exit 0
   fi
   UPDATE_SHA="$old"
   UPDATE_FAILURE=update_preflight_failed
@@ -513,12 +572,36 @@ update() {
   trap 'finish_update "$?"' EXIT
   record_operation update_started "$old"
   assert_main; load_env
+  if test -n "$expected"; then
+    local preview_socket='%2Fprivate%2Ftmp%2Fcom.layho.basepreview'
+    if [[ "$OSTYPE" == linux* ]]; then
+      preview_socket='%2Frun%2Fbasepreview-postgres'
+    fi
+    preview_exact_target "$expected" &&
+      test "${DATABASE_URL:-}" = "postgresql+psycopg://app_owner@/postgres?host=$preview_socket" ||
+      { log 'Exact update requires the dedicated Preview database socket'; exit 1; }
+  fi
   UPDATE_FAILURE=update_fetch_failed
   fetch_with_retry || exit $?
   UPDATE_DETAIL=""
   new="$(git rev-parse "origin/${TRACK_BRANCH:-main}")"
+  if test -n "$expected" && test "$expected" != "$new"; then
+    UPDATE_FAILURE=update_preflight_failed
+    log 'Fetched Preview SHA differs from the exact authorized target'
+    exit 1
+  fi
   UPDATE_SHA="$new"
   if test "$old" = "$new"; then
+    if test -n "$fault"; then
+      UPDATE_FAILURE=update_preflight_failed
+      log 'Preview fault test requires an actual candidate switch'
+      exit 1
+    fi
+    if test -n "$expected" && ! health "$new"; then
+      UPDATE_FAILURE=update_preflight_failed
+      log 'Exact Preview target is checked out but not healthy'
+      exit 1
+    fi
     record_operation update_no_change "$new"
     log "Already at tracked branch SHA $new"; exit 0
   fi
@@ -575,6 +658,12 @@ update() {
   if ! health "$new"; then
     rollback "$old" "$new"; exit 1
   fi
+  if test "$fault" = --reject-healthy-switch; then
+    UPDATE_DETAIL=preview_approved_health_rejection
+    record_operation preview_fault_injected "$new"
+    rollback "$old" "$new"
+    exit 1
+  fi
   commit_dependencies || { rollback "$old" "$new"; exit 1; }
   rm -rf frontend/dist.previous .webapp-failed-sha
   record_operation update_ok "$new"
@@ -599,7 +688,13 @@ case "$1" in
   serve) serve;;
   install) install;;
   update) update;;
+  update-preview-exact)
+    { test "$#" = 2 || { test "$#" = 3 && test "$3" = --reject-healthy-switch; }; } &&
+      [[ "$2" =~ ^[0-9a-f]{40}$ ]] || exit 2
+    update "$2" "${3:-}"
+    ;;
+  control-journal) control_journal "${2:-status}";;
   feedback) feedback;;
   status) launchctl print "gui/$(id -u)/$WEB" | head -n 30;;
-  *) echo 'Usage: manage.sh {install|serve|update|feedback|status}' >&2; exit 2;;
+  *) echo 'Usage: manage.sh {install|serve|update|update-preview-exact SHA|control-journal|feedback|status}' >&2; exit 2;;
 esac

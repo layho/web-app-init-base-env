@@ -2,7 +2,7 @@
 import React, { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { AppstoreOutlined, HistoryOutlined, ProfileOutlined, CloudDownloadOutlined, UnorderedListOutlined, ProjectOutlined } from '@ant-design/icons'
-import { Alert, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Form, Image, Input, Layout, Modal, Select, Space, Table, Tag, Typography } from 'antd'
+import { Alert, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Form, Image, Input, Layout, Modal, Select, Space, Table, Tag, Typography, theme } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import 'antd/dist/reset.css'
 import { ReleasePage, SystemLogPage } from './OperationsPage'
@@ -18,9 +18,18 @@ import { HostOpsPage } from './HostOpsPage'
 import { WorkspaceShell } from './WorkspaceShell'
 import { ScreenshotPicker } from './ScreenshotPicker'
 import { FeedbackDelivery } from './FeedbackDelivery'
+import { ControlBoardPanel } from './ControlBoardPanel'
+import { workspaceTheme } from './workspace-theme.ts'
 import type { Delivery } from './FeedbackDelivery'
 
-type DeployStatus = { state: string; event: {at: string; code: string; sha: string; detail?: string} | null; last_successful_deployment?: {at:string; sha:string} | null; locked: boolean; age_seconds: number | null; requested_at: string | null; running_sha: string; rollback_failed: boolean }
+type DeployStatus = { state: string; event: {at: string; code: string; sha: string; detail?: string} | null; last_successful_deployment?: {at:string; sha:string} | null; locked: boolean; age_seconds: number | null; requested_at: string | null; running_sha: string; rollback_failed: boolean; rollback_observer?: string | null; automatic_deployment_replacement?: "disabled" }
+const rollbackObserverLabels: Record<string, string> = {
+  verified: '独立观察器已核对回滚记录。',
+  busy: '部署事务正在执行，独立观察器将在后续调度重查。',
+  'probe-failed': '独立观察器无法核验服务，系统将重试。',
+  unverified: '当前回滚证据不足，系统维持修复冻结并继续核查。',
+  unavailable: '独立观察器无新鲜回执，系统维持修复冻结。',
+}
 const fetchReasonLabels: Record<string,string> = {proxy:'代理连接异常',authentication:'Git / SSH 认证或主机密钥校验失败',repository_access:'仓库访问失败',dns:'DNS 解析失败',timeout:'连接超时',network:'网络或远端服务异常',unknown:'原因未分类'}
 const deployLabels: Record<string, string> = { request_waiting: "已登记请求，等待更新器领取", request_unacknowledged: "更新器未确认请求，请检查服务或锁", update_started: "更新器已开始检查", update_candidate: "已取得目标提交", update_dependencies: "检查依赖", update_test_build: "测试及构建中", update_restarting: "服务重启及健康验证中", update_ok: "本机部署成功", update_no_change: "已检查，无新提交", update_held: "目标提交被失败保护拦截", update_preflight_failed: "更新前置条件失败", update_fetch_failed: "更新检查拉取失败", update_fetch_retry: "Git 拉取重试中", update_dependencies_failed: "依赖检查失败", update_schema_failed: "数据库结构检查失败", update_test_build_failed: "测试或构建失败", update_restart_failed: "重启或健康检查失败", update_interrupted: "更新进程未完成", running_sha_mismatch: "运行版本与更新记录不一致", unknown: "尚无更新器回执" }
 
@@ -134,11 +143,11 @@ function App() {
     setManualPrBusy(true)
     setManualPrResult(null)
     try {
-      await api(action === 'test' ? '/api/v1/pr-actions/test' : '/api/v1/pr-actions/merge-check',
+      const response = await api<{message?: string}>(action === 'test' ? '/api/v1/pr-actions/test' : '/api/v1/pr-actions/merge-check',
         {method: 'POST', body: JSON.stringify({number:manualPR.number,head:manualPR.head,base:manualPR.base})},
         session.csrf_token)
       setManualPrResult({type:'success',text:action === 'test'
-        ? '测试请求已受理，请刷新查看实际 MacCI 结果；尚不代表测试通过。'
+        ? (response.message ?? '测试请求已受理，请刷新查看实际 MacCI 结果；尚不代表测试通过。')
         : '已唤醒安全合并检查，请刷新查看实际合并结果；尚不代表合并完成。'})
       await loadOperations('tasks')
     } catch (error) {
@@ -457,7 +466,7 @@ function App() {
 
   if (loading) return <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center' }}>正在验证登录状态…</div>
   if (!session) return (
-    <Layout style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', background: '#f1f5f9', padding: 20 }}>
+    <Layout style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', background: '#0f1419', padding: 20 }}>
       <Card style={{ width: '100%', maxWidth: 390 }}>
         <Typography.Title level={3}>{branding.reference_name}</Typography.Title>
         {notice && <Alert type={notice.type} showIcon message={notice.text} style={{ marginBottom: 16 }} />}
@@ -505,6 +514,13 @@ function App() {
         message={deployStatus.rollback_failed ? '回滚后服务恢复未确认，请查看系统日志' : (deployLabels[deployStatus.state] || '更新状态待核实')}
         description={deployStatus.event ? <Space direction="vertical" size={0}>
            <span>{new Date(deployStatus.event.at).toLocaleString()} · {deployStatus.event.sha.slice(0,8)}{deployStatus.locked ? ' · 更新锁占用' : ''}</span>
+           {deployStatus.rollback_observer && rollbackObserverLabels[deployStatus.rollback_observer] &&
+             <span>{rollbackObserverLabels[deployStatus.rollback_observer]}</span>}
+           {deployStatus.automatic_deployment_replacement === 'disabled' &&
+             <Space wrap>
+               <span>自动替换已暂停。请提交失败 SHA、当前运行 SHA 和回滚结果，由仓库所有者复核并审批精确修复候选。</span>
+               <Button type="link" onClick={() => {navigate('feedback');setFeedbackOpen(true)}}>提交回滚反馈</Button>
+             </Space>}
            {deployStatus.event.detail && <span>原因：{fetchReasonLabels[deployStatus.event.detail] ?? '未分类'}</span>}
            {deployStatus.state === 'update_fetch_failed' && <span>本次更新检查失败，不等于已运行版本部署失败；当前运行 SHA：{deployStatus.running_sha.slice(0,8)}。更新器后续将重试。</span>}
            {deployStatus.last_successful_deployment && <span>最近成功部署：{new Date(deployStatus.last_successful_deployment.at).toLocaleString()} · {deployStatus.last_successful_deployment.sha.slice(0,8)}</span>}
@@ -565,6 +581,7 @@ function App() {
             </Typography.Paragraph>
             {manualPrResult && <Alert showIcon type={manualPrResult.type} message={manualPrResult.text} />}
           </Card>}
+        <ControlBoardPanel csrf={session.csrf_token} />
         <DevelopmentTasksPage data={developmentTasks} loading={loadingOperations === 'tasks'}
           onRefresh={() => void loadOperations('tasks', true)}
           onRequestRepair={async (number, head, base) => {
@@ -693,24 +710,9 @@ function App() {
 createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <ConfigProvider locale={zhCN} theme={{
-      token: {
-        colorPrimary: '#2563eb',
-        colorBgLayout: '#f1f5f9',
-        colorBgContainer: '#ffffff',
-        colorText: '#172033',
-        colorTextSecondary: '#64748b',
-        colorBorder: '#e2e8f0',
-        colorSuccess: '#16a34a',
-        colorWarning: '#d97706',
-        borderRadius: 9,
-        fontFamily: '-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif',
-      },
-      components: {
-        Layout: { siderBg: '#f8fafc', headerBg: '#ffffff', bodyBg: '#f1f5f9' },
-        Menu: { itemBg: '#f8fafc', itemColor: '#475569', itemSelectedBg: '#e5edff', itemSelectedColor: '#2563eb', itemHoverBg: '#edf2f7', itemBorderRadius: 8 },
-        Card: { headerBg: '#ffffff' },
-        Table: { headerBg: '#f8fafc', headerColor: '#475569' },
-      },
+      algorithm: workspaceTheme.algorithm === 'dark' ? theme.darkAlgorithm : theme.defaultAlgorithm,
+      token: workspaceTheme.token,
+      components: workspaceTheme.components,
     }}>
       <App />
     </ConfigProvider>

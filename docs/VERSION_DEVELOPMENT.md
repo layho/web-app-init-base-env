@@ -28,3 +28,11 @@
 - 调度器读取最新 PR 状态，送测前再次核查精确候选。Head/Base/Merge 变化或测试期间恢复 Draft（非定向授权测试）不得产生可复用成功回执；缺少 Draft 元数据默认不送测。
 - Ready 不代表自动发布授权；现有审查、精确 MacCI 回执、冻结、部署及正式验收门禁全部保留。前端的显式送测操作沿用现有权限与精确候选校验，不新增任意执行入口。
 - 此规则需随受信任 MacCI runtime 更新部署后才生效；不能将候选分支代码提交视为宿主调度器已升级。
+
+## Mac mini 容器构建与网络故障处理
+
+- 当前宿主运行 Clash（日本节点），HTTP/Mixed 端口为 7897。系统代理和 TUN 关闭，Codex 使用专用代理，GitHub 优先直连。宿主代理地址为 `http://127.0.0.1:7897`，Docker Desktop 构建容器经实测可使用 `http://host.docker.internal:7897`。节点和端口变化后先重新探测。
+- 下载超时、断连或 DNS 失败时，先定位失败发生在镜像拉取、BuildKit 的构建步骤还是测试容器。检查 `docker info` 的 daemon 代理与 `docker buildx ls` 的实际 builder，再分别从宿主和容器验证 Docker Hub、PyPI 索引以及具体 wheel 的下载 URL。Docker Hub 的 `/v2/` 返回 401 表示服务可达，PyPI 文件站的根路径返回 404 时应继续验证具体文件。
+- 构建步骤需要代理时，可按次传入 `--build-arg HTTP_PROXY=http://host.docker.internal:7897` 和对应的 `HTTPS_PROXY`。镜像拉取使用 Docker Desktop/daemon 的代理链路。保留系统代理、TUN 和生产网络设置。先根据探测结果更换有效链路或恢复缓存，再重试。
+- BuildKit 可在依赖下载步骤挂载按平台区分的 pip 缓存，例如 `RUN --mount=type=cache,id=macci-pip-arm64,target=/root/.cache/pip,sharing=locked ...`。启用该缓存时去掉下载步骤的 `--no-cache-dir`。以哈希锁文件选择依赖，并把本次选定的 wheel 存到镜像内的专用目录。缓存不得携带代理凭据，缓存命中也必须经过现有依赖哈希校验。
+- 镜像构建阶段允许联网下载；回归容器继续使用 `--network none`，依赖通过 `--no-index --find-links` 从镜像内 wheelhouse 安装，保留空目录安装回归。临时代理构建与复测是诊断证据，正式结果来自已安装可信 Runner 产生的精确 HEAD/base/merge 回执。

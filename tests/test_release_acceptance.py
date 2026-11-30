@@ -19,7 +19,7 @@ def github(monkeypatch, tmp_path):
     monkeypatch.setenv("APP_GITHUB_FEEDBACK_TOKEN", "test-only")
     monkeypatch.setenv("APP_RUNNING_SHA", RUNNING)
     refs = {"main": MAIN, "preview": RUNNING}
-    statuses = [{"context": acceptance.CONTEXT, "state": "success",
+    statuses = [{"context": acceptance.CONTEXT, "state": "success", "creator": {"login": acceptance.OWNER},
                  "description": f"base={BASE} merge={MERGE} passed"}]
     issues = []
     commits = {s: {"parents": [{"sha": BASE}, {"sha": HEAD}], "tree": {"sha": TREE}}
@@ -32,7 +32,7 @@ def github(monkeypatch, tmp_path):
             return {"status": "ahead" if (left, right) == (MAIN, RUNNING) else "behind"}
         if path.startswith("/git/commits/"):
             return commits[path.split("/")[-1]]
-        if path.startswith("/commits/"):
+        if path == f"/commits/{HEAD}/statuses?per_page=100":
             return statuses
         if path.startswith("/issues?"):
             return issues
@@ -49,6 +49,7 @@ def github(monkeypatch, tmp_path):
 
 def test_acceptance_records_tested_exact_version_once(github):
     refs, statuses, issues, commits = github
+    statuses.append({**statuses[0], "state": "pending"})
     assert acceptance.submit(RUNNING, "0.1.2", True)["state"] == "queued"
     assert len(issues) == 1
     payload = json.loads(issues[0]["body"].split(" ", 1)[1])
@@ -59,6 +60,16 @@ def test_acceptance_records_tested_exact_version_once(github):
     assert len(issues) == 1
     refs["main"] = RUNNING
     assert acceptance.state(RUNNING)["state"] == "published"
+
+
+@pytest.mark.parametrize(("creator", "reason"), [(None, "缺少创建者身份"), ({"login": "other"}, "创建者不可信")])
+def test_acceptance_rejects_latest_status_with_invalid_creator(github, creator, reason):
+    _, statuses, issues, _ = github
+    statuses.insert(0, {**statuses[0], "creator": creator})
+    with pytest.raises(acceptance.AcceptanceError, match=reason):
+        acceptance.submit(RUNNING, "0.1.2", True)
+    assert issues == []
+    assert acceptance.load_receipt(RUNNING) is None
 
 
 @pytest.mark.parametrize("failure", ["not_deployed", "stale_runtime", "new_preview", "failed_test", "wrong_tree", "wrong_base"])

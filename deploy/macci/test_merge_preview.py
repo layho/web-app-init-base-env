@@ -1,7 +1,11 @@
 """Gate tests for the local coordinator; never touch live GitHub."""
 import json
 import base64
+import os
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 import merge_preview as m
 
@@ -21,6 +25,16 @@ def comment(decision="approved", head=H, number=1, owner=True):
 def success():
     return {"context":m.CONTEXT,"creator":{"login":m.OWNER},"state":"success",
             "description":f"base={B} merge={C} passed"}
+
+
+def preview_target(root, service_uid=None):
+    evidence = root / "basepreview-evidence"
+    evidence.mkdir(mode=0o700, exist_ok=True)
+    evidence.chmod(0o700)
+    return {"schema": 1, "repository": m.REPO, "environment": "preview",
+            "host_id": "test-preview", "service_uid": os.getuid() if service_uid is None else service_uid,
+            "reader_uid": os.getuid(), "checkout": str(root / "private-preview"),
+            "evidence_dir": str(evidence)}
 
 class MergeTests(unittest.TestCase):
     def test_freeze_when_preview_release_is_ahead_of_main(self):
@@ -78,7 +92,7 @@ class MergeTests(unittest.TestCase):
         candidate = {"sha": B, "tree": {"sha": tree}}
         main = {"sha": C, "tree": {"sha": tree},
                 "parents": [{"sha": D}, {"sha": B}],
-                "message": "Merge pull request #194 from layho/preview"}
+                "message": "Merge pull request #194 from layho/preview\n\nRelease V0.4.0 安全与稳定性整改"}
         def api(token, path):
             if path == "/branches/preview":
                 return {"commit": {"sha": B}}
@@ -91,6 +105,10 @@ class MergeTests(unittest.TestCase):
                     "/pulls/194": released}[path]
         with patch.object(m, "api", side_effect=api):
             self.assertFalse(m.preview_frozen("fake"))
+            message = main["message"]
+            main["message"] = message.replace("layho/preview", "layho/preview-other", 1)
+            self.assertTrue(m.preview_frozen("fake"))
+            main["message"] = message
             released["merged"] = False
             self.assertTrue(m.preview_frozen("fake"))
             released["merged"] = True
@@ -134,6 +152,38 @@ class MergeTests(unittest.TestCase):
         self.assertFalse(m.tested([s],H,B,D))
         self.assertFalse(m.tested([{**s,"state":"pending"},s],H,B,C))
         self.assertFalse(m.tested([{**s,"creator":{"login":"stranger"}}],H,B,C))
+
+    def test_receipt_reason_never_accepts_missing_identity_or_old_candidate(self):
+        s = success()
+        for rows, reason in [
+            ([], "test_receipt_missing"),
+            ([None], "test_status_response_invalid"),
+            ({"statuses": [s]}, "test_status_response_invalid"),
+            ([{**s, "creator": None}], "test_receipt_creator_missing"),
+            ([{**s, "creator": []}], "test_receipt_creator_missing"),
+            ([{**s, "creator": {"login": "stranger"}}], "test_receipt_creator_untrusted"),
+            ([{**s, "state": "pending"}, s], "test_receipt_not_success"),
+            ([{**s, "description": f"base={B} merge={D} passed"}], "test_receipt_candidate_mismatch"),
+            ([{**s, "context": "GitHub CI"}], "test_receipt_missing"),
+        ]:
+            with self.subTest(reason=reason):
+                self.assertEqual(m.test_receipt_reason(rows, H, B, C), reason)
+                self.assertFalse(m.tested(rows, H, B, C))
+        self.assertIsNone(m.test_receipt_reason([s], H, B, C))
+        self.assertTrue(m.tested([s, {**s, "state": "pending"}], H, B, C))
+
+    @patch.object(m,"all_pages",return_value=[comment()])
+    @patch.object(m,"api")
+    def test_receipt_api_failure_and_null_creator_block_with_reason(self, api, pages):
+        for status, reason in [
+            (OSError("private request detail"), "test_status_request_failed"),
+            ([{**success(), "creator": None}], "test_receipt_creator_missing"),
+        ]:
+            api.side_effect = [pr(), {"commit":{"sha":B}},
+                               {"parents":[{"sha":B},{"sha":H}]}, status]
+            with patch.object(m, "gate_block", return_value=None) as blocked:
+                self.assertIsNone(m.authorization("fake", 7))
+                blocked.assert_called_once_with(7, reason)
 
     @patch.object(m,"all_pages",return_value=[comment()])
     @patch.object(m,"api")
@@ -204,8 +254,12 @@ class MergeTests(unittest.TestCase):
             return {"commit":{"sha":B if path.endswith("preview") else D}}
         with patch.object(m,"api",side_effect=api),patch.object(m,"all_pages",side_effect=lambda _,path:[review] if "comments" in path else [issue]),patch.object(m,"latest_release",side_effect=[((0,1,37),True),((0,1,38),True)]):
             self.assertTrue(m.replacement_allowed("fake",7,B,H,C))
-        with patch.object(m,"api",side_effect=api),patch.object(m,"all_pages",side_effect=lambda _,path:[review] if "comments" in path else []),patch.object(m,"deployment_replacement_allowed",return_value=False):
-            self.assertFalse(m.replacement_allowed("fake",7,B,H,C))
+        with patch.object(m, "api", side_effect=api), patch.object(m, "all_pages", return_value=[]), \
+                patch.object(m, "deployment_replacement_allowed", return_value=True) as evidence, \
+                patch.object(m, "gate_block") as diagnostic:
+            self.assertFalse(m.replacement_allowed("fake", 7, B, H, C))
+            evidence.assert_not_called()
+            diagnostic.assert_called_once_with(7, "automatic_deployment_replacement_disabled")
 
 
     def test_deployment_replacement_requires_owner_receipt_held_sha_and_review(self):
@@ -217,20 +271,161 @@ class MergeTests(unittest.TestCase):
                 "body":"[BASE_DEPLOY_REPAIR_REVIEW] "+json.dumps({"schema":1,"head":H,"failed_sha":B,"rollback_sha":D,"decision":"approved"})}
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder)
-            checkout=root/"web-app-init-base-env-preview"
-            checkout.mkdir()
-            held=checkout/".webapp-failed-sha"
-            held.write_text(B+"\n")
-            held.chmod(0o600)
-            with patch.object(m.Path,"home",return_value=root),patch.object(m,"git",return_value=D),patch.object(m,"api",return_value=[status]),patch.object(m,"all_pages",return_value=[review]),patch.object(m,"latest_release",side_effect=[((0,1,39),True),((0,1,40),True)]):
+            target=preview_target(root)
+            journal=Path(target["evidence_dir"])/"operations.tsv"
+            journal.write_text("\n".join([
+                f"2026-11-24T22:55:10Z\tupdate_started\t{D}",
+                f"2026-11-24T22:55:11Z\tupdate_candidate\t{B}",
+                f"2026-11-24T22:55:12Z\trollback\t{B}",
+                f"2026-11-24T22:55:13Z\trollback_ok\t{D}",
+                f"2026-11-24T22:55:18Z\tupdate_test_build_failed\t{B}\thost_test_failed",
+            ])+"\n")
+            journal.chmod(0o600)
+            old_home=root/"old-runner-home"/"web-app-init-base-env-preview"
+            old_home.mkdir(parents=True)
+            (old_home/".webapp-failed-sha").write_text("e"*40+"\n")
+            with patch.object(m,"preview_target",return_value=target),patch.object(m,"git") as git,patch.object(m,"api",return_value=[status]),patch.object(m,"all_pages",return_value=[review]),patch.object(m,"latest_release",side_effect=[((0,1,39),True),((0,1,40),True)]),patch.object(m,"fresh_rollback_observation",return_value=True):
                 self.assertTrue(m.deployment_replacement_allowed("fake",7,B,H,C,D))
-                held.write_text(C)
+                git.assert_not_called()
+                with patch.object(m,"fresh_rollback_observation",return_value=False):
+                    self.assertFalse(m.deployment_replacement_allowed("fake",7,B,H,C,D))
+                journal.write_text("2026-11-24T22:55:18Z\tupdate_test_build_failed\t"+B+"\thost_test_failed\n")
+                journal.chmod(0o600)
                 self.assertFalse(m.deployment_replacement_allowed("fake",7,B,H,C,D))
-                held.write_text(B+"\\n")
+                journal.write_text("\n".join([
+                    f"2026-11-24T22:55:10Z\tupdate_started\t{D}",
+                    f"2026-11-24T22:55:11Z\tupdate_candidate\t{B}",
+                    f"2026-11-24T22:55:12Z\trollback\t{B}",
+                    f"2026-11-24T22:55:13Z\trollback_ok\t{D}",
+                    f"2026-11-24T22:55:18Z\tupdate_test_build_failed\t{B}\thost_test_failed",
+                ])+"\n")
+                journal.chmod(0o600)
                 wrong_target={**status,"description":f"host_test_failed rollback={B} at=2026-11-24T22:55:18Z"}
                 with patch.object(m,"api",return_value=[wrong_target]):
                     self.assertFalse(m.deployment_replacement_allowed("fake",7,B,H,C,D))
+                with patch.object(m,"preview_target",return_value=preview_target(root, os.getuid()+1)):
+                    self.assertFalse(m.deployment_replacement_allowed("fake",7,B,H,C,D))
             with patch.object(m,"api",return_value=[{**status,"state":"success"}]):
+                self.assertFalse(m.deployment_replacement_allowed("fake",7,B,H,C,D))
+
+    def test_failed_deploy_validates_same_event_before_and_after_owner_review(self):
+        started, finished = "2026-11-24T22:55:10Z", "2026-11-24T22:55:18Z"
+        receipt = {"context": "macmini/deployment-v1", "state": "failure",
+                   "creator": {"login": m.OWNER},
+                   "description": f"host_test_failed rollback={D} at={finished}"}
+        review = {"id": 101, "author_association": "OWNER", "user": {"login": m.OWNER},
+                  "body": "[BASE_DEPLOY_REPAIR_REVIEW] " + json.dumps({
+                      "schema": 1, "head": H, "failed_sha": B, "rollback_sha": D,
+                      "decision": "approved",
+                  })}
+        for rechecked_at, expected in ((101, True), (131, False)):
+            with self.subTest(rechecked_at=rechecked_at), tempfile.TemporaryDirectory() as folder:
+                target = preview_target(Path(folder))
+                journal = Path(target["evidence_dir"]) / "operations.tsv"
+                journal.write_text(
+                    f"{started}\tupdate_started\t{D}\n"
+                    f"{started}\tupdate_candidate\t{B}\n"
+                    f"{finished}\trollback_ok\t{D}\n"
+                    f"{finished}\tupdate_test_build_failed\t{B}\thost_test_failed\n"
+                )
+                journal.chmod(0o600)
+                observation = {
+                    "schema": 1, "repository": m.REPO, "environment": "preview",
+                    "host_id": target["host_id"], "service_uid": target["service_uid"],
+                    "checkout": target["checkout"],
+                    "service": ("basepreview-web.service" if m.sys.platform == "linux"
+                                else "system/com.layho.basepreview.web"),
+                    "observed_at": 100, "transaction": "f" * 64,
+                    "attempt_started": started, "attempt_finished": finished,
+                    "failed_sha": B, "held_sha": B, "running_sha": D, "checkout_sha": D,
+                    "active_healthy": True, "state": "rolled_back_held",
+                }
+                with patch.object(m, "preview_target", return_value=target), \
+                        patch.object(m, "api", return_value=[receipt]), \
+                        patch.object(m, "all_pages", return_value=[review]), \
+                        patch.object(m, "latest_release", side_effect=[((0, 6, 0), True), ((0, 6, 1), True)]), \
+                        patch.object(m, "read_rollback_observation", return_value=observation), \
+                        patch.object(m.time, "time", side_effect=[100, rechecked_at]), \
+                        patch.object(m, "rollback_observation_matches",
+                                     wraps=m.rollback_observation_matches) as matcher:
+                    self.assertIs(m.deployment_replacement_allowed("fake", 7, B, H, C, D), expected)
+                self.assertEqual(matcher.call_count, 2)
+                self.assertEqual(matcher.call_args_list[0].args[4], matcher.call_args_list[1].args[4])
+                self.assertEqual(matcher.call_args.args[4]["started"], started)
+                self.assertEqual(matcher.call_args.args[4]["finished"], finished)
+
+    def test_automatic_replacement_never_reaches_push_when_freeze_appears_after_fetch(self):
+        refs = {"/branches/preview": B, "/branches/main": D}
+        journal = unittest.mock.Mock()
+        with patch.object(m, "authorization", return_value=(H, B, C, B)), \
+                patch.object(m, "preview_frozen", side_effect=[False, True]), \
+                patch.object(m, "verify_candidate"), patch.object(m, "git") as git, \
+                patch.object(m, "api", side_effect=lambda _, path: {"commit": {"sha": refs[path]}}), \
+                patch.object(m, "all_pages", return_value=[]), \
+                patch.object(m, "deployment_replacement_allowed", return_value=True) as evidence:
+            self.assertFalse(m.merge_one("fake", 7, journal=journal))
+        self.assertFalse(any(call.args[1] == "push" for call in git.call_args_list))
+        journal.prepare.assert_not_called()
+        evidence.assert_not_called()
+
+    def test_local_remote_rejects_concurrent_divergent_preview_update(self):
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder) / "work"
+            remote = Path(folder) / "remote.git"
+            repo.mkdir()
+            remote.mkdir()
+            with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull}):
+                m.git(remote, "init", "--bare")
+                m.git(repo, "init")
+                m.git(repo, "config", "user.name", "Local Preview Fixture")
+                m.git(repo, "config", "user.email", "preview-fixture@example.invalid")
+
+                def commit(message):
+                    m.git(repo, "commit", "--allow-empty", "--no-gpg-sign", "-m", message)
+                    return m.git(repo, "rev-parse", "HEAD")
+
+                base = commit("base")
+                m.git(repo, "checkout", "-b", "repair")
+                head = commit("repair")
+                m.git(repo, "checkout", "--detach", base)
+                m.git(repo, "merge", "--no-ff", "--no-gpg-sign", "-m", "tested merge", head)
+                merge = m.git(repo, "rev-parse", "HEAD")
+                m.git(repo, "checkout", "--detach", base)
+                competing = commit("another accepted Preview update")
+                m.git(repo, "push", str(remote), merge + ":refs/pull/7/merge",
+                      base + ":refs/heads/preview", base + ":refs/heads/main")
+
+                def move_preview_after_fetch(*_):
+                    m.git(repo, "push", str(remote), competing + ":refs/heads/preview")
+                    return head, base, merge, base
+
+                with patch.object(m, "REMOTE", str(remote)), \
+                        patch.object(m, "preview_frozen", return_value=False), \
+                        patch.object(m, "authorization") as approve:
+                    # Call the real fetch, ancestry checks and push against only the local bare repo.
+                    first = True
+
+                    def approval(*args):
+                        nonlocal first
+                        if first:
+                            first = False
+                            return head, base, merge, base
+                        return move_preview_after_fetch(*args)
+
+                    approve.side_effect = approval
+                    with self.assertRaises(subprocess.CalledProcessError) as blocked:
+                        m.merge_one("unused", 7)
+                self.assertTrue(m.definitive_push_rejection(blocked.exception), blocked.exception.stdout)
+                self.assertEqual(m.git(remote, "rev-parse", "refs/heads/preview"), competing)
+                self.assertEqual(m.git(remote, "rev-parse", "refs/heads/main"), base)
+
+    def test_deployment_replacement_fails_closed_without_target_evidence(self):
+        status={"context":"macmini/deployment-v1","state":"failure","creator":{"login":m.OWNER},
+                "description":f"host_test_failed rollback={D} at=2026-11-24T22:55:18Z"}
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            target=preview_target(root)
+            with patch.object(m,"preview_target",return_value=target),patch.object(m,"api",return_value=[status]):
                 self.assertFalse(m.deployment_replacement_allowed("fake",7,B,H,C,D))
 
 
@@ -251,6 +446,8 @@ class MergeTests(unittest.TestCase):
             with patch.object(m, 'api', side_effect=[pr(), {'commit': {'sha': B}}, {'parents': [{'sha': B}, {'sha': H}]}, statuses]), patch.object(m, 'all_pages', return_value=reviews), patch.object(m, 'automatic_paths', return_value=frozenset()), redirect_stdout(output):
                 self.assertIsNone(m.authorization('fake', 7))
             self.assertIn(reason, output.getvalue())
+            if reviews:
+                self.assertIn('preview gate detail: test_receipt_missing', output.getvalue())
 
 
     def test_advisory_pending_requires_exact_owner_candidate(self):
@@ -323,3 +520,24 @@ class AutomaticPolicyTests(unittest.TestCase):
             candidate = run("rev-parse", "HEAD")
             self.assertTrue(m.automatic_diff_allowed(folder, base_sha, candidate, {"docs/guide.md"}))
             self.assertFalse(m.automatic_diff_allowed(folder, base_sha, candidate, {"docs/other.md"}))
+
+
+
+def test_current_rollback_snapshot_must_be_fresh_and_match_live_hold():
+    target = {"host_id": "isolated-test", "service_uid": 487, "checkout": "/review/preview"}
+    event = {"started": "2026-11-30T08:00:00Z", "finished": "2026-11-30T08:00:05Z"}
+    observation = {
+        "schema": 1, "repository": m.REPO, "environment": "preview",
+        **target, "service": ("basepreview-web.service" if m.sys.platform == "linux"
+                              else "system/com.layho.basepreview.web"),
+        "observed_at": 100, "transaction": "f" * 64,
+        "attempt_started": event["started"], "attempt_finished": event["finished"],
+        "failed_sha": B, "held_sha": B, "running_sha": D, "checkout_sha": D,
+        "active_healthy": True, "state": "rolled_back_held",
+    }
+    assert m.rollback_observation_matches(observation, target, B, D, event, 120)
+    assert not m.rollback_observation_matches(observation, target, B, D, event, 131)
+    for field, wrong in (("held_sha", C), ("running_sha", C), ("checkout_sha", C),
+                         ("host_id", "elsewhere"), ("active_healthy", False),
+                         ("attempt_finished", "older-attempt"), ("transaction", ""), ("state", "unknown")):
+        assert not m.rollback_observation_matches({**observation, field: wrong}, target, B, D, event, 120)

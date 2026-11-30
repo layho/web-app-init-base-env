@@ -13,6 +13,8 @@ import re
 import stat
 import sqlite3
 import subprocess
+import sys
+import time
 from tempfile import TemporaryDirectory
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.error import URLError
@@ -25,6 +27,10 @@ ROOT = Path.home() / ".local/share/macmini-pr-tests"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 CONTEXT = "macmini/isolated-tests-v1"
 MARKER = "[BASE_PREVIEW_REVIEW] "
+PREVIEW_TARGET_CONFIG = Path("/etc/basepreview/macci-target.json")
+DEPLOYMENT_FAILURES = {"update_test_build_failed", "update_restart_failed",
+                       "update_dependencies_failed", "host_test_failed",
+                       "frontend_build_failed"}
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -34,6 +40,107 @@ class NoRedirect(HTTPRedirectHandler):
 
 def valid(value):
     return isinstance(value, str) and SHA.fullmatch(value) is not None
+
+
+def preview_target():
+    """Read the root-pinned Preview target and its cross-UID receipt channel."""
+    try:
+        parent = PREVIEW_TARGET_CONFIG.parent.resolve(strict=True)
+        for directory in (parent, *parent.parents):
+            info = directory.stat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError("Unsafe Preview target directory")
+        fd = os.open(parent / PREVIEW_TARGET_CONFIG.name,
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                    or info.st_nlink != 1 or info.st_mode & 0o222 or info.st_size > 4096):
+                raise ValueError("Unsafe Preview target file")
+            raw = stream.read(4097)
+    except (OSError, ValueError):
+        return None
+    if len(raw) > 4096:
+        return None
+    try:
+        data = json.loads(raw)
+    except (UnicodeError, ValueError):
+        return None
+    required = {"schema", "repository", "environment", "host_id", "service_uid",
+                "reader_uid", "checkout", "evidence_dir", "result_dir"}
+    if (not isinstance(data, dict) or set(data) != required
+            or type(data["schema"]) is not int or data["schema"] != 1
+            or data["repository"] != REPO or data["environment"] != "preview"
+            or not isinstance(data["host_id"], str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}", data["host_id"])
+            or type(data["service_uid"]) is not int or data["service_uid"] <= 0
+            or type(data["reader_uid"]) is not int or data["reader_uid"] != os.getuid()
+            or any(not isinstance(data[field], str) or not data[field].startswith("/")
+                   or ".." in Path(data[field]).parts or str(Path(data[field])) != data[field]
+                   for field in ("checkout", "evidence_dir", "result_dir"))):
+        return None
+    try:
+        fd = os.open(parent / "host-id", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                    or info.st_mode & 0o222 or not 1 <= info.st_size <= 97
+                    or stream.read(98).decode("ascii").strip() != data["host_id"]):
+                return None
+    except (OSError, ValueError):
+        return None
+    try:
+        evidence = Path(data["evidence_dir"])
+        if evidence.resolve(strict=True) != evidence:
+            return None
+        info = evidence.lstat()
+    except OSError:
+        return None
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != data["service_uid"]
+            or info.st_mode & 0o022):
+        return None
+    try:
+        results = Path(data["result_dir"])
+        if results.resolve(strict=True) != results:
+            return None
+        result_info = results.lstat()
+    except OSError:
+        return None
+    if (not stat.S_ISDIR(result_info.st_mode) or result_info.st_uid != data["reader_uid"]
+            or result_info.st_mode & 0o022):
+        return None
+    return data
+
+
+def preview_deployment_events(raw):
+    """Parse only complete update attempts from the dedicated Preview channel."""
+    attempt = None
+    reports = []
+    for line in raw.splitlines():
+        cols = line.split("\t")
+        if len(cols) < 3:
+            continue
+        stamp, code, sha = cols[:3]
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", stamp) or not valid(sha):
+            continue
+        if code == "update_started":
+            attempt = {"started": stamp, "previous": sha, "candidate": None,
+                       "rollback": "unknown", "failures": []}
+        elif attempt is not None:
+            if code == "update_candidate":
+                attempt["candidate"] = sha
+            elif code == "rollback_ok" and sha == attempt["previous"]:
+                attempt["rollback"] = "ok"
+            elif code == "rollback_failed" and sha == attempt["candidate"]:
+                attempt["rollback"] = "failed"
+            elif code in DEPLOYMENT_FAILURES | {"update_ok", "update_schema_failed",
+                                                 "update_preflight_failed", "install_failed"} and sha == attempt["candidate"]:
+                detail = cols[3] if len(cols) == 4 and cols[3] in {"host_test_failed", "frontend_build_failed"} else ""
+                reports.append({**attempt, "finished": stamp, "code": code, "detail": detail})
+                attempt = None
+            elif code in {"update_no_change", "update_held"}:
+                attempt = None
+    return reports
 
 
 def api(token, path):
@@ -147,13 +254,29 @@ def automatic_diff_allowed(folder, base, merge, allowed):
     return True
 
 
-def tested(statuses, head, base, merge):
+def test_receipt_reason(statuses, head, base, merge):
+    """Check the newest raw MacCI status, never an advisory CI success."""
     if not all(valid(x) for x in (head, base, merge)):
-        return False
-    latest = next((s for s in statuses if s.get("context") == CONTEXT), None)
-    return bool(latest and latest.get("creator", {}).get("login") == OWNER
-                and latest.get("state") == "success"
-                and latest.get("description") == f"base={base} merge={merge} passed")
+        return "test_candidate_invalid"
+    if not isinstance(statuses, list) or any(not isinstance(row, dict) for row in statuses):
+        return "test_status_response_invalid"
+    latest = next((row for row in statuses if row.get("context") == CONTEXT), None)
+    if latest is None:
+        return "test_receipt_missing"
+    creator = latest.get("creator")
+    if not isinstance(creator, dict) or not isinstance(creator.get("login"), str) or not creator["login"]:
+        return "test_receipt_creator_missing"
+    if creator["login"] != OWNER:
+        return "test_receipt_creator_untrusted"
+    if latest.get("state") != "success":
+        return "test_receipt_not_success"
+    if latest.get("description") != f"base={base} merge={merge} passed":
+        return "test_receipt_candidate_mismatch"
+    return None
+
+
+def tested(statuses, head, base, merge):
+    return test_receipt_reason(statuses, head, base, merge) is None
 
 
 def advisory_only(statuses, base, merge):
@@ -234,7 +357,7 @@ def published_preview_equivalent(read, preview, main):
             or parents[1].get("sha") != preview):
         return False
     message = published.get("message")
-    match = re.match(r"Merge pull request #([1-9][0-9]{0,8}) from layho/preview(?:\\n|$)",
+    match = re.match(r"Merge pull request #([1-9][0-9]{0,8}) from layho/preview(?:\n|$)",
                      message) if isinstance(message, str) else None
     if not match:
         return False
@@ -279,53 +402,126 @@ def preview_frozen(token):
 
 
 
+def read_rollback_observation():
+    """Read the protected observer file; consumers still verify its binding."""
+    try:
+        parent = (Path("/run/basepreview-observer") if sys.platform == "linux"
+                  else PREVIEW_TARGET_CONFIG.parent / "observer-state").resolve(strict=True)
+        for directory in (parent, *parent.parents):
+            info = directory.stat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                return None
+        fd = os.open(parent / "macci-rollback-observation.json",
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                    or info.st_mode & 0o222 or info.st_size > 4096):
+                return None
+            raw = stream.read(4097)
+        if len(raw) > 4096:
+            return None
+        observation = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    return observation
+
+
+def fresh_rollback_observation(target, failed_sha, restored_sha, deployment_event):
+    return rollback_observation_matches(
+        read_rollback_observation(), target, failed_sha, restored_sha, deployment_event, time.time(),
+    )
+
+
+def rollback_observation_matches(observation, target, failed_sha, restored_sha, deployment_event, now):
+    if not isinstance(observation, dict) or not isinstance(deployment_event, dict):
+        return False
+    started, finished = deployment_event.get("started"), deployment_event.get("finished")
+    if not isinstance(started, str) or not isinstance(finished, str):
+        return False
+    observed_at = observation.get("observed_at")
+    transaction = observation.get("transaction")
+    if (type(observed_at) is not int or not 0 <= now - observed_at <= 30
+            or not (
+                isinstance(transaction, str) and re.fullmatch(r"[0-9a-f]{64}", transaction))):
+        return False
+    return observation == {
+        "schema": 1, "repository": REPO, "environment": "preview",
+        "host_id": target["host_id"], "service_uid": target["service_uid"],
+        "checkout": target["checkout"],
+        "service": "basepreview-web.service" if sys.platform == "linux" else "system/com.layho.basepreview.web",
+        "observed_at": observed_at, "transaction": transaction,
+        "attempt_started": started, "attempt_finished": finished,
+        "failed_sha": failed_sha, "held_sha": failed_sha, "running_sha": restored_sha,
+        "checkout_sha": restored_sha, "active_healthy": True, "state": "rolled_back_held",
+    } and observation["active_healthy"] is True and type(observation["schema"]) is int
+
+
 def deployment_replacement_allowed(token, number, base, head, merge, main):
-    """Only a real failed deployment with successful rollback may be replaced.
-    Never synthesize user rejection or acceptance.
-    """
+    """Validate rollback evidence and the exact repair review, without push authority."""
     statuses = api(token, "/commits/" + base + "/statuses?per_page=100")
     receipt = next((s for s in statuses if s.get("context") == "macmini/deployment-v1"), None)
     if not receipt or receipt.get("state") != "failure" or (receipt.get("creator") or {}).get("login") != OWNER:
         return False
     description = receipt.get("description") or ""
     receipt_match = re.fullmatch(
-        r"(?:update_test_build_failed|update_restart_failed|update_dependencies_failed|host_test_failed|frontend_build_failed) rollback=([0-9a-f]{40}) at=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z",
+        r"(update_test_build_failed|update_restart_failed|update_dependencies_failed|host_test_failed|frontend_build_failed) rollback=([0-9a-f]{40}) at=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)",
         description,
     )
-    if not receipt_match or receipt_match.group(1) != main:
+    if not receipt_match or receipt_match.group(2) != main:
         return False
-    # Check the host's actual held candidate and checkout, not GitHub alone.
-    checkout = Path.home() / "web-app-init-base-env-preview"
+    # Read only the administrator-pinned evidence channel for the designated
+    # Preview UID. Never fall back to the MacCI user's home or arbitrary paths.
+    target = preview_target()
+    if target is None or target["repository"] != REPO or target["environment"] != "preview":
+        return False
+    path = Path(target["evidence_dir"]) / "operations.tsv"
     try:
-        fd = os.open(checkout / ".webapp-failed-sha", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "r", encoding="ascii") as stream:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022 or info.st_size > 64 or stream.read().strip() != base:
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != target["service_uid"]
+                    or info.st_nlink != 1 or info.st_mode & 0o022
+                    or info.st_size > 64 * 1024 * 1024):
                 return False
-        if git(checkout, "rev-parse", "HEAD") != main:
+            stream.seek(max(0, info.st_size - 1024 * 1024))
+            raw = stream.read(1024 * 1024).decode("utf-8", errors="replace")
+        deployment_event = next(
+            (row for row in reversed(preview_deployment_events(raw)) if row["candidate"] == base),
+            None,
+        )
+        if (not deployment_event
+                or (deployment_event["detail"] or deployment_event["code"]) != receipt_match.group(1)
+                or deployment_event["rollback"] != "ok" or deployment_event["previous"] != main
+                or deployment_event["finished"] != receipt_match.group(3)):
             return False
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, TypeError):
+        return False
+    if not fresh_rollback_observation(target, base, main, deployment_event):
+        print(f"PR #{number}: independent current Preview rollback evidence unavailable", flush=True)
         return False
     comments = all_pages(token, f"/issues/{number}/comments")
-    for comment in sorted(comments, key=lambda c:c["id"], reverse=True):
+    for comment in sorted(comments, key=lambda c: c["id"], reverse=True):
         if comment.get("author_association") != "OWNER" or (comment.get("user") or {}).get("login") != OWNER:
             continue
-        body=comment.get("body") or ""
-        marker="[BASE_DEPLOY_REPAIR_REVIEW] "
+        body = comment.get("body") or ""
+        marker = "[BASE_DEPLOY_REPAIR_REVIEW] "
         if not body.startswith(marker):
             continue
         try:
-            event=json.loads(body[len(marker):])
+            repair_review = json.loads(body[len(marker):])
         except ValueError:
             continue
-        if not isinstance(event,dict) or event.get("head") != head:
+        if not isinstance(repair_review, dict) or repair_review.get("head") != head:
             continue
-        expected={"schema":1,"head":head,"failed_sha":base,"rollback_sha":main,"decision":"approved"}
-        if event != expected:
+        expected = {"schema": 1, "head": head, "failed_sha": base,
+                    "rollback_sha": main, "decision": "approved"}
+        if repair_review != expected:
             return False
-        old_version,_=latest_release(token,base)
-        new_version,required=latest_release(token,merge)
-        return required and new_version>old_version
+        old_version, _ = latest_release(token, base)
+        new_version, required = latest_release(token, merge)
+        return (required and new_version > old_version
+                and fresh_rollback_observation(target, base, main, deployment_event))
     return False
 
 
@@ -355,7 +551,11 @@ def replacement_allowed(token, number, base, head, merge):
                 and type(issue.get("number")) is int):
             rejected.append(issue["number"])
     if not rejected:
-        return deployment_replacement_allowed(token,number,base,head,merge,main)
+        # A ref in a writable checkout is not a protected activation image.
+        # An observer snapshot also cannot serialize the deployment with a
+        # remote push. Keep the evidence validator separate from this gate.
+        gate_block(number, "automatic_deployment_replacement_disabled")
+        return False
     if len(rejected) != 1:
         return False
     comments = all_pages(token, f"/issues/{number}/comments")
@@ -383,7 +583,17 @@ def replacement_allowed(token, number, base, head, merge):
 
 def gate_block(number, reason):
     # Fixed reason codes only: never print API payloads, credentials or git output.
-    print(f"PR #{number}: preview gate blocked: {reason}", flush=True)
+    # Preserve the established summary code for existing status consumers;
+    # publish the specific reason separately for new diagnostic consumers.
+    if reason in {
+        "test_candidate_invalid", "test_status_response_invalid", "test_receipt_missing",
+        "test_receipt_creator_missing", "test_receipt_creator_untrusted",
+        "test_receipt_not_success", "test_receipt_candidate_mismatch", "test_status_request_failed",
+    }:
+        print(f"PR #{number}: preview gate blocked: exact_test_receipt_missing_or_invalid", flush=True)
+        print(f"PR #{number}: preview gate detail: {reason}", flush=True)
+    else:
+        print(f"PR #{number}: preview gate blocked: {reason}", flush=True)
     return None
 
 
@@ -407,9 +617,13 @@ def authorization(token, number):
         if not automatic_paths():
             return gate_block(number, "owner_review_missing_or_revoked")
         required = "automatic-path-policy"
-    statuses = api(token, f"/commits/{head}/statuses?per_page=100")
-    if not tested(statuses, head, base, merge):
-        return gate_block(number, "exact_test_receipt_missing_or_invalid")
+    try:
+        statuses = api(token, f"/commits/{head}/statuses?per_page=100")
+    except (OSError, ValueError, RuntimeError):
+        return gate_block(number, "test_status_request_failed")
+    receipt_reason = test_receipt_reason(statuses, head, base, merge)
+    if receipt_reason is not None:
+        return gate_block(number, receipt_reason)
     if pr.get("mergeable_state") == "unstable":
         if len(statuses) >= 100 or not advisory_only(statuses, base, merge):
             return gate_block(number, "github_non_advisory_check_blocked")
