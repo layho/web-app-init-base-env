@@ -109,6 +109,8 @@ V0.5.0 的 Draft 暂停自动送测规则须在新版可信 Runner 安装后才�
 
 候选把 W00–W10 的隔离模块放在同一棵树上，并用 W02 作为唯一认证实现、W01 作为事件存储。生产开关保持关闭。只读控制面路由 `/api/v1/control/board` 在没有配置控制根时返回空列表和明确原因，不写入、不展示演示任务。
 
+候选在 [PR #227](https://github.com/layho/web-app-init-base-env/pull/227) 集成，实际开发、测试和宿主验证进度见 [Issue #226](https://github.com/layho/web-app-init-base-env/issues/226)。MacCI 离线依赖修复在镜像构建时下载锁定 wheel，测试容器关闭网络后从本地 wheel 安装。宿主 Runner 按[可信运行时更新流程](deploy/macci/UPGRADE.md)单独审查和升级。Preview 交付需核对精确候选的 MacCI 回执、部署及回滚证据和公网运行 SHA。
+
 迁移、回滚和验收清单见 [检查清单](docs/v060/12-w11-checklists.md)。74 项追踪见 [追踪表](docs/v060/11-w11-integration.md)。共享文件改动清单见 [共享文件](docs/v060/13-w11-shared-files.md)。
 
 ## 文档导航

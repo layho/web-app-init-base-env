@@ -313,10 +313,14 @@ class IsolatedBuildTests(unittest.TestCase):
             )
             receipt = isolated_build.construct(isolated_build.IsolationSession(), hidden, parent=parent)
             self.assertEqual(receipt["detail_code"], "CREDENTIAL_ARTIFACT_DENIED")
+            # MacCI runs from git archive, which deliberately omits .git.
+            checkout = parent / "checkout"
+            checkout.mkdir(mode=0o700)
+            (checkout / ".git").mkdir(mode=0o700)
             receipt = isolated_build.construct(
                 isolated_build.IsolationSession(),
                 build_request(key="idem-w03-repo", run_id="run-w03-repo"),
-                parent=Path(__file__).resolve().parents[2],
+                parent=checkout,
             )
             self.assertEqual(receipt["detail_code"], "WORKSPACE_ESCAPE_DENIED")
             receipt = isolated_build.construct(
