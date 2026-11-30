@@ -1,4 +1,6 @@
 import os
+import json
+from pathlib import Path
 from types import SimpleNamespace
 import pytest
 from app import manual_pr_actions as m
@@ -211,6 +213,68 @@ def test_protocol_comment_cannot_impersonate_upgraded_runner(tmp_path):
     assert m.runner_supports_lock_handoff(script) is True
     script.write_text("LOCK_HANDOFF_PROTOCOL = 0\n")
     assert m.runner_supports_lock_handoff(script) is False
+
+
+def test_preview_web_queues_exact_manual_request_without_runner_or_token(monkeypatch, tmp_path):
+    setup(monkeypatch)
+    config = tmp_path / "macci-target.json"
+    config.touch()
+    monkeypatch.setattr(m.preview_macci_target, "CONFIG", config)
+    evidence = tmp_path / "evidence"
+    evidence.mkdir(mode=0o700)
+    evidence.chmod(0o700)
+    queue = evidence / "manual-requests"
+    queue.mkdir(mode=0o700)
+    queue.chmod(0o700)
+    results_dir = tmp_path / "macci-results"
+    results_dir.mkdir(mode=0o700)
+    results_dir.chmod(0o700)
+    target = {"schema": 1, "repository": m.REPO, "environment": "preview",
+              "host_id": "test-preview", "service_uid": os.getuid(),
+              "reader_uid": 501, "checkout": str(Path(m.__file__).resolve().parents[1]),
+              "evidence_dir": str(evidence), "result_dir": str(results_dir)}
+    monkeypatch.setattr(m.preview_macci_target, "read_target", lambda **_: target)
+    monkeypatch.setattr(m.preview_macci_target, "checked_evidence_dir", lambda _: evidence)
+    monkeypatch.setattr(m.preview_macci_target, "checked_result_dir", lambda _: results_dir)
+    monkeypatch.setattr(m, "api", lambda *_: pytest.fail("Preview must not use a GitHub credential"))
+    monkeypatch.setattr(m.subprocess, "Popen", lambda *_args, **_kwargs: pytest.fail("Preview must not spawn the MacCI Runner"))
+
+    result = m.request_test(71, HEAD, BASE)
+    assert result["accepted"] is True
+    assert result["action"] == "manual-test-queued"
+    assert result["lock_handoff"] is None
+    repeated = m.request_test(71, HEAD, BASE)
+    assert repeated["request_id"] == result["request_id"]
+    claimed = results_dir / (result["request_id"] + ".json")
+    claimed.write_text(json.dumps({"schema": 1, "request_id": result["request_id"],
+                                   "candidate": [HEAD, BASE, MERGE], "state": "started"}))
+    claimed.chmod(0o600)
+    retry = m.request_test(71, HEAD, BASE)
+    assert retry["request_id"] != result["request_id"]
+    files = list(queue.iterdir())
+    request_files = [path for path in files if path.name.endswith(".json")]
+    assert len(request_files) == 2
+    first_request = queue / (result["request_id"] + ".json")
+    assert first_request.stat().st_mode & 0o777 == 0o600
+    payload = json.loads(first_request.read_text())
+    assert payload == {
+        "schema": 1, "request_id": result["request_id"],
+        "repository": m.REPO, "environment": "preview", "host_id": "test-preview",
+        "pr": 71, "head": HEAD, "base": BASE,
+        "created_at": payload["created_at"], "expires_at": payload["created_at"] + 900,
+    }
+
+
+def test_preview_cross_uid_queue_fails_closed_on_invalid_target(monkeypatch, tmp_path):
+    setup(monkeypatch)
+    config = tmp_path / "macci-target.json"
+    config.touch()
+    monkeypatch.setattr(m.preview_macci_target, "CONFIG", config)
+    monkeypatch.setattr(m.preview_macci_target, "read_target",
+                        lambda **_: (_ for _ in ()).throw(m.preview_macci_target.PreviewTargetError("bad")))
+    monkeypatch.setattr(m, "api", lambda *_: pytest.fail("must not fall back to web GitHub credentials"))
+    with pytest.raises(m.ManualActionError, match="管理员目标配置无效"):
+        m.request_test(71, HEAD, BASE)
 
 
 def _setup_panel(monkeypatch, *, draft=False, status="success"):

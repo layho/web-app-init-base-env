@@ -25,6 +25,10 @@ ROOT = Path.home() / ".local/share/macmini-pr-tests"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 CONTEXT = "macmini/isolated-tests-v1"
 MARKER = "[BASE_PREVIEW_REVIEW] "
+PREVIEW_TARGET_CONFIG = Path("/etc/basepreview/macci-target.json")
+DEPLOYMENT_FAILURES = {"update_test_build_failed", "update_restart_failed",
+                       "update_dependencies_failed", "host_test_failed",
+                       "frontend_build_failed"}
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -34,6 +38,97 @@ class NoRedirect(HTTPRedirectHandler):
 
 def valid(value):
     return isinstance(value, str) and SHA.fullmatch(value) is not None
+
+
+def preview_target():
+    """Read the root-pinned Preview target and its cross-UID receipt channel."""
+    try:
+        parent = PREVIEW_TARGET_CONFIG.parent.resolve(strict=True)
+        for directory in (parent, *parent.parents):
+            info = directory.stat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError("Unsafe Preview target directory")
+        fd = os.open(parent / PREVIEW_TARGET_CONFIG.name,
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                    or info.st_nlink != 1 or info.st_mode & 0o222 or info.st_size > 4096):
+                raise ValueError("Unsafe Preview target file")
+            raw = stream.read(4097)
+    except (OSError, ValueError):
+        return None
+    if len(raw) > 4096:
+        return None
+    try:
+        data = json.loads(raw)
+    except (UnicodeError, ValueError):
+        return None
+    required = {"schema", "repository", "environment", "host_id", "service_uid",
+                "reader_uid", "checkout", "evidence_dir", "result_dir"}
+    if (not isinstance(data, dict) or set(data) != required
+            or type(data["schema"]) is not int or data["schema"] != 1
+            or data["repository"] != REPO or data["environment"] != "preview"
+            or not isinstance(data["host_id"], str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}", data["host_id"])
+            or type(data["service_uid"]) is not int or data["service_uid"] <= 0
+            or type(data["reader_uid"]) is not int or data["reader_uid"] != os.getuid()
+            or any(not isinstance(data[field], str) or not data[field].startswith("/")
+                   or ".." in Path(data[field]).parts or str(Path(data[field])) != data[field]
+                   for field in ("checkout", "evidence_dir", "result_dir"))):
+        return None
+    try:
+        evidence = Path(data["evidence_dir"])
+        if evidence.resolve(strict=True) != evidence:
+            return None
+        info = evidence.lstat()
+    except OSError:
+        return None
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != data["service_uid"]
+            or info.st_mode & 0o022):
+        return None
+    try:
+        results = Path(data["result_dir"])
+        if results.resolve(strict=True) != results:
+            return None
+        result_info = results.lstat()
+    except OSError:
+        return None
+    if (not stat.S_ISDIR(result_info.st_mode) or result_info.st_uid != data["reader_uid"]
+            or result_info.st_mode & 0o022):
+        return None
+    return data
+
+
+def preview_deployment_events(raw):
+    """Parse only complete update attempts from the dedicated Preview channel."""
+    attempt = None
+    reports = []
+    for line in raw.splitlines():
+        cols = line.split("\t")
+        if len(cols) < 3:
+            continue
+        stamp, code, sha = cols[:3]
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", stamp) or not valid(sha):
+            continue
+        if code == "update_started":
+            attempt = {"started": stamp, "previous": sha, "candidate": None,
+                       "rollback": "unknown", "failures": []}
+        elif attempt is not None:
+            if code == "update_candidate":
+                attempt["candidate"] = sha
+            elif code == "rollback_ok" and sha == attempt["previous"]:
+                attempt["rollback"] = "ok"
+            elif code == "rollback_failed" and sha == attempt["candidate"]:
+                attempt["rollback"] = "failed"
+            elif code in DEPLOYMENT_FAILURES | {"update_ok", "update_schema_failed",
+                                                 "update_preflight_failed", "install_failed"} and sha == attempt["candidate"]:
+                detail = cols[3] if len(cols) == 4 and cols[3] in {"host_test_failed", "frontend_build_failed"} else ""
+                reports.append({**attempt, "finished": stamp, "code": code, "detail": detail})
+                attempt = None
+            elif code in {"update_no_change", "update_held"}:
+                attempt = None
+    return reports
 
 
 def api(token, path):
@@ -305,22 +400,34 @@ def deployment_replacement_allowed(token, number, base, head, merge, main):
         return False
     description = receipt.get("description") or ""
     receipt_match = re.fullmatch(
-        r"(?:update_test_build_failed|update_restart_failed|update_dependencies_failed|host_test_failed|frontend_build_failed) rollback=([0-9a-f]{40}) at=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z",
+        r"(update_test_build_failed|update_restart_failed|update_dependencies_failed|host_test_failed|frontend_build_failed) rollback=([0-9a-f]{40}) at=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)",
         description,
     )
-    if not receipt_match or receipt_match.group(1) != main:
+    if not receipt_match or receipt_match.group(2) != main:
         return False
-    # Check the host's actual held candidate and checkout, not GitHub alone.
-    checkout = Path.home() / "web-app-init-base-env-preview"
+    # Read only the administrator-pinned evidence channel for the designated
+    # Preview UID. Never fall back to the MacCI user's home or arbitrary paths.
+    target = preview_target()
+    if target is None or target["repository"] != REPO or target["environment"] != "preview":
+        return False
+    path = Path(target["evidence_dir"]) / "operations.tsv"
     try:
-        fd = os.open(checkout / ".webapp-failed-sha", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "r", encoding="ascii") as stream:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022 or info.st_size > 64 or stream.read().strip() != base:
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != target["service_uid"]
+                    or info.st_nlink != 1 or info.st_mode & 0o022
+                    or info.st_size > 64 * 1024 * 1024):
                 return False
-        if git(checkout, "rev-parse", "HEAD") != main:
+            stream.seek(max(0, info.st_size - 1024 * 1024))
+            raw = stream.read(1024 * 1024).decode("utf-8", errors="replace")
+        event = next((row for row in reversed(preview_deployment_events(raw))
+                      if row["candidate"] == base), None)
+        if (not event or (event["detail"] or event["code"]) != receipt_match.group(1)
+                or event["rollback"] != "ok" or event["previous"] != main
+                or event["finished"] != receipt_match.group(3)):
             return False
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, TypeError):
         return False
     comments = all_pages(token, f"/issues/{number}/comments")
     for comment in sorted(comments, key=lambda c:c["id"], reverse=True):

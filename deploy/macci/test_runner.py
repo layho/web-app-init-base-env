@@ -1,4 +1,5 @@
 import tempfile
+import os
 from pathlib import Path
 import subprocess
 import tarfile
@@ -8,6 +9,19 @@ import runner
 
 HEAD, BASE, MERGE = 'a'*40, 'b'*40, 'c'*40
 REPO = 'layho/web-app-init-base-env'
+
+
+def preview_target(root):
+    evidence = root / "basepreview-evidence"
+    evidence.mkdir(mode=0o700, exist_ok=True)
+    evidence.chmod(0o700)
+    results = root / "basepreview-results"
+    results.mkdir(mode=0o700, exist_ok=True)
+    results.chmod(0o700)
+    return {"schema": 1, "repository": REPO, "environment": "preview",
+            "host_id": "test-preview", "service_uid": os.getuid(),
+            "reader_uid": os.getuid(), "checkout": str(root / "private-preview"),
+            "evidence_dir": str(evidence), "result_dir": str(results)}
 
 def pr():
     return {'state': 'open', 'draft': False, 'author_association': 'OWNER', 'number': 14, 'head': {'repo': {'full_name': REPO}, 'sha': HEAD}, 'base': {'ref': 'preview', 'sha': BASE}}
@@ -32,6 +46,54 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse(runner.test_requested({**ready, "draft": None}, explicit=True))
         self.assertFalse(runner.test_requested({**ready, "draft": "false"}))
         self.assertFalse(runner.test_requested(draft, explicit=1))
+
+    def test_preview_manual_queue_binds_exact_target_and_is_one_shot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            root.chmod(0o700)
+            evidence = Path(preview_target(root)["evidence_dir"])
+            queue = evidence / "manual-requests"
+            queue.mkdir(mode=0o700)
+            queue.chmod(0o700)
+            target = preview_target(root)
+            request_id = "1" * 32
+            request = {"schema": 1, "request_id": request_id, "repository": REPO,
+                       "environment": "preview", "host_id": target["host_id"],
+                       "pr": 71, "head": HEAD, "base": BASE,
+                       "created_at": 100, "expires_at": 200}
+            path = queue / (request_id + ".json")
+            path.write_text(__import__("json").dumps(request))
+            path.chmod(0o600)
+            with patch.object(runner, "ROOT", root), patch.object(runner, "preview_target", return_value=target):
+                self.assertEqual(runner.pending_preview_manual_requests(now=150), {71: request})
+                self.assertTrue(runner.claim_preview_manual_request(request, (HEAD, BASE, MERGE)))
+                self.assertFalse(runner.claim_preview_manual_request(request, (HEAD, BASE, MERGE)))
+                self.assertEqual(runner.pending_preview_manual_requests(now=150), {})
+                (root / "manual-request-acks" / (request_id + ".json")).unlink()
+                self.assertEqual(runner.pending_preview_manual_requests(now=200), {})
+
+    def test_preview_manual_queue_rejects_wrong_writer_uid_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            root.chmod(0o700)
+            target = preview_target(root)
+            queue = Path(target["evidence_dir"]) / "manual-requests"
+            queue.mkdir(mode=0o700)
+            queue.chmod(0o700)
+            request_id = "2" * 32
+            request = {"schema": 1, "request_id": request_id, "repository": REPO,
+                       "environment": "preview", "host_id": target["host_id"],
+                       "pr": 71, "head": HEAD, "base": BASE,
+                       "created_at": 100, "expires_at": 200}
+            path = queue / (request_id + ".json")
+            path.write_text(__import__("json").dumps(request))
+            path.chmod(0o600)
+            with patch.object(runner, "ROOT", root), patch.object(runner, "preview_target", return_value={**target, "service_uid": os.getuid() + 1}):
+                self.assertEqual(runner.pending_preview_manual_requests(now=150), {})
+            path.unlink()
+            path.symlink_to(root / "missing")
+            with patch.object(runner, "ROOT", root), patch.object(runner, "preview_target", return_value=target):
+                self.assertEqual(runner.pending_preview_manual_requests(now=150), {})
 
     def test_merge_identity(self):
         self.assertEqual(MERGE, runner.verify_parents(f'{MERGE} {BASE} {HEAD}', HEAD, BASE))
@@ -200,8 +262,8 @@ class DeploymentJournalTests(unittest.TestCase):
     def test_deployment_status_binds_successful_rollback_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
-            journal=root/"web-app-init-base-env-preview"/"logs"/"operations.tsv"
-            journal.parent.mkdir(parents=True)
+            evidence = Path(preview_target(root)["evidence_dir"])
+            journal=evidence/"operations.tsv"
             journal.write_text("\n".join([
                 f"2026-11-25T00:00:00Z\tupdate_started\t{BASE}",
                 f"2026-11-25T00:00:01Z\tupdate_candidate\t{MERGE}",
@@ -222,7 +284,8 @@ class DeploymentJournalTests(unittest.TestCase):
                 if endpoint.endswith("/issues"):
                     return {}
                 raise AssertionError(endpoint)
-            with patch.object(runner.Path,"home",return_value=root), \
+            journal.chmod(0o600)
+            with patch.object(runner,"preview_target",return_value=preview_target(root)), \
                  patch.object(runner,"api",side_effect=api):
                 self.assertTrue(runner.report_base_deployments("fake"))
             self.assertEqual(len(status_payload),1)
@@ -465,8 +528,8 @@ class ReceiptAvailabilityTests(unittest.TestCase):
     def test_deployment_receipt_failure_does_not_block_later_rows_or_channel(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
-            journal=root/"web-app-init-base-env-preview"/"logs"/"operations.tsv"
-            journal.parent.mkdir(parents=True)
+            evidence = Path(preview_target(root)["evidence_dir"])
+            journal=evidence/"operations.tsv"
             journal.write_text("\n".join([
                 f"2026-11-25T00:00:00Z\tupdate_started\t{BASE}",
                 f"2026-11-25T00:00:01Z\tupdate_candidate\t{HEAD}",
@@ -492,7 +555,8 @@ class ReceiptAvailabilityTests(unittest.TestCase):
                     posted.append(("issue",MERGE))
                     return {}
                 raise AssertionError(endpoint)
-            with patch.object(runner.Path,"home",return_value=root), \
+            journal.chmod(0o600)
+            with patch.object(runner,"preview_target",return_value=preview_target(root)), \
                  patch.object(runner,"api",side_effect=api):
                 self.assertFalse(runner.report_base_deployments("fake"))
             self.assertEqual(posted,[("status",MERGE),("issue",MERGE)])

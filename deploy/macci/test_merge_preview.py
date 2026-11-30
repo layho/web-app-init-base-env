@@ -1,7 +1,10 @@
 """Gate tests for the local coordinator; never touch live GitHub."""
 import json
 import base64
+import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 import merge_preview as m
 
@@ -21,6 +24,16 @@ def comment(decision="approved", head=H, number=1, owner=True):
 def success():
     return {"context":m.CONTEXT,"creator":{"login":m.OWNER},"state":"success",
             "description":f"base={B} merge={C} passed"}
+
+
+def preview_target(root, service_uid=None):
+    evidence = root / "basepreview-evidence"
+    evidence.mkdir(mode=0o700, exist_ok=True)
+    evidence.chmod(0o700)
+    return {"schema": 1, "repository": m.REPO, "environment": "preview",
+            "host_id": "test-preview", "service_uid": os.getuid() if service_uid is None else service_uid,
+            "reader_uid": os.getuid(), "checkout": str(root / "private-preview"),
+            "evidence_dir": str(evidence)}
 
 class MergeTests(unittest.TestCase):
     def test_freeze_when_preview_release_is_ahead_of_main(self):
@@ -253,20 +266,48 @@ class MergeTests(unittest.TestCase):
                 "body":"[BASE_DEPLOY_REPAIR_REVIEW] "+json.dumps({"schema":1,"head":H,"failed_sha":B,"rollback_sha":D,"decision":"approved"})}
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder)
-            checkout=root/"web-app-init-base-env-preview"
-            checkout.mkdir()
-            held=checkout/".webapp-failed-sha"
-            held.write_text(B+"\n")
-            held.chmod(0o600)
-            with patch.object(m.Path,"home",return_value=root),patch.object(m,"git",return_value=D),patch.object(m,"api",return_value=[status]),patch.object(m,"all_pages",return_value=[review]),patch.object(m,"latest_release",side_effect=[((0,1,39),True),((0,1,40),True)]):
+            target=preview_target(root)
+            journal=Path(target["evidence_dir"])/"operations.tsv"
+            journal.write_text("\n".join([
+                f"2026-11-24T22:55:10Z\tupdate_started\t{D}",
+                f"2026-11-24T22:55:11Z\tupdate_candidate\t{B}",
+                f"2026-11-24T22:55:12Z\trollback\t{B}",
+                f"2026-11-24T22:55:13Z\trollback_ok\t{D}",
+                f"2026-11-24T22:55:18Z\tupdate_test_build_failed\t{B}\thost_test_failed",
+            ])+"\n")
+            journal.chmod(0o600)
+            old_home=root/"old-runner-home"/"web-app-init-base-env-preview"
+            old_home.mkdir(parents=True)
+            (old_home/".webapp-failed-sha").write_text("e"*40+"\n")
+            with patch.object(m,"preview_target",return_value=target),patch.object(m,"git") as git,patch.object(m,"api",return_value=[status]),patch.object(m,"all_pages",return_value=[review]),patch.object(m,"latest_release",side_effect=[((0,1,39),True),((0,1,40),True)]):
                 self.assertTrue(m.deployment_replacement_allowed("fake",7,B,H,C,D))
-                held.write_text(C)
+                git.assert_not_called()
+                journal.write_text("2026-11-24T22:55:18Z\tupdate_test_build_failed\t"+B+"\thost_test_failed\n")
+                journal.chmod(0o600)
                 self.assertFalse(m.deployment_replacement_allowed("fake",7,B,H,C,D))
-                held.write_text(B+"\\n")
+                journal.write_text("\n".join([
+                    f"2026-11-24T22:55:10Z\tupdate_started\t{D}",
+                    f"2026-11-24T22:55:11Z\tupdate_candidate\t{B}",
+                    f"2026-11-24T22:55:12Z\trollback\t{B}",
+                    f"2026-11-24T22:55:13Z\trollback_ok\t{D}",
+                    f"2026-11-24T22:55:18Z\tupdate_test_build_failed\t{B}\thost_test_failed",
+                ])+"\n")
+                journal.chmod(0o600)
                 wrong_target={**status,"description":f"host_test_failed rollback={B} at=2026-11-24T22:55:18Z"}
                 with patch.object(m,"api",return_value=[wrong_target]):
                     self.assertFalse(m.deployment_replacement_allowed("fake",7,B,H,C,D))
+                with patch.object(m,"preview_target",return_value=preview_target(root, os.getuid()+1)):
+                    self.assertFalse(m.deployment_replacement_allowed("fake",7,B,H,C,D))
             with patch.object(m,"api",return_value=[{**status,"state":"success"}]):
+                self.assertFalse(m.deployment_replacement_allowed("fake",7,B,H,C,D))
+
+    def test_deployment_replacement_fails_closed_without_target_evidence(self):
+        status={"context":"macmini/deployment-v1","state":"failure","creator":{"login":m.OWNER},
+                "description":f"host_test_failed rollback={D} at=2026-11-24T22:55:18Z"}
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            target=preview_target(root)
+            with patch.object(m,"preview_target",return_value=target),patch.object(m,"api",return_value=[status]):
                 self.assertFalse(m.deployment_replacement_allowed("fake",7,B,H,C,D))
 
 

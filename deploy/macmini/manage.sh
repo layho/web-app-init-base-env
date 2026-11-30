@@ -1,6 +1,7 @@
 #!/bin/bash
 # Application deployment and maintenance on macOS.
 set -euo pipefail
+umask 077
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 cd "$ROOT"
@@ -46,16 +47,27 @@ UPDATER="$LABEL_PREFIX.updater"
 FEEDBACK="$LABEL_PREFIX.feedback"
 LOCK="$ROOT/.webapp-deploy.lock"
 mkdir -p "$ROOT/logs"
+PREVIEW_EVIDENCE_LOG=""
+if test "${TRACK_BRANCH:-}" = preview; then
+  PREVIEW_EVIDENCE_LOG="$(python3 "$ROOT/app/preview_macci_target.py" --print-evidence-log "$ROOT" 2>/dev/null || true)"
+  if test -z "$PREVIEW_EVIDENCE_LOG"; then
+    echo "$(date '+%F %T') [web-app] trusted MacCI evidence channel is not configured; cross-UID receipts are unavailable" >&2
+  fi
+fi
 record_operation() {
-  local code="$1" sha="$2" stamp detail="${3:-}"
+  local code="$1" sha="$2" stamp detail="${3:-}" line
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 0
   stamp="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   if test -n "$detail"; then
-    printf '%s\t%s\t%s\t%s\n' "$stamp" "$code" "$sha" "$detail" >> logs/operations.tsv || log 'Could not write operation detail'
-    return 0
+    line="$(printf '%s\t%s\t%s\t%s' "$stamp" "$code" "$sha" "$detail")"
+  else
+    line="$(printf '%s\t%s\t%s' "$stamp" "$code" "$sha")"
   fi
-  printf '%s\t%s\t%s\n' "$stamp" "$code" "$sha" >> logs/operations.tsv ||
-    log "Could not write operation record: $code"
+  printf '%s\n' "$line" >> logs/operations.tsv || log "Could not write operation record: $code"
+  if test "${TRACK_BRANCH:-}" = preview && test -n "$PREVIEW_EVIDENCE_LOG"; then
+    printf '%s\n' "$line" >> "$PREVIEW_EVIDENCE_LOG" ||
+      log "Could not write trusted MacCI evidence event: $code"
+  fi
 }
 log() { echo "$(date '+%F %T') [web-app] $*"; }
 load_env() {

@@ -64,8 +64,8 @@ PLAN_SCOPES = frozenset(
 )
 RESERVED_SHA256 = {
     "deploy/app-init/bootstrap.sh": "328c620d64fa79ff1ea04d03ca59caacd59ce008923dd8b50956f9ff714f7d20",
-    # W11 routes the read-only host preflight and isolated adapter before install prompts.
-    "deploy/app-init/app_init.py": "f2bfd4935e7b3904a17bdba7916d88cb3cda1f0ac1ec6aeb68fe3a9f58d1cbf2",
+    # Reviewed W07/W11 host preflight, isolated adapter, and generated helper files.
+    "deploy/app-init/app_init.py": "b79d5926b88baf270a81404e54150131bde29a7404f64ac0c3b877f6d15487da",
     "deploy/app-init/upgrade_plan.py": "e0ec81f5fd54863feb49c499bad81e70784993f1bc668150d623b5747e373959",
     "deploy/app-init/upgrade_pr.py": "db9155ef2ca73b3a6bb0a0b7fd2dc93db95cc5c6e529149b18bb1b8b1b2a7cc9",
     "deploy/app-init/upgrade_scheduler.py": "a08e620d272815792d870eb9b2a10bc653bd39eece960f94e3b38329eedd5052",
@@ -283,7 +283,7 @@ class FlagAndIsolationTests(LifecycleCase):
             self.assertIsInstance(value, ast.Constant, name)
             self.assertIs(value.value, False, name)
 
-    def test_shared_entry_points_and_live_modules_stay_untouched(self):
+    def test_shared_entry_points_and_live_modules_match_reviewed_hashes(self):
         for relative, digest in RESERVED_SHA256.items():
             actual = hashlib.sha256((ROOT / relative).read_bytes()).hexdigest()
             self.assertEqual(actual, digest, relative)

@@ -87,6 +87,74 @@ Expected baseline SHA: `db19bff19307fa763fd50e94b4cedfda7181a141`. Before enabli
 
 Build a fresh virtualenv and frontend only after the new private database and `.env` point to Preview-only resources. Do not copy the old virtualenv or use the production socket. Keep `.env` and `.base-preview.env` owned by `_basepreview`, mode 0600. Create the admin password hash interactively with the repository’s `scripts/hash_admin_password.py`; do not put plaintext or hash output in shell history, logs, Git or chat. Do not configure a shared GitHub token.
 
+## 2.1. Configure the Preview-to-MacCI read-only evidence channel
+
+Run only after the `_basepreview` checkout exists at the exact configured path, its UID is verified, and the new reviewed Preview deployment code is staged. The channel is separate from the private checkout and database. `_basepreview` owns and writes the channel; MacCI UID 501 receives ACL read/traverse only. The MacCI Runner gets its GitHub credential only from its existing private directory. Preview Web writes short-lived exact `PR/HEAD/base` requests; the next normal MacCI scheduling tick re-reads GitHub and validates the current candidate before running tests. A queued response is not a test receipt.
+
+```sh
+set -euo pipefail
+EVIDENCE=/Users/Shared/basepreview-macci-evidence
+RESULTS=/Users/Shared/basepreview-macci-results
+CHECKOUT=/Users/_basepreview/web-app-init-base-env-preview
+test "$(id -u _basepreview)" = 487
+test "$(id -u layho)" = 501
+test -d "$CHECKOUT"
+test "$(stat -f '%u' "$CHECKOUT")" = 487
+test ! -e "$EVIDENCE"
+sudo install -d -o _basepreview -g staff -m 0700 "$EVIDENCE"
+sudo chmod +a 'user:layho allow list,search,read,readattr,readextattr,readsecurity,file_inherit,directory_inherit' "$EVIDENCE"
+sudo -u _basepreview /bin/mkdir -m 0700 "$EVIDENCE/manual-requests"
+test ! -e "$RESULTS"
+sudo install -d -o layho -g staff -m 0700 "$RESULTS"
+sudo chmod +a 'user:_basepreview allow list,search,read,readattr,readextattr,readsecurity,file_inherit,directory_inherit' "$RESULTS"
+sudo -u _basepreview /bin/test -w "$EVIDENCE"
+sudo -u layho /bin/test -r "$EVIDENCE"
+sudo -u layho /bin/test -x "$EVIDENCE"
+sudo -u layho /bin/test ! -w "$EVIDENCE"
+sudo -u layho /bin/test -w "$RESULTS"
+sudo -u _basepreview /bin/test -r "$RESULTS"
+sudo -u _basepreview /bin/test -x "$RESULTS"
+sudo -u _basepreview /bin/test ! -w "$RESULTS"
+ls -ldeO "$EVIDENCE" "$EVIDENCE/manual-requests"
+ls -ldeO "$RESULTS"
+```
+
+Create the non-secret target contract from the already root-controlled host ID. Do not install it until its checkout/evidence paths and both UIDs have been verified:
+
+```sh
+TARGET_TMP="$(/usr/bin/mktemp /private/tmp/basepreview-macci-target.XXXXXX)"
+SERVICE_UID="$(id -u _basepreview)"
+READER_UID="$(id -u layho)"
+export SERVICE_UID READER_UID
+python3 - "$TARGET_TMP" <<'PY'
+import json, os, sys
+payload = {
+    "schema": 1,
+    "repository": "layho/web-app-init-base-env",
+    "environment": "preview",
+    "host_id": open("/etc/basepreview/host-id", encoding="ascii").read().strip(),
+    "service_uid": int(os.environ["SERVICE_UID"]),
+    "reader_uid": int(os.environ["READER_UID"]),
+    "checkout": "/Users/_basepreview/web-app-init-base-env-preview",
+    "evidence_dir": "/Users/Shared/basepreview-macci-evidence",
+    "result_dir": "/Users/Shared/basepreview-macci-results",
+}
+with open(sys.argv[1], "w", encoding="ascii") as out:
+    json.dump(payload, out, sort_keys=True, separators=(",", ":"))
+    out.write("\n")
+PY
+sudo install -d -o root -g wheel -m 0755 /etc/basepreview
+test ! -e /etc/basepreview/macci-target.json
+sudo install -o root -g wheel -m 0444 "$TARGET_TMP" /etc/basepreview/macci-target.json
+rm "$TARGET_TMP"
+sudo stat -f '%N %Su:%Sg %Lp %l' /etc/basepreview/macci-target.json
+sudo shasum -a 256 /etc/basepreview/macci-target.json
+```
+
+The root-owned contract binds repository, `preview`, host ID, service UID 487, MacCI reader UID 501, checkout, evidence path and result path. Both MacCI receipt consumers reject missing/malformed contracts, another owner, symlinks, wrong UIDs, and evidence whose file owner is not UID 487. They do not fall back to `/Users/layho/web-app-init-base-env-preview`. The evidence ACL has no write/delete rights for `layho`; the separate result ACL gives `_basepreview` read/traverse only. MacCI writes one-shot `started` markers to the result channel before running; an exact duplicate queues once while pending, and a fresh authorized click creates a new request if the prior one was already claimed or the process stopped. Do not put a token, private key, database URL or other credential in the target file or either channel.
+
+Preview Web manual test calls create an owner-only request under `manual-requests`; requests expire after 15 minutes and duplicate exact requests coalesce. MacCI claims each request once in its own private state, verifies the exact live PR/head/base/merge, then invokes the existing isolated test path. A process crash after the one-shot claim requires a fresh authorized click rather than blind replay. Requests cannot select a repository, command, branch or credential.
+
 ## 3. Preview-only database and manifest preparation
 
 At the approved cutover window, stop only the Preview updater and feedback jobs, wait for their processes to exit, then stop Preview web to drain HTTP writers. This is a brief public Preview outage; Main web, Main data, Cloudflare Tunnel and other apps remain outside the operation. Take the final consistent **Preview-only** dump while the old Preview database remains healthy:
@@ -228,3 +296,25 @@ The old DB plist recreates its original Preview socket directory; its original d
 - Owner must run the read-only permission/ACL checks above and resolve any unexpected access before cutover.
 - A private Preview database dump/restore rehearsal and final backup are not yet recorded.
 - The W07 code candidate must enter the supported Preview update chain before service migration or deployment approval; do not rewrite local Git refs to simulate promotion.
+
+### Read-only deploy key setup
+
+Do not copy `~layho/.ssh` or any shared key/token. After the dedicated account and checkout are ready, generate a repository-specific key as `_basepreview`; the private key stays in that account's `.ssh` directory and must never enter the checkout, logs, or chat:
+
+```sh
+sudo -u _basepreview -H /usr/bin/install -d -m 0700 /Users/_basepreview/.ssh
+sudo -u _basepreview -H /usr/bin/ssh-keygen -t ed25519 -N '' \
+  -C 'base-preview-readonly-deploy-key' \
+  -f /Users/_basepreview/.ssh/base-preview-readonly
+sudo -u _basepreview -H /bin/cat /Users/_basepreview/.ssh/base-preview-readonly.pub
+```
+
+An authorized repository administrator adds only the `.pub` output in GitHub: `layho/web-app-init-base-env` → **Settings** → **Deploy keys** → **Add deploy key**. Leave **Allow write access** unchecked. Then verify as `_basepreview` with `ssh -T -i /Users/_basepreview/.ssh/base-preview-readonly git@github.com` and an `ls-remote` limited to `refs/heads/preview`. Do not use this identity to push or to access another repository. If the public key is not yet created, there is no public key value to submit; generate it locally only after the owner has staged the destination account and checkout.
+
+## Read-only topology snapshot (2026-11-30)
+
+The local foundation Main checkout `/Users/layho/Projects/app-init/layho--web-app-init-base-env` is absent. The read-only LaunchDaemon inventory contains the four `com.layho.basepreview.{db,web,updater,feedback}` plists and no foundation Main service; the four Preview plists are `root:wheel` mode `0644`, but each `UserName` is still `layho` (UID 501). `db` and `web` are running; `updater` and `feedback` are stopped. The Preview web process uses `/Users/layho/web-app-init-base-env-preview`, listens on loopback port 18000, and its database uses `/Users/layho/web-app-init-base-env-preview/.postgres` with socket `/private/tmp/com.layho.basepreview`.
+
+The separate `/Users/layho/Projects/app-init/layho--macmini-office-app-panel` checkout has its own Web process on loopback port 25936 and PostgreSQL data/socket under that app's directory and `/private/tmp/com.appinit.dfb8175428c0`. This is a different application and is not evidence of the foundation Main service or database boundary. Do not use its paths as a proxy for Main isolation.
+
+The local `cloudflared` process is running with a token-file argument; there is no local ingress YAML to inspect. A read-only public probe returned `/api/health = {"status":"ok"}` and `/api/version = {"version":"0.5.0","running_sha":"db19bff19307fa763fd50e94b4cedfda7181a141"}`, matching the local Preview baseline. This establishes the observed public response SHA and its consistency with Preview; it does not locate a remote Main deployment. No Main service, database, or network setting was changed.

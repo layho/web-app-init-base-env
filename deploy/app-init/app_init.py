@@ -93,6 +93,7 @@ def copy_foundation(source, target, repository, title, domain, port, label):
         ".gitignore", "requirements.txt", "app/__init__.py", "app/auth.py", "app/db.py",
         "app/development_tasks.py", "app/foundation_version.py", "app/upgrade_status.py", "app/feedback_progress.py",
         "app/admin_settings.py", "app/feedback_delivery.py", "app/manual_pr_actions.py",
+        "app/preview_macci_target.py",
         "app/pr_conflict_controls.py", "app/pr_draft_controls.py", "app/hostops.py", "app/hostops_tasks.py", "app/integration_diagnostics.py", "app/integration_queue.py", "app/module_sdk.py", "app_modules/__init__.py", "app_modules/registry.py",
         "app/pr_tracking.py", "app/request_limits.py", "app/feedback_attachments.py", "app/release_acceptance.py", "app/main.py", "app/models.py", "app/operations.py",
         "migrations/002_admin_sessions.sql", "migrations/003_feedback.sql",

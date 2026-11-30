@@ -199,11 +199,31 @@ def test_root_approval_cannot_be_replayed_on_another_host(monkeypatch):
 
 def test_local_host_identity_requires_root_owned_readonly_file(tmp_path, monkeypatch):
     from deploy.hostops import preview_execute
-
     path = tmp_path / "host-id"
     path.write_text("host-a\n", encoding="ascii")
     path.chmod(0o444)
     monkeypatch.setattr(preview_execute, "HOST_ID_FILE", path)
+    real_stat = preview_execute.Path.stat
+
+    def root_owned_stat(directory, *args, **kwargs):
+        info = real_stat(directory, *args, **kwargs)
+        if directory == path.parent or directory in path.parents:
+            values = list(info)
+            values[0] = info.st_mode & ~0o022
+            values[4] = 0
+            return preview_execute.os.stat_result(values)
+        return info
+
+    real_fstat = preview_execute.os.fstat
+
+    def root_owned_fstat(fd):
+        info = real_fstat(fd)
+        values = list(info)
+        values[4] = 0
+        return preview_execute.os.stat_result(values)
+
+    monkeypatch.setattr(preview_execute.Path, "stat", root_owned_stat)
+    monkeypatch.setattr(preview_execute.os, "fstat", root_owned_fstat)
     assert preview_execute.read_host_id() == "host-a"
     path.chmod(0o644)
     with pytest.raises(PermissionError, match="read-only administrator file"):

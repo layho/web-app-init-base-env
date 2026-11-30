@@ -592,6 +592,68 @@ DEPLOY_CONTEXT = "macmini/deployment-v1"
 DEPLOY_TERMINAL = {"update_ok","update_test_build_failed","update_restart_failed",
                    "update_dependencies_failed","update_schema_failed","update_preflight_failed",
                    "install_failed"}
+PREVIEW_TARGET_CONFIG = Path("/etc/basepreview/macci-target.json")
+
+
+def preview_target():
+    """Read the administrator-pinned cross-UID Preview target; no home fallback."""
+    try:
+        parent = PREVIEW_TARGET_CONFIG.parent.resolve(strict=True)
+        for directory in (parent, *parent.parents):
+            info = directory.stat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError("Unsafe Preview MacCI target directory")
+        fd = os.open(parent / PREVIEW_TARGET_CONFIG.name,
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                    or info.st_nlink != 1 or info.st_mode & 0o222 or info.st_size > 4096):
+                raise ValueError("Unsafe Preview MacCI target file")
+            raw = stream.read(4097)
+    except (OSError, ValueError):
+        return None
+    if len(raw) > 4096:
+        return None
+    try:
+        data = json.loads(raw)
+    except (UnicodeError, ValueError):
+        return None
+    required = {"schema", "repository", "environment", "host_id", "service_uid",
+                "reader_uid", "checkout", "evidence_dir", "result_dir"}
+    if (not isinstance(data, dict) or set(data) != required
+            or type(data["schema"]) is not int or data["schema"] != 1
+            or data["repository"] != "layho/web-app-init-base-env"
+            or data["environment"] != "preview"
+            or not isinstance(data["host_id"], str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}", data["host_id"])
+            or type(data["service_uid"]) is not int or data["service_uid"] <= 0
+            or type(data["reader_uid"]) is not int or data["reader_uid"] != os.getuid()
+            or any(not isinstance(data[field], str) or not data[field].startswith("/")
+                   or ".." in Path(data[field]).parts or str(Path(data[field])) != data[field]
+                   for field in ("checkout", "evidence_dir", "result_dir"))):
+        return None
+    try:
+        evidence = Path(data["evidence_dir"])
+        if evidence.resolve(strict=True) != evidence:
+            return None
+        info = evidence.lstat()
+    except OSError:
+        return None
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != data["service_uid"]
+            or info.st_mode & 0o022):
+        return None
+    try:
+        results = Path(data["result_dir"])
+        if results.resolve(strict=True) != results:
+            return None
+        result_info = results.lstat()
+    except OSError:
+        return None
+    if (not stat.S_ISDIR(result_info.st_mode) or result_info.st_uid != data["reader_uid"]
+            or result_info.st_mode & 0o022):
+        return None
+    return data
 
 
 def deployment_events(raw):
@@ -627,17 +689,138 @@ def deployment_events(raw):
     return reports
 
 
+def pending_preview_manual_requests(now=None):
+    """Read only service-owned, short-lived requests from the pinned Preview channel."""
+    target = preview_target()
+    if target is None:
+        return {}
+    queue = Path(target["evidence_dir"]) / "manual-requests"
+    try:
+        info = queue.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != target["service_uid"]
+                or info.st_mode & 0o022):
+            return {}
+        entries = sorted(queue.iterdir(), key=lambda path: path.name)
+    except OSError:
+        return {}
+    if len(entries) > 100:
+        return {}
+    now = int(time.time()) if now is None else now
+    ack_root = ROOT / "manual-request-acks"
+    requests = {}
+    for path in entries:
+        if not re.fullmatch(r"[0-9a-f]{32}\.json", path.name):
+            continue
+        request_id = path.stem
+        try:
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != target["service_uid"]
+                    or info.st_nlink != 1 or info.st_mode & 0o022 or info.st_size > 2048):
+                continue
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if ((opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+                        or opened.st_uid != target["service_uid"] or opened.st_nlink != 1):
+                    continue
+                data = json.loads(stream.read(2049))
+        except (OSError, ValueError, TypeError):
+            continue
+        required = {"schema", "request_id", "repository", "environment", "host_id",
+                    "pr", "head", "base", "created_at", "expires_at"}
+        if (not isinstance(data, dict) or set(data) != required
+                or type(data["schema"]) is not int or data["schema"] != 1
+                or data["request_id"] != request_id
+                or data["repository"] != "layho/web-app-init-base-env"
+                or data["environment"] != "preview" or data["host_id"] != target["host_id"]
+                or type(data["pr"]) is not int or not 1 <= data["pr"] <= 1000000
+                or not SHA.fullmatch(str(data["head"]))
+                or not SHA.fullmatch(str(data["base"]))
+                or type(data["created_at"]) is not int
+                or type(data["expires_at"]) is not int
+                or data["expires_at"] <= now or data["created_at"] > now + 30
+                or data["expires_at"] <= data["created_at"]
+                or data["expires_at"] - data["created_at"] > 900):
+            continue
+        result_path = Path(target["result_dir"]) / (request_id + ".json")
+        try:
+            result_info = result_path.lstat()
+        except FileNotFoundError:
+            result_info = None
+        except OSError:
+            continue
+        if result_info is not None:
+            if (not stat.S_ISREG(result_info.st_mode)
+                    or result_info.st_uid != target["reader_uid"]
+                    or result_info.st_nlink != 1 or result_info.st_mode & 0o022):
+                continue
+            continue
+        ack = ack_root / (request_id + ".json")
+        if os.path.lexists(ack):
+            continue
+        requests.setdefault(data["pr"], data)
+    return requests
+
+
+def macci_private(path, *, directory=False):
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return ((stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))
+            and info.st_uid == os.getuid() and not (info.st_mode & 0o077))
+
+
+def claim_preview_manual_request(request, candidate):
+    """Persist a one-shot start marker before tests; crashes require a fresh request."""
+    if not macci_private(ROOT, directory=True):
+        return False
+    target = preview_target()
+    if target is None:
+        return False
+    result_dir = Path(target["result_dir"])
+    ack_root = ROOT / "manual-request-acks"
+    try:
+        result_path = result_dir / (request["request_id"] + ".json")
+        result_body = json.dumps({"schema": 1, "request_id": request["request_id"],
+                                  "candidate": list(candidate), "state": "started"},
+                                 sort_keys=True, separators=(",", ":")).encode("ascii")
+        result_fd = os.open(result_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                            os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        with os.fdopen(result_fd, "wb") as stream:
+            stream.write(result_body)
+            stream.flush()
+            os.fsync(stream.fileno())
+        ack_root.mkdir(mode=0o700, exist_ok=True)
+        if not macci_private(ack_root, directory=True):
+            return False
+        path = ack_root / (request["request_id"] + ".json")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                     os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(result_body)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except FileExistsError:
+        return False
+    except OSError:
+        return False
+    return True
+
+
 def report_base_deployments(token):
-    # Scope initial rollout to the known foundation preview checkout.
-    # A future registry is needed for downstream installations.
-    repo="layho/web-app-init-base-env"
-    checkout=Path.home()/"web-app-init-base-env-preview"
-    path=checkout/"logs/operations.tsv"
+    target = preview_target()
+    if target is None:
+        print("Administrator-pinned Preview evidence target is unavailable; will retry", flush=True)
+        return False
+    repo = target["repository"]
+    path = Path(target["evidence_dir"]) / "operations.tsv"
     try:
         fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
         with os.fdopen(fd,"rb") as stream:
             info=os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode&0o022:
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != target["service_uid"]
+                    or info.st_nlink != 1 or info.st_mode & 0o022 or info.st_size > 64 * 1024 * 1024):
                 raise ValueError("Unsafe deployment journal")
             stream.seek(max(0,info.st_size-1048576))
             raw=stream.read(1048576).decode("utf-8",errors="replace")
@@ -764,6 +947,7 @@ def main():
             except (OSError, RuntimeError, subprocess.SubprocessError):
                 print('Docker unavailable; tests deferred, receipt delivery attempted', flush=True)
                 return 1
+            manual_requests = pending_preview_manual_requests() if args.pr is None else {}
             for repo in ([args.repo] if args.repo else REPOS):
                 if args.pr:
                     prs = [api(token, f'/repos/{repo}/pulls/{args.pr}')]
@@ -774,6 +958,15 @@ def main():
                         prs.extend(batch)
                         if len(batch) < 100:
                             break
+                    if repo == "layho/web-app-init-base-env":
+                        numbers = {pr.get("number") for pr in prs}
+                        for number in manual_requests:
+                            if number in numbers:
+                                continue
+                            try:
+                                prs.append(api(token, f'/repos/{repo}/pulls/{number}'))
+                            except (OSError, ValueError, KeyError, TypeError):
+                                continue
                 for pr in prs:
                     if not eligible(repo, pr):
                         continue
@@ -790,15 +983,22 @@ def main():
                         print(f'PR #{pr["number"]}: waiting for current merge candidate', flush=True)
                         continue
                     head, base, expected_merge = candidate
+                    request = manual_requests.get(pr.get("number")) if repo == "layho/web-app-init-base-env" else None
+                    request_matches = bool(request and request["head"] == head
+                                           and request["base"] == base
+                                           and request["expires_at"] > int(time.time()))
                     pr = {**pr, 'base': {**pr['base'], 'sha': base}, 'merge_commit_sha': expected_merge}
                     statuses = api(token, f'/repos/{repo}/commits/{head}/statuses?per_page=100')
-                    if completed(statuses, base, expected_merge) and not args.force:
+                    if completed(statuses, base, expected_merge) and not args.force and not request_matches:
                         reconcile_progress(token, repo, head, base, expected_merge, statuses)
                         continue
                     # Recheck the live state and exact candidate immediately before
                     # dispatch. A development hold or moving ref invalidates dispatch.
                     latest = api(token, f'/repos/{repo}/pulls/{pr["number"]}')
-                    if not test_requested(latest, explicit=explicit) or current_candidate(token, repo, latest) != candidate:
+                    if not test_requested(latest, explicit=explicit or request_matches) or current_candidate(token, repo, latest) != candidate:
+                        continue
+                    if request_matches and not claim_preview_manual_request(request, candidate):
+                        print(f'PR #{pr["number"]}: manual request already claimed or local claim unavailable', flush=True)
                         continue
                     print(f'Testing {repo} PR #{pr["number"]}: {head} against {base}', flush=True)
                     status(token, repo, head, base, None, 'pending')
