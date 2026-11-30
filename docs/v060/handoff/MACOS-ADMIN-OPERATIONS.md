@@ -14,10 +14,10 @@ Run first; do not continue if an assertion fails. Record the output locally with
 set -euo pipefail
 test "$(id -u _basepreview)" = 487
 id _basepreview
-if /usr/sbin/dseditgroup -o checkmember -m _basepreview admin >/dev/null 2>&1; then
-  echo 'STOP: _basepreview is an admin member' >&2
-  exit 1
-fi
+groups="$(id -Gn _basepreview)"
+for group in admin sudo wheel; do
+  case " $groups " in *" $group "*) echo "STOP: _basepreview is in $group" >&2; exit 1;; esac
+done
 test ! -e /Users/layho/Projects/app-init/layho--web-app-init-base-env
 for role in db web updater feedback; do
   file="/Library/LaunchDaemons/com.layho.basepreview.$role.plist"
@@ -26,7 +26,17 @@ for role in db web updater feedback; do
 done
 ```
 
-Separately inspect `sudo -l -U _basepreview`; it must not grant broad or passwordless administrative access. A no-entry exit status is expected, but inspect the diagnostic rather than treating any command error as proof. Before any cutover, independently identify Main service labels, process owner, actual checkout, database process and socket using read-only service/process inspection. Then fill these values from that evidence and run only the read-only denial predicates:
+Separately inspect `sudo -l -U _basepreview`; it must not grant broad or passwordless administrative access. A no-entry exit status may be nonzero, so inspect the diagnostic and distinguish an explicit no-grants response from a query error:
+
+```sh
+if sudo -l -U _basepreview; then
+  echo 'Review listed sudo rules; stop on broad or passwordless access.'
+else
+  echo 'Review the diagnostic; continue only if it explicitly confirms no grants.'
+fi
+```
+
+Before any cutover, independently identify Main service labels, process owner, actual checkout, database process and socket using read-only service/process inspection. Then fill these values from that evidence and run only the read-only denial predicates:
 
 ```sh
 MAIN_ROOT=/absolute/path/verified/from/Main/service
