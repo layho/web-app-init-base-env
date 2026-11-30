@@ -13,6 +13,7 @@ import re
 import stat
 import sqlite3
 import subprocess
+import time
 from tempfile import TemporaryDirectory
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.error import URLError
@@ -76,6 +77,16 @@ def preview_target():
             or any(not isinstance(data[field], str) or not data[field].startswith("/")
                    or ".." in Path(data[field]).parts or str(Path(data[field])) != data[field]
                    for field in ("checkout", "evidence_dir", "result_dir"))):
+        return None
+    try:
+        fd = os.open(parent / "host-id", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                    or info.st_mode & 0o222 or not 1 <= info.st_size <= 97
+                    or stream.read(98).decode("ascii").strip() != data["host_id"]):
+                return None
+    except (OSError, ValueError):
         return None
     try:
         evidence = Path(data["evidence_dir"])
@@ -390,6 +401,50 @@ def preview_frozen(token):
 
 
 
+def fresh_rollback_observation(target, failed_sha, restored_sha, event):
+    """Accept only an independent host observer's current transaction snapshot."""
+    try:
+        parent = PREVIEW_TARGET_CONFIG.parent.resolve(strict=True)
+        for directory in (parent, *parent.parents):
+            info = directory.stat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                return False
+        fd = os.open(parent / "macci-rollback-observation.json",
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                    or info.st_mode & 0o222 or info.st_size > 4096):
+                return False
+            raw = stream.read(4097)
+        if len(raw) > 4096:
+            return False
+        observation = json.loads(raw)
+    except (OSError, ValueError):
+        return False
+    return rollback_observation_matches(observation, target, failed_sha, restored_sha, event, time.time())
+
+
+def rollback_observation_matches(observation, target, failed_sha, restored_sha, event, now):
+    if not isinstance(observation, dict):
+        return False
+    observed_at = observation.get("observed_at")
+    transaction = observation.get("transaction")
+    if (type(observed_at) is not int or not 0 <= now - observed_at <= 30
+            or not (
+                isinstance(transaction, str) and re.fullmatch(r"[0-9a-f]{64}", transaction))):
+        return False
+    return observation == {
+        "schema": 1, "repository": REPO, "environment": "preview",
+        "host_id": target["host_id"], "service_uid": target["service_uid"],
+        "checkout": target["checkout"], "service": "system/com.layho.basepreview.web",
+        "observed_at": observed_at, "transaction": transaction,
+        "attempt_started": event["started"], "attempt_finished": event["finished"],
+        "failed_sha": failed_sha, "held_sha": failed_sha, "running_sha": restored_sha,
+        "checkout_sha": restored_sha, "active_healthy": True, "state": "rolled_back_held",
+    } and observation["active_healthy"] is True and type(observation["schema"]) is int
+
+
 def deployment_replacement_allowed(token, number, base, head, merge, main):
     """Only a real failed deployment with successful rollback may be replaced.
     Never synthesize user rejection or acceptance.
@@ -429,6 +484,9 @@ def deployment_replacement_allowed(token, number, base, head, merge, main):
             return False
     except (OSError, ValueError, TypeError):
         return False
+    if not fresh_rollback_observation(target, base, main, event):
+        print(f"PR #{number}: independent current Preview rollback evidence unavailable", flush=True)
+        return False
     comments = all_pages(token, f"/issues/{number}/comments")
     for comment in sorted(comments, key=lambda c:c["id"], reverse=True):
         if comment.get("author_association") != "OWNER" or (comment.get("user") or {}).get("login") != OWNER:
@@ -448,7 +506,7 @@ def deployment_replacement_allowed(token, number, base, head, merge, main):
             return False
         old_version,_=latest_release(token,base)
         new_version,required=latest_release(token,merge)
-        return required and new_version>old_version
+        return required and new_version > old_version and fresh_rollback_observation(target, base, main, event)
     return False
 
 

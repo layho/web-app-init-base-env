@@ -27,6 +27,53 @@ def pr():
     return {'state': 'open', 'draft': False, 'author_association': 'OWNER', 'number': 14, 'head': {'repo': {'full_name': REPO}, 'sha': HEAD}, 'base': {'ref': 'preview', 'sha': BASE}}
 
 class RunnerTests(unittest.TestCase):
+    def test_scheduled_worker_runs_only_matching_requested_draft(self):
+        from contextlib import ExitStack, nullcontext
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            token = root / "github-token"
+            token.write_text("a" * 40)
+            token.chmod(0o600)
+            draft = {**pr(), "draft": True, "user": {"login": "layho"}}
+            def api(_, path):
+                if "/pulls?" in path:
+                    return [draft]
+                if "/statuses?" in path:
+                    return []
+                return draft
+
+            for requested_base in (HEAD, BASE):
+                request = {"head": HEAD, "base": requested_base, "expires_at": 1000}
+                with self.subTest(base=requested_base), ExitStack() as stack:
+                    fixes = {
+                        "ROOT": root, "REPOS": {REPO: {"preview"}},
+                    }
+                    for name, value in fixes.items():
+                        stack.enter_context(patch.object(runner, name, value))
+                    for name, value in {
+                        "token_file": token, "lock": nullcontext(), "deliver_pending_reports": True,
+                        "docker_command": None, "current_candidate": (HEAD, BASE, MERGE),
+                        "pending_preview_manual_requests": {(14, HEAD, requested_base): request},
+                        "claim_preview_manual_request": True,
+                    }.items():
+                        stack.enter_context(patch.object(runner, name, return_value=value))
+                    stack.enter_context(patch.object(runner, "api", side_effect=api))
+                    stack.enter_context(patch.object(runner.subprocess, "run"))
+                    stack.enter_context(patch.object(runner.time, "time", return_value=150))
+                    stack.enter_context(patch("sys.argv", ["runner.py"]))
+                    stack.enter_context(patch.object(runner, "Progress", return_value=nullcontext(
+                        type("Progress", (), {"update": None})())))
+                    stack.enter_context(patch.object(runner, "finish_progress"))
+                    status = stack.enter_context(patch.object(runner, "status"))
+                    test = stack.enter_context(patch.object(runner, "test_candidate",
+                                                            return_value=("success", MERGE, "passed")))
+                    self.assertEqual(runner.main(), 0)
+                    if requested_base == BASE:
+                        test.assert_called_once()
+                        self.assertEqual(status.call_args.args[-2:], ("success", "passed"))
+                    else:
+                        test.assert_not_called()
+
     def test_allowlist(self):
         self.assertTrue(runner.eligible(REPO, pr()))
         for key, value in [('author_association', 'NONE'), ('state', 'closed'), ('number', -1)]:
@@ -65,7 +112,7 @@ class RunnerTests(unittest.TestCase):
             path.write_text(__import__("json").dumps(request))
             path.chmod(0o600)
             with patch.object(runner, "ROOT", root), patch.object(runner, "preview_target", return_value=target):
-                self.assertEqual(runner.pending_preview_manual_requests(now=150), {71: request})
+                self.assertEqual(runner.pending_preview_manual_requests(now=150), {(71, HEAD, BASE): request})
                 self.assertTrue(runner.claim_preview_manual_request(request, (HEAD, BASE, MERGE)))
                 self.assertFalse(runner.claim_preview_manual_request(request, (HEAD, BASE, MERGE)))
                 self.assertEqual(runner.pending_preview_manual_requests(now=150), {})

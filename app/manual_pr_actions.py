@@ -182,6 +182,9 @@ def request_test(number, head, base):
 
 def queue_preview_test(number, head, base, target):
     """Queue exact refs for MacCI to revalidate with its own private credential."""
+    if (type(number) is not int or not 1 <= number <= 1000000
+            or not all(isinstance(ref, str) and SHA.fullmatch(ref) for ref in (head, base))):
+        raise ManualActionError("PR 参数无效，请刷新页面")
     checkout = Path(__file__).resolve().parents[1]
     if checkout != Path(target["checkout"]):
         raise ManualActionError("Preview Web checkout does not match the administrator-pinned target")
@@ -203,9 +206,16 @@ def queue_preview_test(number, head, base, target):
                 raise ValueError("unsafe manual request lock")
             fcntl.flock(lock_stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
             now = int(time.time())
-            request_files = [path for path in queue.iterdir() if path.name.endswith(".json")]
-            if len(request_files) >= 100:
-                raise ValueError("manual request queue is full")
+            request_files = []
+            for path in queue.iterdir():
+                if not re.fullmatch(r"[0-9a-f]{32}\.json", path.name):
+                    continue
+                info = path.lstat()
+                if (stat.S_ISREG(info.st_mode) and info.st_uid == target["service_uid"]
+                        and info.st_nlink == 1 and info.st_mtime < now - 1800):
+                    path.unlink()
+                else:
+                    request_files.append(path)
             for existing in request_files:
                 if not re.fullmatch(r"[0-9a-f]{32}\.json", existing.name):
                     continue
@@ -235,6 +245,8 @@ def queue_preview_test(number, head, base, target):
                     request_id = old["request_id"]
                     break
             else:
+                if len(request_files) >= 100:
+                    raise ValueError("manual request queue is full")
                 request_id = uuid.uuid4().hex
                 payload = {
                     "schema": 1, "request_id": request_id,
@@ -257,7 +269,7 @@ def queue_preview_test(number, head, base, target):
         "request_id": request_id, "head": head, "base": base,
         "lock_handoff": None,
         "message": "请求已写入隔离队列；MacCI 将在后续调度 tick 中重新核对精确候选并执行。"
-                    "请刷新查看实际 MacCI 回执；受理不代表测试已启动或通过。",
+                    "请刷新查看 MacCI 回执。请求 15 分钟后失效；如过期或执行中断，可在本页重新测试。",
     }
 
 

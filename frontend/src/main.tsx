@@ -136,11 +136,11 @@ function App() {
     setManualPrBusy(true)
     setManualPrResult(null)
     try {
-      await api(action === 'test' ? '/api/v1/pr-actions/test' : '/api/v1/pr-actions/merge-check',
+      const response = await api<{message?: string}>(action === 'test' ? '/api/v1/pr-actions/test' : '/api/v1/pr-actions/merge-check',
         {method: 'POST', body: JSON.stringify({number:manualPR.number,head:manualPR.head,base:manualPR.base})},
         session.csrf_token)
       setManualPrResult({type:'success',text:action === 'test'
-        ? '测试请求已受理，请刷新查看实际 MacCI 结果；尚不代表测试通过。'
+        ? (response.message ?? '测试请求已受理，请刷新查看实际 MacCI 结果；尚不代表测试通过。')
         : '已唤醒安全合并检查，请刷新查看实际合并结果；尚不代表合并完成。'})
       await loadOperations('tasks')
     } catch (error) {

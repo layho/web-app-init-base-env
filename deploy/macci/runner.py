@@ -634,6 +634,16 @@ def preview_target():
                    for field in ("checkout", "evidence_dir", "result_dir"))):
         return None
     try:
+        fd = os.open(parent / "host-id", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                    or info.st_mode & 0o222 or not 1 <= info.st_size <= 97
+                    or stream.read(98).decode("ascii").strip() != data["host_id"]):
+                return None
+    except (OSError, ValueError):
+        return None
+    try:
         evidence = Path(data["evidence_dir"])
         if evidence.resolve(strict=True) != evidence:
             return None
@@ -703,10 +713,21 @@ def pending_preview_manual_requests(now=None):
         entries = sorted(queue.iterdir(), key=lambda path: path.name)
     except OSError:
         return {}
-    if len(entries) > 100:
+    if sum(bool(re.fullmatch(r"[0-9a-f]{32}\.json", path.name)) for path in entries) > 100:
         return {}
     now = int(time.time()) if now is None else now
     ack_root = ROOT / "manual-request-acks"
+    for directory in (ack_root, Path(target["result_dir"])):
+        if not macci_private(directory, directory=True):
+            continue
+        for marker in directory.glob("*.json"):
+            if not re.fullmatch(r"[0-9a-f]{32}\.json", marker.name):
+                continue
+            try:
+                if macci_private(marker) and marker.stat().st_mtime < now - 86400:
+                    marker.unlink()
+            except OSError:
+                continue
     requests = {}
     for path in entries:
         if not re.fullmatch(r"[0-9a-f]{32}\.json", path.name):
@@ -758,7 +779,7 @@ def pending_preview_manual_requests(now=None):
         ack = ack_root / (request_id + ".json")
         if os.path.lexists(ack):
             continue
-        requests.setdefault(data["pr"], data)
+        requests.setdefault((data["pr"], data["head"], data["base"]), data)
     return requests
 
 
@@ -960,7 +981,7 @@ def main():
                             break
                     if repo == "layho/web-app-init-base-env":
                         numbers = {pr.get("number") for pr in prs}
-                        for number in manual_requests:
+                        for number in sorted({number for number, _, _ in manual_requests}):
                             if number in numbers:
                                 continue
                             try:
@@ -972,7 +993,7 @@ def main():
                         continue
                     pr = api(token, f'/repos/{repo}/pulls/{pr["number"]}')
                     explicit = bool(args.repo == repo and args.pr == pr.get("number") and args.force)
-                    if not eligible(repo, pr) or not test_requested(pr, explicit=explicit):
+                    if not eligible(repo, pr):
                         continue
                     try:
                         candidate = current_candidate(token, repo, pr)
@@ -983,10 +1004,13 @@ def main():
                         print(f'PR #{pr["number"]}: waiting for current merge candidate', flush=True)
                         continue
                     head, base, expected_merge = candidate
-                    request = manual_requests.get(pr.get("number")) if repo == "layho/web-app-init-base-env" else None
-                    request_matches = bool(request and request["head"] == head
+                    request = manual_requests.get((pr.get("number"), head, base)) if repo == "layho/web-app-init-base-env" else None
+                    request_matches = bool(request and (pr.get("user") or {}).get("login") == "layho"
+                                           and request["head"] == head
                                            and request["base"] == base
                                            and request["expires_at"] > int(time.time()))
+                    if not test_requested(pr, explicit=explicit or request_matches):
+                        continue
                     pr = {**pr, 'base': {**pr['base'], 'sha': base}, 'merge_commit_sha': expected_merge}
                     statuses = api(token, f'/repos/{repo}/commits/{head}/statuses?per_page=100')
                     if completed(statuses, base, expected_merge) and not args.force and not request_matches:
@@ -997,7 +1021,9 @@ def main():
                     latest = api(token, f'/repos/{repo}/pulls/{pr["number"]}')
                     if not test_requested(latest, explicit=explicit or request_matches) or current_candidate(token, repo, latest) != candidate:
                         continue
-                    if request_matches and not claim_preview_manual_request(request, candidate):
+                    if request_matches and ((latest.get("user") or {}).get("login") != "layho"
+                                            or request["expires_at"] <= int(time.time())
+                                            or not claim_preview_manual_request(request, candidate)):
                         print(f'PR #{pr["number"]}: manual request already claimed or local claim unavailable', flush=True)
                         continue
                     print(f'Testing {repo} PR #{pr["number"]}: {head} against {base}', flush=True)
@@ -1015,7 +1041,7 @@ def main():
                         diagnostic=failure_summary(stream.read(262144).decode("utf-8",errors="replace"),detail)
                     try:
                         latest = api(token, f'/repos/{repo}/pulls/{pr["number"]}')
-                        unchanged = (test_requested(latest, explicit=explicit) and current_candidate(token, repo, latest) == candidate)
+                        unchanged = (test_requested(latest, explicit=explicit or request_matches) and current_candidate(token, repo, latest) == candidate)
                     except (OSError, ValueError, KeyError, TypeError):
                         unchanged = False
                     if not unchanged or (state == 'success' and merge != expected_merge):

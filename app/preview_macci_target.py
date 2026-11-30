@@ -21,6 +21,16 @@ def _canonical_absolute(value):
             and ".." not in Path(value).parts and str(Path(value)) == value)
 
 
+def _read_protected(path, owner, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner
+                or info.st_nlink != 1 or info.st_mode & 0o222 or info.st_size > limit):
+            raise PreviewTargetError("Preview MacCI target must be a protected administrator file")
+        return stream.read(limit + 1)
+
+
 def read_target(*, role=None, config_path=None, root_uid=None):
     """Read a root-owned immutable target file; never accept request overrides."""
     path = Path(config_path or CONFIG)
@@ -31,13 +41,7 @@ def read_target(*, role=None, config_path=None, root_uid=None):
             info = directory.stat()
             if info.st_uid != root_uid or info.st_mode & 0o022:
                 raise PreviewTargetError("Preview MacCI target directory is not administrator-controlled")
-        fd = os.open(parent / path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != root_uid
-                    or info.st_nlink != 1 or info.st_mode & 0o222 or info.st_size > 4096):
-                raise PreviewTargetError("Preview MacCI target must be a protected administrator file")
-            raw = stream.read(4097)
+        raw = _read_protected(parent / path.name, root_uid, 4096)
     except PreviewTargetError:
         raise
     except (OSError, ValueError) as exc:
@@ -61,6 +65,12 @@ def read_target(*, role=None, config_path=None, root_uid=None):
             or not _canonical_absolute(data["evidence_dir"])
             or not _canonical_absolute(data["result_dir"])):
         raise PreviewTargetError("Preview MacCI target fields are invalid")
+    try:
+        local_host_id = _read_protected(parent / "host-id", root_uid, 97).decode("ascii").strip()
+    except (OSError, ValueError) as exc:
+        raise PreviewTargetError("Local Preview host identity is unavailable") from exc
+    if local_host_id != data["host_id"]:
+        raise PreviewTargetError("Preview MacCI target is bound to another host")
     if role == "service" and os.getuid() != data["service_uid"]:
         raise PreviewTargetError("Preview MacCI target is bound to another service UID")
     if role == "reader" and os.getuid() != data["reader_uid"]:

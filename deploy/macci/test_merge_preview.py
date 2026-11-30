@@ -279,9 +279,11 @@ class MergeTests(unittest.TestCase):
             old_home=root/"old-runner-home"/"web-app-init-base-env-preview"
             old_home.mkdir(parents=True)
             (old_home/".webapp-failed-sha").write_text("e"*40+"\n")
-            with patch.object(m,"preview_target",return_value=target),patch.object(m,"git") as git,patch.object(m,"api",return_value=[status]),patch.object(m,"all_pages",return_value=[review]),patch.object(m,"latest_release",side_effect=[((0,1,39),True),((0,1,40),True)]):
+            with patch.object(m,"preview_target",return_value=target),patch.object(m,"git") as git,patch.object(m,"api",return_value=[status]),patch.object(m,"all_pages",return_value=[review]),patch.object(m,"latest_release",side_effect=[((0,1,39),True),((0,1,40),True)]),patch.object(m,"fresh_rollback_observation",return_value=True):
                 self.assertTrue(m.deployment_replacement_allowed("fake",7,B,H,C,D))
                 git.assert_not_called()
+                with patch.object(m,"fresh_rollback_observation",return_value=False):
+                    self.assertFalse(m.deployment_replacement_allowed("fake",7,B,H,C,D))
                 journal.write_text("2026-11-24T22:55:18Z\tupdate_test_build_failed\t"+B+"\thost_test_failed\n")
                 journal.chmod(0o600)
                 self.assertFalse(m.deployment_replacement_allowed("fake",7,B,H,C,D))
@@ -402,3 +404,23 @@ class AutomaticPolicyTests(unittest.TestCase):
             candidate = run("rev-parse", "HEAD")
             self.assertTrue(m.automatic_diff_allowed(folder, base_sha, candidate, {"docs/guide.md"}))
             self.assertFalse(m.automatic_diff_allowed(folder, base_sha, candidate, {"docs/other.md"}))
+
+
+
+def test_current_rollback_snapshot_must_be_fresh_and_match_live_hold():
+    target = {"host_id": "isolated-test", "service_uid": 487, "checkout": "/review/preview"}
+    event = {"started": "2026-11-30T08:00:00Z", "finished": "2026-11-30T08:00:05Z"}
+    observation = {
+        "schema": 1, "repository": m.REPO, "environment": "preview",
+        **target, "service": "system/com.layho.basepreview.web",
+        "observed_at": 100, "transaction": "f" * 64,
+        "attempt_started": event["started"], "attempt_finished": event["finished"],
+        "failed_sha": B, "held_sha": B, "running_sha": D, "checkout_sha": D,
+        "active_healthy": True, "state": "rolled_back_held",
+    }
+    assert m.rollback_observation_matches(observation, target, B, D, event, 120)
+    assert not m.rollback_observation_matches(observation, target, B, D, event, 131)
+    for field, wrong in (("held_sha", C), ("running_sha", C), ("checkout_sha", C),
+                         ("host_id", "elsewhere"), ("active_healthy", False),
+                         ("attempt_finished", "older-attempt"), ("transaction", ""), ("state", "unknown")):
+        assert not m.rollback_observation_matches({**observation, field: wrong}, target, B, D, event, 120)

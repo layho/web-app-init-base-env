@@ -45,6 +45,9 @@ def test_root_pinned_target_reader_uid_and_schema(tmp_path, monkeypatch):
     _root_owned_temp_ancestors(monkeypatch, tmp_path, os.getuid())
     path = tmp_path / "macci-target.json"
     expected = _write_target(path)
+    host = tmp_path / "host-id"
+    host.write_text(expected["host_id"] + "\n")
+    host.chmod(0o444)
 
     assert target_module.read_target(config_path=path, root_uid=os.getuid()) == expected
     assert target_module.read_target(role="reader", config_path=path,
@@ -84,3 +87,15 @@ def test_root_pinned_target_rejects_symlink_and_writable_pin(tmp_path, monkeypat
     actual.chmod(0o644)
     with pytest.raises(target_module.PreviewTargetError, match="protected administrator file"):
         target_module.read_target(config_path=actual, root_uid=os.getuid())
+
+
+def test_copied_target_is_rejected_on_another_host(tmp_path, monkeypatch):
+    tmp_path.chmod(0o700)
+    _root_owned_temp_ancestors(monkeypatch, tmp_path, os.getuid())
+    path = tmp_path / "macci-target.json"
+    _write_target(path)
+    host = tmp_path / "host-id"
+    host.write_text("another-preview-host\n")
+    host.chmod(0o444)
+    with pytest.raises(target_module.PreviewTargetError, match="another host"):
+        target_module.read_target(config_path=path, root_uid=os.getuid())

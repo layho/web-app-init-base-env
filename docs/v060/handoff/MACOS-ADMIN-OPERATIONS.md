@@ -318,3 +318,32 @@ The local foundation Main checkout `/Users/layho/Projects/app-init/layho--web-ap
 The separate `/Users/layho/Projects/app-init/layho--macmini-office-app-panel` checkout has its own Web process on loopback port 25936 and PostgreSQL data/socket under that app's directory and `/private/tmp/com.appinit.dfb8175428c0`. This is a different application and is not evidence of the foundation Main service or database boundary. Do not use its paths as a proxy for Main isolation.
 
 The local `cloudflared` process is running with a token-file argument; there is no local ingress YAML to inspect. A read-only public probe returned `/api/health = {"status":"ok"}` and `/api/version = {"version":"0.5.0","running_sha":"db19bff19307fa763fd50e94b4cedfda7181a141"}`, matching the local Preview baseline. This establishes the observed public response SHA and its consistency with Preview; it does not locate a remote Main deployment. No Main service, database, or network setting was changed.
+
+## MacCI rollback evidence and retry behavior
+
+The local root-owned `/etc/basepreview/host-id` must match the pinned MacCI target.
+A copy from a different host fails closed even if the path and UIDs are identical.
+
+The operations journal feeds historical deployment receipts. The frozen Preview
+repair path additionally requires a fresh protected
+`/etc/basepreview/macci-rollback-observation.json` from an independent host
+observer. The observer contract binds the same local host, service UID, checkout
+and fixed Preview web job to a durable transaction, the exact failed and held
+SHA, the restored checkout and running SHA, and a healthy active service. The
+transaction must match the journal attempt times. MacCI accepts observations up
+to 30 seconds old and rechecks them before accepting the repair authorization.
+The owner repair review and exact MacCI test gates still apply.
+
+The independent observer is not provisioned by this candidate. Without its
+fresh observation, automatic replacement of a failed deployment stays frozen.
+Operators can follow the existing task status and failure report in the system.
+Never generate an observation from the updater's own TSV or use a shell-written
+status as repair authorization.
+
+Preview's existing manual test action shows the queue response and its 15-minute
+expiry. A Draft request applies only to its exact PR, HEAD and base. MacCI also
+resolves and checks the ordered merge parents before claiming the request.
+An interrupted claim is retained to prevent automatic replay. Use the same
+manual test action for a fresh request if no terminal MacCI result appears.
+The Web prunes old request files when enqueueing, and the scheduled MacCI worker
+prunes its own expired marker files. A started marker never counts as a receipt.
