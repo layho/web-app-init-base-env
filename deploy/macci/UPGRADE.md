@@ -116,3 +116,41 @@ paired-file restore from the protected backup described above. This does not
 initialize an active managed queue or activate `MACCI_MANAGED_QUEUE`. Existing
 launchd configuration and credentials remain unchanged. Do not execute the
 candidate installer directly or self-approve a new pin.
+
+### First migration from Preview Web db19bff
+
+The deployed Web at `db19bff19307fa763fd50e94b4cedfda7181a141` only reads the entry
+script. Against the neutral dispatcher it falls back to spawning
+`--repo layho/web-app-init-base-env --pr N --force` without a lock descriptor.
+The reviewed transition Runner rejects that exact legacy invocation before
+reading credentials, delivering receipts, or touching the worker lock. The old
+Web can still display HTTP 202 for the rejected child; the UI has no way to know
+the child exit status. During the transition use the PR's existing ready/draft
+control and task status in the system to schedule formal MacCI. The normal
+LaunchAgent resolves and rechecks HEAD/base/merge. For the one-time maintenance
+verification, a trusted targeted worker invocation also accepts
+`--repo layho/web-app-init-base-env --pr N --force --candidate HEAD BASE MERGE`
+and rejects any ref movement. This path is also independent of the Web process.
+
+1. Record the active runtime, protected installer/pin backup, Preview Web SHA,
+   registered job state, and all four MacCI schedules. During the reviewed
+   window disable and drain those schedules (worker, Preview merge, Main publish
+   coordinator, receipt delivery), stop only Preview Web to drain manual
+   requests, and confirm no consumer or child is still using the old layout.
+   Keep Main application services running.
+2. Activate the approved generation while consumers are stopped. Resume the
+   MacCI worker and receipt delivery and restore Preview Web. Keep Preview merge
+   and Main publishing at their authorized maintenance state until transition
+   checks pass. Capture a scheduled or exact-target MacCI receipt for the
+   approved candidate. An old Web launch response does not count.
+3. Promote the exact integrated candidate through the ordinary reviewed Preview
+   chain. With the new Web on the same UID, verify a real manual request reports
+   `lock_handoff=true` and produces the matching terminal status. Test the
+   dedicated UID queue separately after migration. Restore remaining schedules
+   to their recorded state under the release gates.
+4. If rolling back, drain consumers again, switch to the verified predecessor
+   and recheck its capability. A predecessor lacking the transition guard also
+   restores its legacy CLI behavior. If that predecessor still uses a dispatcher
+   with the old Web, keep the old Web stopped while reverting the transition or
+   restoring the compatible reviewed Web/runtime pair. Do not infer support
+   from the dispatcher or from HTTP 202.

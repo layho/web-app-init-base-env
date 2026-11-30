@@ -94,3 +94,15 @@ def test_inherited_fd_rejects_competing_process_lock(tmp_path, monkeypatch):
         holder.stdin.write("stop\n")
         holder.stdin.flush()
         holder.wait(timeout=5)
+
+
+def test_db19bff_legacy_web_cli_is_rejected_before_runner_side_effects(monkeypatch, tmp_path):
+    import sys
+
+    monkeypatch.setattr(runner, "ROOT", tmp_path / "not-created")
+    monkeypatch.setattr(sys, "argv", ["runner.py", "--repo", "layho/web-app-init-base-env",
+                                      "--pr", "227", "--force"])
+    with pytest.raises(SystemExit) as stopped:
+        runner.main()
+    assert stopped.value.code == 2
+    assert not runner.ROOT.exists()

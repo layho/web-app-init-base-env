@@ -731,7 +731,16 @@ def main():
     parser.add_argument('--pr', type=int)
     parser.add_argument('--force', action='store_true')
     parser.add_argument('--lock-fd', type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--candidate', nargs=3, metavar=('HEAD', 'BASE', 'MERGE'))
     args = parser.parse_args()
+    if args.candidate is not None and (
+        not args.repo or args.pr is None or not args.force or args.configure
+        or not all(SHA.fullmatch(sha) for sha in args.candidate)
+    ):
+        parser.error('--candidate requires an explicit forced PR test and exact HEAD BASE MERGE')
+    if (args.repo == 'layho/web-app-init-base-env' and args.pr is not None
+            and args.lock_fd is None and args.candidate is None):
+        parser.error('Preview targeted tests require a verified lock handoff or exact --candidate HEAD BASE MERGE')
     if args.receipts_only and (args.configure or args.repo or args.pr is not None or args.force or args.lock_fd is not None):
         parser.error('--receipts-only cannot be combined with test or configuration options')
     os.umask(0o077)
@@ -796,6 +805,9 @@ def main():
                     if candidate is None:
                         print(f'PR #{pr["number"]}: waiting for current merge candidate', flush=True)
                         continue
+                    if args.candidate is not None and tuple(args.candidate) != candidate:
+                        print(f'PR #{pr["number"]}: supplied candidate changed; no test dispatched', flush=True)
+                        return 1
                     head, base, expected_merge = candidate
                     pr = {**pr, 'base': {**pr['base'], 'sha': base}, 'merge_commit_sha': expected_merge}
                     statuses = api(token, f'/repos/{repo}/commits/{head}/statuses?per_page=100')
