@@ -41,3 +41,13 @@ Independent review candidate remains e514053e37a3555a73e72139ccfec6333323aa16. I
 ## Sensitive material
 
 Do not commit VM images, SSH keys, tokens, passwords, database dumps, credential-bearing env files or raw private runtime logs. Bundles are excluded. Review every staged file before pushing.
+
+## Resume update (2026-11-30)
+
+Checkpoint branch now includes follow-up `70d12cff08dbc0228abdb8ec6d25d875c456ae27`. PR #227 remains unchanged at Runner review anchor `e514053e37a3555a73e72139ccfec6333323aa16`.
+
+W07 review found that approval `host_id` was copied directly from the root approval without checking local host identity. `preview_execute` now requires `/etc/basepreview/host-id`, validates root ownership, protected parent directories, no write bits and a single link, and requires an exact match during normal execution, recovery revalidation and fault verification. Focused `tests/test_v060_w07_preview_transaction.py` ran in an isolated `/tmp` source copy inside the existing Linux VM: 10 passed. The changed helper also read the actual guest identity file as `v060-preview`. No full regression was rerun. This changes W07 only; it does not alter the Runner candidate.
+
+The Linux VM now has root:root `/etc/basepreview/host-id` = `v060-preview`, mode 0444, one link; no deployment approval was installed. The guest remains healthy on `0bfd87d`. GitHub `preview` remains `db19bff`; because the updater only fetches that fixed ref and requires exact fast-forward from the running base, no real candidate switch or fault rollback was attempted. See LINUX-EVIDENCE.md for the precise limitation.
+
+`MACOS-ADMIN-OPERATIONS.md` is the reviewed operator packet. It records current `_basepreview` and LaunchDaemon state, read-only preflight, private backup, account checkout staging, Preview-only database snapshot/restore, exact service cutover checks and rollback. Staged plists remain uninstalled. A new read-only deploy key and local owner execution of administrator steps are still pending.
