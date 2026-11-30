@@ -5,6 +5,7 @@ or web-facing GitHub tokens. A 202 response means triggered, not succeeded.
 """
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -108,22 +109,92 @@ def trusted_runner(path):
 
 
 def runner_supports_lock_handoff(path):
-    """Recognize only the reviewed host runner protocol, not a guessed version."""
+    """Recognize protocol support in the active generation, never in its shim.
+
+    Generation dispatchers are deliberately capability-neutral: rollback may
+    select a legacy generation. Resolve the protected active pointer and inspect
+    that generation's runner instead of putting a permanent capability marker
+    on the stable shim.
+    """
     try:
-        info = path.stat()
-        if info.st_size > 512 * 1024:
+        if (_trusted_directory(path.parent) is None
+                or _trusted_regular(path) is None):
+            return False
+        source = path.read_bytes()
+        if source == (b"from _runtime_dispatch import execute as _execute_runtime\n"
+                     b"_execute_runtime(globals())\n"):
+            root = path.parent
+            if _trusted_directory(root) is None:
+                return False
+            pointer_path = root / "runtime-active.json"
+            if _trusted_regular(pointer_path, 4096) is None:
+                return False
+            pointer = json.loads(pointer_path.read_bytes())
+            if (not isinstance(pointer, dict)
+                    or set(pointer) != {"active", "previous"}
+                    or not isinstance(pointer["active"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", pointer["active"])
+                    or (pointer["previous"] is not None
+                        and (not isinstance(pointer["previous"], str)
+                             or not re.fullmatch(r"[0-9a-f]{64}", pointer["previous"])) )):
+                return False
+            store = root / "runtime-generations"
+            if _trusted_directory(store) is None:
+                return False
+            generation = store / pointer["active"]
+            if _trusted_directory(generation) is None:
+                return False
+            modules = {}
+            for module_path in generation.iterdir():
+                if (module_path.name not in {"runner.py", "merge_preview.py",
+                                             "preview_journal.py"}
+                        or _trusted_regular(module_path, 1024 * 1024) is None):
+                    return False
+                modules[module_path.name] = module_path.read_bytes()
+            if not {"runner.py", "merge_preview.py"} <= modules.keys():
+                return False
+            manifest = {name: hashlib.sha256(body).hexdigest()
+                        for name, body in modules.items()}
+            generation_id = hashlib.sha256(
+                json.dumps(manifest, sort_keys=True).encode("ascii")).hexdigest()
+            if generation_id != pointer["active"]:
+                return False
+            source = modules["runner.py"]
+        if len(source) > 512 * 1024:
             return False
         return re.search(r"(?m)^LOCK_HANDOFF_PROTOCOL = 1(?:[ \t]*#.*)?$",
-                         path.read_text(encoding="utf-8")) is not None
-    except (OSError, UnicodeError):
+                         source.decode("utf-8")) is not None
+    except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError):
         return False
+
+
+def _trusted_directory(path):
+    try:
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o022):
+            return None
+        return info
+    except OSError:
+        return None
+
+
+def _trusted_regular(path, max_size=None):
+    try:
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o022
+                or (max_size is not None and info.st_size > max_size)):
+            return None
+        return info
+    except OSError:
+        return None
 
 
 def request_test(number, head, base):
     _, merge = current_pr(number, head, base)
     repo, _ = action_scope()
     trusted_runner(TEST_RUNNER)
-    handoff = runner_supports_lock_handoff(TEST_RUNNER)
     lockfile = ROOT / "worker.lock"
     command = [sys.executable, str(TEST_RUNNER), "--repo", repo,
                "--pr", str(number), "--force"]
@@ -140,6 +211,10 @@ def request_test(number, head, base):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise ManualActionError("已有测试正在运行，请在其结束后点击重新测试") from None
+            # Generation activation and rollback take this same worker lock.
+            # Resolve the protocol only after acquiring it, so the capability
+            # decision cannot race an active-pointer change before spawn.
+            handoff = runner_supports_lock_handoff(TEST_RUNNER)
             if handoff:
                 # The same file description remains locked in the child.
                 # No gap exists between the test for a busy runner and spawn.

@@ -1,21 +1,68 @@
 # MacCI host maintenance
 
-The foundation application and trusted host services have separate lifecycles. A preview deployment does not replace files in ~/.local/share/macmini-pr-tests. Use only a pinned reviewed commit and explicitly verified test receipt. This revision keeps existing launchd labels, token, Docker isolation and SSH. V0.5.0 updates runner.py, merge_preview.py and the independently reviewed preview_journal.py dependency. The installed main publisher is compatible with the updated coordinator helpers; do not replace or restart the publisher for this fix.
+The foundation application and trusted host services have separate lifecycles. A preview deployment does not replace files in `~/.local/share/macmini-pr-tests`. Use only a pinned reviewed commit and explicitly verified test receipt. V0.6.0 stages `runner.py`, `merge_preview.py`, and `preview_journal.py` as a validated content-addressed generation, then activates that generation with an atomic pointer update. Existing launchd labels, credentials, Docker isolation, and SSH remain separate from Preview application deployment. The installed Main publisher is a consumer that must be quiesced during the first dispatcher migration; do not replace or restart it as part of runtime activation.
 
 Run candidate regression tests only in the isolated MacCI environment, never on the credential-bearing host.
 ## Trusted runtime installer
 
 `upgrade-runtime.py` in a candidate checkout is source data only. Never execute that copy on the host. `--check` and `--apply` must be invoked through the root-owned fixed installer at `/usr/local/libexec/macmini-pr-tests/runtime-installer.py`; it verifies its own SHA-256 against the separate root-owned read-only pin at `/usr/local/etc/macmini-pr-tests/runtime-installer.sha256` before parsing arguments or reading the candidate checkout. The fixed installer reads candidate blobs from the clean independent checkout provided by `--source` by exact commit SHA, disables Git replace objects and system/global configuration, compiles modules without executing them, and only applies the three modules after independent digests are provided.
 
-Initial provisioning or changing the installer itself is a deliberate administrator operation after independent review of the exact installer bytes. For a reviewed commit, install the file and its separately recorded digest with root ownership and no write bits:
+Initial provisioning or changing the installer itself is a deliberate administrator operation after independent review of the exact installer bytes. The expected SHA-256 must be copied from the independent review record for the exact candidate; never calculate the expected value from the candidate or installed file. Stage a root-owned copy, compare it with the independently supplied literal digest, then install it and write that same reviewed literal as the pin. A mismatch must stop before replacing the installed pair:
 
 ```sh
+set -eu
+umask 077
+# Replace this literal only with the digest independently reviewed for these exact bytes.
+REVIEWED_SHA256='<64-lowercase-hex-from-independent-review>'
+CANDIDATE='/absolute/path/to/clean-checkout/deploy/macci/upgrade-runtime.py'
+STAGE="$(sudo /usr/bin/mktemp -d /private/tmp/macci-installer.XXXXXX)"
+case "$REVIEWED_SHA256" in
+  *[!0-9a-f]*|'') echo 'Invalid independent digest' >&2; exit 1 ;;
+esac
+test "${#REVIEWED_SHA256}" -eq 64 || exit 1
 sudo install -d -o root -g wheel -m 0755 /usr/local/libexec/macmini-pr-tests /usr/local/etc/macmini-pr-tests
-sudo install -o root -g wheel -m 0555 deploy/macci/upgrade-runtime.py /usr/local/libexec/macmini-pr-tests/runtime-installer.py
-shasum -a 256 /usr/local/libexec/macmini-pr-tests/runtime-installer.py | awk '{print $1}' > /tmp/runtime-installer.sha256
-sudo install -o root -g wheel -m 0444 /tmp/runtime-installer.sha256 /usr/local/etc/macmini-pr-tests/runtime-installer.sha256
-rm -f /tmp/runtime-installer.sha256
+sudo chown root:wheel "$STAGE"
+sudo chmod 0700 "$STAGE"
+sudo install -o root -g wheel -m 0600 "$CANDIDATE" "$STAGE/runtime-installer.py"
+ACTUAL_SHA256="$(sudo /usr/bin/shasum -a 256 "$STAGE/runtime-installer.py" | /usr/bin/awk '{print $1}')"
+test "$ACTUAL_SHA256" = "$REVIEWED_SHA256" || { echo 'Candidate digest mismatch; no install performed' >&2; exit 1; }
+
+# For an upgrade, save the existing installer and pin together in a private backup.
+BACKUP="/usr/local/etc/macmini-pr-tests/installer-backups/$(/bin/date -u +%Y%m%dT%H%M%SZ)"
+sudo install -d -o root -g wheel -m 0700 "$BACKUP"
+if sudo test -f /usr/local/libexec/macmini-pr-tests/runtime-installer.py \
+   && sudo test -f /usr/local/etc/macmini-pr-tests/runtime-installer.sha256; then
+  sudo install -o root -g wheel -m 0400 /usr/local/libexec/macmini-pr-tests/runtime-installer.py "$BACKUP/runtime-installer.py"
+  sudo install -o root -g wheel -m 0400 /usr/local/etc/macmini-pr-tests/runtime-installer.sha256 "$BACKUP/runtime-installer.sha256"
+elif sudo test -e /usr/local/libexec/macmini-pr-tests/runtime-installer.py \
+     || sudo test -e /usr/local/etc/macmini-pr-tests/runtime-installer.sha256; then
+  echo 'Incomplete existing installer/pin pair; stop and restore/inspect before provisioning' >&2
+  exit 1
+fi
+
+sudo install -o root -g wheel -m 0555 "$STAGE/runtime-installer.py" /usr/local/libexec/macmini-pr-tests/runtime-installer.py
+printf '%s\n' "$REVIEWED_SHA256" | sudo /usr/bin/tee /usr/local/etc/macmini-pr-tests/runtime-installer.sha256 >/dev/null
+sudo chown root:wheel /usr/local/etc/macmini-pr-tests/runtime-installer.sha256
+sudo chmod 0444 /usr/local/etc/macmini-pr-tests/runtime-installer.sha256
+INSTALLED_SHA256="$(sudo /usr/bin/shasum -a 256 /usr/local/libexec/macmini-pr-tests/runtime-installer.py | /usr/bin/awk '{print $1}')"
+PIN_SHA256="$(sudo /bin/cat /usr/local/etc/macmini-pr-tests/runtime-installer.sha256)"
+test "$INSTALLED_SHA256" = "$REVIEWED_SHA256"
+test "$PIN_SHA256" = "$REVIEWED_SHA256"
+sudo rm "$STAGE/runtime-installer.py"
+sudo rmdir "$STAGE"
 ```
+
+The installer and pin are deliberately replaced as a pair, not atomically. Between writes, the old pin rejects the new installer, so it cannot run with a mismatched trust anchor. If either write or the post-install comparison fails, do not run `--check` or `--apply`; restore both files from that private backup and verify the restored installer digest equals the restored pin:
+
+```sh
+sudo install -o root -g wheel -m 0555 "$BACKUP/runtime-installer.py" /usr/local/libexec/macmini-pr-tests/runtime-installer.py
+sudo install -o root -g wheel -m 0444 "$BACKUP/runtime-installer.sha256" /usr/local/etc/macmini-pr-tests/runtime-installer.sha256
+INSTALLED_SHA256="$(sudo /usr/bin/shasum -a 256 /usr/local/libexec/macmini-pr-tests/runtime-installer.py | /usr/bin/awk '{print $1}')"
+PIN_SHA256="$(sudo /bin/cat /usr/local/etc/macmini-pr-tests/runtime-installer.sha256)"
+test "$INSTALLED_SHA256" = "$PIN_SHA256"
+```
+
+Preserve the backup until an independently reviewed follow-up confirms the installation. On first provisioning there is no prior pair; if interrupted, finish only from the same independently reviewed digest or remove the incomplete pair and repeat verified staging.
 
 After provisioning, invoke only the fixed path, as the MacCI user (not with `sudo`):
 
@@ -35,25 +82,37 @@ Use a regular standalone clone for the reviewed source. The installer rejects li
 ## Manual test lock handoff (PR #95)
 
 The web application and trusted host Runner have **separate** deployment lifecycles.
-The web handler recognizes the installed Runner's `LOCK_HANDOFF_PROTOCOL = 1`
-declaration only in a locally trusted, owner-controlled runner file.
+The web handler recognizes `LOCK_HANDOFF_PROTOCOL = 1` in a direct legacy Runner,
+or resolves the locally trusted installer's dispatcher and reads the active
+content-addressed generation. The stable dispatcher intentionally declares no
+protocol: after rollback the active generation may be legacy.
 
 - **Old host Runner:** the handler uses the original CLI arguments and explicitly
   reports `lock_handoff=false`; the old lock-check/spawn race remains possible.
   Never treat an HTTP 202 response as a successful test result.
-- **Upgraded host Runner:** the handler passes a locked `worker.lock` file
-  descriptor to the worker using `--lock-fd`. The worker checks the inode,
-  device, owner and file mode before adopting it. The host's periodic invocation
-  still acquires its own worker lock normally.
+- **Upgraded host Runner:** the handler resolves the active generation and, only
+  when its Runner advertises protocol 1, passes a locked `worker.lock` file
+  descriptor using `--lock-fd`. The worker checks inode, device, owner and mode,
+  then nonblocking-acquires/confirms the exclusive flock before doing work. The
+  host's periodic invocation still acquires its own worker lock normally.
 - **Upgrade order:** Prefer the published, MacCI-tested SHA for routine maintenance. For a Runner bootstrap repair that blocks MacCI itself, obtain explicit owner authorization and independent review of the exact installer and all three runtime module digests. Apply from the clean independent checkout pinned to that reviewed SHA, then run formal MacCI before Preview promotion. The runtime bootstrap grants no deployment or release authorization. Do not run any candidate checkout installer or candidate tests on the host. Human functional acceptance may follow publication; host authorization remains separate.
-- **Host acceptance:** confirm the installed
-  `~/.local/share/macmini-pr-tests/runner.py` advertises protocol 1; trigger
+- **Host acceptance:** confirm the active generation recorded in
+  `~/.local/share/macmini-pr-tests/runtime-active.json` resolves to a Runner
+  advertising protocol 1 (the `runner.py` entry is a neutral dispatcher); trigger
   a manual test only against a newly eligible exact SHA/base/merge, confirm
-  `lock_handoff=true`, and inspect its actual MacCI success/failure status.
+  `lock_handoff=true`, then verify rollback to a legacy generation reports
+  `lock_handoff=false`. Inspect its actual MacCI success/failure status.
   A launch response by itself is not proof that tests ran.
 
 Never erase the current worker lock file to work around contention, reuse a
 stale commit status, or release another candidate while preview is frozen.
 
 
-V0.5.0 requires independent review and re-pinning of the fixed installer before using the three-module upgrade path. The journal dependency is installed first; rollback removes it if it did not previously exist. This does not initialize an active managed queue or activate MACCI_MANAGED_QUEUE. Existing launchd configuration and credentials remain unchanged. Do not execute the candidate installer directly or self-approve the new pin.
+Generation rollback switches the active pointer to the exact previous validated
+generation under the workload locks. It does not delete the newer generation or
+remove `preview_journal.py`; both generations remain available for audit and a
+later explicitly authorized activation. Installer/pin recovery is a separate
+paired-file restore from the protected backup described above. This does not
+initialize an active managed queue or activate `MACCI_MANAGED_QUEUE`. Existing
+launchd configuration and credentials remain unchanged. Do not execute the
+candidate installer directly or self-approve a new pin.

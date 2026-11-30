@@ -564,6 +564,13 @@ def inherited_lock(fd):
             or (info.st_dev, info.st_ino) != (expected.st_dev, expected.st_ino)):
         raise ValueError('Unsafe inherited worker lock')
     with os.fdopen(fd, 'a', closefd=True):
+        try:
+            # `pass_fds` preserves identity, not proof that the parent held flock.
+            # Acquire/check the shared open-file description before any work begins.
+            # A competing process with a separate description makes this fail closed.
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError('Inherited worker lock is busy') from None
         yield
 
 
