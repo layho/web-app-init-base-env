@@ -539,7 +539,7 @@ def test_failed_preview_deploy_exposes_disabled_automatic_replacement(client, mo
     from app import operations, preview_macci_target
 
     monkeypatch.setattr(operations, "deploy_status", lambda _: {"state": "update_held"})
-    monkeypatch.setattr(preview_macci_target, "rollback_observer_status", lambda: "verified")
+    monkeypatch.setattr(preview_macci_target, "rollback_observer_status", lambda: {"state": "verified", "checked_at": 123})
     monkeypatch.setenv("APP_BASE_PREVIEW", "1")
     path = "/api/v1/deploy/status"
     assert client.get(path).status_code == 401
@@ -547,7 +547,7 @@ def test_failed_preview_deploy_exposes_disabled_automatic_replacement(client, mo
         "username": "admin", "password": "A-very-strong-passphrase-123",
     }, headers={"Origin": "https://webapp.example"}).status_code == 200
     assert client.get(path).json() == {
-        "state": "update_held", "rollback_observer": "verified",
+        "state": "update_held", "rollback_observer": {"state": "verified", "checked_at": 123},
         "automatic_deployment_replacement": "disabled",
     }
     monkeypatch.delenv("APP_BASE_PREVIEW")

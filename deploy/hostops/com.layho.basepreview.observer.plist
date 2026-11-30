@@ -10,7 +10,7 @@
   <array>
     <string>/usr/bin/python3</string>
     <string>-I</string>
-    <string>/usr/local/libexec/basepreview/preview-observer.py</string>
+    <string>/private/etc/basepreview/observer/preview-observer.py</string>
     <string>observe</string>
   </array>
   <key>RunAtLoad</key>

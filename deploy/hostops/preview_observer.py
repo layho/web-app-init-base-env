@@ -23,12 +23,14 @@ import time
 
 
 CONFIG = Path("/private/etc/basepreview" if sys.platform == "darwin" else "/etc/basepreview")
+PROGRAM = CONFIG / "observer" / "preview-observer.py"
 STATE = CONFIG / "observer-state" if sys.platform == "darwin" else Path("/run/basepreview-observer")
 REPO = "layho/web-app-init-base-env"
 UNIT = "system/com.layho.basepreview.web" if sys.platform == "darwin" else "basepreview-web.service"
 CLEAN_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 INVOCATION = re.compile(r"[0-9a-f]{32}\Z")
+LINUX_LOADER_ENV = {"GLIBC_TUNABLES", "GCONV_PATH", "LOCPATH", "NLSPATH"}
 FAILURES = {"update_test_build_failed", "update_restart_failed", "update_dependencies_failed"}
 
 
@@ -39,20 +41,40 @@ def protected_directory(path):
             raise PermissionError("unprotected observer directory")
 
 
-def read(path, owner, limit, *, protected=False, tail=False, dir_fd=None):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+def same_entry(before, after):
+    return (before.st_dev, before.st_ino, before.st_uid, before.st_mode, before.st_nlink,
+            before.st_size, before.st_mtime_ns, before.st_ctime_ns) == (
+            after.st_dev, after.st_ino, after.st_uid, after.st_mode, after.st_nlink,
+            after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+
+
+@contextmanager
+def regular_file(path, owner, *, mask, maximum=None, parent=None):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_nlink != 1
-                or info.st_mode & (0o222 if protected else 0o022)):
+                or info.st_mode & mask):
             raise PermissionError("untrusted observer input")
-        if info.st_size > limit and not tail:
+        if maximum is not None and info.st_size > maximum:
             raise ValueError("oversized observer input")
-        if tail and info.st_size > limit:
-            os.lseek(fd, info.st_size - limit, os.SEEK_SET)
-        return os.read(fd, limit if tail else limit + 1)
+        yield fd, info
+        if not same_entry(info, os.stat(path, dir_fd=parent, follow_symlinks=False)):
+            raise PermissionError("observer input changed")
     finally:
         os.close(fd)
+
+
+def read(path, owner, limit, *, protected=False, tail=False, dir_fd=None):
+    with regular_file(path, owner, mask=0o222 if protected else 0o022,
+                      maximum=None if tail else limit, parent=dir_fd) as (fd, info):
+        with os.fdopen(os.dup(fd), "rb") as stream:
+            if tail and info.st_size > limit:
+                stream.seek(info.st_size - limit)
+            data = stream.read(limit if tail else limit + 1)
+        if len(data) > limit:
+            raise ValueError("oversized observer input")
+        return data
 
 
 def load_target():
@@ -66,9 +88,10 @@ def load_target():
             or target["service_uid"] <= 0 or target["service_uid"] == target["reader_uid"]):
         raise ValueError("invalid local Preview target")
     root = Path(target["checkout"])
-    if (not root.is_absolute() or root.resolve(strict=True) != root
-            or root.name != "web-app-init-base-env-preview" or root.stat().st_uid != target["service_uid"]):
+    if root.name != "web-app-init-base-env-preview":
         raise ValueError("invalid Preview checkout")
+    with anchored_directory(root, target["service_uid"]):
+        pass
     return target
 
 
@@ -77,20 +100,38 @@ def checkout_directory(path, owner, *, parent=None):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=parent)
     try:
         info = os.fstat(fd)
-        if info.st_uid != owner or info.st_mode & 0o022:
+        if owner is not None and (info.st_uid != owner or info.st_mode & 0o022):
             raise PermissionError("unexpected Preview checkout directory identity")
         yield fd
         current = os.stat(path, dir_fd=parent, follow_symlinks=False)
         if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
-                or current.st_uid != owner or current.st_mode & 0o022):
+                or current.st_mode != info.st_mode or current.st_uid != info.st_uid):
             raise PermissionError("Preview checkout directory changed")
     finally:
         os.close(fd)
 
 
+@contextmanager
+def anchored_directory(path, owner):
+    path = Path(path)
+    if path.anchor != "/" or len(path.parts) < 2 or ".." in path.parts:
+        raise ValueError("expected a canonical absolute Preview path")
+    with ExitStack() as stack:
+        fd = stack.enter_context(checkout_directory("/", None))
+        for part in path.parts[1:-1]:
+            fd = stack.enter_context(checkout_directory(part, None, parent=fd))
+        yield stack.enter_context(checkout_directory(path.name, owner, parent=fd))
+
+
+def read_operations(root, uid):
+    with anchored_directory(root, uid) as checkout:
+        with checkout_directory("logs", uid, parent=checkout) as logs:
+            return read("operations.tsv", uid, 1024 * 1024, tail=True, dir_fd=logs)
+
+
 def checkout_sha(root, uid):
     # Never follow a component of .git metadata or invoke checkout Git config.
-    with checkout_directory(root, uid) as checkout, checkout_directory(".git", uid, parent=checkout) as git:
+    with anchored_directory(root, uid) as checkout, checkout_directory(".git", uid, parent=checkout) as git:
         def branch_sha():
             try:
                 with ExitStack() as stack:
@@ -300,31 +341,18 @@ def last_rollback(log, failed, restored):
 def transaction(target, approval, failed, restored):
     """Read only the existing ledger. Treat its values as untrusted corroboration."""
     directory = Path(target["checkout"]).parent / ".basepreview-transactions"
-    path = directory / "deploy.sqlite3"
     uid = target["service_uid"]
-    if directory.resolve(strict=True) != directory or directory.lstat().st_uid != uid:
-        raise ValueError("unsafe transaction directory")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_nlink != 1
-                or info.st_mode & 0o077 or info.st_size > 16 * 1024 * 1024):
-            raise ValueError("unsafe transaction ledger")
-        # Parse a bounded snapshot with the same unprivileged UID that owns it.
-        # The privileged observer never loads an application-owned SQLite database.
-        command = ["/usr/bin/python3", "-I", str(Path(__file__).resolve()), "ledger"]
-        stat_before = os.fstat(fd)
-        with os.fdopen(os.dup(fd), "rb") as stream:
-            account = pwd.getpwuid(uid)
-            response = subprocess.check_output(
-                command, stdin=stream, timeout=3, user=uid, group=account.pw_gid,
-                extra_groups=(), cwd="/", env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
-            )
-        stat_after = os.fstat(fd)
-        if (stat_before.st_mtime_ns, stat_before.st_size) != (stat_after.st_mtime_ns, stat_after.st_size):
-            raise ValueError("transaction ledger changed during read")
-    finally:
-        os.close(fd)
+    with anchored_directory(directory, uid) as parent:
+        with regular_file("deploy.sqlite3", uid, mask=0o077, maximum=16 * 1024 * 1024,
+                          parent=parent) as (fd, _):
+            # Copy and parse the descriptor under the owning unprivileged UID.
+            command = ["/usr/bin/python3", "-I", str(PROGRAM), "ledger"]
+            with os.fdopen(os.dup(fd), "rb") as stream:
+                account = pwd.getpwuid(uid)
+                response = subprocess.check_output(
+                    command, stdin=stream, timeout=3, user=uid, group=account.pw_gid,
+                    extra_groups=(), cwd="/", env=CLEAN_ENV,
+                )
     operation, binding, expected, previous, state = json.loads(response)
     scope, candidate, principal, run, generation = json.loads(binding)
     if (state not in {"ROLLED_BACK", "RESTORED"} or expected != failed or previous != restored
@@ -360,26 +388,35 @@ def ledger():
 
 @contextmanager
 def transaction_fence(target):
-    path = Path(target["checkout"]).parent / ".basepreview-transactions/deploy.lock"
-    if path.parent.resolve(strict=True) != path.parent:
-        raise ValueError("unsafe Preview transaction directory")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != target["service_uid"]
-                or info.st_nlink != 1 or info.st_mode & 0o077):
-            raise ValueError("unsafe Preview transaction lock")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
-    finally:
-        os.close(fd)
+    directory = Path(target["checkout"]).parent / ".basepreview-transactions"
+    uid = target["service_uid"]
+    with anchored_directory(directory, uid) as parent:
+        with regular_file("deploy.lock", uid, mask=0o077, parent=parent) as (fd, info):
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            def verify_lock():
+                if not same_entry(info, os.stat("deploy.lock", dir_fd=parent, follow_symlinks=False)):
+                    raise PermissionError("Preview transaction lock changed")
+                with anchored_directory(directory, uid) as current:
+                    old, new = os.fstat(parent), os.fstat(current)
+                    if (old.st_dev, old.st_ino) != (new.st_dev, new.st_ino):
+                        raise PermissionError("Preview transaction directory changed")
+            yield verify_lock
+
+
+def updater_busy(root, uid):
+    with anchored_directory(root, uid) as checkout:
+        try:
+            os.stat(".webapp-deploy.lock", dir_fd=checkout, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return True
 
 
 def observe(target, now):
     protected_directory(STATE)
     root = Path(target["checkout"])
     uid = target["service_uid"]
-    if os.path.lexists(root / ".webapp-deploy.lock"):
+    if updater_busy(root, uid):
         raise ValueError("Preview updater is busy")
     approval_raw = read(CONFIG / "deployment.json", 0, 16384, protected=True)
     approval = json.loads(approval_raw)
@@ -392,11 +429,12 @@ def observe(target, now):
     history = read(STATE / "launch.json", 0, 4096, protected=True)
     launch = json.loads(history)
     actual = service_identity(target)
-    held = read(root / ".webapp-failed-sha", uid, 41)
+    with anchored_directory(root, uid) as checkout:
+        held = read(".webapp-failed-sha", uid, 41, dir_fd=checkout)
     if held.strip() != failed.encode("ascii") or checkout_sha(root, uid) != restored:
         raise ValueError("checkout or held SHA differs")
     start, finish, started, finished = last_rollback(
-        read(root / "logs/operations.tsv", uid, 1024 * 1024, tail=True), failed, restored)
+        read_operations(root, uid), failed, restored)
     previous, current = launch["previous"], launch["current"]
     if (launch["scope"] != {key: target[key] for key in ("host_id", "checkout", "service_uid")}
             or previous is None or previous["sha"] != failed or current["sha"] != restored
@@ -405,9 +443,12 @@ def observe(target, now):
             or actual[1] != current["invocation"]):
         raise ValueError("rollback lacks independent launch witnesses")
     operation = transaction(target, approval, failed, restored)
-    if (not healthy() or service_identity(target) != actual or os.path.lexists(root / ".webapp-deploy.lock")
+    with anchored_directory(root, uid) as checkout:
+        current_held = read(".webapp-failed-sha", uid, 41, dir_fd=checkout)
+    if (not healthy() or service_identity(target) != actual or updater_busy(root, uid)
             or history != read(STATE / "launch.json", 0, 4096, protected=True)
-            or held != read(root / ".webapp-failed-sha", uid, 41)
+            or held != current_held
+            or (start, finish, started, finished) != last_rollback(read_operations(root, uid), failed, restored)
             or checkout_sha(root, uid) != restored
             or approval_raw != read(CONFIG / "deployment.json", 0, 16384, protected=True)
             or transaction(target, approval, failed, restored) != operation):
@@ -422,6 +463,10 @@ def observe(target, now):
     }
 
 
+def loader_environment_present(environment):
+    return any(name.startswith("LD_") or name in LINUX_LOADER_ENV for name in environment)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("start", "start-macos", "observe", "ledger"))
@@ -430,7 +475,15 @@ def main():
         return ledger() if os.getuid() != 0 else 2
     if os.getuid() != 0 or os.geteuid() != 0:
         return 2
-    protected_directory(Path(__file__).resolve().parent)
+    if sys.platform == "linux" and loader_environment_present(os.environ):
+        print("Privileged Preview observer refuses an unexpected loader environment", file=sys.stderr)
+        return 2
+    os.chdir("/")
+    if Path(__file__) != PROGRAM:
+        return 2
+    protected_directory(PROGRAM.parent)
+    with regular_file(PROGRAM, 0, mask=0o222):
+        pass
     protected_directory(STATE)
     if args.action == "start-macos":
         if sys.platform != "darwin":
@@ -447,8 +500,9 @@ def main():
     target = None
     try:
         target = load_target()
-        with transaction_fence(target):
+        with transaction_fence(target) as verify_lock:
             observation = observe(target, int(time.time()))
+            verify_lock()
             atomic_write(output, observation, 0o444)
     except (OSError, ValueError, KeyError, TypeError, IndexError, HTTPException, subprocess.SubprocessError) as error:
         output.unlink(missing_ok=True)
@@ -463,7 +517,7 @@ def main():
         print(f"Preview rollback authorization unavailable ({type(error).__name__})", flush=True)
         return 1
     atomic_write(diagnostic, {"schema": 1, "host_id": target["host_id"],
-                              "checked_at": int(time.time()), "state": "verified"}, 0o444)
+                              "checked_at": observation["observed_at"], "state": "verified"}, 0o444)
     return 0
 
 
