@@ -41,9 +41,9 @@ def test_coordinator_hook_rejects_wrong_ancestor_and_allows_exact_fast_forward(t
     first_push, second_push = tmp_path / "first.git", tmp_path / "second.git"
     for attempt in (first_push, second_push):
         git(tmp_path, "clone", "--bare", src, attempt)
-    with pytest.raises(subprocess.CalledProcessError, match="returned non-zero") as blocked:
+    with pytest.raises(coordinator.LocalPushRefused) as blocked:
         coordinator.exact_push(first_push, base, candidate)
-    assert "unexpected advertised update" in blocked.value.output
+    assert "unexpected advertised update" in blocked.value.stderr
     assert git(remote, "rev-parse", ref).stdout.strip() == ancestor
     git(src, "push", remote, f"{base}:{ref}")
     coordinator.exact_push(second_push, base, candidate)
@@ -153,3 +153,90 @@ def test_coordinator_timeout_persists_exact_attempt_and_next_tick_only_reconcile
     assert not journal.pending()
     push.assert_called_once()
     queue.assert_not_called()
+
+
+@pytest.mark.parametrize("proof_kind", ["missing", "wrong-nonce", "symlink", "timeout"])
+def test_refusal_diagnostic_alone_never_proves_git_did_not_send(tmp_path, monkeypatch, proof_kind):
+    def fail(command, *, env, **_):
+        from pathlib import Path
+
+        proof = Path(env["V060_REJECTION_FILE"])
+        nonce = env["V060_REJECTION_NONCE"]
+        if proof_kind == "symlink":
+            link_target = tmp_path / "target"
+            link_target.write_text(nonce + "\n")
+            link_target.chmod(0o600)
+            proof.symlink_to(link_target)
+        elif proof_kind in {"wrong-nonce", "timeout"}:
+            proof.write_text((nonce if proof_kind == "timeout" else "0" * 64) + "\n")
+            proof.chmod(0o600)
+        if proof_kind == "timeout":
+            raise subprocess.TimeoutExpired(command, 90)
+        raise subprocess.CalledProcessError(1, command, "", "Preview ref guard: unexpected advertised update")
+
+    monkeypatch.setattr(coordinator.subprocess, "run", fail)
+    with pytest.raises(subprocess.SubprocessError) as error:
+        coordinator.exact_push(tmp_path, B, C)
+    assert not isinstance(error.value, coordinator.LocalPushRefused)
+
+
+def test_restart_recovers_only_the_exact_persisted_pre_push_refusal(tmp_path, monkeypatch):
+    journal = PreviewJournal(tmp_path / "preview-integration.sqlite3")
+    nonce = "1" * 64
+    journal.prepare(227, H, B, C, refusal_nonce=nonce)
+    proof = journal.refusal_path(nonce)
+    proof.write_text(nonce + "\n")
+    proof.chmod(0o600)
+    monkeypatch.setattr(coordinator, "ROOT", tmp_path)
+    monkeypatch.setattr(coordinator, "read_token", lambda: "unused")
+    monkeypatch.setattr(coordinator.sys, "argv", ["merge_preview.py"])
+    monkeypatch.setenv("MACCI_MANAGED_QUEUE", "0")
+    remote = Mock(side_effect=AssertionError("local refusal does not require a remote result"))
+    monkeypatch.setattr(coordinator, "api", remote)
+    monkeypatch.setattr(coordinator, "all_pages", remote)
+    assert coordinator.main() == 0
+    assert not journal.pending()
+    assert journal.history()[0]["state"] == "REJECTED"
+    assert not proof.exists()
+    remote.assert_not_called()
+
+
+def test_exact_updater_keeps_fence_after_supervisor_closes_its_copy(tmp_path, monkeypatch):
+    import fcntl
+    import sys
+
+    from deploy.hostops.preview_transaction import LinuxPreviewService
+
+    if sys.platform != "linux":
+        pytest.skip("isolated Linux updater fixture")
+    root = tmp_path / "web-app-init-base-env-preview"
+    manage = root / "deploy/macmini/manage.sh"
+    manage.parent.mkdir(parents=True)
+    lock = root / "transaction.lock"
+    fd = os.open(lock, os.O_CREAT | os.O_RDONLY, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    manage.write_text(
+        "/usr/bin/python3 -I - <<'PY'\n"
+        "import fcntl, os\n"
+        "other = os.open('transaction.lock', os.O_RDONLY)\n"
+        "try:\n"
+        "    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "except BlockingIOError:\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(4)\n"
+        "PY\n"
+    )
+    service = LinuxPreviewService()
+    service.root = root
+
+    def updater_child(command, *, pass_fds, **kwargs):
+        assert pass_fds == (fd,)
+        # The child is the last owner of the original open file description.
+        with subprocess.Popen(command, pass_fds=pass_fds, **kwargs) as child:
+            os.close(fd)
+            return subprocess.CompletedProcess(command, child.wait(timeout=5))
+
+    monkeypatch.setattr(subprocess, "run", updater_child)
+    assert service.update(C, fence_fd=fd)
+    with lock.open("rb") as released:
+        fcntl.flock(released, fcntl.LOCK_EX | fcntl.LOCK_NB)

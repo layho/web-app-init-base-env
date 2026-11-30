@@ -76,6 +76,10 @@ class RejectionTests(unittest.TestCase):
         for output in ("fatal: connection reset","!\t"+C+":refs/heads/main\t[rejected] (fetch first)","!\t"+C+":refs/heads/preview\t[remote failure] (failed to report status)"):
             self.assertFalse(definitive_push_rejection(error(output)))
         self.assertFalse(definitive_push_rejection(subprocess.TimeoutExpired(["git"],90)))
+        forged = subprocess.CalledProcessError(
+            1, ["git"], "", "!\t" + C + ":refs/heads/preview\t[rejected] (fetch first)",
+        )
+        self.assertFalse(definitive_push_rejection(forged))
 
 
 class PreparedCancellationTests(unittest.TestCase):

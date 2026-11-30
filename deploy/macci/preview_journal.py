@@ -44,6 +44,7 @@ class PreviewJournal:
                 head TEXT NOT NULL, base TEXT NOT NULL, candidate TEXT NOT NULL,
                 state TEXT NOT NULL, created INTEGER NOT NULL, finished INTEGER)""")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_pending_preview ON preview_attempts(state) WHERE state='PENDING'")
+            db.execute("CREATE TABLE IF NOT EXISTS preview_refusal (seq INTEGER PRIMARY KEY, nonce TEXT NOT NULL)")
 
     @contextmanager
     def tx(self):
@@ -154,13 +155,15 @@ class PreviewJournal:
                 db.execute("INSERT INTO integration_events(job,event,at) VALUES(?,?,?)",(job,"PREPARED",now))
             return job
 
-    def prepare(self,number,head,base,candidate,changed_files=None):
+    def prepare(self,number,head,base,candidate,changed_files=None,*,refusal_nonce=None):
         """In managed mode, consume the exact PREPARED reservation atomically."""
 
         if type(number) is not int or number<=0:
             raise ValueError("invalid PR")
         for value in (head,base,candidate):
             _sha(value)
+        if refusal_nonce is not None:
+            self.refusal_path(refusal_nonce)
         with self.tx() as db:
             if db.execute("SELECT 1 FROM preview_attempts WHERE state='PENDING'").fetchone():
                 raise ValueError("previous push unresolved")
@@ -180,8 +183,23 @@ class PreviewJournal:
                     raise ValueError("candidate exceeds prepared reservation")
                 db.execute("UPDATE integration_jobs SET state='UNKNOWN' WHERE id=?",(row["id"],))
                 db.execute("INSERT INTO integration_events(job,event,at) VALUES(?,?,?)",(row["id"],"PUSH_STARTED",int(time.time())))
-            db.execute("INSERT INTO preview_attempts(pr,head,base,candidate,state,created) VALUES(?,?,?,?,'PENDING',?)",
-                       (number,head,base,candidate,int(time.time())))
+            cursor = db.execute("INSERT INTO preview_attempts(pr,head,base,candidate,state,created) VALUES(?,?,?,?,'PENDING',?)",
+                                (number,head,base,candidate,int(time.time())))
+            if refusal_nonce is not None:
+                db.execute("INSERT INTO preview_refusal VALUES (?,?)", (cursor.lastrowid, refusal_nonce))
+
+    def refusal_path(self, nonce):
+        if not isinstance(nonce, str) or re.fullmatch(r"[0-9a-f]{64}", nonce) is None:
+            raise ValueError("invalid Preview refusal proof identity")
+        return self.path.with_name(f".{self.path.name}.refused-{nonce}")
+
+    def pending_refusal(self):
+        with self.tx() as db:
+            row = db.execute(
+                "SELECT pr,head,base,candidate,nonce FROM preview_attempts JOIN preview_refusal USING(seq) "
+                "WHERE state='PENDING'"
+            ).fetchone()
+            return tuple(row) if row else None
 
     @staticmethod
     def _finish_reservation(db,number,head,base):
@@ -207,6 +225,7 @@ class PreviewJournal:
             if changed!=1:
                 raise ValueError("pending attempt mismatch")
             self._finish_reservation(db,number,head,base)
+            db.execute("DELETE FROM preview_refusal WHERE seq IN (SELECT seq FROM preview_attempts WHERE state='INTEGRATED')")
 
     def reject_without_push(self,number,head,base,candidate,actual):
         """Only for a definitive remote rejection, never a timeout/lost reply.
@@ -216,6 +235,11 @@ class PreviewJournal:
         """
         if _sha(actual)!=_sha(base):
             return False
+        self.reject_local_push(number,head,base,candidate)
+        return True
+
+    def reject_local_push(self,number,head,base,candidate):
+        """Close only the exact attempt after the caller proves it was not sent."""
         with self.tx() as db:
             row=db.execute("SELECT * FROM preview_attempts WHERE state='PENDING'").fetchone()
             if row is None or (row["pr"],row["head"],row["base"],row["candidate"])!=(number,head,base,candidate):
@@ -228,7 +252,7 @@ class PreviewJournal:
                 db.execute("UPDATE integration_jobs SET state='PREPARED' WHERE id=?",(job,))
                 db.execute("INSERT INTO integration_events(job,event,at) VALUES(?,?,?)",(job,"PUSH_REJECTED",int(time.time())))
             db.execute("UPDATE preview_attempts SET state='REJECTED',finished=? WHERE seq=?",(int(time.time()),row["seq"]))
-            return True
+            db.execute("DELETE FROM preview_refusal WHERE seq=?", (row["seq"],))
 
     def reconcile(self,read_preview):
         with self.tx() as db:
@@ -243,6 +267,7 @@ class PreviewJournal:
             db.execute("UPDATE preview_attempts SET state='INTEGRATED',finished=? WHERE seq=?",
                        (int(time.time()),row["seq"]))
             self._finish_reservation(db,row["pr"],row["head"],row["base"])
+            db.execute("DELETE FROM preview_refusal WHERE seq=?", (row["seq"],))
             return True
 
     def prepared(self):

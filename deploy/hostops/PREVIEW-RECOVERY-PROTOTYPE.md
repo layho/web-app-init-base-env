@@ -8,14 +8,21 @@ continues to block automatic failed-deployment replacement.
   repository, rejects mismatched receiver-advertised old OIDs, and relies on
   Git's normal remote comparison for updates that race the advertisement.
   Transport ambiguity leaves the attempt pending. Later ticks stop until the
-  exact remote candidate is observed. The tick confirming it does no new work.
+  exact remote candidate is observed. The trusted pre-push hook can prove a
+  particular attempt was refused locally through a private nonce-bound file
+  beside the journal. It can be reconciled even when the coordinator exits
+  before recording the refusal. Missing or incomplete proof after a crash
+  still requires remote reconciliation. Remote stderr is never used as proof.
+  A reconciliation tick does no new work.
   The operations page exposes the exact attempt and the task-board escalation.
 - The exact deployment entry joins the protected Linux fence when the fixed
   `/etc/basepreview/recovery` directory has been installed. Its root-owned
   `transaction.lock` is mode 0640 with a dedicated `basepreview-fence` group
   for read-only lock descriptors. The lock cannot be created or repaired by
   the caller. A provisioning error blocks the transaction before its existing
-  deployment ledger is touched. Existing sites without the directory keep
+  deployment ledger is touched. The exact updater inherits the file descriptor
+  so the lock remains held if its supervising Python process exits while the
+  updater runs. Existing sites without the directory keep
   their existing local deployment fence.
 - The isolated broker verifies the complete startup image against an
   independently pinned manifest. It opens every component without following

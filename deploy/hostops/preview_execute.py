@@ -106,8 +106,8 @@ def exact_deployment_fence():
     reader_gid = grp.getgrnam(FENCE_GROUP).gr_gid
     if reader_gid == 0:
         raise PermissionError("Preview recovery requires its dedicated fence group")
-    with protected_fence(RECOVERY_DIRECTORY, reader_gid=reader_gid):
-        yield
+    with protected_fence(RECOVERY_DIRECTORY, reader_gid=reader_gid) as fd:
+        yield fd
 
 
 def main(argv=None):

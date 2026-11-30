@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import sqlite3
 import subprocess
@@ -51,6 +52,8 @@ test -n "$local_ref" && test -z "$extra" &&
     test "$remote_ref" = refs/heads/preview &&
     test "$new" = "$V060_EXPECTED_NEW" &&
     test "$old" = "$V060_EXPECTED_OLD" || {
+    # Exclusive local proof. Git propagates only a generic failure code.
+    (set -C; umask 077; printf '%s\n' "$V060_REJECTION_NONCE" > "$V060_REJECTION_FILE") || exit 40
     printf '%s\n' 'Preview ref guard: unexpected advertised update' >&2
     exit 41
 }
@@ -678,7 +681,11 @@ def git(folder, *args):
         env=env, text=True, stderr=subprocess.STDOUT, timeout=90).strip()
 
 
-def exact_push(folder, base, candidate):
+class LocalPushRefused(subprocess.CalledProcessError):
+    """The invocation-specific trusted pre-push hook refused before sending."""
+
+
+def exact_push(folder, base, candidate, *, refusal=None):
     """Require the receiver's advertised old OID and use normal fast-forward push."""
     if not valid(base) or not valid(candidate) or base == candidate:
         raise ValueError("invalid exact Preview push")
@@ -690,14 +697,36 @@ def exact_push(folder, base, candidate):
     with hook.open("x", encoding="ascii") as stream:
         stream.write(EXACT_PUSH_HOOK)
     hook.chmod(0o500)
+    proof, nonce = refusal if refusal is not None else (hooks / "refused", secrets.token_hex(32))
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                GIT_TERMINAL_PROMPT="0", GIT_SSH_COMMAND="ssh -o BatchMode=yes",
-               V060_EXPECTED_REMOTE=REMOTE, V060_EXPECTED_OLD=base, V060_EXPECTED_NEW=candidate)
-    return subprocess.check_output(
-        ["git", "-C", str(folder), "-c", f"core.hooksPath={hooks}",
-         "-c", "push.followTags=false", "push", "--porcelain", REMOTE, candidate + ":" + TARGET],
-        env=env, text=True, stderr=subprocess.STDOUT, timeout=90)
+               V060_EXPECTED_REMOTE=REMOTE, V060_EXPECTED_OLD=base, V060_EXPECTED_NEW=candidate,
+               V060_REJECTION_FILE=str(proof), V060_REJECTION_NONCE=nonce)
+    try:
+        return subprocess.run(
+            ["git", "-C", str(folder), "-c", f"core.hooksPath={hooks}",
+             "-c", "push.followTags=false", "push", "--porcelain", REMOTE, candidate + ":" + TARGET],
+            env=env, text=True, capture_output=True, check=True, timeout=90).stdout
+    except subprocess.CalledProcessError as error:
+        # A remote or SSH diagnostic cannot substitute for the hook's local
+        # proof. A timeout, killed client, missing or incomplete proof is unknown.
+        if error.returncode == 1 and local_refusal_proven(proof, nonce):
+            raise LocalPushRefused(error.returncode, error.cmd, error.stdout, error.stderr) from error
+        raise
+
+
+def local_refusal_proven(path, nonce):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            expected = (nonce + "\n").encode("ascii")
+            return (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
+                    and info.st_size == len(expected) and stream.read(len(expected) + 1) == expected)
+    except OSError:
+        return False
 
 
 def verify_candidate(folder, base, head, candidate, required):
@@ -714,7 +743,7 @@ def verify_candidate(folder, base, head, candidate, required):
 
 
 def definitive_push_rejection(exc):
-    """Only parse a single porcelain status for the exact target ref.
+    """Only parse a single stdout porcelain status for the exact target ref.
 
     Never infer rejection from generic stderr, transport failure or timeout.
     """
@@ -779,9 +808,16 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
             except ReservationBlocked as exc:
                 print(f"PR #{number}: reservation deferred: {exc}",flush=True)
                 return False
-        journal.prepare(number, head, base, merge, changed_files=changed_files)
+        nonce = secrets.token_hex(32)
+        proof = journal.refusal_path(nonce)
+        journal.prepare(number, head, base, merge, changed_files=changed_files, refusal_nonce=nonce)
         try:
-            exact_push(folder, base, merge)
+            exact_push(folder, base, merge, refusal=(proof, nonce))
+        except LocalPushRefused:
+            journal.reject_local_push(number, head, base, merge)
+            proof.unlink(missing_ok=True)
+            print(f"PR #{number}: advertised ref changed before push; fresh gates required", flush=True)
+            return True  # End the tick. The next one must fetch and authorize again.
         except subprocess.CalledProcessError as exc:
             if definitive_push_rejection(exc):
                 actual=api(token,"/branches/preview")["commit"]["sha"]
@@ -851,6 +887,17 @@ def main():
                 from preview_journal import PreviewJournal
                 journal = PreviewJournal(ROOT / ("integration-queue.sqlite3" if managed_queue else "preview-integration.sqlite3"))
                 # Never dispatch another push while an earlier outcome is unknown.
+                refused = journal.pending_refusal()
+                if refused is not None:
+                    *attempt, nonce = refused
+                    proof = journal.refusal_path(nonce)
+                    if local_refusal_proven(proof, nonce):
+                        # The hook creates proof only on a branch that exits
+                        # before Git can send, even if the parent was killed.
+                        journal.reject_local_push(*attempt)
+                        proof.unlink(missing_ok=True)
+                        print("Preview coordinator: local refusal reconciled; fresh gates required", flush=True)
+                        return 0
                 had_pending = journal.pending()
                 if not journal.reconcile(lambda: api(token, "/branches/preview")["commit"]["sha"]):
                     print("Preview coordinator blocked: unresolved integration journal", flush=True)

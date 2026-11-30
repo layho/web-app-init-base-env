@@ -162,7 +162,7 @@ class PreviewTransaction:
             sort_keys=True, separators=(",", ":"),
         )
         operation = hashlib.sha256(binding.encode()).hexdigest()
-        with self._locked() as db:
+        with self._host_fence() as fence_fd, self._local_locked() as db:
             lease = db.execute(
                 "SELECT approval, record FROM lease WHERE generation=?", (generation,)
             ).fetchone()
@@ -203,7 +203,10 @@ class PreviewTransaction:
             with db:
                 db.execute("INSERT INTO deploy VALUES (?, ?, ?, ?, ?)",
                            (operation, binding, expected, before.running_sha, "DISPATCHED"))
-            success = self.service.update(expected)
+            # The live updater keeps the same open-file-description lock if
+            # the Python supervisor dies before the child completes its write.
+            success = (self.service.update(expected) if fence_fd is None else
+                       self.service.update(expected, fence_fd=fence_fd))
             after = self.service.observe()
             if success and self._healthy(after, expected) and self.service.checkout_sha() == expected:
                 state = "COMMITTED"
@@ -244,7 +247,7 @@ class PreviewUpdater:
         )
         return result.stdout.strip()
 
-    def update(self, sha):
+    def update(self, sha, *, fence_fd=None):
         if sys.platform != self.platform or self.root.is_symlink():
             raise ValueError("A dedicated Preview checkout is required")
         script = self.root / "deploy/macmini/manage.sh"
@@ -256,6 +259,7 @@ class PreviewUpdater:
         result = subprocess.run(
             command,
             cwd=self.root, stdin=subprocess.DEVNULL,
+            pass_fds=() if fence_fd is None else (fence_fd,),
             env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin", "APP_INIT_SYSTEM_SERVICE": "1"},
         )
         return result.returncode == 0

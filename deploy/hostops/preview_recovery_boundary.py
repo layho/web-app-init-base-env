@@ -74,7 +74,7 @@ def protected_fence(directory, *, owner=0, reader_gid=None):
             current = os.stat(name, dir_fd=parent, follow_symlinks=False)
             if not _same_inode(before, current) or not trusted(current):
                 raise PermissionError("Preview fence replaced before acquisition")
-            yield
+            yield fd
             current = os.stat(name, dir_fd=parent, follow_symlinks=False)
             if not _same_inode(before, current) or not trusted(current):
                 raise PermissionError("Preview fence changed during transaction")

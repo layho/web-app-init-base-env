@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 import merge_preview as m
+from preview_journal import PreviewJournal
 
 B, H, C, D = "b"*40, "a"*40, "c"*40, "d"*40
 
@@ -210,8 +211,9 @@ class MergeTests(unittest.TestCase):
     @patch.object(m,"authorization",return_value=(H,B,C,B))
     def test_exact_nonforce_preview_push(self,auth,git,verify,api,frozen):
         api.side_effect=[{"commit":{"sha":C}},{"merged":True}]
-        with patch.object(m, "exact_push") as push:
-            self.assertTrue(m.merge_one("fake",7,journal=unittest.mock.Mock()))
+        with tempfile.TemporaryDirectory() as state, patch.object(m, "exact_push") as push:
+            journal = PreviewJournal(Path(state) / "attempts.sqlite3")
+            self.assertTrue(m.merge_one("fake",7,journal=journal))
             self.assertEqual(push.call_args.args[1:], (B, C))
             push.reset_mock()
             self.assertFalse(m.merge_one("fake",7,True))
@@ -413,10 +415,12 @@ class MergeTests(unittest.TestCase):
                         return move_preview_after_fetch(*args)
 
                     approve.side_effect = approval
-                    with self.assertRaises(subprocess.CalledProcessError) as blocked:
-                        m.merge_one("unused", 7, journal=unittest.mock.Mock())
-                self.assertIn("unexpected advertised update", blocked.exception.stdout)
-                self.assertFalse(m.definitive_push_rejection(blocked.exception))
+                    journal = PreviewJournal(Path(folder) / "attempts.sqlite3")
+                    with patch.object(m, "api") as api:
+                        self.assertTrue(m.merge_one("unused", 7, journal=journal))
+                        api.assert_not_called()
+                    self.assertFalse(journal.pending())
+                    self.assertEqual(journal.history()[0]["state"], "REJECTED")
                 self.assertEqual(m.git(remote, "rev-parse", "refs/heads/preview"), competing)
                 self.assertEqual(m.git(remote, "rev-parse", "refs/heads/main"), base)
 
