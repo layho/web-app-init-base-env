@@ -420,3 +420,12 @@ def test_manual_merge_recognizes_exact_published_preview(monkeypatch):
     monkeypatch.setattr(m.subprocess, "run", lambda args, **kw: commands.append(args))
     assert m.request_merge(71, HEAD, BASE)["accepted"] is True
     assert len(commands) == 1
+
+
+def test_dedicated_preview_without_target_does_not_read_github(monkeypatch, tmp_path):
+    setup(monkeypatch)
+    monkeypatch.setattr(m.preview_macci_target, "CONFIG", tmp_path / "missing.json")
+    monkeypatch.setattr(m.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_name="_basepreview"))
+    monkeypatch.setattr(m, "api", lambda *_: pytest.fail("missing pin must stop before GitHub"))
+    with pytest.raises(m.ManualActionError, match="请求通道尚未配置"):
+        m.request_test(71, HEAD, BASE)

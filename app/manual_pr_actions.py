@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import json
 import os
+import pwd
 from pathlib import Path
 import re
 import stat
@@ -205,8 +206,13 @@ def request_test(number, head, base):
                 return queue_preview_test(number, head, base, target)
             if os.getuid() != target["reader_uid"]:
                 raise ManualActionError("当前服务身份不在 Preview/MacCI 目标配置中")
-        elif not TEST_RUNNER.exists():
-            raise ManualActionError("跨 UID MacCI 请求通道尚未配置，未提交测试")
+        else:
+            try:
+                account = pwd.getpwuid(os.getuid()).pw_name
+            except KeyError:
+                raise ManualActionError("无法确认本机 Preview 服务身份") from None
+            if account in {"_basepreview", "basepreview"}:
+                raise ManualActionError("跨 UID MacCI 请求通道尚未配置，未提交测试")
     _, merge = current_pr(number, head, base)
     repo, _ = action_scope()
     trusted_runner(TEST_RUNNER)
