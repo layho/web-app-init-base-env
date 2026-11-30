@@ -7,11 +7,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import sqlite3
 import stat
 import subprocess
 import sys
 
+from app.control_authz.canonical import candidate_id_for
+from app.control_identity.lease import LEASE_TTL, new_token, phase_subject, token_hash
 from deploy.hostops.preview_preflight import observe_preview
 
 
@@ -20,11 +23,12 @@ class PreviewBusy(RuntimeError):
 
 
 class PreviewTransaction:
-    def __init__(self, state_dir: Path, authority, service, *, clock):
+    def __init__(self, state_dir: Path, authority, service, *, clock, approval_resolver=None):
         self.directory = state_dir
         self.authority = authority
         self.service = service
         self.clock = clock
+        self._approval_resolver = approval_resolver
 
     @contextmanager
     def _locked(self):
@@ -58,6 +62,10 @@ class PreviewTransaction:
                     "binding TEXT NOT NULL, expected TEXT NOT NULL, previous TEXT NOT NULL, "
                     "state TEXT NOT NULL)"
                 )
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS lease (generation INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    "approval TEXT UNIQUE NOT NULL, record TEXT NOT NULL)"
+                )
                 yield db
         finally:
             os.close(fd)
@@ -65,6 +73,86 @@ class PreviewTransaction:
     @staticmethod
     def _healthy(observation, sha):
         return observation.service_active and observation.listener_healthy and observation.running_sha == sha
+
+    def issue(self, candidate):
+        """Issue a one-use lease from the configured server approval authority."""
+        if self._approval_resolver is None:
+            raise PermissionError("Preview approval authority is unavailable")
+        target = self.authority.target
+        principal = self.authority.principal
+        if candidate.candidate_id != candidate_id_for(
+            target.repo_id, candidate.task_id, candidate.head, candidate.base,
+            candidate.merge, candidate.tree,
+        ):
+            raise ValueError("Candidate identity does not match")
+        with self._locked() as db, db:
+            now = self.clock()
+            approval = self._approval_resolver(target, principal, candidate, now)
+            if not isinstance(approval, str) or not approval:
+                raise PermissionError("Trusted Preview approval is required")
+            if db.execute("SELECT 1 FROM lease WHERE approval=?", (approval,)).fetchone():
+                raise PreviewBusy("Preview approval has already issued a lease")
+            if db.execute("SELECT 1 FROM deploy WHERE state IN ('DISPATCHED', 'UNKNOWN')").fetchone():
+                raise PreviewBusy("Preview deployment requires reconciliation")
+            # There can only be one outstanding lease for this fixed host service.
+            if any(json.loads(record)["expires_at"] > now
+                   for (record,) in db.execute("SELECT record FROM lease ORDER BY generation DESC LIMIT 1")):
+                raise PreviewBusy("Preview lease is already active")
+            token = new_token()
+            run_id = "run_" + secrets.token_hex(16)
+            cursor = db.execute("INSERT INTO lease (approval, record) VALUES (?, '{}')", (approval,))
+            generation = cursor.lastrowid
+            run = {
+                **asdict(candidate), "run_id": run_id, "state": "RUNNING",
+                "scope": target.repo_id, "operation_scope": "deploy.switch",
+                "principal_id": principal.principal_id, "generation": generation,
+                "token_hash": token_hash(token), "expires_at": now + LEASE_TTL,
+                "app_id": target.app_id, "producer_id": principal.producer_id,
+                "stream_id": principal.stream_id, "phase": "deploy",
+                "subject": phase_subject("deploy", candidate.task_id, candidate.candidate_id),
+            }
+            self.authority.verify(
+                run=run, run_id=run_id, token=token, generation=generation, now=now,
+                candidate=candidate, operation="deploy.switch",
+                host_id=target.host_id, service_id=target.service_id,
+            )
+            db.execute("UPDATE lease SET record=? WHERE generation=?", (json.dumps(run), generation))
+            return run_id, token, generation
+
+    def execute(self, *, run_id, token, generation, candidate):
+        """Server entry: resolve the run from durable state, never from a request."""
+        with self._locked() as db:
+            row = db.execute("SELECT record FROM lease WHERE generation=?", (generation,)).fetchone()
+        if row is None:
+            raise PermissionError("Preview lease does not exist")
+        self.recover()
+        return self.deploy(run=json.loads(row[0]), run_id=run_id, token=token,
+                           generation=generation, candidate=candidate)
+
+    def recover(self):
+        """Reconcile a completed child without replaying an interrupted effect."""
+        with self._locked() as db, db:
+            pending = db.execute(
+                "SELECT operation, expected, previous FROM deploy "
+                "WHERE state IN ('DISPATCHED', 'UNKNOWN')"
+            ).fetchall()
+            if not pending or not self.service.quiescent():
+                return []
+            after = self.service.observe()
+            checkout = self.service.checkout_sha()
+            if not self.service.quiescent():
+                return []
+            completed = []
+            for operation, expected, previous in pending:
+                if checkout == expected and self._healthy(after, expected):
+                    state = "COMMITTED"
+                elif checkout == previous and self._healthy(after, previous):
+                    state = "RESTORED"
+                else:
+                    continue
+                db.execute("UPDATE deploy SET state=? WHERE operation=?", (state, operation))
+                completed.append((operation, state))
+            return completed
 
     def deploy(self, *, run, run_id, token, generation, candidate):
         target = self.authority.target
@@ -122,12 +210,15 @@ class PreviewTransaction:
             ).fetchall()
 
 
-class MacOSPreviewService:
+class PreviewUpdater:
     def __init__(self):
         self.root = Path.home() / "web-app-init-base-env-preview"
 
     def observe(self):
         return observe_preview(self.root)
+
+    def quiescent(self):
+        return not os.path.lexists(self.root / ".webapp-deploy.lock")
 
     def checkout_sha(self):
         result = subprocess.run(
@@ -137,8 +228,8 @@ class MacOSPreviewService:
         return result.stdout.strip()
 
     def update(self, sha):
-        if sys.platform != "darwin" or self.root.is_symlink():
-            raise ValueError("A dedicated macOS Preview checkout is required")
+        if sys.platform != self.platform or self.root.is_symlink():
+            raise ValueError("A dedicated Preview checkout is required")
         script = self.root / "deploy/macmini/manage.sh"
         if script.is_symlink() or script.resolve() != script:
             raise ValueError("Unsafe Preview updater path")
@@ -148,3 +239,11 @@ class MacOSPreviewService:
             env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin", "APP_INIT_SYSTEM_SERVICE": "1"},
         )
         return result.returncode == 0
+
+
+class MacOSPreviewService(PreviewUpdater):
+    platform = "darwin"
+
+
+class LinuxPreviewService(PreviewUpdater):
+    platform = "linux"

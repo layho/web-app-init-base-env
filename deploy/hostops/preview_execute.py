@@ -1,0 +1,87 @@
+"""Local operator entry for a root-approved, exact Preview deployment."""
+
+from dataclasses import asdict
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import time
+
+from app.control_authz.principal import Principal
+from app.control_joint.preview_authority import DeploymentCandidate, PreviewAuthority, PreviewTarget
+from deploy.hostops.preview_transaction import LinuxPreviewService, MacOSPreviewService, PreviewTransaction
+
+
+APPROVAL = Path("/etc/basepreview/deployment.json")
+REPOSITORY = "layho/web-app-init-base-env"
+
+
+def read_approval():
+    path = APPROVAL.parent.resolve(strict=True)
+    for directory in (path, *path.parents):
+        info = directory.stat()
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            raise PermissionError("Preview approval directory is not administrator-controlled")
+    fd = os.open(path / APPROVAL.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                or info.st_nlink != 1 or info.st_mode & 0o222):
+            raise PermissionError("Preview approval must be a read-only administrator file")
+        data = stream.read(16385)
+    if len(data) > 16384:
+        raise ValueError("Preview approval exceeds the approved size")
+    return json.loads(data), hashlib.sha256(data).hexdigest()
+
+
+def main():
+    approval, digest = read_approval()
+    clock = lambda: int(time.time())
+    if (os.getuid() == 0 or type(approval["executor_uid"]) is not int
+            or approval["executor_uid"] != os.getuid()
+            or approval["environment"] != "preview" or approval["repository"] != REPOSITORY
+            or type(approval["expires_at"]) is not int or approval["expires_at"] <= clock()):
+        raise PermissionError("No active Preview deployment approval for this account")
+    target = PreviewTarget(REPOSITORY, "basepreview", approval["host_id"])
+    candidate = DeploymentCandidate(**approval["candidate"])
+    principal = Principal(
+        f"preview-operator:{os.getuid()}", "host", target.repo_id, target.app_id,
+        "basepreview-deployer", "basepreview-deploy",
+        frozenset({"deploy", f"task:{candidate.task_id}"}), "host_deployer",
+    )
+    factory = {"darwin": MacOSPreviewService, "linux": LinuxPreviewService}.get(sys.platform)
+    if factory is None:
+        raise RuntimeError("Unsupported Preview host")
+
+    def resolve(bound_target, bound_principal, bound_candidate, now):
+        current, current_digest = read_approval()
+        if (current_digest == digest and current["expires_at"] > now
+                and bound_target == target and bound_principal == principal
+                and asdict(bound_candidate) == current["candidate"]):
+            return digest
+        return None
+
+    executor = PreviewTransaction(
+        Path.home() / ".basepreview-transactions", PreviewAuthority(target, principal), factory(),
+        clock=clock, approval_resolver=resolve,
+    )
+    reconciled = executor.recover()
+    if reconciled:
+        print(json.dumps({"reconciled": reconciled}))
+        return 0
+    run_id, token, generation = executor.issue(candidate)
+    if resolve(target, principal, candidate, clock()) is None:
+        raise PermissionError("Preview approval changed before dispatch")
+    state = executor.execute(run_id=run_id, token=token, generation=generation, candidate=candidate)
+    print(json.dumps({"state": state, "run_id": run_id}))
+    return 0 if state in {"COMMITTED", "UNCHANGED"} else 1
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, RuntimeError, KeyError) as error:
+        print(f"Preview execution blocked: {type(error).__name__}", file=sys.stderr)
+        raise SystemExit(2)

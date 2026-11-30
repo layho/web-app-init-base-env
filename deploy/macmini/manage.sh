@@ -385,6 +385,13 @@ feedback() {
   return "$tasks_rc"
 }
 restart_web() {
+  if [[ "$OSTYPE" == linux* ]] && test "${TRACK_BRANCH:-}" = preview; then
+    test "$WEB" = com.layho.basepreview.web &&
+      test "$( /usr/bin/systemctl show basepreview-web.service --property=WorkingDirectory --value)" = "$ROOT" ||
+      return 1
+    /usr/bin/systemctl --no-ask-password restart basepreview-web.service
+    return
+  fi
   if test "${APP_INIT_SYSTEM_SERVICE:-}" != "1"; then
     launchctl kickstart -k "gui/$(id -u)/$WEB"
     return
@@ -543,8 +550,12 @@ update() {
   record_operation update_started "$old"
   assert_main; load_env
   if test -n "$expected"; then
+    local preview_socket='%2Fprivate%2Ftmp%2Fcom.layho.basepreview'
+    if [[ "$OSTYPE" == linux* ]]; then
+      preview_socket='%2Frun%2Fbasepreview-postgres'
+    fi
     preview_exact_target "$expected" &&
-      test "${DATABASE_URL:-}" = 'postgresql+psycopg://app_owner@/postgres?host=%2Fprivate%2Ftmp%2Fcom.layho.basepreview' ||
+      test "${DATABASE_URL:-}" = "postgresql+psycopg://app_owner@/postgres?host=$preview_socket" ||
       { log 'Exact update requires the dedicated Preview database socket'; exit 1; }
   fi
   UPDATE_FAILURE=update_fetch_failed

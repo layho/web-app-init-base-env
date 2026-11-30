@@ -75,3 +75,64 @@ def test_denied_authorization_cannot_dispatch(deployment):
         executor.deploy(**request)
     service.observe.assert_not_called()
     service.update.assert_not_called()
+
+
+def test_issued_lease_dispatches_and_recovers_without_replay(deployment):
+    from app.control_authz.canonical import candidate_id_for
+    from app.control_authz.principal import Principal
+    from app.control_joint.preview_authority import PreviewAuthority
+
+    fixture, service, request = deployment
+    target = fixture.authority.target
+    candidate = request["candidate"]
+    candidate = replace(candidate, candidate_id=candidate_id_for(
+        target.repo_id, candidate.task_id,
+        candidate.head, candidate.base, candidate.merge, candidate.tree,
+    ))
+    principal = Principal("preview-principal", "host", target.repo_id, target.app_id,
+                          "producer", "stream", frozenset({"deploy", "task:task"}),
+                          "host_deployer")
+    executor = PreviewTransaction(
+        fixture.directory, PreviewAuthority(target, principal), service,
+        clock=lambda: 100, approval_resolver=lambda *_: "verified-approval",
+    )
+    run_id, token, generation = executor.issue(candidate)
+    with pytest.raises(PreviewBusy, match="already issued"):
+        executor.issue(candidate)
+    service.update.side_effect = KeyboardInterrupt
+    params = dict(run_id=run_id, token=token, generation=generation, candidate=candidate)
+    with pytest.raises(KeyboardInterrupt):
+        executor.execute(**params)
+    service.observe.return_value = PreviewObservation(True, True, NEW)
+    service.checkout_sha.return_value = NEW
+    service.quiescent.return_value = False
+    assert executor.recover() == []
+    service.quiescent.return_value = True
+    assert executor.execute(**params) == "COMMITTED"
+    service.update.assert_called_once_with(NEW)
+
+
+def test_local_entry_uses_server_manifest_and_never_accepts_request_principal(tmp_path, monkeypatch):
+    from app.control_authz.canonical import candidate_id_for
+    from deploy.hostops import preview_execute
+
+    task, head, base, merge, tree = "task", "c" * 40, OLD, NEW, "d" * 40
+    candidate = dict(task_id=task, head=head, base=base, merge=merge, tree=tree,
+                     candidate_id=candidate_id_for(preview_execute.REPOSITORY, task, head, base, merge, tree))
+    approval = dict(executor_uid=1001, environment="preview", repository=preview_execute.REPOSITORY,
+                    host_id="host", expires_at=120, candidate=candidate)
+    monkeypatch.setattr(preview_execute, "read_approval", lambda: (approval, "digest"))
+    monkeypatch.setattr(preview_execute.os, "getuid", lambda: 1001)
+    monkeypatch.setattr(preview_execute.time, "time", lambda: 100)
+    monkeypatch.setattr(preview_execute.Path, "home", lambda: tmp_path)
+    service = Mock()
+    service.observe.side_effect = [PreviewObservation(True, True, OLD), PreviewObservation(True, True, NEW)]
+    service.checkout_sha.side_effect = [OLD, NEW]
+    service.update.return_value = True
+    monkeypatch.setattr(preview_execute, "LinuxPreviewService", lambda: service)
+    monkeypatch.setattr(preview_execute, "MacOSPreviewService", lambda: service)
+    # Fail closed on a different environment before creating a ledger.
+    approval["environment"] = "main"
+    with pytest.raises(PermissionError):
+        preview_execute.main()
+    service.update.assert_not_called()

@@ -206,7 +206,9 @@ printf previous > frontend/dist/index.html
 # Run the real updater and rollback with fake app gates and process supervision.
 source ../functions.sh
 load_env() {
-    DATABASE_URL=${test_database_url:-postgresql+psycopg://app_owner@/postgres?host=%2Fprivate%2Ftmp%2Fcom.layho.basepreview}
+    local preview_socket='%2Fprivate%2Ftmp%2Fcom.layho.basepreview'
+    if [[ "$OSTYPE" == linux* ]]; then preview_socket='%2Frun%2Fbasepreview-postgres'; fi
+    DATABASE_URL=${test_database_url:-postgresql+psycopg://app_owner@/postgres?host=$preview_socket}
 }
 dependencies() {
     if ! test -e switched-environment; then
