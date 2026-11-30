@@ -523,7 +523,13 @@ preview_exact_target() {
     test "$(git remote get-url origin)" = git@github.com:layho/web-app-init-base-env.git
 }
 update() {
-  local old new expected="${1:-}"
+  local old new expected="${1:-}" fault="${2:-}"
+  if test -n "$fault"; then
+    test "$fault" = --reject-healthy-switch &&
+      preview_exact_target "$expected" &&
+      python3 -m deploy.hostops.preview_execute verify-fault "$expected" ||
+      { log 'Preview fault approval is missing or invalid'; return 2; }
+  fi
   if [[ "$OSTYPE" == linux* ]] && test "${TRACK_BRANCH:-}" = preview && test -z "$expected"; then
     log 'Linux Preview writes require an exact deployment target'
     return 2
@@ -573,6 +579,11 @@ update() {
   fi
   UPDATE_SHA="$new"
   if test "$old" = "$new"; then
+    if test -n "$fault"; then
+      UPDATE_FAILURE=update_preflight_failed
+      log 'Preview fault test requires an actual candidate switch'
+      exit 1
+    fi
     if test -n "$expected" && ! health "$new"; then
       UPDATE_FAILURE=update_preflight_failed
       log 'Exact Preview target is checked out but not healthy'
@@ -634,6 +645,12 @@ update() {
   if ! health "$new"; then
     rollback "$old" "$new"; exit 1
   fi
+  if test "$fault" = --reject-healthy-switch; then
+    UPDATE_DETAIL=preview_approved_health_rejection
+    record_operation preview_fault_injected "$new"
+    rollback "$old" "$new"
+    exit 1
+  fi
   commit_dependencies || { rollback "$old" "$new"; exit 1; }
   rm -rf frontend/dist.previous .webapp-failed-sha
   record_operation update_ok "$new"
@@ -659,8 +676,9 @@ case "$1" in
   install) install;;
   update) update;;
   update-preview-exact)
-    test "$#" = 2 && [[ "$2" =~ ^[0-9a-f]{40}$ ]] || exit 2
-    update "$2"
+    { test "$#" = 2 || { test "$#" = 3 && test "$3" = --reject-healthy-switch; }; } &&
+      [[ "$2" =~ ^[0-9a-f]{40}$ ]] || exit 2
+    update "$2" "${3:-}"
     ;;
   control-journal) control_journal "${2:-status}";;
   feedback) feedback;;

@@ -221,7 +221,8 @@ class PreviewTransaction:
 
 
 class PreviewUpdater:
-    def __init__(self):
+    def __init__(self, *, fault=None):
+        self.fault = fault
         self.root = Path.home() / "web-app-init-base-env-preview"
 
     def observe(self):
@@ -243,8 +244,11 @@ class PreviewUpdater:
         script = self.root / "deploy/macmini/manage.sh"
         if script.is_symlink() or script.resolve() != script:
             raise ValueError("Unsafe Preview updater path")
+        command = ["/bin/bash", str(script), "update-preview-exact", sha]
+        if self.fault == "reject_healthy_switch":
+            command.append("--reject-healthy-switch")
         result = subprocess.run(
-            ["/bin/bash", str(script), "update-preview-exact", sha],
+            command,
             cwd=self.root, stdin=subprocess.DEVNULL,
             env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin", "APP_INIT_SYSTEM_SERVICE": "1"},
         )

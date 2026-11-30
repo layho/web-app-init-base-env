@@ -2,10 +2,12 @@
 
 import argparse
 from dataclasses import asdict
+import grp
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import time
@@ -37,17 +39,48 @@ def read_approval():
     return json.loads(data), hashlib.sha256(data).hexdigest()
 
 
+def designated_account(approval):
+    uid = os.getuid()
+    memberships = set(os.getgroups()) | {os.getgid()}
+    for name in ("admin", "sudo", "wheel"):
+        try:
+            if grp.getgrnam(name).gr_gid in memberships:
+                return False
+        except KeyError:
+            continue
+    return uid != 0 and type(approval["executor_uid"]) is int and approval["executor_uid"] == uid
+
+
+def verify_fault(approval, sha, now):
+    return (designated_account(approval)
+            and approval["environment"] == "preview"
+            and approval["repository"] == REPOSITORY
+            and approval.get("fault") == "reject_healthy_switch"
+            and re.fullmatch(r"[0-9a-f]{40}", sha)
+            and approval["candidate"]["merge"] == sha
+            and type(approval["expires_at"]) is int
+            and approval["expires_at"] > now)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", nargs="?", choices=("deploy", "status", "recover"), default="deploy")
-    action = parser.parse_args(argv).action
+    parser.add_argument("action", nargs="?", choices=("deploy", "status", "recover", "verify-fault"), default="deploy")
+    parser.add_argument("sha", nargs="?")
+    arguments = parser.parse_args(argv)
+    action = arguments.action
     approval, digest = read_approval()
     clock = lambda: int(time.time())
-    if (os.getuid() == 0 or type(approval["executor_uid"]) is not int
-            or approval["executor_uid"] != os.getuid()
+    if action == "verify-fault":
+        return 0 if verify_fault(approval, arguments.sha or "", clock()) else 2
+    if arguments.sha is not None:
+        parser.error("A SHA argument is only accepted by verify-fault")
+    if (not designated_account(approval)
             or approval["environment"] != "preview" or approval["repository"] != REPOSITORY
             or type(approval["expires_at"]) is not int):
-        raise PermissionError("No active Preview deployment approval for this account")
+        raise PermissionError("No Preview deployment approval for this account")
+    fault = approval.get("fault")
+    if fault not in (None, "reject_healthy_switch"):
+        raise ValueError("Unsupported Preview fault")
     target = PreviewTarget(REPOSITORY, "basepreview", approval["host_id"])
     candidate = DeploymentCandidate(**approval["candidate"])
     principal = Principal(
@@ -68,7 +101,7 @@ def main(argv=None):
         return None
 
     executor = PreviewTransaction(
-        Path.home() / ".basepreview-transactions", PreviewAuthority(target, principal), factory(),
+        Path.home() / ".basepreview-transactions", PreviewAuthority(target, principal), factory(fault=fault),
         clock=clock, approval_resolver=resolve,
     )
     if action == "status":

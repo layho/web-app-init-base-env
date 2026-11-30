@@ -304,6 +304,35 @@ test "$(cat frontend/dist.previous/index.html)" = recoverable
 test "$(wc -l < restarts)" -eq 2
 test ! -d "$LOCK"
 rm -r frontend/dist.previous
+# Only a permitted exact fault request may reject a proven candidate health check.
+health() { return 0; }
+approved_fault_sha="$new"
+python3() {
+    if test "$1" = -m && test "$2" = deploy.hostops.preview_execute; then
+      test "${fault_approval:-denied}" = approved &&
+        test "$3" = verify-fault && test "$4" = "$approved_fault_sha"
+      return
+    fi
+    command python3 "$@"
+}
+set +e
+(set -e; update "$new" --reject-healthy-switch)
+rc=$?
+set -e
+test "$rc" = 2
+test "$(wc -l < restarts)" -eq 2
+rm switched-environment
+set +e
+(fault_approval=approved; set -e; update "$new" --reject-healthy-switch)
+rc=$?
+set -e
+test "$rc" = 1
+test "$(git rev-parse HEAD)" = "$old"
+test "$(cat frontend/dist/index.html)" = previous
+test "$(readlink .venv)" = .venvs/old
+test "$(wc -l < restarts)" -eq 4
+grep -q "$(printf '\tpreview_fault_injected\t%s' "$new")" logs/operations.tsv
+rm .webapp-failed-sha
 health() { test "$1" = "$new"; }
 (set -e; update)
 grep -q "$(printf '\tupdate_ok\t%s' "$new")" logs/operations.tsv

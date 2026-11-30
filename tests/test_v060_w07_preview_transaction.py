@@ -156,3 +156,22 @@ def test_revoked_approval_and_expiry_during_probe_cannot_dispatch(deployment):
         executor.execute(**request)
     service.update.assert_not_called()
     assert executor.unresolved() == []
+
+
+def test_fault_manifest_requires_exact_preview_candidate_and_unprivileged_uid(monkeypatch):
+    from types import SimpleNamespace
+    from deploy.hostops import preview_execute
+
+    monkeypatch.setattr(preview_execute.os, "getuid", lambda: 1001)
+    monkeypatch.setattr(preview_execute.os, "getgid", lambda: 1001)
+    monkeypatch.setattr(preview_execute.os, "getgroups", lambda: [1001])
+    monkeypatch.setattr(preview_execute.grp, "getgrnam", lambda _: SimpleNamespace(gr_gid=80))
+    approval = dict(executor_uid=1001, environment="preview", repository=preview_execute.REPOSITORY,
+                    fault="reject_healthy_switch", expires_at=101, candidate={"merge": NEW})
+    assert preview_execute.verify_fault(approval, NEW, 100)
+    assert not preview_execute.verify_fault(approval, OLD, 100)
+    assert not preview_execute.verify_fault(approval, NEW, 101)
+    assert not preview_execute.verify_fault({**approval, "environment": "main"}, NEW, 100)
+    assert not preview_execute.verify_fault({**approval, "fault": None}, NEW, 100)
+    monkeypatch.setattr(preview_execute.os, "getgroups", lambda: [80, 1001])
+    assert not preview_execute.verify_fault(approval, NEW, 100)
