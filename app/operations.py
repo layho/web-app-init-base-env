@@ -2,11 +2,15 @@
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
+import json
 import os
 import re
 import subprocess
+import sys
 import time
 import stat
+
+from . import preview_macci_target
 
 OPERATIONS_LOG = Path(__file__).resolve().parents[1] / "logs" / "operations.tsv"
 
@@ -101,6 +105,30 @@ UPDATE_TERMINAL = {"update_ok", "update_no_change", "update_held", "update_prefl
                    "update_test_build_failed", "update_restart_failed"}
 
 
+def rollback_observer_status():
+    if os.getenv("APP_BASE_PREVIEW") != "1":
+        return None
+    try:
+        target = preview_macci_target.read_target(role="service")
+        if Path(target["checkout"]) != Path(__file__).resolve().parents[1]:
+            return "unavailable"
+        directory = (Path("/private/etc/basepreview/observer-state") if sys.platform == "darwin"
+                     else Path("/run/basepreview-observer"))
+        for part in (directory, *directory.parents):
+            info = part.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                return "unavailable"
+        status = json.loads(preview_macci_target._read_protected(directory / "status.json", 0, 1024))
+        if (type(status["schema"]) is not int or status["schema"] != 1
+                or status["host_id"] != target["host_id"] or type(status["checked_at"]) is not int
+                or not 0 <= time.time() - status["checked_at"] <= 30
+                or status["state"] not in {"busy", "probe-failed", "unverified", "verified"}):
+            return "unavailable"
+        return status["state"]
+    except (OSError, ValueError, TypeError, KeyError):
+        return "unavailable"
+
+
 def deploy_status(running_sha):
     """Only allowlisted events, never raw logs or arbitrary host paths."""
     events = recent_operations(OPERATIONS_LOG)
@@ -131,6 +159,9 @@ def deploy_status(running_sha):
     else:
         state = last["code"]
     return {"state": state, "event": last, "locked": locked, "age_seconds": age,
+            "rollback_observer": rollback_observer_status() if state in {
+                "update_held", "update_restart_failed", "update_dependencies_failed", "update_test_build_failed",
+            } else None,
             "requested_at": datetime.fromtimestamp(requested, timezone.utc).isoformat() if requested is not None else None,
             "running_sha": running_sha,
             "last_successful_deployment": next((e for e in events if e["code"] in {"install_ok", "update_ok"}), None),

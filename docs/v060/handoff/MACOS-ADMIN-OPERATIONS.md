@@ -153,7 +153,7 @@ sudo shasum -a 256 /etc/basepreview/macci-target.json
 
 The root-owned contract binds repository, `preview`, host ID, service UID 487, MacCI reader UID 501, checkout, evidence path and result path. Both MacCI receipt consumers reject missing/malformed contracts, another owner, symlinks, wrong UIDs, and evidence whose file owner is not UID 487. They do not fall back to `/Users/layho/web-app-init-base-env-preview`. The evidence ACL has no write/delete rights for `layho`; the separate result ACL gives `_basepreview` read/traverse only. MacCI writes one-shot `started` markers to the result channel before running; an exact duplicate queues once while pending, and a fresh authorized click creates a new request if the prior one was already claimed or the process stopped. Do not put a token, private key, database URL or other credential in the target file or either channel.
 
-Preview Web manual test calls create an owner-only request under `manual-requests`; requests expire after 15 minutes and duplicate exact requests coalesce. MacCI claims each request once in its own private state, verifies the exact live PR/head/base/merge, then invokes the existing isolated test path. A process crash after the one-shot claim requires a fresh authorized click rather than blind replay. Requests cannot select a repository, command, branch or credential.
+Preview Web manual test calls create an owner-only request under `manual-requests`; requests expire after 15 minutes and duplicate exact requests coalesce. MacCI claims each request once in its own private state, verifies the exact live PR/head/base/merge, then invokes the existing isolated test path. The worker reconciles the authoritative receipt before retrying an interrupted claim. Requests cannot select a repository, command, branch or credential.
 
 ## 3. Preview-only database and manifest preparation
 
@@ -334,8 +334,10 @@ transaction must match the journal attempt times. MacCI accepts observations up
 to 30 seconds old and rechecks them before accepting the repair authorization.
 The owner repair review and exact MacCI test gates still apply.
 
-The independent observer is not provisioned by this candidate. Without its
-fresh observation, automatic replacement of a failed deployment stays frozen.
+The observer installation contract is described in
+[Preview observer](../../../deploy/hostops/PREVIEW-OBSERVER.md).
+Without a fresh observation, automatic replacement of a failed deployment
+stays frozen.
 Operators can follow the existing task status and failure report in the system.
 Never generate an observation from the updater's own TSV or use a shell-written
 status as repair authorization.
@@ -343,7 +345,9 @@ status as repair authorization.
 Preview's existing manual test action shows the queue response and its 15-minute
 expiry. A Draft request applies only to its exact PR, HEAD and base. MacCI also
 resolves and checks the ordered merge parents before claiming the request.
-An interrupted claim is retained to prevent automatic replay. Use the same
-manual test action for a fresh request if no terminal MacCI result appears.
-The Web prunes old request files when enqueueing, and the scheduled MacCI worker
-prunes its own expired marker files. A started marker never counts as a receipt.
+After an interrupted claim, MacCI reconciles the latest trusted exact GitHub
+status under the worker lock. If there is no new terminal receipt and the
+request remains valid, MacCI restarts the isolated test once. After expiry or
+a second interruption, use the same manual test action for a fresh request.
+The Web prunes old requests when enqueueing and MacCI prunes expired marker
+files. A started marker never counts as a receipt.

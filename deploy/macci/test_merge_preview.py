@@ -412,7 +412,8 @@ def test_current_rollback_snapshot_must_be_fresh_and_match_live_hold():
     event = {"started": "2026-11-30T08:00:00Z", "finished": "2026-11-30T08:00:05Z"}
     observation = {
         "schema": 1, "repository": m.REPO, "environment": "preview",
-        **target, "service": "system/com.layho.basepreview.web",
+        **target, "service": ("basepreview-web.service" if m.sys.platform == "linux"
+                              else "system/com.layho.basepreview.web"),
         "observed_at": 100, "transaction": "f" * 64,
         "attempt_started": event["started"], "attempt_finished": event["finished"],
         "failed_sha": B, "held_sha": B, "running_sha": D, "checkout_sha": D,

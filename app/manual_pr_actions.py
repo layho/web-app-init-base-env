@@ -180,6 +180,25 @@ def request_test(number, head, base):
                         "请升级本机 Runner 并核对实际测试回执")}
 
 
+def manual_request_started(path, reader_uid, request):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != reader_uid
+                    or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 2048):
+                return False
+            marker = json.loads(stream.read(2049))
+    except (OSError, ValueError):
+        return False
+    return (isinstance(marker, dict) and marker.get("schema") == 2
+            and marker.get("request_id") == request["request_id"]
+            and marker.get("created_at") == request.get("created_at")
+            and marker.get("state") == "started"
+            and isinstance(marker.get("candidate"), list)
+            and marker["candidate"][:2] == [request["head"], request["base"]])
+
+
 def queue_preview_test(number, head, base, target):
     """Queue exact refs for MacCI to revalidate with its own private credential."""
     if (type(number) is not int or not 1 <= number <= 1000000
@@ -216,6 +235,7 @@ def queue_preview_test(number, head, base, target):
                     path.unlink()
                 else:
                     request_files.append(path)
+            started = False
             for existing in request_files:
                 if not re.fullmatch(r"[0-9a-f]{32}\.json", existing.name):
                     continue
@@ -241,7 +261,9 @@ def queue_preview_test(number, head, base, target):
                         and old["expires_at"] > now):
                     result_path = results / (old["request_id"] + ".json")
                     if os.path.lexists(result_path):
-                        continue
+                        started = manual_request_started(result_path, target["reader_uid"], old)
+                        if not started:
+                            continue
                     request_id = old["request_id"]
                     break
             else:
@@ -267,9 +289,10 @@ def queue_preview_test(number, head, base, target):
     return {
         "accepted": True, "action": "manual-test-queued",
         "request_id": request_id, "head": head, "base": base,
-        "lock_handoff": None,
-        "message": "请求已写入隔离队列；MacCI 将在后续调度 tick 中重新核对精确候选并执行。"
-                    "请刷新查看 MacCI 回执。请求 15 分钟后失效；如过期或执行中断，可在本页重新测试。",
+        "lock_handoff": None, "queue_state": "started" if started else "queued",
+        "message": ("MacCI 已开始处理该候选；中断时会自动重试一次。请刷新查看正式回执。"
+                    if started else "请求已排队。MacCI 将重新核对精确候选并执行；请求有效期为 15 分钟。"
+                    "请刷新查看正式回执。"),
     }
 
 

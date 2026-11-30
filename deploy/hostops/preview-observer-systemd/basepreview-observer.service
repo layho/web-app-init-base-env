@@ -1,0 +1,16 @@
+[Unit]
+Description=Observe the exact local base Preview rollback
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/basepreview/preview-observer.py observe
+WorkingDirectory=/
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/run/basepreview-observer
+PrivateTmp=yes
+UMask=0077
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_SETUID CAP_SETGID
+TimeoutStartSec=20s
+# The observer uses a nonzero result for blocked or missing evidence.
+SuccessExitStatus=1

@@ -13,6 +13,7 @@ import re
 import stat
 import sqlite3
 import subprocess
+import sys
 import time
 from tempfile import TemporaryDirectory
 from urllib.request import Request, build_opener, HTTPRedirectHandler
@@ -404,7 +405,8 @@ def preview_frozen(token):
 def fresh_rollback_observation(target, failed_sha, restored_sha, event):
     """Accept only an independent host observer's current transaction snapshot."""
     try:
-        parent = PREVIEW_TARGET_CONFIG.parent.resolve(strict=True)
+        parent = (Path("/run/basepreview-observer") if sys.platform == "linux"
+                  else PREVIEW_TARGET_CONFIG.parent / "observer-state").resolve(strict=True)
         for directory in (parent, *parent.parents):
             info = directory.stat()
             if info.st_uid != 0 or info.st_mode & 0o022:
@@ -437,7 +439,8 @@ def rollback_observation_matches(observation, target, failed_sha, restored_sha, 
     return observation == {
         "schema": 1, "repository": REPO, "environment": "preview",
         "host_id": target["host_id"], "service_uid": target["service_uid"],
-        "checkout": target["checkout"], "service": "system/com.layho.basepreview.web",
+        "checkout": target["checkout"],
+        "service": "basepreview-web.service" if sys.platform == "linux" else "system/com.layho.basepreview.web",
         "observed_at": observed_at, "transaction": transaction,
         "attempt_started": event["started"], "attempt_finished": event["finished"],
         "failed_sha": failed_sha, "held_sha": failed_sha, "running_sha": restored_sha,

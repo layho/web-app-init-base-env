@@ -13,7 +13,7 @@ import stat
 import tarfile
 import time
 import threading
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 import uuid
 
@@ -763,21 +763,12 @@ def pending_preview_manual_requests(now=None):
                 or data["expires_at"] <= data["created_at"]
                 or data["expires_at"] - data["created_at"] > 900):
             continue
-        result_path = Path(target["result_dir"]) / (request_id + ".json")
-        try:
-            result_info = result_path.lstat()
-        except FileNotFoundError:
-            result_info = None
-        except OSError:
-            continue
-        if result_info is not None:
-            if (not stat.S_ISREG(result_info.st_mode)
-                    or result_info.st_uid != target["reader_uid"]
-                    or result_info.st_nlink != 1 or result_info.st_mode & 0o022):
-                continue
-            continue
         ack = ack_root / (request_id + ".json")
-        if os.path.lexists(ack):
+        marker = read_manual_marker(ack)
+        if marker is not None and (marker.get("schema") != 2 or marker.get("state") != "started"):
+            continue
+        if marker is None and (os.path.lexists(ack)
+                or os.path.lexists(Path(target["result_dir"]) / ack.name)):
             continue
         requests.setdefault((data["pr"], data["head"], data["base"]), data)
     return requests
@@ -792,41 +783,99 @@ def macci_private(path, *, directory=False):
             and info.st_uid == os.getuid() and not (info.st_mode & 0o077))
 
 
-def claim_preview_manual_request(request, candidate):
-    """Persist a one-shot start marker before tests; crashes require a fresh request."""
-    if not macci_private(ROOT, directory=True):
-        return False
-    target = preview_target()
-    if target is None:
-        return False
-    result_dir = Path(target["result_dir"])
-    ack_root = ROOT / "manual-request-acks"
+def read_manual_marker(path):
     try:
-        result_path = result_dir / (request["request_id"] + ".json")
-        result_body = json.dumps({"schema": 1, "request_id": request["request_id"],
-                                  "candidate": list(candidate), "state": "started"},
-                                 sort_keys=True, separators=(",", ":")).encode("ascii")
-        result_fd = os.open(result_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
-                            os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-        with os.fdopen(result_fd, "wb") as stream:
-            stream.write(result_body)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 2048):
+                return None
+            value = json.loads(stream.read(2049))
+            return value if isinstance(value, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_manual_marker(path, marker):
+    with NamedTemporaryFile(dir=path.parent, prefix=".manual-", delete=False) as stream:
+        staged = Path(stream.name)
+        try:
+            stream.write(json.dumps(marker, sort_keys=True).encode("ascii"))
             stream.flush()
             os.fsync(stream.fileno())
-        ack_root.mkdir(mode=0o700, exist_ok=True)
-        if not macci_private(ack_root, directory=True):
-            return False
-        path = ack_root / (request["request_id"] + ".json")
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
-                     os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(result_body)
-            stream.flush()
-            os.fsync(stream.fileno())
-    except FileExistsError:
+            os.replace(staged, path)
+            fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            staged.unlink(missing_ok=True)
+
+
+def save_manual_marker(request, marker):
+    target = preview_target()
+    if target is None or not macci_private(ROOT, directory=True):
         return False
+    try:
+        directory = ROOT / "manual-request-acks"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        if not macci_private(directory, directory=True):
+            return False
+        name = request["request_id"] + ".json"
+        write_manual_marker(directory / name, marker)
+        # The private marker drives recovery. Mirror only the diagnostic state.
+        try:
+            write_manual_marker(Path(target["result_dir"]) / name, marker)
+        except OSError:
+            print("Preview manual test marker mirror unavailable", flush=True)
+        return True
     except OSError:
         return False
-    return True
+
+
+def claim_preview_manual_request(request, candidate, statuses=None):
+    """Called under the worker lock. Recover one abandoned exact test at most."""
+    path = ROOT / "manual-request-acks" / (request["request_id"] + ".json")
+    marker = read_manual_marker(path)
+    if marker is None and os.path.lexists(path):
+        return False
+    _, base, merge = candidate
+    prefix = f"base={base} merge={merge} "
+    receipts = [row for row in (statuses or ()) if row.get("context") == CONTEXT
+                and (row.get("creator") or {}).get("login") == "layho"
+                and row.get("description", "").startswith(prefix)
+                and type(row.get("id")) is int]
+    baseline = max((row["id"] for row in receipts), default=0)
+    if marker is not None:
+        if (statuses is None or marker.get("schema") != 2 or marker.get("state") != "started"
+                or marker.get("request_id") != request["request_id"]
+                or marker.get("candidate") != list(candidate)
+                or marker.get("created_at") != request["created_at"]
+                or type(marker.get("baseline")) is not int
+                or marker.get("attempts") not in (1, 2)):
+            return False
+        latest = max(receipts, key=lambda row: row["id"], default=None)
+        if (latest and latest["id"] > marker["baseline"]
+                and latest.get("state") in {"success", "failure", "error"}):
+            save_manual_marker(request, {**marker, "state": "finished"})
+            return False
+        if marker["attempts"] == 2:
+            save_manual_marker(request, {**marker, "state": "interrupted"})
+            return False
+        return save_manual_marker(request, {**marker, "attempts": 2})
+    return save_manual_marker(request, {
+        "schema": 2, "request_id": request["request_id"], "candidate": list(candidate),
+        "created_at": request["created_at"], "state": "started",
+        "attempts": 1, "baseline": baseline,
+    })
+
+
+def finish_preview_manual_request(request):
+    marker = read_manual_marker(ROOT / "manual-request-acks" / (request["request_id"] + ".json"))
+    if marker is not None and marker.get("schema") == 2:
+        save_manual_marker(request, {**marker, "state": "finished"})
 
 
 def report_base_deployments(token):
@@ -1023,7 +1072,7 @@ def main():
                         continue
                     if request_matches and ((latest.get("user") or {}).get("login") != "layho"
                                             or request["expires_at"] <= int(time.time())
-                                            or not claim_preview_manual_request(request, candidate)):
+                                            or not claim_preview_manual_request(request, candidate, statuses)):
                         print(f'PR #{pr["number"]}: manual request already claimed or local claim unavailable', flush=True)
                         continue
                     print(f'Testing {repo} PR #{pr["number"]}: {head} against {base}', flush=True)
@@ -1049,6 +1098,8 @@ def main():
                     status(token, repo, head, base, expected_merge, state, detail)
                     # The heartbeat thread is stopped before the terminal status.
                     finish_progress(token, repo, head, base, expected_merge, state)
+                    if request_matches:
+                        finish_preview_manual_request(request)
                     if state != "success":
                         report={"schema":1,"repository":repo,"pr":pr["number"],"head":head,"base":base,"merge":expected_merge,
                                 "run_id":run_id,"state":state,"phase":detail,"started_at":int(started),

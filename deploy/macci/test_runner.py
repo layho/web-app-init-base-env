@@ -54,7 +54,7 @@ class RunnerTests(unittest.TestCase):
                         "token_file": token, "lock": nullcontext(), "deliver_pending_reports": True,
                         "docker_command": None, "current_candidate": (HEAD, BASE, MERGE),
                         "pending_preview_manual_requests": {(14, HEAD, requested_base): request},
-                        "claim_preview_manual_request": True,
+                        "claim_preview_manual_request": True, "finish_preview_manual_request": None,
                     }.items():
                         stack.enter_context(patch.object(runner, name, return_value=value))
                     stack.enter_context(patch.object(runner, "api", side_effect=api))
@@ -115,9 +115,30 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(runner.pending_preview_manual_requests(now=150), {(71, HEAD, BASE): request})
                 self.assertTrue(runner.claim_preview_manual_request(request, (HEAD, BASE, MERGE)))
                 self.assertFalse(runner.claim_preview_manual_request(request, (HEAD, BASE, MERGE)))
+                self.assertEqual(runner.pending_preview_manual_requests(now=150), {(71, HEAD, BASE): request})
+                self.assertTrue(runner.claim_preview_manual_request(request, (HEAD, BASE, MERGE), []))
+                self.assertFalse(runner.claim_preview_manual_request(request, (HEAD, BASE, MERGE), []))
+                marker = runner.read_manual_marker(root / "manual-request-acks" / (request_id + ".json"))
+                self.assertEqual(marker["state"], "interrupted")
                 self.assertEqual(runner.pending_preview_manual_requests(now=150), {})
                 (root / "manual-request-acks" / (request_id + ".json")).unlink()
                 self.assertEqual(runner.pending_preview_manual_requests(now=200), {})
+
+    def test_manual_reconciliation_does_not_retest_after_receipt_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            root.chmod(0o700)
+            target = preview_target(root)
+            request = {"request_id": "4" * 32, "created_at": 100}
+            candidate = (HEAD, BASE, MERGE)
+            receipt = {"context": runner.CONTEXT, "state": "success", "id": 29,
+                       "creator": {"login": "layho"},
+                       "description": runner.description(BASE, MERGE, "passed")}
+            with patch.object(runner, "ROOT", root), patch.object(runner, "preview_target", return_value=target):
+                self.assertTrue(runner.claim_preview_manual_request(request, candidate, [{**receipt, "id": 28}]))
+                self.assertFalse(runner.claim_preview_manual_request(request, candidate, [receipt]))
+                marker = runner.read_manual_marker(root / "manual-request-acks" / (request["request_id"] + ".json"))
+                self.assertEqual(marker["state"], "finished")
 
     def test_preview_manual_queue_rejects_wrong_writer_uid_and_symlinks(self):
         with tempfile.TemporaryDirectory() as tmp:

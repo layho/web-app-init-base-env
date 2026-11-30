@@ -1,6 +1,6 @@
 # Outstanding V0.6.0 acceptance
 
-- Runner independent review, real migration, and authoritative MacCI receipt for e514053.
+- Runner independent review for 66588d506642d9ad346c44a5bc5c0ef4871b596c, real migration, and authoritative MacCI receipt for the exact PR candidate. The current PR status is a failure in test_v060_w02_cryptography_lock.py from the old installed Runner. GitHub CI and isolated tests do not supply that receipt.
 - Isolated macOS Preview executor, Preview-only service and database migration, and negative permissions evidence for actual Main services, checkout and database.
 - W07 candidate review, push and fresh exact MacCI receipt before Preview bootstrap; normal switch, approved fault rollback, interrupted transaction reconciliation and repeat-operation evidence.
 - ARM64 Linux systemd hardware virtualization, independent account, database, unit and approved candidate fixtures. Runtime deployment, health, fault rollback and recovery evidence.
@@ -13,3 +13,22 @@
 - Linux VZ/systemd guest is healthy at `0bfd87d`; root identity file `v060-preview` is installed. Real candidate switching remains blocked because the official `preview` ref is still `db19bff`, while the guest runs unpromoted `0bfd87d`; the adapter rejects this non-fast-forward/mismatched candidate. No refs were rewritten and no fault or rollback result is claimed.
 - macOS operator commands are consolidated in MACOS-ADMIN-OPERATIONS.md. `_basepreview` exists, but services still use UID 501 and staged manifests remain uninstalled. A fresh read-only deploy key and owner-run admin staging are pending.
 - The configured local Main checkout does not exist and no non-Preview base-app LaunchDaemon is present; an observed database process belongs to a different application. Identify the real Main boundary or confirm it is remote before claiming the `_basepreview` isolation proof or migrating services.
+
+
+## Delivery sprint checkpoints
+
+| Area | Verified this sprint | Outstanding acceptance |
+| --- | --- | --- |
+| Test/merge/freeze (#199) | Reviewed exact receipt checks, Draft restrictions and published-equivalent freeze conditions. | Owner/branch protection evidence and trusted MacCI receipt for the final merge SHA. |
+| Runner compatibility | Reviewed 66588d5 against the PR baseline. The legacy CLI is rejected before test status writes. The Ready schedule is independent of acceptance freeze. | Independent approval, four-consumer drain, pin verification, first activation, rollback, and real handoff. |
+| Cross-UID testing | Exact Draft matching, durable bounded retry and terminal receipt reconciliation. | Real ACL inheritance, credential isolation, and restarted worker through Preview Web. |
+| Observer | Fixed service launch witness, held/checkout/health checks, protected publication and system UI diagnostics. | Independent review of privileged entry and trust boundary, installation, witnessed switch and rollback. Pre-launch failures lack an independent launch witness and stay frozen. |
+| Linux | aarch64, active Web and DB, listener PID matching MainPID, protected host ID and UID-owned private PostgreSQL socket. | Install the reviewed observer in the existing guest and run the authorized candidate switch, fault, restart, rollback, and recovery. |
+| macOS | Preview UID 487 exists. Current Preview Web and DB still run as layho at db19bff. | Validate non-Preview boundaries, stage the isolated deploy key, verify ACLs, rehearse and take a Preview-only dump, then execute the authorized cutover. |
+| Core, events, scheduling, credentials and HostOps | W11 checklist records provenance. | F11, U09, S10, D10, A12, I12, R10 and A11 remain open as listed in the capability matrix. |
+
+Grouped host approvals: independently fixed Runner pin and first migration,
+observer helper and OS launch definitions, deploy key registration and macOS
+Preview account/ACL migration, Preview-only backup and cutover, and exact
+candidate fault injection. Routine test retry, diagnostics and acceptance use
+system controls. Main publication remains a separate gate.
