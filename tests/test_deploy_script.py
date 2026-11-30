@@ -205,7 +205,9 @@ printf previous > frontend/dist/index.html
 
 # Run the real updater and rollback with fake app gates and process supervision.
 source ../functions.sh
-load_env() { :; }
+load_env() {
+    DATABASE_URL=${test_database_url:-postgresql+psycopg://app_owner@/postgres?host=%2Fprivate%2Ftmp%2Fcom.layho.basepreview}
+}
 dependencies() {
     if ! test -e switched-environment; then
       ln -s "$(readlink .venv)" .venv.previous
@@ -241,6 +243,32 @@ ln -s .venvs/old .venv
 ROOT=$PWD
 LOCK=$ROOT/.webapp-deploy.lock
 WEB=local-test
+# Exact mode must refuse a moved remote before build, restart or checkout change.
+preview_exact_target() { return 0; }
+set +e
+(set -e; update "$old")
+rc=$?
+set -e
+test "$rc" = 1
+test "$(git rev-parse HEAD)" = "$old"
+test ! -e restarts
+test ! -d "$LOCK"
+# A non-Preview database configuration blocks all deployment effects.
+set +e
+(test_database_url=postgresql+psycopg://app_owner@main/postgres; set -e; update "$new")
+rc=$?
+set -e
+test "$rc" = 1
+test "$(git rev-parse HEAD)" = "$old"
+test ! -e restarts
+# Busy exact deployments report contention rather than a successful no-op.
+mkdir "$LOCK"
+set +e
+(set -e; update "$new")
+rc=$?
+set -e
+test "$rc" = 75
+rmdir "$LOCK"
 set +e
 (set -e; update)
 rc=$?

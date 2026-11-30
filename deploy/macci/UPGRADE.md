@@ -57,3 +57,11 @@ stale commit status, or release another candidate while preview is frozen.
 
 
 V0.5.0 requires independent review and re-pinning of the fixed installer before using the three-module upgrade path. The journal dependency is installed first; rollback removes it if it did not previously exist. This does not initialize an active managed queue or activate MACCI_MANAGED_QUEUE. Existing launchd configuration and credentials remain unchanged. Do not execute the candidate installer directly or self-approve the new pin.
+
+## First dispatcher migration window
+
+Keep the reviewed installer and all three module pins tied to the exact approved candidate. The window applies to the MacCI worker, Preview merge coordinator and other local scripts importing its modules, including the Main publisher. The receipt-delivery job shares the installer lock set. Suspend scheduled invocations and drain running consumers only after separate operator approval. The Main web service, production database and Cloudflare configuration are outside this window.
+
+Before applying, record installed module digests and LaunchAgent state, and save verified private copies of the fixed installer, its pin, and the current runtime scripts. Confirm the new bootstrap preserves the legacy module bytes as a complete generation. Verify the staging and rollback plan against the approved candidate before replacing the root pin.
+
+During the window, run the fixed installer check and apply, verify the resulting active and predecessor generations, and check that the unchanged entry paths load the expected modules. If activation cannot be verified, keep consumers quiesced and use the exact-generation rollback. If bootstrap itself is unusable, restore the verified legacy scripts and fixed installer pair before restoring scheduling. Resume only the jobs that were previously enabled, then obtain a fresh MacCI receipt bound to the candidate's head, base and merge. Never resume a stalled merge or publication as part of an installation test.

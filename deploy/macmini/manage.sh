@@ -505,8 +505,22 @@ control_journal() {
   test -x "$adapter" || { echo "BLOCKED: control journal adapter is missing" >&2; return 2; }
   V060_JOINT_CALLER=manage.sh "$adapter" "${1:-status}"
 }
+preview_exact_target() {
+  local expected="$1"
+  [[ "$expected" =~ ^[0-9a-f]{40}$ ]] &&
+    test "${TRACK_BRANCH:-}" = preview &&
+    test "${WEB:-}" = com.layho.basepreview.web &&
+    test "${APP_BASE_PREVIEW:-}" = 1 &&
+    test "$ROOT" = "$HOME/web-app-init-base-env-preview" &&
+    test ! -L "$HOME/web-app-init-base-env-preview" &&
+    test "$(git remote get-url origin)" = git@github.com:layho/web-app-init-base-env.git
+}
 update() {
-  local old new
+  local old new expected="${1:-}"
+  if test -n "$expected" && ! preview_exact_target "$expected"; then
+    log 'Exact update requires the dedicated Preview checkout and service'
+    return 2
+  fi
   if [ "${V060_JOINT_EXECUTE:-}" = "isolated" ]; then
     control_journal record
     log "isolated control journal recorded; refusing host service switch"
@@ -518,7 +532,9 @@ update() {
   old="$(git rev-parse HEAD)"
   if ! mkdir "$LOCK" 2>/dev/null; then
     record_operation update_locked "$old"
-    log 'Update locked'; exit 0
+    log 'Update locked'
+    test -z "$expected" || exit 75
+    exit 0
   fi
   UPDATE_SHA="$old"
   UPDATE_FAILURE=update_preflight_failed
@@ -526,12 +542,27 @@ update() {
   trap 'finish_update "$?"' EXIT
   record_operation update_started "$old"
   assert_main; load_env
+  if test -n "$expected"; then
+    preview_exact_target "$expected" &&
+      test "${DATABASE_URL:-}" = 'postgresql+psycopg://app_owner@/postgres?host=%2Fprivate%2Ftmp%2Fcom.layho.basepreview' ||
+      { log 'Exact update requires the dedicated Preview database socket'; exit 1; }
+  fi
   UPDATE_FAILURE=update_fetch_failed
   fetch_with_retry || exit $?
   UPDATE_DETAIL=""
   new="$(git rev-parse "origin/${TRACK_BRANCH:-main}")"
+  if test -n "$expected" && test "$expected" != "$new"; then
+    UPDATE_FAILURE=update_preflight_failed
+    log 'Fetched Preview SHA differs from the exact authorized target'
+    exit 1
+  fi
   UPDATE_SHA="$new"
   if test "$old" = "$new"; then
+    if test -n "$expected" && ! health "$new"; then
+      UPDATE_FAILURE=update_preflight_failed
+      log 'Exact Preview target is checked out but not healthy'
+      exit 1
+    fi
     record_operation update_no_change "$new"
     log "Already at tracked branch SHA $new"; exit 0
   fi
@@ -612,8 +643,12 @@ case "$1" in
   serve) serve;;
   install) install;;
   update) update;;
+  update-preview-exact)
+    test "$#" = 2 && [[ "$2" =~ ^[0-9a-f]{40}$ ]] || exit 2
+    update "$2"
+    ;;
   control-journal) control_journal "${2:-status}";;
   feedback) feedback;;
   status) launchctl print "gui/$(id -u)/$WEB" | head -n 30;;
-  *) echo 'Usage: manage.sh {install|serve|update|control-journal|feedback|status}' >&2; exit 2;;
+  *) echo 'Usage: manage.sh {install|serve|update|update-preview-exact SHA|control-journal|feedback|status}' >&2; exit 2;;
 esac
