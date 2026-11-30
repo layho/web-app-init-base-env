@@ -68,7 +68,7 @@ def _service_active(platform: str, root: Path) -> bool:
     args = re.search(r"^\s*arguments = \{([^}]+)\}", result.stdout, re.MULTILINE)
     pids = re.findall(r"^\s*pid = ([1-9][0-9]*)$", result.stdout, re.MULTILINE)
     if (not args or args[1].split() != [
-            "/usr/bin/python3", "-I", "/usr/local/libexec/basepreview/preview-observer.py", "start-macos",
+            "/usr/bin/python3", "-I", "/private/etc/basepreview/observer/preview-observer.py", "start-macos",
     ] or len(pids) != 1):
         return False
     try:

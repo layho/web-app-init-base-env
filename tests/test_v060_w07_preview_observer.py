@@ -21,8 +21,9 @@ def stamp(value):
 
 @pytest.fixture
 def rollback(tmp_path, monkeypatch):
+    tmp_path = tmp_path.resolve()
     root = tmp_path / "web-app-init-base-env-preview"
-    root.mkdir()
+    root.mkdir(mode=0o700)
     state = tmp_path / "run"
     state.mkdir()
     etc = tmp_path / "etc"
@@ -30,7 +31,9 @@ def rollback(tmp_path, monkeypatch):
     monkeypatch.setattr(observer, "STATE", state)
     monkeypatch.setattr(observer, "CONFIG", etc)
     monkeypatch.setattr(observer, "protected_directory", lambda _: None)
-    monkeypatch.setattr(observer, "read", lambda path, *_args, **_kwargs: path.read_bytes())
+    real_read = observer.read
+    monkeypatch.setattr(observer, "read", lambda path, owner, *args, **kwargs:
+                        real_read(path, os.getuid() if kwargs.get("protected") else owner, *args, **kwargs))
     scope = {"checkout": str(root), "host_id": "preview-isolated", "service_uid": os.getuid()}
     target = {"schema": 1, "repository": observer.REPO, "environment": "preview",
               "reader_uid": os.getuid() + 1, **scope}
@@ -41,13 +44,16 @@ def rollback(tmp_path, monkeypatch):
                 "candidate": {"merge": FAILED, "base": RESTORED}}
     (etc / "deployment.json").write_text(json.dumps(approval))
     (root / ".webapp-failed-sha").write_text(FAILED + "\n")
-    (root / "logs").mkdir()
+    (root / ".webapp-failed-sha").chmod(0o600)
+    (root / "logs").mkdir(mode=0o700)
     (root / "logs/operations.tsv").write_text("\n".join(
         f"{stamp(at)}\t{event}\t{sha}" for at, event, sha in [
             (100, "update_started", RESTORED), (101, "update_candidate", FAILED),
             (112, "rollback_ok", RESTORED), (114, "update_restart_failed", FAILED)]
     ))
+    (root / "logs/operations.tsv").chmod(0o600)
     monkeypatch.setattr(observer, "checkout_sha", lambda *_: FAILED)
+    (etc / "deployment.json").chmod(0o400)
     observer.record_start(target, BEFORE, 104)
     monkeypatch.setattr(observer, "checkout_sha", lambda *_: RESTORED)
     observer.record_start(target, AFTER, 110)
@@ -86,8 +92,12 @@ def test_observer_rejects_unproven_current_state(rollback, monkeypatch, problem)
         launch = json.loads(path.read_bytes())
         path.chmod(0o600)
         path.write_text(json.dumps({**launch, "previous": None}))
+        path.chmod(0o400)
     elif problem == "expired-approval":
-        (observer.CONFIG / "deployment.json").write_text(json.dumps({**approval, "expires_at": 120}))
+        path = observer.CONFIG / "deployment.json"
+        path.chmod(0o600)
+        path.write_text(json.dumps({**approval, "expires_at": 120}))
+        path.chmod(0o400)
     elif problem == "concurrent":
         (root / ".webapp-deploy.lock").mkdir()
     elif problem == "pid-changed":
@@ -115,6 +125,7 @@ def test_forged_symlink_and_wrong_owner_fail(tmp_path):
 
 
 def test_transaction_fence_refuses_concurrent_writer(tmp_path):
+    tmp_path = tmp_path.resolve()
     ledger = tmp_path / ".basepreview-transactions"
     ledger.mkdir(mode=0o700)
     path = ledger / "deploy.lock"
@@ -176,6 +187,7 @@ def test_ledger_child_reads_bounded_snapshot_with_system_sqlite(tmp_path, monkey
 
 
 def test_checkout_ref_reader_rejects_linked_metadata_and_accepts_packed_refs(tmp_path):
+    tmp_path = tmp_path.resolve()
     root = tmp_path / "preview"
     git = root / ".git"
     heads = git / "refs" / "heads"
@@ -196,3 +208,63 @@ def test_checkout_ref_reader_rejects_linked_metadata_and_accepts_packed_refs(tmp
     heads.symlink_to(linked, target_is_directory=True)
     with pytest.raises(OSError):
         observer.checkout_sha(root, os.getuid())
+
+
+@pytest.mark.parametrize("name", ["logs", ".basepreview-transactions"])
+def test_observer_rejects_symlinked_intermediate_directory(tmp_path, name):
+    parent = tmp_path.resolve()
+    root = parent / "web-app-init-base-env-preview"
+    root.mkdir(mode=0o700)
+    real = parent / "other"
+    real.mkdir(mode=0o700)
+    uid = os.getuid()
+    if name == "logs":
+        (real / "operations.tsv").write_text("old\n")
+        (root / name).symlink_to(real)
+        with pytest.raises(OSError):
+            observer.read_operations(root, uid)
+    else:
+        (real / "deploy.lock").touch(mode=0o600)
+        (parent / name).symlink_to(real)
+        target = {"checkout": str(root), "service_uid": uid}
+        with pytest.raises(OSError), observer.transaction_fence(target):
+            pytest.fail("symlinked ledger directory accepted")
+
+
+def test_observer_rejects_intermediate_directory_replaced_during_read(tmp_path, monkeypatch):
+    root = tmp_path.resolve() / "web-app-init-base-env-preview"
+    logs = root / "logs"
+    logs.mkdir(parents=True, mode=0o700)
+    root.chmod(0o700)
+    (logs / "operations.tsv").write_text("old\n")
+    (logs / "operations.tsv").chmod(0o600)
+    read = observer.read
+
+    def swap(*args, **kwargs):
+        logs.rename(root / "previous")
+        logs.mkdir(mode=0o700)
+        (logs / "operations.tsv").write_text("new\n")
+        return read(*args, **kwargs)
+    monkeypatch.setattr(observer, "read", swap)
+    with pytest.raises(PermissionError, match="directory changed"):
+        observer.read_operations(root, os.getuid())
+
+
+def test_observer_rejects_transaction_lock_replaced_during_observation(tmp_path):
+    parent = tmp_path.resolve()
+    ledger = parent / ".basepreview-transactions"
+    ledger.mkdir(mode=0o700)
+    lock = ledger / "deploy.lock"
+    lock.touch(mode=0o600)
+    target = {"checkout": str(parent / "web-app-init-base-env-preview"), "service_uid": os.getuid()}
+    with pytest.raises(PermissionError, match="lock changed"), observer.transaction_fence(target) as verify:
+        lock.rename(ledger / "old.lock")
+        lock.touch(mode=0o600)
+        verify()
+
+
+def test_observer_rejects_nonregular_input_without_waiting(tmp_path):
+    pipe = tmp_path / "operations.tsv"
+    os.mkfifo(pipe)
+    with pytest.raises(PermissionError):
+        observer.read(pipe, os.getuid(), 128)

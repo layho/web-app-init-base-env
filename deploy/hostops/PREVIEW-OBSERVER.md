@@ -16,7 +16,10 @@ changes a deployment. The observer writes only its protected state and
 publishes evidence with atomic replacement. It rechecks identities before
 publication, clears old evidence on start and post-probe failure, and emits
 only bounded diagnostic types. MacCI rejects evidence older than 30 seconds
-and still requires the actual failure receipt and owner repair review.
+and still requires the actual failure receipt and owner repair review. The Web UI
+labels the status as a recent diagnostic snapshot and displays its sample time.
+If the observer is killed during a probe, the previous snapshot may remain
+visible until expiry.
 
 ## Evidence and recovery in V0.6.0
 
@@ -48,13 +51,17 @@ non-force pushes do not establish those properties together.
 
 This is a first-install operating system change. Stage the exact independently
 reviewed script and install it at
-`/usr/local/libexec/basepreview/preview-observer.py` with root ownership and
+`/etc/basepreview/observer/preview-observer.py` on Linux or
+`/private/etc/basepreview/observer/preview-observer.py` on macOS with root ownership and
 mode `0555`. Verify the reviewed SHA-256 during staging and after install.
 Protect every ancestor and remove any write ACL granted to either Preview or
 MacCI. The root-owned target and exact deployment approval must identify the
 same locally pinned host, dedicated Preview UID and private checkout. The
 web account is prohibited from writing the script, its launch definitions,
 target or observation directory. Verify these denials under the actual UID.
+Review actual ACLs on every ancestor, the interpreter, launch definitions and
+logging destinations before activation. This contract uses a dedicated
+configuration tree and requires no ownership changes in Homebrew directories.
 
 ### Linux systemd
 
@@ -67,6 +74,11 @@ Use the files in `preview-observer-systemd/`.
    `/etc/systemd/system/basepreview-web.service.d`. The existing Web unit keeps
    its dedicated unprivileged `User`, checkout, DB and restart permissions.
    The fixed privileged prestart step seals that invocation's checkout SHA.
+   The `+` prefix makes it run outside the Web unit's per-process sandbox.
+   Review the composed unit before activation, including inherited environment,
+   environment files, working directory, explicit root/Preview identities and
+   capability behavior. The Python entry uses isolated mode, enters `/`
+   immediately and consults only the pinned contract and invocation ID.
 3. Run `systemd-analyze verify` and enable the timer after approval. In the
    authorized Preview window, reload systemd and start a fresh Web invocation.
    Verify its UID, PID, fixed port and protected launch witness.
@@ -88,7 +100,7 @@ Use the files in `preview-observer-systemd/`.
 2. In the authorized Preview migration, back up the existing
    `com.layho.basepreview.web` plist. Stage that exact Web label with working
    directory `/`, no `UserName` or `GroupName`, and arguments
-   `/usr/bin/python3 -I /usr/local/libexec/basepreview/preview-observer.py start-macos`.
+   `/usr/bin/python3 -I /private/etc/basepreview/observer/preview-observer.py start-macos`.
    The wrapper accepts only `_basepreview` and sets its fixed home, primary
    group and UID before entering the checkout or invoking the existing serve
    command. Use launchd-managed output or root-controlled log destinations.

@@ -22,9 +22,9 @@ import { ControlBoardPanel } from './ControlBoardPanel'
 import { workspaceTheme } from './workspace-theme.ts'
 import type { Delivery } from './FeedbackDelivery'
 
-type DeployStatus = { state: string; event: {at: string; code: string; sha: string; detail?: string} | null; last_successful_deployment?: {at:string; sha:string} | null; locked: boolean; age_seconds: number | null; requested_at: string | null; running_sha: string; rollback_failed: boolean; rollback_observer?: string | null; automatic_deployment_replacement?: "disabled" }
+type DeployStatus = { state: string; event: {at: string; code: string; sha: string; detail?: string} | null; last_successful_deployment?: {at:string; sha:string} | null; locked: boolean; age_seconds: number | null; requested_at: string | null; running_sha: string; rollback_failed: boolean; rollback_observer?: {state: string; checked_at: number | null} | null; automatic_deployment_replacement?: "disabled" }
 const rollbackObserverLabels: Record<string, string> = {
-  verified: '独立观察器已核对回滚记录。',
+  verified: '最近一次独立观察器快照已核对回滚记录，仅用于诊断。',
   busy: '部署事务正在执行，独立观察器将在后续调度重查。',
   'probe-failed': '独立观察器无法核验服务，系统将重试。',
   unverified: '当前回滚证据不足，系统维持修复冻结并继续核查。',
@@ -514,8 +514,9 @@ function App() {
         message={deployStatus.rollback_failed ? '回滚后服务恢复未确认，请查看系统日志' : (deployLabels[deployStatus.state] || '更新状态待核实')}
         description={deployStatus.event ? <Space direction="vertical" size={0}>
            <span>{new Date(deployStatus.event.at).toLocaleString()} · {deployStatus.event.sha.slice(0,8)}{deployStatus.locked ? ' · 更新锁占用' : ''}</span>
-           {deployStatus.rollback_observer && rollbackObserverLabels[deployStatus.rollback_observer] &&
-             <span>{rollbackObserverLabels[deployStatus.rollback_observer]}</span>}
+           {deployStatus.rollback_observer && rollbackObserverLabels[deployStatus.rollback_observer.state] &&
+             <span>{rollbackObserverLabels[deployStatus.rollback_observer.state]}{deployStatus.rollback_observer.checked_at !== null &&
+               ` · 采样于 ${new Date(deployStatus.rollback_observer.checked_at * 1000).toLocaleString()}`}</span>}
            {deployStatus.automatic_deployment_replacement === 'disabled' &&
              <Space wrap>
                <span>自动替换已暂停。请提交失败 SHA、当前运行 SHA 和回滚结果，由仓库所有者复核并审批精确修复候选。</span>

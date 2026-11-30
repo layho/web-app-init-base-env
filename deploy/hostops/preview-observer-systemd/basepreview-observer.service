@@ -3,7 +3,7 @@ Description=Observe the exact local base Preview rollback
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -I /usr/local/libexec/basepreview/preview-observer.py observe
+ExecStart=/usr/bin/python3 -I /etc/basepreview/observer/preview-observer.py observe
 WorkingDirectory=/
 NoNewPrivileges=yes
 ProtectSystem=strict
