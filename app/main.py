@@ -394,7 +394,13 @@ def system_logs(request: Request, response: Response, db: Session = Depends(get_
 @app.get("/api/v1/deploy/status", dependencies=[Depends(authorize)])
 def deployment_status(response: Response):
     response.headers["Cache-Control"] = "no-store"
-    return operations.deploy_status(os.getenv("APP_RUNNING_SHA", "unknown"))
+    from . import preview_macci_target
+
+    status = operations.deploy_status(os.getenv("APP_RUNNING_SHA", "unknown"))
+    if status["state"] in {"update_held", "update_restart_failed",
+                           "update_dependencies_failed", "update_test_build_failed"}:
+        status["rollback_observer"] = preview_macci_target.rollback_observer_status()
+    return status
 
 
 @app.get("/api/v1/deploy/check", dependencies=[Depends(authorize)])

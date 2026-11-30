@@ -57,7 +57,29 @@ def _service_active(platform: str, root: Path) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     directories = re.findall(expression, result.stdout, re.MULTILINE)
-    return directories == [str(root)] and bool(re.search(active, result.stdout, re.MULTILINE))
+    if not re.search(active, result.stdout, re.MULTILINE):
+        return False
+    if directories == [str(root)]:
+        return True
+    if platform != "darwin" or directories != ["/"]:
+        return False
+    # The protected wrapper starts in / and only enters the Preview checkout
+    # after dropping its privileges. Check the live PID's actual cwd.
+    args = re.search(r"^\s*arguments = \{([^}]+)\}", result.stdout, re.MULTILINE)
+    pids = re.findall(r"^\s*pid = ([1-9][0-9]*)$", result.stdout, re.MULTILINE)
+    if (not args or args[1].split() != [
+            "/usr/bin/python3", "-I", "/usr/local/libexec/basepreview/preview-observer.py", "start-macos",
+    ] or len(pids) != 1):
+        return False
+    try:
+        process = subprocess.run(
+            ["/usr/sbin/lsof", "-nP", "-a", "-p", pids[0], "-d", "cwd", "-Fn"],
+            capture_output=True, text=True, check=True, timeout=3,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return re.findall(r"^n(.+)$", process.stdout, re.MULTILINE) == [str(root)]
 
 
 def observe_preview(root: Path) -> PreviewObservation:
