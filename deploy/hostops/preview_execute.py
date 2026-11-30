@@ -1,6 +1,7 @@
 """Local operator entry for a root-approved, exact Preview deployment."""
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import asdict
 import grp
 import hashlib
@@ -14,11 +15,14 @@ import time
 
 from app.control_authz.principal import Principal
 from app.control_joint.preview_authority import DeploymentCandidate, PreviewAuthority, PreviewTarget
+from deploy.hostops.preview_recovery_boundary import protected_fence
 from deploy.hostops.preview_transaction import LinuxPreviewService, MacOSPreviewService, PreviewTransaction
 
 
 APPROVAL = Path("/etc/basepreview/deployment.json")
 HOST_ID_FILE = Path("/etc/basepreview/host-id")
+RECOVERY_DIRECTORY = Path("/etc/basepreview/recovery")
+FENCE_GROUP = "basepreview-fence"
 REPOSITORY = "layho/web-app-init-base-env"
 
 
@@ -89,6 +93,23 @@ def verify_fault(approval, sha, now):
             and approval["expires_at"] > now)
 
 
+@contextmanager
+def exact_deployment_fence():
+    """Join a provisioned shared fence before opening the local deploy ledger."""
+    try:
+        RECOVERY_DIRECTORY.lstat()
+    except FileNotFoundError:
+        # Existing installations use the local ledger until maintenance
+        # provisions the protected recovery boundary.
+        yield
+        return
+    reader_gid = grp.getgrnam(FENCE_GROUP).gr_gid
+    if reader_gid == 0:
+        raise PermissionError("Preview recovery requires its dedicated fence group")
+    with protected_fence(RECOVERY_DIRECTORY, reader_gid=reader_gid):
+        yield
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", nargs="?", choices=("deploy", "status", "recover", "verify-fault"), default="deploy")
@@ -133,7 +154,7 @@ def main(argv=None):
 
     executor = PreviewTransaction(
         Path.home() / ".basepreview-transactions", PreviewAuthority(target, principal), factory(fault=fault),
-        clock=clock, approval_resolver=resolve,
+        clock=clock, approval_resolver=resolve, host_fence=exact_deployment_fence,
     )
     if action == "status":
         pending = executor.unresolved()

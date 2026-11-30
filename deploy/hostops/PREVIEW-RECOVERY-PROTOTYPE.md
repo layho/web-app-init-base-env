@@ -1,34 +1,32 @@
-# Preview recovery boundary prototype
+# Preview recovery boundary
 
-Review on an independent branch. V0.6.0's active coordinator still blocks
-automatic failed-deployment replacement. No application, daemon, scheduler
-or install manifest invokes this prototype.
+Development and review on an independent branch. The active V0.6.0 runtime
+continues to block automatic failed-deployment replacement.
 
-- `preview_recovery_boundary.py` opens the pre-provisioned protected fence
-  without creating it. A future privileged broker must hold this same inode
-  across launch changes, observation and remote outcome classification.
-  Service UIDs cannot be granted write access to the lock or its parents.
-- The complete startup file set must match an independently pinned manifest.
-  Every component is opened without following symlinks. Image directories and
-  files cannot be writable. The checks are for Linux; macOS requires a
-  separately demonstrated ACL contract. The protected launcher still needs
-  to bind the actual executable process to the verified image, including the
-  Python environment and frontend assets.
-- The prototype binds an exact PR and its head, base and candidate, requires
-  an explicit authorization callback, and retains the persistent pending
-  row from before the send. Unknown transport outcomes cannot dispatch again.
-  A later reconciliation accepts only the actual exact candidate; an old
-  or unrelated tip keeps the attempt pending. Reconciliation ends the tick.
-- `../macci/preview-recovery-hooks/pre-push` requires a single ordinary
-  fast-forward destination, exact advertised old and candidate OIDs and an
-  exact remote URL. The GitHub adapter still needs an independently pinned
-  hook directory, fixed transport, explicit time bounds and staging
-  verification. Never use the candidate checkout's hooks for a service.
-  Keep unknown remote results pending until the outcome is proven.
+- In this branch, the merge coordinator requires a durable journal before
+  ordinary fast-forward pushes. It generates a fixed hook in its private bare
+  repository, rejects mismatched receiver-advertised old OIDs, and relies on
+  Git's normal remote comparison for updates that race the advertisement.
+  Transport ambiguity leaves the attempt pending. Later ticks stop until the
+  exact remote candidate is observed. The tick confirming it does no new work.
+  The operations page exposes the exact attempt and the task-board escalation.
+- The exact deployment entry joins the protected Linux fence when the fixed
+  `/etc/basepreview/recovery` directory has been installed. Its root-owned
+  `transaction.lock` is mode 0640 with a dedicated `basepreview-fence` group
+  for read-only lock descriptors. The lock cannot be created or repaired by
+  the caller. A provisioning error blocks the transaction before its existing
+  deployment ledger is touched. Existing sites without the directory keep
+  their existing local deployment fence.
+- The isolated broker verifies the complete startup image against an
+  independently pinned manifest. It opens every component without following
+  symlinks and rejects writable files or directories. It binds the exact PR,
+  head, base and candidate before recording the attempt. A protected launcher
+  must still bind the actual service process to the verified image, including
+  its Python environment and frontend assets. macOS requires demonstrated
+  ACL protection.
 
-The caller must source the complete manifest and recovery authorization from
-protected reviewed state, keep all legitimate writers behind the broker,
-and supply the guarded Git sender. Neither the callback interfaces nor this
-module expose a host-management endpoint. Do not wire up a live daemon or
-enable automatic replacement until the complete privilege, activation and
-remote boundaries are reviewed and exercised on both platforms.
+The automatic repair path remains disabled until a reviewed transport connects
+the broker to the coordinator, all service writers and the observer use the
+same protected fence, and the trusted launcher uses the immutable image.
+A local broker test or an ordinary successful Preview push does not establish
+any of those host properties.

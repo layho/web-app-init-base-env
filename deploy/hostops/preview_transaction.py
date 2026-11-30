@@ -1,6 +1,6 @@
 """Durable dispatch for one exact, already authorized Preview deployment."""
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict
 import fcntl
 import hashlib
@@ -23,15 +23,21 @@ class PreviewBusy(RuntimeError):
 
 
 class PreviewTransaction:
-    def __init__(self, state_dir: Path, authority, service, *, clock, approval_resolver=None):
+    def __init__(self, state_dir: Path, authority, service, *, clock, approval_resolver=None, host_fence=nullcontext):
         self.directory = state_dir
         self.authority = authority
         self.service = service
         self.clock = clock
         self._approval_resolver = approval_resolver
+        self._host_fence = host_fence
 
     @contextmanager
     def _locked(self):
+        with self._host_fence(), self._local_locked() as db:
+            yield db
+
+    @contextmanager
+    def _local_locked(self):
         self.directory.mkdir(mode=0o700, exist_ok=True)
         info = self.directory.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:

@@ -1,6 +1,7 @@
 """Review-only primitives for a protected Preview recovery broker.
 
-No daemon or coordinator calls this module yet. The caller must independently
+The exact deployment entry can use the pre-provisioned shared fence. The
+remote repair broker is still isolated. Its caller must independently
 authorize the deployment and its exact candidate. POSIX metadata checks here
 require Linux without writable ACL grants. macOS requires separate ACL proof.
 """
@@ -53,24 +54,29 @@ def _protected_root(path, owner, *, immutable=False):
 
 
 @contextmanager
-def protected_fence(directory, *, owner=0):
+def protected_fence(directory, *, owner=0, reader_gid=None):
     """Take the pre-provisioned transaction inode, with no create or repair."""
     with _protected_root(directory, owner) as parent:
         name = "transaction.lock"
-        fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         try:
             before = os.fstat(fd)
-            if (not stat.S_ISREG(before.st_mode) or before.st_uid != owner
-                    or before.st_mode & 0o077 or before.st_nlink != 1):
+            def trusted(info):
+                private = reader_gid is None and stat.S_IMODE(info.st_mode) == 0o600
+                shared = (reader_gid is not None and info.st_gid == reader_gid
+                          and stat.S_IMODE(info.st_mode) == 0o640)
+                return (stat.S_ISREG(info.st_mode) and info.st_uid == owner and info.st_nlink == 1
+                        and (private or shared))
+
+            if not trusted(before):
                 raise PermissionError("unprotected Preview transaction fence")
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             current = os.stat(name, dir_fd=parent, follow_symlinks=False)
-            if not _same_inode(before, current):
+            if not _same_inode(before, current) or not trusted(current):
                 raise PermissionError("Preview fence replaced before acquisition")
             yield
             current = os.stat(name, dir_fd=parent, follow_symlinks=False)
-            if (not _same_inode(before, current) or current.st_uid != owner
-                    or current.st_mode & 0o077 or current.st_nlink != 1):
+            if not _same_inode(before, current) or not trusted(current):
                 raise PermissionError("Preview fence changed during transaction")
         finally:
             os.close(fd)
@@ -137,7 +143,7 @@ def verify_startup_image(directory, manifest, *, owner=0):
 
 
 def dispatch_fenced_recovery(directory, journal, *, number, head, base, candidate,
-                             startup_slot, startup_manifest, authorize, read_preview, send):
+                             startup_slot, startup_manifest, authorize, read_preview, send, reader_gid=None):
     """Exercise the broker contract without giving this module deployment credentials.
 
     The trusted broker supplies live authorization and a sender bound to the
@@ -151,7 +157,7 @@ def dispatch_fenced_recovery(directory, journal, *, number, head, base, candidat
         raise ValueError("invalid exact Preview recovery candidate")
     if journal.path != Path(directory) / "recovery.sqlite3":
         raise ValueError("recovery journal is outside its protected fence directory")
-    with protected_fence(directory):
+    with protected_fence(directory, reader_gid=reader_gid):
         pending = journal.pending()
         if not journal.reconcile(read_preview):
             return "reconciliation_required"

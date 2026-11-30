@@ -210,12 +210,12 @@ class MergeTests(unittest.TestCase):
     @patch.object(m,"authorization",return_value=(H,B,C,B))
     def test_exact_nonforce_preview_push(self,auth,git,verify,api,frozen):
         api.side_effect=[{"commit":{"sha":C}},{"merged":True}]
-        self.assertTrue(m.merge_one("fake",7))
-        pushes=[call.args[1:] for call in git.call_args_list if call.args[1]=="push"]
-        self.assertEqual(pushes,[("push","--porcelain",m.REMOTE,C+":refs/heads/preview")])
-        git.reset_mock()
-        self.assertFalse(m.merge_one("fake",7,True))
-        self.assertFalse(any(call.args[1]=="push" for call in git.call_args_list))
+        with patch.object(m, "exact_push") as push:
+            self.assertTrue(m.merge_one("fake",7,journal=unittest.mock.Mock()))
+            self.assertEqual(push.call_args.args[1:], (B, C))
+            push.reset_mock()
+            self.assertFalse(m.merge_one("fake",7,True))
+            push.assert_not_called()
     
     @patch.object(m,"preview_frozen",return_value=False)
     @patch.object(m,"verify_candidate")
@@ -414,8 +414,9 @@ class MergeTests(unittest.TestCase):
 
                     approve.side_effect = approval
                     with self.assertRaises(subprocess.CalledProcessError) as blocked:
-                        m.merge_one("unused", 7)
-                self.assertTrue(m.definitive_push_rejection(blocked.exception), blocked.exception.stdout)
+                        m.merge_one("unused", 7, journal=unittest.mock.Mock())
+                self.assertIn("unexpected advertised update", blocked.exception.stdout)
+                self.assertFalse(m.definitive_push_rejection(blocked.exception))
                 self.assertEqual(m.git(remote, "rev-parse", "refs/heads/preview"), competing)
                 self.assertEqual(m.git(remote, "rev-parse", "refs/heads/main"), base)
 

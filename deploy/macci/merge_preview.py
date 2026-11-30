@@ -33,6 +33,33 @@ DEPLOYMENT_FAILURES = {"update_test_build_failed", "update_restart_failed",
                        "frontend_build_failed"}
 
 
+EXACT_PUSH_HOOK = r"""#!/bin/sh
+# Generated from the trusted coordinator into its private Git repository.
+set -eu
+LC_ALL=C
+export LC_ALL
+case "${V060_EXPECTED_OLD:-}:${V060_EXPECTED_NEW:-}" in
+  ????????????????????????????????????????:????????????????????????????????????????) ;;
+  *) exit 40 ;;
+esac
+case "$V060_EXPECTED_OLD$V060_EXPECTED_NEW" in *[!0123456789abcdef]*) exit 40 ;; esac
+test "$V060_EXPECTED_OLD" != "$V060_EXPECTED_NEW" || exit 40
+test "$#" -eq 2 && test -n "${V060_EXPECTED_REMOTE:-}" &&
+    test "$2" = "$V060_EXPECTED_REMOTE" || exit 40
+IFS=' ' read -r local_ref new remote_ref old extra || exit 40
+test -n "$local_ref" && test -z "$extra" &&
+    test "$remote_ref" = refs/heads/preview &&
+    test "$new" = "$V060_EXPECTED_NEW" &&
+    test "$old" = "$V060_EXPECTED_OLD" || {
+    printf '%s\n' 'Preview ref guard: unexpected advertised update' >&2
+    exit 41
+}
+# Refuse any second record, including a trailing fragment without a newline.
+extra=
+if IFS= read -r extra || test -n "$extra"; then exit 41; fi
+"""
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -651,6 +678,28 @@ def git(folder, *args):
         env=env, text=True, stderr=subprocess.STDOUT, timeout=90).strip()
 
 
+def exact_push(folder, base, candidate):
+    """Require the receiver's advertised old OID and use normal fast-forward push."""
+    if not valid(base) or not valid(candidate) or base == candidate:
+        raise ValueError("invalid exact Preview push")
+    # The bare repository is freshly created by the coordinator, never copied
+    # from a candidate. The hook bytes come from the installed runtime.
+    hooks = Path(folder) / "macci-exact-push-hooks"
+    hooks.mkdir(mode=0o700)
+    hook = hooks / "pre-push"
+    with hook.open("x", encoding="ascii") as stream:
+        stream.write(EXACT_PUSH_HOOK)
+    hook.chmod(0o500)
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_TERMINAL_PROMPT="0", GIT_SSH_COMMAND="ssh -o BatchMode=yes",
+               V060_EXPECTED_REMOTE=REMOTE, V060_EXPECTED_OLD=base, V060_EXPECTED_NEW=candidate)
+    return subprocess.check_output(
+        ["git", "-C", str(folder), "-c", f"core.hooksPath={hooks}",
+         "-c", "push.followTags=false", "push", "--porcelain", REMOTE, candidate + ":" + TARGET],
+        env=env, text=True, stderr=subprocess.STDOUT, timeout=90)
+
+
 def verify_candidate(folder, base, head, candidate, required):
     fields = git(folder, "show", "-s", "--format=%H %P", "refs/macci/tested").split()
     if fields != [candidate, base, head]:
@@ -691,7 +740,7 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
         gate_block(number, "acceptance_freeze")
         return False
     with TemporaryDirectory(prefix="macci-preview-") as folder:
-        git(folder, "init", "--bare")
+        git(folder, "init", "--bare", "--template=")
         git(folder, "fetch", "--no-tags", REMOTE,
             f"refs/pull/{number}/merge:refs/macci/tested",
             "refs/heads/preview:refs/macci/base")
@@ -715,25 +764,26 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
         # Push the exact tested commit, not PR head or a moving merge ref.
         # Non-force push protects concurrent divergent preview updates; branch rules
         # still apply. A failed push must never be retried with force.
-        if journal is not None:
-            # Persist exact authorized candidate before any remote side effect.
-            changed_files = None
-            if managed_queue:
-                # --no-renames includes both sides of a rename. NUL separation
-                # preserves paths with spaces; invalid paths cannot match a reservation.
-                changed_files=git(folder,"diff","--no-renames","--name-only","-z",base,merge).split("\0")
-                changed_files=[p for p in changed_files if p]
-                from preview_journal import ReservationBlocked
-                try:
-                    journal.stage(number,head,base,changed_files)
-                except ReservationBlocked as exc:
-                    print(f"PR #{number}: reservation deferred: {exc}",flush=True)
-                    return False
-            journal.prepare(number, head, base, merge, changed_files=changed_files)
+        if journal is None:
+            raise ValueError("durable Preview push journal is required")
+        # Persist exact authorized candidate before any remote side effect.
+        changed_files = None
+        if managed_queue:
+            # --no-renames includes both sides of a rename. NUL separation
+            # preserves paths with spaces; invalid paths cannot match a reservation.
+            changed_files=git(folder,"diff","--no-renames","--name-only","-z",base,merge).split("\0")
+            changed_files=[p for p in changed_files if p]
+            from preview_journal import ReservationBlocked
+            try:
+                journal.stage(number,head,base,changed_files)
+            except ReservationBlocked as exc:
+                print(f"PR #{number}: reservation deferred: {exc}",flush=True)
+                return False
+        journal.prepare(number, head, base, merge, changed_files=changed_files)
         try:
-            git(folder, "push", "--porcelain", REMOTE, merge + ":" + TARGET)
+            exact_push(folder, base, merge)
         except subprocess.CalledProcessError as exc:
-            if journal is not None and definitive_push_rejection(exc):
+            if definitive_push_rejection(exc):
                 actual=api(token,"/branches/preview")["commit"]["sha"]
                 if journal.reject_without_push(number,head,base,merge,actual):
                     print(f"PR #{number}: definitive push rejection recorded; fresh gates required",flush=True)
@@ -743,8 +793,7 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
         if actual != merge:
             print(f"PR #{number}: preview changed after push; reconcile before further release", flush=True)
             return True
-        if journal is not None:
-            journal.confirm(number, head, base, merge, actual)
+        journal.confirm(number, head, base, merge, actual)
         pr = api(token, f"/pulls/{number}")
         print(f"PR #{number}: preview advanced to tested SHA {merge}; GitHub merged={pr.get('merged') is True}", flush=True)
         return True
@@ -798,13 +847,17 @@ def main():
             active_pr = os.getenv("MACCI_ACTIVE_PR","")
             if managed_queue and not re.fullmatch(r"[1-9][0-9]{0,9}",active_pr):
                 raise ValueError("managed mode requires explicit active candidate PR")
-            if (managed_queue or os.getenv("MACCI_INTEGRATION_JOURNAL") == "1") and not args.dry_run:
+            if not args.dry_run:
                 from preview_journal import PreviewJournal
                 journal = PreviewJournal(ROOT / ("integration-queue.sqlite3" if managed_queue else "preview-integration.sqlite3"))
                 # Never dispatch another push while an earlier outcome is unknown.
+                had_pending = journal.pending()
                 if not journal.reconcile(lambda: api(token, "/branches/preview")["commit"]["sha"]):
                     print("Preview coordinator blocked: unresolved integration journal", flush=True)
                     return 1
+                if had_pending:
+                    print("Preview coordinator: exact remote outcome reconciled", flush=True)
+                    return 0
             if managed_queue and journal is not None:
                 journal.initialize_version(active_version)
                 prepared=journal.prepared()
