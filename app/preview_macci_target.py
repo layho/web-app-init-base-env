@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
+import time
 
 
 CONFIG = Path("/etc/basepreview/macci-target.json")
@@ -110,6 +112,30 @@ def checked_result_dir(data):
             or info.st_mode & 0o022):
         raise PreviewTargetError("MacCI result directory ownership is unsafe")
     return path
+
+
+def rollback_observer_status():
+    if os.getenv("APP_BASE_PREVIEW") != "1":
+        return None
+    try:
+        target = read_target(role="service")
+        if Path(target["checkout"]) != Path(__file__).resolve().parents[1]:
+            return "unavailable"
+        directory = (Path("/private/etc/basepreview/observer-state") if sys.platform == "darwin"
+                     else Path("/run/basepreview-observer"))
+        for part in (directory, *directory.parents):
+            info = part.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                return "unavailable"
+        status = json.loads(_read_protected(directory / "status.json", 0, 1024))
+        if (type(status["schema"]) is not int or status["schema"] != 1
+                or status["host_id"] != target["host_id"] or type(status["checked_at"]) is not int
+                or not 0 <= time.time() - status["checked_at"] <= 30
+                or status["state"] not in {"busy", "probe-failed", "unverified", "verified"}):
+            return "unavailable"
+        return status["state"]
+    except (OSError, ValueError, TypeError, KeyError):
+        return "unavailable"
 
 
 def main(argv=None):

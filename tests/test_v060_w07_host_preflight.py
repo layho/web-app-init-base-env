@@ -45,3 +45,19 @@ def test_probe_preserves_independent_health_and_sha(tmp_path):
             assert host_preflight.observe_preview(tmp_path) == host_preflight.PreviewObservation(
                 True, True, None
             )
+
+
+def test_macos_protected_launcher_uses_real_process_cwd():
+    from types import SimpleNamespace
+
+    root = Path("/Users/_basepreview/web-app-init-base-env-preview")
+    launch = SimpleNamespace(stdout=(
+        "  state = running\n  working directory = /\n  pid = 436\n"
+        "  arguments = {\n  /usr/bin/python3\n  -I\n"
+        "  /usr/local/libexec/basepreview/preview-observer.py\n  start-macos\n  }\n"
+    ))
+    for observed in (root, Path("/")):
+        with patch.object(host_preflight.subprocess, "run", side_effect=[
+            launch, SimpleNamespace(stdout=f"p436\nfcwd\nn{observed}\n"),
+        ]):
+            assert host_preflight._service_active("darwin", root) is (observed == root)
