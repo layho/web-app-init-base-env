@@ -27,6 +27,10 @@ After provisioning, invoke only the fixed path, as the MacCI user (not with `sud
 The installer uses the existing lock files, rejects concurrent jobs, backs up existing runtime files, replaces each file atomically under the existing locks, and does not install a LaunchAgent, change credentials, or stop processes. The next existing scheduled invocation reads the new script. If a service is busy, it exits without replacing files; retry once idle. Afterward verify actual MacCI statuses and preview branch advancement, not only process registration. Do not install unreviewed code or execute arbitrary issue text.
 
 
+Use a regular standalone clone for the reviewed source. The installer rejects linked worktrees and local Git configuration outside the built-in allowlist, including includes, executable filters, fsmonitor and submodule configuration. Obtain a clean clone with ordinary origin and branch tracking settings if the development checkout requires custom configuration.
+
+The current installer backs up the modules and can recover from a caught write error. Its per-file replacements do not form a durable multi-file transaction. An abrupt process exit or power loss can leave a mixed runtime after locks are released. Host installation remains pending a reviewed activation or recovery mechanism that prevents services from starting against a mixed generation.
+
 ## Manual test lock handoff (PR #95)
 
 The web application and trusted host Runner have **separate** deployment lifecycles.

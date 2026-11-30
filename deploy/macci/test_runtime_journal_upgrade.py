@@ -45,3 +45,23 @@ class RuntimeDigestTests(unittest.TestCase):
             (subdir / "dirty").touch()
             with self.assertRaisesRegex(SystemExit, "contains changes"):
                 installer.verify_source_checkout(checkout, sha)
+
+    def test_source_rejects_dynamic_git_config_without_loading_includes(self):
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as temp:
+            checkout = Path(temp).resolve()
+            installer.git(checkout, "init", "--quiet")
+            for key in ("filter.example.clean", "include.path", "core.fsmonitor",
+                        "submodule.example.update", "extensions.worktreeConfig"):
+                with self.subTest(key=key):
+                    # Write the entry as data, then check the installer rejects it
+                    # without including or invoking the configured value.
+                    config = checkout / ".git" / "config"
+                    original = config.read_bytes()
+                    installer.git(checkout, "config", "--file", str(config), key, "missing-config")
+                    try:
+                        with self.assertRaisesRegex(SystemExit, "Unsupported MacCI source Git"):
+                            installer.verify_source_git_config(checkout)
+                    finally:
+                        config.write_bytes(original)

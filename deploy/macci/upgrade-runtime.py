@@ -148,10 +148,39 @@ def verify_reviewed_digests(modules, runner_digest, merge_digest, journal_digest
             raise ValueError("Reviewed module digest mismatch: " + name)
 
 
+def verify_source_git_config(source):
+    """Reject execution-capable repository config before querying the checkout."""
+    git_dir = source / ".git"
+    config = git_dir / "config"
+    for path, kind in ((git_dir, stat.S_ISDIR), (config, stat.S_ISREG)):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            raise SystemExit("MacCI source must be the checkout root") from None
+        if not kind(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise SystemExit("Unsafe MacCI Git metadata")
+    if os.path.lexists(git_dir / "commondir"):
+        raise SystemExit("Linked MacCI Git metadata is not accepted")
+    keys = git(Path("/"), "config", "--file", str(config.resolve()), "--no-includes",
+               "--null", "--name-only", "--list").split(b"\0")
+    core = {
+        b"core.repositoryformatversion", b"core.filemode", b"core.bare",
+        b"core.logallrefupdates", b"core.ignorecase", b"core.precomposeunicode",
+        b"core.symlinks",
+    }
+    for key in filter(None, keys):
+        if key in core or re.fullmatch(rb"remote\.origin\.(url|fetch)", key):
+            continue
+        if re.fullmatch(rb"branch\.[A-Za-z0-9_./-]+\.(remote|merge)", key):
+            continue
+        raise SystemExit("Unsupported MacCI source Git configuration")
+
+
 def verify_source_checkout(source, sha):
     source_info = source.lstat()
     if not stat.S_ISDIR(source_info.st_mode) or source_info.st_uid != os.getuid() or source_info.st_mode & 0o022:
         raise SystemExit("Unsafe MacCI source checkout")
+    verify_source_git_config(source)
     root = Path(os.fsdecode(git(source, "rev-parse", "--show-toplevel").rstrip(b"\n")))
     if root != source.resolve():
         raise SystemExit("MacCI source must be the checkout root")
