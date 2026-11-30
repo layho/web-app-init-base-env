@@ -524,6 +524,10 @@ preview_exact_target() {
 }
 update() {
   local old new expected="${1:-}"
+  if [[ "$OSTYPE" == linux* ]] && test "${TRACK_BRANCH:-}" = preview && test -z "$expected"; then
+    log 'Linux Preview writes require an exact deployment target'
+    return 2
+  fi
   if test -n "$expected" && ! preview_exact_target "$expected"; then
     log 'Exact update requires the dedicated Preview checkout and service'
     return 2

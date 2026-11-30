@@ -1,5 +1,6 @@
 """Local operator entry for a root-approved, exact Preview deployment."""
 
+import argparse
 from dataclasses import asdict
 import hashlib
 import json
@@ -36,13 +37,16 @@ def read_approval():
     return json.loads(data), hashlib.sha256(data).hexdigest()
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", nargs="?", choices=("deploy", "status", "recover"), default="deploy")
+    action = parser.parse_args(argv).action
     approval, digest = read_approval()
     clock = lambda: int(time.time())
     if (os.getuid() == 0 or type(approval["executor_uid"]) is not int
             or approval["executor_uid"] != os.getuid()
             or approval["environment"] != "preview" or approval["repository"] != REPOSITORY
-            or type(approval["expires_at"]) is not int or approval["expires_at"] <= clock()):
+            or type(approval["expires_at"]) is not int):
         raise PermissionError("No active Preview deployment approval for this account")
     target = PreviewTarget(REPOSITORY, "basepreview", approval["host_id"])
     candidate = DeploymentCandidate(**approval["candidate"])
@@ -67,13 +71,21 @@ def main():
         Path.home() / ".basepreview-transactions", PreviewAuthority(target, principal), factory(),
         clock=clock, approval_resolver=resolve,
     )
+    if action == "status":
+        pending = executor.unresolved()
+        print(json.dumps({"pending": pending}))
+        return 1 if pending else 0
     reconciled = executor.recover()
+    if action == "recover":
+        pending = executor.unresolved()
+        print(json.dumps({"reconciled": reconciled, "pending": pending}))
+        return 1 if pending else 0
+    if approval["expires_at"] <= clock():
+        raise PermissionError("Preview deployment approval expired")
     if reconciled:
         print(json.dumps({"reconciled": reconciled}))
         return 0
     run_id, token, generation = executor.issue(candidate)
-    if resolve(target, principal, candidate, clock()) is None:
-        raise PermissionError("Preview approval changed before dispatch")
     state = executor.execute(run_id=run_id, token=token, generation=generation, candidate=candidate)
     print(json.dumps({"state": state, "run_id": run_id}))
     return 0 if state in {"COMMITTED", "UNCHANGED"} else 1

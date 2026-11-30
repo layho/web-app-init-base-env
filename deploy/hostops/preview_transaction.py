@@ -121,13 +121,8 @@ class PreviewTransaction:
 
     def execute(self, *, run_id, token, generation, candidate):
         """Server entry: resolve the run from durable state, never from a request."""
-        with self._locked() as db:
-            row = db.execute("SELECT record FROM lease WHERE generation=?", (generation,)).fetchone()
-        if row is None:
-            raise PermissionError("Preview lease does not exist")
         self.recover()
-        return self.deploy(run=json.loads(row[0]), run_id=run_id, token=token,
-                           generation=generation, candidate=candidate)
+        return self._deploy(run_id=run_id, token=token, generation=generation, candidate=candidate)
 
     def recover(self):
         """Reconcile a completed child without replaying an interrupted effect."""
@@ -154,7 +149,7 @@ class PreviewTransaction:
                 completed.append((operation, state))
             return completed
 
-    def deploy(self, *, run, run_id, token, generation, candidate):
+    def _deploy(self, *, run_id, token, generation, candidate):
         target = self.authority.target
         binding = json.dumps(
             [asdict(target), asdict(candidate), self.authority.principal.principal_id, run_id, generation],
@@ -162,8 +157,18 @@ class PreviewTransaction:
         )
         operation = hashlib.sha256(binding.encode()).hexdigest()
         with self._locked() as db:
+            lease = db.execute(
+                "SELECT approval, record FROM lease WHERE generation=?", (generation,)
+            ).fetchone()
+            if lease is None or self._approval_resolver is None:
+                raise PermissionError("Preview lease does not exist")
+            approval, record = lease
+            run = json.loads(record)
+            now = self.clock()
+            if self._approval_resolver(target, self.authority.principal, candidate, now) != approval:
+                raise PermissionError("Preview approval was revoked or changed")
             self.authority.verify(
-                run=run, run_id=run_id, token=token, generation=generation, now=self.clock(),
+                run=run, run_id=run_id, token=token, generation=generation, now=now,
                 candidate=candidate, operation="deploy.switch",
                 host_id=target.host_id, service_id=target.service_id,
             )
@@ -184,6 +189,11 @@ class PreviewTransaction:
                 return "UNCHANGED"
             if before.running_sha != candidate.base or self.service.checkout_sha() != candidate.base:
                 raise ValueError("Preview baseline differs from the authorized base")
+            # Health and checkout probes may outlast the approval or lease.
+            now = self.clock()
+            if (now >= run["expires_at"] or
+                    self._approval_resolver(target, self.authority.principal, candidate, now) != approval):
+                raise PermissionError("Preview approval or lease expired before dispatch")
             with db:
                 db.execute("INSERT INTO deploy VALUES (?, ?, ?, ?, ?)",
                            (operation, binding, expected, before.running_sha, "DISPATCHED"))
