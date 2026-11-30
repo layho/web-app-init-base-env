@@ -173,3 +173,26 @@ def test_ledger_child_reads_bounded_snapshot_with_system_sqlite(tmp_path, monkey
     monkeypatch.setattr(observer.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(path.read_bytes())))
     assert observer.ledger() == 0
     assert json.loads(capsys.readouterr().out) == [OPERATION, "[]", FAILED, RESTORED, "ROLLED_BACK"]
+
+
+def test_checkout_ref_reader_rejects_linked_metadata_and_accepts_packed_refs(tmp_path):
+    root = tmp_path / "preview"
+    git = root / ".git"
+    heads = git / "refs" / "heads"
+    heads.mkdir(parents=True)
+    for directory in (root, git, heads.parent, heads):
+        directory.chmod(0o755)
+    (git / "HEAD").write_text("ref: refs/heads/preview\n")
+    (git / "packed-refs").write_text(f"{RESTORED} refs/heads/preview\n")
+    for path in (git / "HEAD", git / "packed-refs"):
+        path.chmod(0o644)
+    assert observer.checkout_sha(root, os.getuid()) == RESTORED
+    (heads / "preview").write_text(FAILED + "\n")
+    (heads / "preview").chmod(0o644)
+    assert observer.checkout_sha(root, os.getuid()) == FAILED
+    (heads / "preview").unlink()
+    linked = tmp_path / "other-heads"
+    heads.rename(linked)
+    heads.symlink_to(linked, target_is_directory=True)
+    with pytest.raises(OSError):
+        observer.checkout_sha(root, os.getuid())

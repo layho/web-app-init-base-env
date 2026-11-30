@@ -32,3 +32,9 @@ observer helper and OS launch definitions, deploy key registration and macOS
 Preview account/ACL migration, Preview-only backup and cutover, and exact
 candidate fault injection. Routine test retry, diagnostics and acceptance use
 system controls. Main publication remains a separate gate.
+
+## Runner approval and outstanding host gate
+
+Independent review #issuecomment-7276238857 approves only the source of Runner 66588d506642d9ad346c44a5bc5c0ef4871b596c for first migration. The existing root installer and pin both match a6b35d58d8ce914147a581499e23165f03541ca60674abb3703c598386ce8d8c. Local administrator authentication, draining the four consumers and old Preview Web, protected backup, activation and the exact new receipt are pending. Two coordinators have RunAtLoad; verify their pending work before restoring them.
+
+The observer ref reader now traverses checkout metadata via directory descriptors, rejects symlink components and rechecks ref and directory identities. This reduces the path substitution window. A writable checkout remains distinct from an immutable activation image, and an observation does not fence the entire remote push. Those two boundaries still require independent disposition before the root observer is installed or automatic replacement is enabled.

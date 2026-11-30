@@ -4,7 +4,7 @@ Install independently of the Preview checkout. See PREVIEW-OBSERVER.md.
 """
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 from datetime import datetime, timezone
@@ -39,8 +39,8 @@ def protected_directory(path):
             raise PermissionError("unprotected observer directory")
 
 
-def read(path, owner, limit, *, protected=False, tail=False):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def read(path, owner, limit, *, protected=False, tail=False, dir_fd=None):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_nlink != 1
@@ -72,25 +72,44 @@ def load_target():
     return target
 
 
-def checkout_sha(root, uid):
-    # Avoid running Git with configuration from a user-controlled checkout.
-    git = root / ".git"
-    if not stat.S_ISDIR(git.lstat().st_mode) or git.lstat().st_uid != uid:
-        raise ValueError("expected a standalone Preview Git directory")
-    if read(git / "HEAD", uid, 96).strip() != b"ref: refs/heads/preview":
-        raise ValueError("checkout is not on Preview")
-    ref = git / "refs/heads/preview"
-    if ref.parent.resolve(strict=True) != ref.parent:
-        raise ValueError("symlinked Preview branch directory")
+@contextmanager
+def checkout_directory(path, owner, *, parent=None):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=parent)
     try:
-        sha = read(ref, uid, 41).decode("ascii").strip()
-    except FileNotFoundError:
-        packed = read(git / "packed-refs", uid, 1024 * 1024).decode("ascii")
-        matches = re.findall(r"^([0-9a-f]{40}) refs/heads/preview$", packed, re.MULTILINE)
-        sha = matches[0] if len(matches) == 1 else ""
-    if not SHA.fullmatch(sha):
-        raise ValueError("invalid Preview checkout SHA")
-    return sha
+        info = os.fstat(fd)
+        if info.st_uid != owner or info.st_mode & 0o022:
+            raise PermissionError("unexpected Preview checkout directory identity")
+        yield fd
+        current = os.stat(path, dir_fd=parent, follow_symlinks=False)
+        if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+                or current.st_uid != owner or current.st_mode & 0o022):
+            raise PermissionError("Preview checkout directory changed")
+    finally:
+        os.close(fd)
+
+
+def checkout_sha(root, uid):
+    # Never follow a component of .git metadata or invoke checkout Git config.
+    with checkout_directory(root, uid) as checkout, checkout_directory(".git", uid, parent=checkout) as git:
+        def branch_sha():
+            try:
+                with ExitStack() as stack:
+                    refs = stack.enter_context(checkout_directory("refs", uid, parent=git))
+                    heads = stack.enter_context(checkout_directory("heads", uid, parent=refs))
+                    return read("preview", uid, 41, dir_fd=heads).decode("ascii").strip()
+            except FileNotFoundError:
+                packed = read("packed-refs", uid, 1024 * 1024, dir_fd=git).decode("ascii")
+                matches = re.findall(r"^([0-9a-f]{40}) refs/heads/preview$", packed, re.MULTILINE)
+                return matches[0] if len(matches) == 1 else ""
+
+        expected_head = b"ref: refs/heads/preview"
+        if read("HEAD", uid, 96, dir_fd=git).strip() != expected_head:
+            raise ValueError("checkout is not on Preview")
+        sha = branch_sha()
+        if (not SHA.fullmatch(sha) or branch_sha() != sha
+                or read("HEAD", uid, 96, dir_fd=git).strip() != expected_head):
+            raise ValueError("invalid or changed Preview checkout SHA")
+        return sha
 
 
 def atomic_write(path, value, mode):
@@ -128,6 +147,8 @@ def record_start(target, invocation, now):
             previous = old["previous"] if old["current"]["sha"] == sha else old["current"]
     except FileNotFoundError:
         pass
+    if checkout_sha(Path(target["checkout"]), target["service_uid"]) != sha:
+        raise ValueError("Preview ref changed while recording launch")
     atomic_write(path, {"scope": scope, "current": current, "previous": previous}, 0o400)
 
 
