@@ -56,12 +56,26 @@ and fixed service invocation. Deployment still needs a reviewed launcher
 that writes the protected record and actually starts the application from
 the protected slot with reviewed imports and assets.
 
-Do not provision this automatic lane on a real deployment yet. On an
-ambiguous remote dispatch, the coordinator journal currently maintains the
-logical barrier. The broker and the deployer still need a durable protected
-pending record that survives the last lock descriptor closing and prevents
-new service switches. Revoke the direct Preview service restart permission
-before enabling the path. macOS also needs a reviewed platform-equivalent
-peer identity and ACL contract, and the installed coordinator needs a
-separately reviewed runtime generation containing the matching IPC module.
-See [the consolidated maintenance window](PREVIEW-MAINTENANCE.md).
+The installed coordinator CLI has no automatic-recovery switch. The
+recovery lane is exposed only to the isolated integration harness while
+the launch, transport and operator prerequisites are reviewed.
+
+A Linux maintenance can provision one root-owned recovery directory and
+one protected transaction inode. Its `coordinator-state` child belongs to
+the exact root-configured MacCI UID, with no group/other write access.
+That UID persists and syncs a marker before Git may send. The observer
+and approved updater fail closed if the marker is present. The coordinator
+checks both legacy journal modes, blocks conflicting attempts and managed
+orphan rows, and clears a marker only on the exact recorded terminal
+outcome. After any failed sync, treat the attempt as unresolved. The
+same coordinator lock is inherited by Git even for ordinary pushes.
+The short broker grant is start permission, never revocation of a file
+descriptor already transferred.
+
+The selected-application launch adapter must provision an actual immutable
+release and bind the fixed preview service to the protected launcher from
+this candidate. Review the OS interpreter/runtime integrity, the actual
+application packages and startup config, and remove the legacy direct
+service restart grants before attempting activation. macOS has the connected
+stream peer credential primitive but still needs reviewed socket framing,
+ACL checks and launch integration. See [the maintenance window](PREVIEW-MAINTENANCE.md).

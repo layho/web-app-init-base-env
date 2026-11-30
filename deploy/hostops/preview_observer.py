@@ -405,7 +405,7 @@ def transaction_fence(target):
 
 
 @contextmanager
-def deployment_recovery_fence():
+def deployment_recovery_fence(target):
     """Serialize periodic observation with a provisioned Linux recovery broker."""
     directory = CONFIG / "recovery"
     try:
@@ -422,6 +422,13 @@ def deployment_recovery_fence():
             if reader_gid == 0 or info.st_gid != reader_gid or stat.S_IMODE(info.st_mode) != 0o640:
                 raise PermissionError("unexpected protected recovery fence group")
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            coordinator = directory / "coordinator-state"
+            entry = coordinator.lstat()
+            if (not stat.S_ISDIR(entry.st_mode) or entry.st_uid != target["reader_uid"]
+                    or entry.st_mode & 0o022):
+                raise PermissionError("unprotected Preview pending directory")
+            if os.path.lexists(coordinator / "pending.json"):
+                raise BlockingIOError("Preview dispatch requires reconciliation")
             yield
 
 
@@ -522,7 +529,7 @@ def main():
     target = None
     try:
         target = load_target()
-        with deployment_recovery_fence(), transaction_fence(target) as verify_lock:
+        with deployment_recovery_fence(target), transaction_fence(target) as verify_lock:
             observation = observe(target, int(time.time()))
             verify_lock()
             atomic_write(output, observation, 0o444)

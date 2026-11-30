@@ -2,6 +2,7 @@
 from array import array
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import re
 import socket
 import stat
 import struct
+import sys
 import time
 
 
@@ -53,6 +55,19 @@ class RecoveryGrant:
 
 
 def peer_uid(connection):
+    if sys.platform == "darwin":
+        import ctypes
+
+        if connection.type != socket.SOCK_STREAM:
+            raise PermissionError("Darwin peer credentials require a connected Unix stream")
+        getpeereid = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True).getpeereid
+        getpeereid.argtypes = (ctypes.c_int, ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint))
+        getpeereid.restype = ctypes.c_int
+        uid, gid = ctypes.c_uint(), ctypes.c_uint()
+        if getpeereid(connection.fileno(), ctypes.byref(uid), ctypes.byref(gid)) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        return uid.value
     if not hasattr(socket, "SO_PEERCRED"):
         raise PermissionError("Preview recovery IPC needs verified kernel peer credentials")
     credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
@@ -138,3 +153,107 @@ def grant_fence(connection, *, coordinator_uid, fence, authorize):
         connection.sendmsg(
             [GRANT.pack(b"G", expires)], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [fd]))],
         )
+
+
+class DispatchBarrier:
+    """Durable cross-UID marker. A caller must hold the shared kernel fence."""
+
+    def __init__(self, directory, coordinator_uid):
+        if type(coordinator_uid) is not int or coordinator_uid <= 0:
+            raise PermissionError("invalid Preview coordinator account")
+        self.directory = Path(directory)
+        self.owner = coordinator_uid
+        self.file = self.directory / "pending.json"
+        if self.directory.anchor != "/" or ".." in self.directory.parts:
+            raise ValueError("invalid Preview pending path")
+        for part in self.directory.parents:
+            info = part.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise PermissionError("unprotected Preview pending ancestry")
+        info = self.directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != self.owner or info.st_mode & 0o022:
+            raise PermissionError("unprotected Preview pending directory")
+
+    def read(self):
+        try:
+            fd = os.open(self.file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, "rb") as file:
+            info = os.fstat(file.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != self.owner or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != 0o444 or info.st_size > LIMIT):
+                raise PermissionError("unprotected Preview pending record")
+            raw = file.read(LIMIT + 1)
+        record = json.loads(raw)
+        if (not isinstance(record, dict) or record.keys() != {"mode", "seq", "pr", "head", "base", "candidate", "dispatch_id"}
+                or record["mode"] not in ("preview-integration.sqlite3", "integration-queue.sqlite3")
+                or not isinstance(record["dispatch_id"], str) or OPERATION.fullmatch(record["dispatch_id"]) is None
+                or any(type(record[key]) is not int or record[key] <= 0 for key in ("seq", "pr"))
+                or any(not isinstance(record[key], str) or SHA.fullmatch(record[key]) is None
+                       for key in ("head", "base", "candidate"))):
+            raise ValueError("invalid Preview pending record")
+        return record
+
+    def _sync(self):
+        fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def prepare(self, record):
+        from tempfile import NamedTemporaryFile
+
+        if self.read() is not None:
+            raise BlockingIOError("Preview dispatch requires reconciliation")
+        with NamedTemporaryFile(dir=self.directory, prefix=".staged-dispatch-", delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                stream.write(json.dumps(record, sort_keys=True, separators=(",", ":")).encode("ascii"))
+                stream.flush()
+                os.fchmod(stream.fileno(), 0o444)
+                os.fsync(stream.fileno())
+                os.replace(temporary, self.file)
+                self._sync()
+            finally:
+                temporary.unlink(missing_ok=True)
+
+    def require_idle(self):
+        if self.read() is not None:
+            raise BlockingIOError("Preview dispatch requires reconciliation")
+
+    def resolve(self, record, terminal):
+        if terminal not in ("REJECTED", "INTEGRATED") or self.read() != record:
+            raise PermissionError("Preview pending result has not been proven")
+        self.file.unlink()
+        self._sync()
+
+
+@contextmanager
+def coordinator_fence(directory):
+    """Take the fixed root-provisioned Linux fence using the coordinator group."""
+    import grp
+    import sys
+
+    if sys.platform != "linux":
+        raise PermissionError("Preview coordinator ACL gate is unapplied on this platform")
+    directory = Path(directory)
+    for part in (directory, *directory.parents):
+        info = part.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise PermissionError("unprotected Preview coordinator fence directory")
+    group = grp.getgrnam("basepreview-fence").gr_gid
+    path = directory / "transaction.lock"
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        entry = os.fstat(fd)
+        if (group == 0 or entry.st_uid != 0 or entry.st_gid != group or entry.st_nlink != 1
+                or not stat.S_ISREG(entry.st_mode) or stat.S_IMODE(entry.st_mode) != 0o640):
+            raise PermissionError("unprotected Preview coordinator fence")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.samestat(entry, path.lstat()):
+            raise PermissionError("Preview coordinator fence changed")
+        yield fd
+    finally:
+        os.close(fd)

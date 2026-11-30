@@ -5,8 +5,9 @@ Owner review or an explicit host administrator path policy authorizes preview.
 """
 import argparse
 import base64
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -26,11 +27,13 @@ OWNER = "layho"
 TARGET = "refs/heads/preview"
 REMOTE = "git@github.com:layho/web-app-init-base-env.git"
 ROOT = Path.home() / ".local/share/macmini-pr-tests"
+JOURNAL_NAMES = ("preview-integration.sqlite3", "integration-queue.sqlite3")
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 CONTEXT = "macmini/isolated-tests-v1"
 MARKER = "[BASE_PREVIEW_REVIEW] "
-PREVIEW_TARGET_CONFIG = Path("/etc/basepreview/macci-target.json")
-RECOVERY_SOCKET = Path("/etc/basepreview/recovery/broker.sock")
+PREVIEW_CONFIG = Path("/private/etc/basepreview" if sys.platform == "darwin" else "/etc/basepreview")
+PREVIEW_TARGET_CONFIG = PREVIEW_CONFIG / "macci-target.json"
+RECOVERY_SOCKET = PREVIEW_CONFIG / "recovery/broker.sock"
 DEPLOYMENT_FAILURES = {"update_test_build_failed", "update_restart_failed",
                        "update_dependencies_failed", "host_test_failed",
                        "frontend_build_failed"}
@@ -687,7 +690,7 @@ class LocalPushRefused(subprocess.CalledProcessError):
     """The invocation-specific trusted pre-push hook refused before sending."""
 
 
-def exact_push(folder, base, candidate, *, refusal=None, fence_fd=None):
+def exact_push(folder, base, candidate, *, refusal=None, fence_fd=None, coordinator_fd=None):
     """Require the receiver's advertised old OID and use normal fast-forward push."""
     if not valid(base) or not valid(candidate) or base == candidate:
         raise ValueError("invalid exact Preview push")
@@ -710,7 +713,7 @@ def exact_push(folder, base, candidate, *, refusal=None, fence_fd=None):
             ["git", "-C", str(folder), "-c", f"core.hooksPath={hooks}",
              "-c", "push.followTags=false", "push", "--porcelain", REMOTE, candidate + ":" + TARGET],
             env=env, text=True, capture_output=True, check=True, timeout=90,
-            pass_fds=() if fence_fd is None else (fence_fd,)).stdout
+            pass_fds=tuple(fd for fd in (coordinator_fd, fence_fd) if fd is not None)).stdout
     except subprocess.CalledProcessError as error:
         # A remote or SSH diagnostic cannot substitute for the hook's local
         # proof. A timeout, killed client, missing or incomplete proof is unknown.
@@ -787,13 +790,16 @@ def automatic_recovery_request(token, number, base, head, merge):
     return RecoveryRequest(target["host_id"], after["transaction"], number, head, base, merge, main)
 
 
-def merge_one(token, number, dry_run=False, journal=None, managed_queue=False, automatic_recovery=False):
+def merge_one(token, number, dry_run=False, journal=None, managed_queue=False, automatic_recovery=False,
+              coordinator_fd=None, dispatch_channel=None):
     frozen = preview_frozen(token)
     gate = authorization(token, number)
     if gate is None:
         return False
     head, base, merge, required = gate
     recovery = None
+    if automatic_recovery and dispatch_channel is not None:
+        raise ValueError("A recovery broker grant must own the dispatch fence")
     if automatic_recovery and not frozen:
         return False
     if frozen:
@@ -819,11 +825,18 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False, a
             return False
         grant = None
         if recovery is not None and not dry_run:
-            from preview_recovery_ipc import request_fence
+            from preview_recovery_ipc import DispatchBarrier, request_fence
             grant = boundary.enter_context(request_fence(RECOVERY_SOCKET, recovery))
             if automatic_recovery_request(token, number, base, head, merge) != recovery:
                 gate_block(number, "protected_recovery_evidence_changed")
                 return False
+            target = preview_target()
+            if target is None or target["host_id"] != recovery.host_id:
+                gate_block(number, "protected_recovery_target_changed")
+                return False
+            barrier = DispatchBarrier(RECOVERY_SOCKET.parent / "coordinator-state", target["reader_uid"])
+            barrier.require_idle()
+            dispatch_channel = grant.fd, barrier
         if authorization(token, number) != gate:
             print(f"PR #{number}: gate changed; no push", flush=True)
             return False
@@ -857,16 +870,30 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False, a
                 return False
         nonce = secrets.token_hex(32)
         proof = journal.refusal_path(nonce)
-        journal.prepare(number, head, base, merge, changed_files=changed_files, refusal_nonce=nonce)
+        seq = journal.prepare(number, head, base, merge, changed_files=changed_files, refusal_nonce=nonce)
+        record = None
+        if dispatch_channel is not None:
+            fence, barrier = dispatch_channel
+            record = {"mode": journal.path.name, "seq": seq, "pr": number,
+                      "head": head, "base": base, "candidate": merge, "dispatch_id": hashlib.sha256(nonce.encode("ascii")).hexdigest()}
+            barrier.prepare(record)
+
+        def resolve_barrier():
+            if record is not None:
+                barrier.resolve(record, journal.recorded_outcome(record))
+
         if grant is not None and not grant.valid():
             journal.reject_proven_push(number, head, base, merge)
+            resolve_barrier()
             gate_block(number, "protected_recovery_grant_expired")
             return True
         try:
             exact_push(folder, base, merge, refusal=(proof, nonce),
-                       fence_fd=None if grant is None else grant.fd)
+                       fence_fd=fence if dispatch_channel is not None else None,
+                       coordinator_fd=coordinator_fd)
         except LocalPushRefused:
             journal.reject_proven_push(number, head, base, merge)
+            resolve_barrier()
             proof.unlink(missing_ok=True)
             print(f"PR #{number}: advertised ref changed before push; fresh gates required", flush=True)
             return True  # End the tick. The next one must fetch and authorize again.
@@ -876,6 +903,7 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False, a
             # A completed Git invocation produced a definitive disposition for
             # its exact ref update. A later ref movement cannot change that.
             journal.reject_proven_push(number, head, base, merge)
+            resolve_barrier()
             print(f"PR #{number}: definitive Git rejection recorded; fresh gates required", flush=True)
             return True
         actual = api(token, "/branches/preview")["commit"]["sha"]
@@ -883,6 +911,7 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False, a
             print(f"PR #{number}: preview changed after push; reconcile before further release", flush=True)
             return True
         journal.confirm(number, head, base, merge, actual)
+        resolve_barrier()
         pr = api(token, f"/pulls/{number}")
         print(f"PR #{number}: preview advanced to tested SHA {merge}; GitHub merged={pr.get('merged') is True}", flush=True)
         return True
@@ -918,47 +947,104 @@ def read_token():
         return token
 
 
+def reconcile_before_dispatch(journals, read_preview):
+    """Scan both mode ledgers under the one coordinator lock."""
+    for journal in journals:
+        journal.verify_pending_integrity()
+    pending = [journal for journal in journals if journal.pending()]
+    if len(pending) > 1:
+        # A pre-migration host can already have two in-flight attempts.
+        # Do not infer their ordering from the latest ref or filenames.
+        print("Preview coordinator blocked: conflicting journal attempts", flush=True)
+        return 1
+    if not pending:
+        return None
+    journal, = pending
+    refused = journal.pending_refusal()
+    if refused is not None:
+        *attempt, nonce = refused
+        proof = journal.refusal_path(nonce)
+        if local_refusal_proven(proof, nonce):
+            journal.reject_proven_push(*attempt)
+            proof.unlink(missing_ok=True)
+            print("Preview coordinator: local refusal reconciled; fresh gates required", flush=True)
+            return 0
+    if journal.reconcile(read_preview):
+        print("Preview coordinator: exact remote outcome reconciled", flush=True)
+        return 0
+    print("Preview coordinator blocked: unresolved integration journal", flush=True)
+    return 1
+
+
+@contextmanager
+def protected_dispatch():
+    directory = RECOVERY_SOCKET.parent
+    try:
+        directory.lstat()
+    except FileNotFoundError:
+        yield None
+        return
+    from preview_recovery_ipc import DispatchBarrier, coordinator_fence
+
+    target = preview_target()
+    if target is None:
+        raise PermissionError("Preview dispatch target is not provisioned")
+    with coordinator_fence(directory) as fd:
+        yield fd, DispatchBarrier(directory / "coordinator-state", target["reader_uid"])
+
+
+def reconcile_dispatch_barrier(channel, journals, read_preview):
+    barrier = channel[1] if channel is not None else None
+    marker = barrier.read() if barrier is not None else None
+    if marker is not None:
+        journal = journals.get(marker["mode"])
+        if journal is None or journal.recorded_outcome(marker) is None:
+            raise ValueError("Preview dispatch record has no exact journal attempt")
+    outcome = reconcile_before_dispatch(journals.values(), read_preview)
+    if marker is not None and outcome != 1:
+        barrier.resolve(marker, journal.recorded_outcome(marker))
+        return 0
+    return outcome
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--automatic-recovery", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
     try:
         token = read_token()
-        with (ROOT / "preview-merge.lock").open("a") as lock:
+        with (ROOT / "preview-merge.lock").open("a") as lock, ExitStack() as lifetime:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return 0
             journal = None
+            channel = None
             managed_queue = os.getenv("MACCI_MANAGED_QUEUE") == "1"
             active_version = os.getenv("MACCI_ACTIVE_VERSION","")
             active_pr = os.getenv("MACCI_ACTIVE_PR","")
-            if managed_queue and not re.fullmatch(r"[1-9][0-9]{0,9}",active_pr):
-                raise ValueError("managed mode requires explicit active candidate PR")
             if not args.dry_run:
                 from preview_journal import PreviewJournal
-                journal = PreviewJournal(ROOT / ("integration-queue.sqlite3" if managed_queue else "preview-integration.sqlite3"))
-                # Never dispatch another push while an earlier outcome is unknown.
-                refused = journal.pending_refusal()
-                if refused is not None:
-                    *attempt, nonce = refused
-                    proof = journal.refusal_path(nonce)
-                    if local_refusal_proven(proof, nonce):
-                        # The hook creates proof only on a branch that exits
-                        # before Git can send, even if the parent was killed.
-                        journal.reject_proven_push(*attempt)
-                        proof.unlink(missing_ok=True)
-                        print("Preview coordinator: local refusal reconciled; fresh gates required", flush=True)
-                        return 0
-                had_pending = journal.pending()
-                if not journal.reconcile(lambda: api(token, "/branches/preview")["commit"]["sha"]):
-                    print("Preview coordinator blocked: unresolved integration journal", flush=True)
-                    return 1
-                if had_pending:
-                    print("Preview coordinator: exact remote outcome reconciled", flush=True)
-                    return 0
+                channel = lifetime.enter_context(protected_dispatch())
+                selected = JOURNAL_NAMES[int(managed_queue)]
+                journals = {}
+                for name in JOURNAL_NAMES:
+                    path = ROOT / name
+                    try:
+                        path.lstat()
+                    except FileNotFoundError:
+                        if name != selected:
+                            continue
+                    journals[name] = PreviewJournal(path)
+                outcome = reconcile_dispatch_barrier(
+                    channel, journals, lambda: api(token, "/branches/preview")["commit"]["sha"],
+                )
+                if outcome is not None:
+                    return outcome
+                journal = journals[selected]
+            if managed_queue and not re.fullmatch(r"[1-9][0-9]{0,9}",active_pr):
+                raise ValueError("managed mode requires explicit active candidate PR")
             if managed_queue and journal is not None:
                 journal.initialize_version(active_version)
                 prepared=journal.prepared()
@@ -979,7 +1065,7 @@ def main():
                     continue
                 try:
                     if merge_one(token, number, args.dry_run, journal=journal, managed_queue=managed_queue,
-                                 automatic_recovery=args.automatic_recovery):
+                                 coordinator_fd=lock.fileno(), dispatch_channel=channel):
                         return 0  # New base requires fresh tests for following PRs.
                 except (ValueError, KeyError, TypeError, OSError, URLError, subprocess.SubprocessError, sqlite3.Error) as exc:
                     print(f"PR #{number}: gate/push blocked: {type(exc).__name__}", flush=True)

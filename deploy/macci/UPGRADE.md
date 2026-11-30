@@ -154,3 +154,24 @@ and rejects any ref movement. This path is also independent of the Web process.
    with the old Web, keep the old Web stopped while reverting the transition or
    restoring the compatible reviewed Web/runtime pair. Do not infer support
    from the dispatcher or from HTTP 202.
+
+
+## Recovery candidate with a fourth reviewed blob
+
+The next recovery integration candidate adds `preview_recovery_ipc.py` to
+the content-addressed MacCI generation. The updated fixed installer reads
+four immutable, exact Git blobs and requires the independently reviewed
+`--ipc-sha256` in addition to the existing three pins. The dispatcher
+helper format stays the same. Review and pin the installer revision
+separately before using it. Activation retains original three-module
+generations and supports pointer rollback with the candidate installer.
+Use the existing workload drain and lock sequence. The already approved
+active generation must not be reinstalled for this change.
+
+Before provisioning a host-wide dispatch marker, drain and reconcile
+both `preview-integration.sqlite3` and `integration-queue.sqlite3`. A
+missing or conflicting exact receipt stays blocked. Never remove a marker,
+change a journal, switch queue mode or revert to a generation unaware of
+the barrier while a remote attempt may still be outstanding. The root
+observer and immutable launcher have their own reviewed installation
+contract. This change does not permit automatically installing either.

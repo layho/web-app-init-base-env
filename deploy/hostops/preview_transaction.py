@@ -256,11 +256,14 @@ class PreviewUpdater:
         command = ["/bin/bash", str(script), "update-preview-exact", sha]
         if self.fault == "reject_healthy_switch":
             command.append("--reject-healthy-switch")
+        environment = {"HOME": str(Path.home()), "PATH": "/usr/bin:/bin", "APP_INIT_SYSTEM_SERVICE": "1"}
+        if fence_fd is not None:
+            environment["APP_PREVIEW_FENCE_FD"] = str(fence_fd)
         result = subprocess.run(
             command,
             cwd=self.root, stdin=subprocess.DEVNULL,
             pass_fds=() if fence_fd is None else (fence_fd,),
-            env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin", "APP_INIT_SYSTEM_SERVICE": "1"},
+            env=environment,
         )
         return result.returncode == 0
 

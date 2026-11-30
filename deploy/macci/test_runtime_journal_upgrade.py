@@ -1,6 +1,7 @@
-"""Isolated tests for the fixed installer's three-module digest gate."""
+"""Isolated tests for the fixed installer's generation digest gate."""
 import hashlib
 import importlib.util
+import os
 from pathlib import Path
 import unittest
 
@@ -9,6 +10,9 @@ installer=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
 
 class RuntimeDigestTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o077))
+
     def test_every_module_requires_independent_digest(self):
         modules={name:("reviewed "+name).encode() for name in installer.NAMES}
         pins=[hashlib.sha256(modules[name]).hexdigest() for name in installer.NAMES]
@@ -117,3 +121,24 @@ class RuntimeGenerationTests(unittest.TestCase):
         self.assertEqual(installer.read_generation(self.root, legacy), self.old)
         with self.assertRaisesRegex(ValueError, "exact active generation"):
             installer.rollback_generation(self.root, active)
+
+
+class RuntimeRollbackPreflightTests(unittest.TestCase):
+    def test_pending_receipt_in_either_mode_blocks_rollback(self):
+        import sqlite3
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            for name in ("preview-integration.sqlite3", "integration-queue.sqlite3"):
+                with self.subTest(name=name):
+                    path = root / name
+                    path.touch(mode=0o600)
+                    with sqlite3.connect(path) as db:
+                        db.execute("CREATE TABLE preview_attempts (state TEXT)")
+                        db.execute("INSERT INTO preview_attempts VALUES ('PENDING')")
+                    with self.assertRaisesRegex(SystemExit, "Reconcile Preview"):
+                        installer.require_resolved_preview_ledgers(root)
+                    with sqlite3.connect(path) as db:
+                        db.execute("UPDATE preview_attempts SET state='INTEGRATED'")
+                    installer.require_resolved_preview_ledgers(root)

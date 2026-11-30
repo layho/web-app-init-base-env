@@ -4,6 +4,7 @@ No network writes here. Caller holds the coordinator flock throughout.
 Unknown outcomes block subsequent pushes; a matching remote SHA confirms only
 preview integration, not deployment, acceptance or main publication.
 """
+import hashlib
 import os
 import re
 import sqlite3
@@ -187,6 +188,28 @@ class PreviewJournal:
                                 (number,head,base,candidate,int(time.time())))
             if refusal_nonce is not None:
                 db.execute("INSERT INTO preview_refusal VALUES (?,?)", (cursor.lastrowid, refusal_nonce))
+            return cursor.lastrowid
+
+    def recorded_outcome(self, record):
+        with self.tx() as db:
+            row = db.execute(
+                "SELECT state,nonce FROM preview_attempts JOIN preview_refusal USING(seq) WHERE seq=? AND pr=? AND head=? AND base=? AND candidate=?",
+                (record["seq"], record["pr"], record["head"], record["base"], record["candidate"]),
+            ).fetchone()
+            if row is None or hashlib.sha256(row["nonce"].encode("ascii")).hexdigest() != record["dispatch_id"]:
+                return None
+            return row["state"]
+
+    def verify_pending_integrity(self):
+        with self.tx() as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='integration_jobs'").fetchone():
+                orphan = db.execute(
+                    "SELECT 1 FROM integration_jobs j WHERE j.state='UNKNOWN' AND NOT EXISTS("
+                    "SELECT 1 FROM preview_attempts a WHERE a.state='PENDING' AND "
+                    "j.id='pr-'||a.pr AND j.head=a.head AND j.base=a.base)"
+                ).fetchone()
+                if orphan:
+                    raise ValueError("managed reservation has no exact pending attempt")
 
     def refusal_path(self, nonce):
         if not isinstance(nonce, str) or re.fullmatch(r"[0-9a-f]{64}", nonce) is None:
@@ -225,7 +248,6 @@ class PreviewJournal:
             if changed!=1:
                 raise ValueError("pending attempt mismatch")
             self._finish_reservation(db,number,head,base)
-            db.execute("DELETE FROM preview_refusal WHERE seq IN (SELECT seq FROM preview_attempts WHERE state='INTEGRATED')")
 
     def reject_without_push(self,number,head,base,candidate,actual):
         """Only for a definitive remote rejection, never a timeout/lost reply.
@@ -252,7 +274,6 @@ class PreviewJournal:
                 db.execute("UPDATE integration_jobs SET state='PREPARED' WHERE id=?",(job,))
                 db.execute("INSERT INTO integration_events(job,event,at) VALUES(?,?,?)",(job,"PUSH_REJECTED",int(time.time())))
             db.execute("UPDATE preview_attempts SET state='REJECTED',finished=? WHERE seq=?",(int(time.time()),row["seq"]))
-            db.execute("DELETE FROM preview_refusal WHERE seq=?", (row["seq"],))
 
     def reconcile(self,read_preview):
         with self.tx() as db:
@@ -267,7 +288,6 @@ class PreviewJournal:
             db.execute("UPDATE preview_attempts SET state='INTEGRATED',finished=? WHERE seq=?",
                        (int(time.time()),row["seq"]))
             self._finish_reservation(db,row["pr"],row["head"],row["base"])
-            db.execute("DELETE FROM preview_refusal WHERE seq=?", (row["seq"],))
             return True
 
     def prepared(self):

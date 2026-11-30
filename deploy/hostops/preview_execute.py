@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 from dataclasses import asdict
+import fcntl
 import grp
 import hashlib
 import json
@@ -106,16 +107,48 @@ def exact_deployment_fence():
     reader_gid = grp.getgrnam(FENCE_GROUP).gr_gid
     if reader_gid == 0:
         raise PermissionError("Preview recovery requires its dedicated fence group")
+    from app.preview_macci_target import read_target
+    from deploy.macci.preview_recovery_ipc import DispatchBarrier
+
     with protected_fence(RECOVERY_DIRECTORY, reader_gid=reader_gid) as fd:
+        target = read_target(role="service")
+        DispatchBarrier(RECOVERY_DIRECTORY / "coordinator-state", target["reader_uid"]).require_idle()
         yield fd
+
+
+def verify_inherited_deployment_fence():
+    """Revalidate the exact protected descriptor in the updater child."""
+    from app.preview_macci_target import read_target
+    from deploy.macci.preview_recovery_ipc import DispatchBarrier
+
+    if sys.platform != "linux":
+        raise PermissionError("Preview updater fence requires reviewed platform isolation")
+    value = os.environ.get("APP_PREVIEW_FENCE_FD", "")
+    if not re.fullmatch(r"[1-9][0-9]{0,6}", value) or int(value) < 3:
+        raise PermissionError("Preview updater has no inherited fence")
+    fd = int(value)
+    path = RECOVERY_DIRECTORY / "transaction.lock"
+    current = path.lstat()
+    descriptor = os.fstat(fd)
+    group = grp.getgrnam(FENCE_GROUP).gr_gid
+    if (group == 0 or current.st_uid != 0 or current.st_gid != group or current.st_nlink != 1
+            or not stat.S_ISREG(current.st_mode) or stat.S_IMODE(current.st_mode) != 0o640
+            or not os.path.samestat(current, descriptor)):
+        raise PermissionError("Preview updater fence identity differs")
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    target = read_target(role="service")
+    DispatchBarrier(RECOVERY_DIRECTORY / "coordinator-state", target["reader_uid"]).require_idle()
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", nargs="?", choices=("deploy", "status", "recover", "verify-fault"), default="deploy")
+    parser.add_argument("action", nargs="?", choices=("deploy", "status", "recover", "verify-fault", "verify-fence"), default="deploy")
     parser.add_argument("sha", nargs="?")
     arguments = parser.parse_args(argv)
     action = arguments.action
+    if action == "verify-fence" and arguments.sha is None:
+        verify_inherited_deployment_fence()
+        return 0
     approval, digest = read_approval()
     local_host_id = read_host_id()
     if approval.get("host_id") != local_host_id:

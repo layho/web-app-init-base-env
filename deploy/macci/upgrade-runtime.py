@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Update only existing reviewed MacCI runtime modules, without restart."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import fcntl
 import os
 from pathlib import Path
@@ -9,6 +9,7 @@ import re
 import hashlib
 import json
 import stat
+import sqlite3
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -18,7 +19,7 @@ TRUSTED_INSTALLER = INSTALL_ROOT / "libexec/macmini-pr-tests/runtime-installer.p
 TRUSTED_INSTALLER_PIN = INSTALL_ROOT / "etc/macmini-pr-tests/runtime-installer.sha256"
 ROOT = Path.home() / ".local/share/macmini-pr-tests"
 REQUIRED_EXISTING = ("runner.py", "merge_preview.py")
-NAMES = (*REQUIRED_EXISTING, "preview_journal.py")
+NAMES = (*REQUIRED_EXISTING, "preview_journal.py", "preview_recovery_ipc.py")
 LOCKS = ("worker.lock", "preview-merge.lock", "main-publish.lock", "receipt-delivery.lock")
 MAX_MODULE_BYTES = 1024 * 1024
 
@@ -283,8 +284,9 @@ def read_candidate_modules(source, sha):
     return result
 
 
-def verify_reviewed_digests(modules, runner_digest, merge_digest, journal_digest=None):
-    expected = {"runner.py": runner_digest, "merge_preview.py": merge_digest, "preview_journal.py": journal_digest}
+def verify_reviewed_digests(modules, runner_digest, merge_digest, journal_digest=None, ipc_digest=None):
+    expected = {"runner.py": runner_digest, "merge_preview.py": merge_digest,
+                "preview_journal.py": journal_digest, "preview_recovery_ipc.py": ipc_digest}
     for name in NAMES:
         digest = expected[name]
         if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
@@ -337,6 +339,25 @@ def verify_source_checkout(source, sha):
     return actual
 
 
+def require_resolved_preview_ledgers(root):
+    """A rollback can restore a coordinator that scans only one mode."""
+    for name in ("preview-integration.sqlite3", "integration-queue.sqlite3"):
+        path = root / name
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        if not owned_private(path):
+            raise SystemExit("Unsafe Preview journal during rollback preflight")
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            present = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for table, state in (("preview_attempts", "PENDING"), ("integration_jobs", "UNKNOWN")):
+                if table in present and db.execute(
+                    f"SELECT 1 FROM {table} WHERE state=? LIMIT 1", (state,),
+                ).fetchone():
+                    raise SystemExit("Reconcile Preview candidate before runtime rollback")
+
+
 def main():
     if not sys.flags.isolated:
         raise SystemExit("Invoke the fixed installer with /usr/bin/python3 -I")
@@ -347,6 +368,7 @@ def main():
     parser.add_argument("--runner-sha256", help="independently reviewed runner.py digest")
     parser.add_argument("--merge-sha256", help="independently reviewed merge_preview.py digest")
     parser.add_argument("--journal-sha256", help="independently reviewed preview_journal.py digest")
+    parser.add_argument("--ipc-sha256", help="independently reviewed preview_recovery_ipc.py digest")
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--check", action="store_true")
     modes.add_argument("--apply", action="store_true")
@@ -362,15 +384,15 @@ def main():
     for name in (*REQUIRED_EXISTING, "publish_main.py", "github-token"):
         if not owned_private(ROOT / name):
             raise SystemExit("Unsafe or missing existing file: " + name)
-    optional = ROOT / "preview_journal.py"
-    if os.path.lexists(optional) and not owned_private(optional):
-        raise SystemExit("Unsafe existing journal module")
+    optional = tuple(ROOT / name for name in NAMES if name not in REQUIRED_EXISTING)
+    if any(os.path.lexists(path) and not owned_private(path) for path in optional):
+        raise SystemExit("Unsafe existing helper module")
     if args.rollback is None:
         desired = read_candidate_modules(args.source, args.sha)
         if args.check:
             print("Candidate module syntax checked only; no runtime changes or test approval")
             return 0
-        verify_reviewed_digests(desired, args.runner_sha256, args.merge_sha256, args.journal_sha256)
+        verify_reviewed_digests(desired, args.runner_sha256, args.merge_sha256, args.journal_sha256, args.ipc_sha256)
     if sys.platform != "darwin":
         raise SystemExit("Apply is restricted to existing macOS runtime")
     with ExitStack() as stack:
@@ -387,9 +409,17 @@ def main():
         for name in REQUIRED_EXISTING:
             if not owned_private(ROOT/name):
                 raise SystemExit("Runtime changed before lock acquisition")
-        if os.path.lexists(optional) and not owned_private(optional):
-            raise SystemExit("Unsafe existing journal module")
+        if any(os.path.lexists(path) and not owned_private(path) for path in optional):
+            raise SystemExit("Unsafe existing helper module")
         if args.rollback is not None:
+            require_resolved_preview_ledgers(ROOT)
+            marker = Path("/private/etc/basepreview/recovery/coordinator-state/pending.json")
+            try:
+                marker.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise SystemExit("Reconcile the protected Preview dispatch before runtime rollback")
             generation = rollback_generation(ROOT, args.rollback)
             print("Runtime restored to previous generation")
         else:

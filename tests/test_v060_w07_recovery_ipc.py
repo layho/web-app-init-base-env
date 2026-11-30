@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 import fcntl
+import hashlib
 import os
 import socket
 import sys
@@ -85,12 +86,12 @@ def test_broker_binds_exact_request_observation_and_startup():
     activation = Mock(return_value=True)
     obs = Mock(return_value=observation(98))
     assert admit_recovery(REQUEST, authorization=authorized, observation=obs,
-                          verify_activation=activation, now=100)
+                          verify_activation=activation, clock=lambda: 100)
     activation.assert_called_once()
     for modified in ({"host_id": "other"}, {"transaction": "b" * 64}, {"observed_at": 50}):
         obs.return_value = {**observation(98), **modified}
         assert not admit_recovery(REQUEST, authorization=authorized, observation=obs,
-                                  verify_activation=activation, now=100)
+                                  verify_activation=activation, clock=lambda: 100)
 
 
 def test_activation_rechecks_process_invocation_after_manifest(tmp_path, monkeypatch):
@@ -138,6 +139,9 @@ def test_coordinator_keeps_broker_fence_from_revalidation_through_ack(tmp_path, 
         return {"commit": {"sha": M}} if path == "/branches/preview" else {"merged": True}
 
     monkeypatch.setattr(runtime_ipc, "request_fence", leased)
+    barrier = Mock()
+    monkeypatch.setattr(runtime_ipc, "DispatchBarrier", lambda *_: barrier)
+    monkeypatch.setattr(coordinator, "preview_target", lambda: {"host_id": REQUEST.host_id, "reader_uid": 501})
     monkeypatch.setattr(coordinator, "authorization", lambda *_: (H, B, M, B))
     monkeypatch.setattr(coordinator, "preview_frozen", lambda *_: True)
     monkeypatch.setattr(coordinator, "automatic_recovery_request", lambda *_: REQUEST)
@@ -147,6 +151,7 @@ def test_coordinator_keeps_broker_fence_from_revalidation_through_ack(tmp_path, 
     monkeypatch.setattr(coordinator, "api", remote)
     assert coordinator.merge_one("unused", 227, journal=journal, automatic_recovery=True)
     assert not journal.pending() and not inside
+    assert barrier.resolve.call_args.args[1] == "INTEGRATED"
 
 
 def test_exact_porcelain_rejection_closes_attempt_without_remote_read(tmp_path, monkeypatch):
@@ -168,3 +173,100 @@ def test_exact_porcelain_rejection_closes_attempt_without_remote_read(tmp_path, 
     assert coordinator.merge_one("unused", 227, journal=journal)
     assert journal.history()[0]["state"] == "REJECTED" and not journal.pending()
     remote.assert_not_called()
+
+
+@pytest.mark.parametrize("managed", [True, False])
+def test_reconcile_inactive_dispatch_mode_before_any_new_work(tmp_path, monkeypatch, managed):
+    tmp_path.chmod(0o700)
+    active, inactive = coordinator.JOURNAL_NAMES[::1 if not managed else -1]
+    old = PreviewJournal(tmp_path / inactive)
+    old.prepare(227, H, B, M)
+    assert not (tmp_path / active).exists()
+    monkeypatch.setattr(coordinator, "ROOT", tmp_path)
+    monkeypatch.setattr(coordinator, "read_token", lambda: "unused")
+    monkeypatch.setattr(coordinator.sys, "argv", ["merge_preview.py"])
+    monkeypatch.setenv("MACCI_MANAGED_QUEUE", "1" if managed else "0")
+    remote = Mock(return_value={"commit": {"sha": B}})
+    monkeypatch.setattr(coordinator, "api", remote)
+    monkeypatch.setattr(coordinator, "all_pages", Mock(side_effect=AssertionError("must not dispatch")))
+    assert coordinator.main() == 1
+    remote.return_value = {"commit": {"sha": M}}
+    assert coordinator.main() == 0
+    assert not old.pending()
+
+
+def test_two_legacy_attempts_are_never_ordered_by_moving_remote(tmp_path):
+    tmp_path.chmod(0o700)
+    journals = [PreviewJournal(tmp_path / name) for name in coordinator.JOURNAL_NAMES]
+    for journal in journals:
+        journal.prepare(227, H, B, M)
+    remote = Mock(side_effect=AssertionError("ambiguous migration cannot infer ordering"))
+    assert coordinator.reconcile_before_dispatch(journals, remote) == 1
+    assert all(journal.pending() for journal in journals)
+
+
+def test_slow_activation_cannot_return_stale_authority():
+    times = iter([100, 100, 132])
+    assert not admit_recovery(REQUEST, authorization={"request": asdict(REQUEST), "expires_at": 120},
+                              observation=lambda: observation(100), verify_activation=lambda: True,
+                              clock=lambda: next(times))
+
+
+def test_persistent_marker_survives_descriptor_and_reader_restart(tmp_path, monkeypatch):
+    import stat
+    from types import SimpleNamespace
+
+    tmp_path.chmod(0o700)
+    target = tmp_path / "coordinator-state"
+    target.mkdir(mode=0o755)
+    uid = os.getuid()
+    original = Path.lstat
+
+    def protected_fixture_ancestry(path):
+        info = original(path)
+        if path in target.parents:
+            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", protected_fixture_ancestry)
+    ledger = tmp_path / "private-ledger"
+    ledger.mkdir(mode=0o700)
+    journal = PreviewJournal(ledger / coordinator.JOURNAL_NAMES[0])
+    nonce = "a" * 64
+    seq = journal.prepare(227, H, B, M, refusal_nonce=nonce)
+    record = dict(mode=journal.path.name, seq=seq, pr=227, head=H, base=B, candidate=M,
+                  dispatch_id=hashlib.sha256(nonce.encode("ascii")).hexdigest())
+    lock = tmp_path / "lock"
+    lock.touch()
+    with lock.open("rb") as file:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        ipc.DispatchBarrier(target, uid).prepare(record)
+    with lock.open("rb") as file:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        restarted = ipc.DispatchBarrier(target, uid)
+        with pytest.raises(BlockingIOError):
+            restarted.require_idle()
+        assert coordinator.reconcile_dispatch_barrier((file.fileno(), restarted),
+                                                        {journal.path.name: journal}, lambda: B) == 1
+        assert restarted.read() == record
+        from urllib.error import URLError
+        with pytest.raises(URLError):
+            coordinator.reconcile_dispatch_barrier(
+                (file.fileno(), restarted), {journal.path.name: journal},
+                Mock(side_effect=URLError("isolated network interruption")),
+            )
+        assert restarted.read() == record and journal.pending()
+        assert journal.recorded_outcome({**record, "dispatch_id": "b" * 64}) is None
+        assert coordinator.reconcile_dispatch_barrier((file.fileno(), restarted),
+                                                        {journal.path.name: journal}, lambda: M) == 0
+        restarted.require_idle()
+
+
+def test_installed_cli_cannot_select_experimental_recovery(monkeypatch):
+    monkeypatch.setattr(coordinator.sys, "argv", ["merge_preview.py", "--automatic-recovery"])
+    token = Mock(side_effect=AssertionError("experimental switch should fail before credential access"))
+    monkeypatch.setattr(coordinator, "read_token", token)
+    with pytest.raises(SystemExit) as refusal:
+        coordinator.main()
+    assert refusal.value.code == 2
+    token.assert_not_called()

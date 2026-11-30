@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 
 from deploy.hostops.preview_recovery_boundary import verify_startup_image
@@ -65,3 +66,52 @@ def verify_running_activation(
     if start != before[2] or service_identity() != before:
         raise PermissionError("Preview service changed during activation verification")
     return True
+
+
+# Python -I -S removes the ambient checkout, PYTHONPATH, user site and .pth
+# hooks. System stdlib remains part of the independently verified OS image.
+BOOTSTRAP = (
+    "from pathlib import Path; import runpy, sys; "
+    "slot = Path(sys.argv[1]); sys.path[:0] = [str(slot), str(slot / 'deps')]; "
+    "sys.argv[:] = [str(slot / 'entry.py')]; "
+    "runpy.run_path(sys.argv[0], run_name='__main__')"
+)
+
+
+def launch_immutable_linux(*, slot_root, sha, manifest, interpreter_sha256, uid, gid,
+                           host_id, invocation, evidence):
+    """Launch a pinned artifact with the dedicated UID and a fixed import path."""
+    from deploy.hostops.preview_observer import atomic_write, protected_directory
+
+    if (sys.platform != "linux" or os.getuid() != 0 or os.geteuid() != 0
+            or type(uid) is not int or uid <= 0 or type(gid) is not int or gid <= 0
+            or not SHA.fullmatch(sha) or not INVOCATION.fullmatch(invocation)
+            or "entry.py" not in manifest):
+        raise PermissionError("invalid immutable Linux Preview launch")
+    slot = Path(slot_root) / sha
+    verify_startup_image(slot, manifest)
+    interpreter = Path("/usr/bin/python3").resolve(strict=True)
+    protected_directory(interpreter.parent)
+    info = interpreter.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise PermissionError("unprotected Preview interpreter")
+    with interpreter.open("rb") as binary:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: binary.read(65536), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != interpreter_sha256:
+        raise PermissionError("Preview interpreter digest differs")
+    evidence = Path(evidence)
+    protected_directory(evidence.parent)
+    atomic_write(evidence, {"host_id": host_id, "sha": sha, "uid": uid,
+                           "manifest": manifest_digest(manifest), "invocation": invocation}, 0o400)
+
+    os.setgroups([])
+    os.setgid(gid)
+    os.setuid(uid)
+    if (os.getuid(), os.geteuid(), os.getgid(), os.getegid(), os.getgroups()) != (uid, uid, gid, gid, []):
+        raise PermissionError("immutable Preview launcher did not drop privileges")
+    os.chdir(slot)
+    os.umask(0o077)
+    os.execve(interpreter, [str(interpreter), "-I", "-S", "-B", "-c", BOOTSTRAP, str(slot)],
+              {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "APP_BASE_PREVIEW": "1", "APP_RUNNING_SHA": sha})

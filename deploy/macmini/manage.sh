@@ -542,6 +542,11 @@ update() {
     log "isolated control journal recorded; refusing host service switch"
     exit 0
   fi
+  if test "${TRACK_BRANCH:-}" = preview &&
+     { test -e /etc/basepreview/recovery || test -L /etc/basepreview/recovery; }; then
+    test -n "$expected" && /usr/bin/python3 -m deploy.hostops.preview_execute verify-fence ||
+      { log 'Preview deployment requires the provisioned transaction fence'; return 2; }
+  fi
   if test -n "$fault"; then
     test "$fault" = --reject-healthy-switch &&
       preview_exact_target "$expected" &&
