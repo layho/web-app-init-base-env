@@ -18,15 +18,31 @@ publication, clears old evidence on start and post-probe failure, and emits
 only bounded diagnostic types. MacCI rejects evidence older than 30 seconds
 and still requires the actual failure receipt and owner repair review.
 
-The policy is deliberately narrow. Automatic replacement requires a witnessed
-candidate launch followed by the restored launch. A build failure before
-launch, expired approval, incomplete ledger, unavailable observer or host
-reboot without both witnesses leaves repair frozen. Service-authored logs and
-the ledger are corroboration for the independently witnessed transition. The
-record does not attest the integrity of arbitrary bytes in a live process.
-A Preview restart of the same restored commit retains the last distinct launch
-in the same boot session. Routine recovery is driven by the scheduler and
-reobserved on the next tick.
+## Evidence and recovery in V0.6.0
+
+Automatic replacement after a failed deployment is disabled. A startup
+witness records a ref from a Preview-writable checkout. An observer snapshot
+and a Preview-owned lock also cannot protect the interval up to the remote ref
+update. This remains true when the observation is fresh and the repair review
+is valid. The coordinator emits `automatic_deployment_replacement_disabled`
+without preparing or pushing a replacement based on that evidence.
+
+The Preview deploy-status UI shows the hold and directs the operator to the
+existing feedback channel. Attach the failed candidate SHA, restored runtime
+SHA, health and rollback evidence. The Owner can investigate and, when
+independently warranted, use the existing exact rejection and repair-review
+workflow. The workflow still requires owner review, the actual GitHub
+candidate, an exact formal MacCI receipt and branch protection. It does not
+synthesize acceptance or use the restored release's rejection button to
+reject another SHA. If the Owner cannot establish those facts, leave the
+candidate frozen.
+
+Enabling automatic replacement would require an independently verified,
+immutable activation image used by the service itself and a protected
+transaction fence honored by deployment, observation and the coordinator.
+It would also need a remote update precondition for the exact expected
+Preview tip. The current anchored ref reads, short-lived observations and
+non-force pushes do not establish those properties together.
 
 ## Installation contract
 

@@ -2,6 +2,7 @@
 import json
 import base64
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -253,8 +254,12 @@ class MergeTests(unittest.TestCase):
             return {"commit":{"sha":B if path.endswith("preview") else D}}
         with patch.object(m,"api",side_effect=api),patch.object(m,"all_pages",side_effect=lambda _,path:[review] if "comments" in path else [issue]),patch.object(m,"latest_release",side_effect=[((0,1,37),True),((0,1,38),True)]):
             self.assertTrue(m.replacement_allowed("fake",7,B,H,C))
-        with patch.object(m,"api",side_effect=api),patch.object(m,"all_pages",side_effect=lambda _,path:[review] if "comments" in path else []),patch.object(m,"deployment_replacement_allowed",return_value=False):
-            self.assertFalse(m.replacement_allowed("fake",7,B,H,C))
+        with patch.object(m, "api", side_effect=api), patch.object(m, "all_pages", return_value=[]), \
+                patch.object(m, "deployment_replacement_allowed", return_value=True) as evidence, \
+                patch.object(m, "gate_block") as diagnostic:
+            self.assertFalse(m.replacement_allowed("fake", 7, B, H, C))
+            evidence.assert_not_called()
+            diagnostic.assert_called_once_with(7, "automatic_deployment_replacement_disabled")
 
 
     def test_deployment_replacement_requires_owner_receipt_held_sha_and_review(self):
@@ -302,6 +307,117 @@ class MergeTests(unittest.TestCase):
                     self.assertFalse(m.deployment_replacement_allowed("fake",7,B,H,C,D))
             with patch.object(m,"api",return_value=[{**status,"state":"success"}]):
                 self.assertFalse(m.deployment_replacement_allowed("fake",7,B,H,C,D))
+
+    def test_failed_deploy_validates_same_event_before_and_after_owner_review(self):
+        started, finished = "2026-11-24T22:55:10Z", "2026-11-24T22:55:18Z"
+        receipt = {"context": "macmini/deployment-v1", "state": "failure",
+                   "creator": {"login": m.OWNER},
+                   "description": f"host_test_failed rollback={D} at={finished}"}
+        review = {"id": 101, "author_association": "OWNER", "user": {"login": m.OWNER},
+                  "body": "[BASE_DEPLOY_REPAIR_REVIEW] " + json.dumps({
+                      "schema": 1, "head": H, "failed_sha": B, "rollback_sha": D,
+                      "decision": "approved",
+                  })}
+        for rechecked_at, expected in ((101, True), (131, False)):
+            with self.subTest(rechecked_at=rechecked_at), tempfile.TemporaryDirectory() as folder:
+                target = preview_target(Path(folder))
+                journal = Path(target["evidence_dir"]) / "operations.tsv"
+                journal.write_text(
+                    f"{started}\tupdate_started\t{D}\n"
+                    f"{started}\tupdate_candidate\t{B}\n"
+                    f"{finished}\trollback_ok\t{D}\n"
+                    f"{finished}\tupdate_test_build_failed\t{B}\thost_test_failed\n"
+                )
+                journal.chmod(0o600)
+                observation = {
+                    "schema": 1, "repository": m.REPO, "environment": "preview",
+                    "host_id": target["host_id"], "service_uid": target["service_uid"],
+                    "checkout": target["checkout"],
+                    "service": ("basepreview-web.service" if m.sys.platform == "linux"
+                                else "system/com.layho.basepreview.web"),
+                    "observed_at": 100, "transaction": "f" * 64,
+                    "attempt_started": started, "attempt_finished": finished,
+                    "failed_sha": B, "held_sha": B, "running_sha": D, "checkout_sha": D,
+                    "active_healthy": True, "state": "rolled_back_held",
+                }
+                with patch.object(m, "preview_target", return_value=target), \
+                        patch.object(m, "api", return_value=[receipt]), \
+                        patch.object(m, "all_pages", return_value=[review]), \
+                        patch.object(m, "latest_release", side_effect=[((0, 6, 0), True), ((0, 6, 1), True)]), \
+                        patch.object(m, "read_rollback_observation", return_value=observation), \
+                        patch.object(m.time, "time", side_effect=[100, rechecked_at]), \
+                        patch.object(m, "rollback_observation_matches",
+                                     wraps=m.rollback_observation_matches) as matcher:
+                    self.assertIs(m.deployment_replacement_allowed("fake", 7, B, H, C, D), expected)
+                self.assertEqual(matcher.call_count, 2)
+                self.assertEqual(matcher.call_args_list[0].args[4], matcher.call_args_list[1].args[4])
+                self.assertEqual(matcher.call_args.args[4]["started"], started)
+                self.assertEqual(matcher.call_args.args[4]["finished"], finished)
+
+    def test_automatic_replacement_never_reaches_push_when_freeze_appears_after_fetch(self):
+        refs = {"/branches/preview": B, "/branches/main": D}
+        journal = unittest.mock.Mock()
+        with patch.object(m, "authorization", return_value=(H, B, C, B)), \
+                patch.object(m, "preview_frozen", side_effect=[False, True]), \
+                patch.object(m, "verify_candidate"), patch.object(m, "git") as git, \
+                patch.object(m, "api", side_effect=lambda _, path: {"commit": {"sha": refs[path]}}), \
+                patch.object(m, "all_pages", return_value=[]), \
+                patch.object(m, "deployment_replacement_allowed", return_value=True) as evidence:
+            self.assertFalse(m.merge_one("fake", 7, journal=journal))
+        self.assertFalse(any(call.args[1] == "push" for call in git.call_args_list))
+        journal.prepare.assert_not_called()
+        evidence.assert_not_called()
+
+    def test_local_remote_rejects_concurrent_divergent_preview_update(self):
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder) / "work"
+            remote = Path(folder) / "remote.git"
+            repo.mkdir()
+            remote.mkdir()
+            with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull}):
+                m.git(remote, "init", "--bare")
+                m.git(repo, "init")
+                m.git(repo, "config", "user.name", "Local Preview Fixture")
+                m.git(repo, "config", "user.email", "preview-fixture@example.invalid")
+
+                def commit(message):
+                    m.git(repo, "commit", "--allow-empty", "--no-gpg-sign", "-m", message)
+                    return m.git(repo, "rev-parse", "HEAD")
+
+                base = commit("base")
+                m.git(repo, "checkout", "-b", "repair")
+                head = commit("repair")
+                m.git(repo, "checkout", "--detach", base)
+                m.git(repo, "merge", "--no-ff", "--no-gpg-sign", "-m", "tested merge", head)
+                merge = m.git(repo, "rev-parse", "HEAD")
+                m.git(repo, "checkout", "--detach", base)
+                competing = commit("another accepted Preview update")
+                m.git(repo, "push", str(remote), merge + ":refs/pull/7/merge",
+                      base + ":refs/heads/preview", base + ":refs/heads/main")
+
+                def move_preview_after_fetch(*_):
+                    m.git(repo, "push", str(remote), competing + ":refs/heads/preview")
+                    return head, base, merge, base
+
+                with patch.object(m, "REMOTE", str(remote)), \
+                        patch.object(m, "preview_frozen", return_value=False), \
+                        patch.object(m, "authorization") as approve:
+                    # Call the real fetch, ancestry checks and push against only the local bare repo.
+                    first = True
+
+                    def approval(*args):
+                        nonlocal first
+                        if first:
+                            first = False
+                            return head, base, merge, base
+                        return move_preview_after_fetch(*args)
+
+                    approve.side_effect = approval
+                    with self.assertRaises(subprocess.CalledProcessError) as blocked:
+                        m.merge_one("unused", 7)
+                self.assertTrue(m.definitive_push_rejection(blocked.exception), blocked.exception.stdout)
+                self.assertEqual(m.git(remote, "rev-parse", "refs/heads/preview"), competing)
+                self.assertEqual(m.git(remote, "rev-parse", "refs/heads/main"), base)
 
     def test_deployment_replacement_fails_closed_without_target_evidence(self):
         status={"context":"macmini/deployment-v1","state":"failure","creator":{"login":m.OWNER},

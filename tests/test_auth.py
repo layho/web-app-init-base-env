@@ -533,3 +533,22 @@ def test_branding_default_and_control_characters(monkeypatch, tmp_path):
         admin_settings.validate_name("Title\nInjected")
     with pytest.raises(ValueError):
         admin_settings.validate_name(" ")
+
+
+def test_failed_preview_deploy_exposes_disabled_automatic_replacement(client, monkeypatch):
+    from app import operations, preview_macci_target
+
+    monkeypatch.setattr(operations, "deploy_status", lambda _: {"state": "update_held"})
+    monkeypatch.setattr(preview_macci_target, "rollback_observer_status", lambda: "verified")
+    monkeypatch.setenv("APP_BASE_PREVIEW", "1")
+    path = "/api/v1/deploy/status"
+    assert client.get(path).status_code == 401
+    assert client.post("/api/login", json={
+        "username": "admin", "password": "A-very-strong-passphrase-123",
+    }, headers={"Origin": "https://webapp.example"}).status_code == 200
+    assert client.get(path).json() == {
+        "state": "update_held", "rollback_observer": "verified",
+        "automatic_deployment_replacement": "disabled",
+    }
+    monkeypatch.delenv("APP_BASE_PREVIEW")
+    assert "automatic_deployment_replacement" not in client.get(path).json()

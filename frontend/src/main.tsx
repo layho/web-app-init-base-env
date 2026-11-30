@@ -22,9 +22,9 @@ import { ControlBoardPanel } from './ControlBoardPanel'
 import { workspaceTheme } from './workspace-theme.ts'
 import type { Delivery } from './FeedbackDelivery'
 
-type DeployStatus = { state: string; event: {at: string; code: string; sha: string; detail?: string} | null; last_successful_deployment?: {at:string; sha:string} | null; locked: boolean; age_seconds: number | null; requested_at: string | null; running_sha: string; rollback_failed: boolean; rollback_observer?: string | null }
+type DeployStatus = { state: string; event: {at: string; code: string; sha: string; detail?: string} | null; last_successful_deployment?: {at:string; sha:string} | null; locked: boolean; age_seconds: number | null; requested_at: string | null; running_sha: string; rollback_failed: boolean; rollback_observer?: string | null; automatic_deployment_replacement?: "disabled" }
 const rollbackObserverLabels: Record<string, string> = {
-  verified: '独立观察器已核对当前回滚证据，仍需通过修复审批。',
+  verified: '独立观察器已核对回滚记录。',
   busy: '部署事务正在执行，独立观察器将在后续调度重查。',
   'probe-failed': '独立观察器无法核验服务，系统将重试。',
   unverified: '当前回滚证据不足，系统维持修复冻结并继续核查。',
@@ -516,6 +516,11 @@ function App() {
            <span>{new Date(deployStatus.event.at).toLocaleString()} · {deployStatus.event.sha.slice(0,8)}{deployStatus.locked ? ' · 更新锁占用' : ''}</span>
            {deployStatus.rollback_observer && rollbackObserverLabels[deployStatus.rollback_observer] &&
              <span>{rollbackObserverLabels[deployStatus.rollback_observer]}</span>}
+           {deployStatus.automatic_deployment_replacement === 'disabled' &&
+             <Space wrap>
+               <span>自动替换已暂停。请提交失败 SHA、当前运行 SHA 和回滚结果，由仓库所有者复核并审批精确修复候选。</span>
+               <Button type="link" onClick={() => {navigate('feedback');setFeedbackOpen(true)}}>提交回滚反馈</Button>
+             </Space>}
            {deployStatus.event.detail && <span>原因：{fetchReasonLabels[deployStatus.event.detail] ?? '未分类'}</span>}
            {deployStatus.state === 'update_fetch_failed' && <span>本次更新检查失败，不等于已运行版本部署失败；当前运行 SHA：{deployStatus.running_sha.slice(0,8)}。更新器后续将重试。</span>}
            {deployStatus.last_successful_deployment && <span>最近成功部署：{new Date(deployStatus.last_successful_deployment.at).toLocaleString()} · {deployStatus.last_successful_deployment.sha.slice(0,8)}</span>}

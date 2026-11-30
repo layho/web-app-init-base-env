@@ -400,6 +400,8 @@ def deployment_status(response: Response):
     if status["state"] in {"update_held", "update_restart_failed",
                            "update_dependencies_failed", "update_test_build_failed"}:
         status["rollback_observer"] = preview_macci_target.rollback_observer_status()
+        if os.getenv("APP_BASE_PREVIEW") == "1":
+            status["automatic_deployment_replacement"] = "disabled"
     return status
 
 

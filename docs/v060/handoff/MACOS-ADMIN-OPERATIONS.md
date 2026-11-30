@@ -336,8 +336,10 @@ The owner repair review and exact MacCI test gates still apply.
 
 The observer installation contract is described in
 [Preview observer](../../../deploy/hostops/PREVIEW-OBSERVER.md).
-Without a fresh observation, automatic replacement of a failed deployment
-stays frozen.
+Automatic replacement of a failed deployment stays disabled in V0.6.0,
+even with a fresh observation. Use the Preview deploy-status feedback
+instruction and the existing exact Owner rejection and repair-review workflow
+when the failure and repair have been independently established.
 Operators can follow the existing task status and failure report in the system.
 Never generate an observation from the updater's own TSV or use a shell-written
 status as repair authorization.
