@@ -111,6 +111,8 @@ V0.5.0 的 Draft 暂停自动送测规则须在新版可信 Runner 安装后才�
 
 候选在 [PR #227](https://github.com/layho/web-app-init-base-env/pull/227) 集成，实际开发、测试和宿主验证进度见 [Issue #226](https://github.com/layho/web-app-init-base-env/issues/226)。MacCI 离线依赖修复在镜像构建时下载锁定 wheel，测试容器关闭网络后从本地 wheel 安装。宿主 Runner 按[可信运行时更新流程](deploy/macci/UPGRADE.md)单独审查和升级。Preview 交付需核对精确候选的 MacCI 回执、部署及回滚证据和公网运行 SHA。
 
+可信 Runner 修复可从已独立审查、精确固定 SHA 的干净开发检出安装，避免 Preview 先部署才能修复 MacCI 的循环依赖。W07 目前仅有隔离状态机证据，Preview 实机验收仍需宿主适配器及真实的切换、恢复与回滚记录。
+
 迁移、回滚和验收清单见 [检查清单](docs/v060/12-w11-checklists.md)。74 项追踪见 [追踪表](docs/v060/11-w11-integration.md)。共享文件改动清单见 [共享文件](docs/v060/13-w11-shared-files.md)。
 
 ## 文档导航

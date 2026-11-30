@@ -5,7 +5,7 @@ The foundation application and trusted host services have separate lifecycles. A
 Run candidate regression tests only in the isolated MacCI environment, never on the credential-bearing host.
 ## Trusted runtime installer
 
-`upgrade-runtime.py` in a candidate checkout is source data only. Never execute that copy on the host. `--check` and `--apply` must be invoked through the root-owned fixed installer at `/usr/local/libexec/macmini-pr-tests/runtime-installer.py`; it verifies its own SHA-256 against the separate root-owned read-only pin at `/usr/local/etc/macmini-pr-tests/runtime-installer.sha256` before parsing arguments or reading the candidate checkout. The fixed installer reads candidate blobs from `~/web-app-init-base-env-preview` by exact commit SHA, disables Git replace objects and system/global configuration, compiles modules without executing them, and only applies the three modules after independent digests are provided.
+`upgrade-runtime.py` in a candidate checkout is source data only. Never execute that copy on the host. `--check` and `--apply` must be invoked through the root-owned fixed installer at `/usr/local/libexec/macmini-pr-tests/runtime-installer.py`; it verifies its own SHA-256 against the separate root-owned read-only pin at `/usr/local/etc/macmini-pr-tests/runtime-installer.sha256` before parsing arguments or reading the candidate checkout. The fixed installer reads candidate blobs from the clean independent checkout provided by `--source` by exact commit SHA, disables Git replace objects and system/global configuration, compiles modules without executing them, and only applies the three modules after independent digests are provided.
 
 Initial provisioning or changing the installer itself is a deliberate administrator operation after independent review of the exact installer bytes. For a reviewed commit, install the file and its separately recorded digest with root ownership and no write bits:
 
@@ -20,8 +20,8 @@ rm -f /tmp/runtime-installer.sha256
 After provisioning, invoke only the fixed path, as the MacCI user (not with `sudo`):
 
 ```sh
-/usr/bin/python3 -I /usr/local/libexec/macmini-pr-tests/runtime-installer.py --sha <reviewed-main-SHA> --check
-/usr/bin/python3 -I /usr/local/libexec/macmini-pr-tests/runtime-installer.py --sha <reviewed-main-SHA> --runner-sha256 <independent-runner-digest> --merge-sha256 <independent-merge-digest> --journal-sha256 <independent-journal-digest> --apply
+/usr/bin/python3 -I /usr/local/libexec/macmini-pr-tests/runtime-installer.py --source <independent-checkout> --sha <reviewed-SHA> --check
+/usr/bin/python3 -I /usr/local/libexec/macmini-pr-tests/runtime-installer.py --source <independent-checkout> --sha <reviewed-SHA> --runner-sha256 <independent-runner-digest> --merge-sha256 <independent-merge-digest> --journal-sha256 <independent-journal-digest> --apply
 ```
 
 The installer uses the existing lock files, rejects concurrent jobs, backs up existing runtime files, replaces each file atomically under the existing locks, and does not install a LaunchAgent, change credentials, or stop processes. The next existing scheduled invocation reads the new script. If a service is busy, it exits without replacing files; retry once idle. Afterward verify actual MacCI statuses and preview branch advancement, not only process registration. Do not install unreviewed code or execute arbitrary issue text.
@@ -40,7 +40,7 @@ declaration only in a locally trusted, owner-controlled runner file.
   descriptor to the worker using `--lock-fd`. The worker checks the inode,
   device, owner and file mode before adopting it. The host's periodic invocation
   still acquires its own worker lock normally.
-- **Upgrade order:** publish the exact MacCI-tested official main SHA; obtain independent reviewed module digests, then invoke the fixed installer with `-I` as documented above. Do not run any candidate checkout installer or candidate tests on the host. Human functional acceptance may follow publication; host authorization remains separate.
+- **Upgrade order:** Prefer the published, MacCI-tested SHA for routine maintenance. For a Runner bootstrap repair that blocks MacCI itself, obtain explicit owner authorization and independent review of the exact installer and all three runtime module digests. Apply from the clean independent checkout pinned to that reviewed SHA, then run formal MacCI before Preview promotion. The runtime bootstrap grants no deployment or release authorization. Do not run any candidate checkout installer or candidate tests on the host. Human functional acceptance may follow publication; host authorization remains separate.
 - **Host acceptance:** confirm the installed
   `~/.local/share/macmini-pr-tests/runner.py` advertises protocol 1; trigger
   a manual test only against a newly eligible exact SHA/base/merge, confirm

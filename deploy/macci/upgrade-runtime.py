@@ -16,7 +16,6 @@ from datetime import datetime, timezone
 INSTALL_ROOT = Path("/usr/local")
 TRUSTED_INSTALLER = INSTALL_ROOT / "libexec/macmini-pr-tests/runtime-installer.py"
 TRUSTED_INSTALLER_PIN = INSTALL_ROOT / "etc/macmini-pr-tests/runtime-installer.sha256"
-SOURCE = Path.home() / "web-app-init-base-env-preview"
 ROOT = Path.home() / ".local/share/macmini-pr-tests"
 REQUIRED_EXISTING = ("runner.py", "merge_preview.py")
 NAMES = (*REQUIRED_EXISTING, "preview_journal.py")
@@ -92,7 +91,8 @@ def git(source, *args):
            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
            "GIT_TERMINAL_PROMPT": "0"}
     return subprocess.check_output(
-        ["/usr/bin/git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-C", str(source), *args],
+        ["/usr/bin/git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null",
+         "-c", "core.fsmonitor=false", "-C", str(source), *args],
         env=env, timeout=30,
     )
 
@@ -148,11 +148,27 @@ def verify_reviewed_digests(modules, runner_digest, merge_digest, journal_digest
             raise ValueError("Reviewed module digest mismatch: " + name)
 
 
+def verify_source_checkout(source, sha):
+    source_info = source.lstat()
+    if not stat.S_ISDIR(source_info.st_mode) or source_info.st_uid != os.getuid() or source_info.st_mode & 0o022:
+        raise SystemExit("Unsafe MacCI source checkout")
+    root = Path(os.fsdecode(git(source, "rev-parse", "--show-toplevel").rstrip(b"\n")))
+    if root != source.resolve():
+        raise SystemExit("MacCI source must be the checkout root")
+    actual = git(source, "rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
+    if actual != sha:
+        raise SystemExit("Checkout is not the exact reviewed SHA")
+    if git(source, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=all"):
+        raise SystemExit("MacCI source checkout contains changes; refuse upgrade")
+    return actual
+
+
 def main():
     if not sys.flags.isolated:
         raise SystemExit("Invoke the fixed installer with /usr/bin/python3 -I")
     verify_trusted_installer()
     parser = argparse.ArgumentParser()
+    parser.add_argument("--source", type=Path, required=True, help="independent reviewed checkout root")
     parser.add_argument("--sha", required=True, help="exact reviewed source commit")
     parser.add_argument("--runner-sha256", help="independently reviewed runner.py digest")
     parser.add_argument("--merge-sha256", help="independently reviewed merge_preview.py digest")
@@ -164,15 +180,7 @@ def main():
     os.umask(0o077)
     if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
         raise SystemExit("Invalid SHA")
-    source_info = SOURCE.lstat()
-    if not stat.S_ISDIR(source_info.st_mode) or source_info.st_uid != os.getuid() or source_info.st_mode & 0o022:
-        raise SystemExit("Unsafe MacCI source checkout")
-    actual = git(SOURCE,"rev-parse","HEAD").decode("ascii").strip()
-    if actual != args.sha:
-        raise SystemExit("Checkout is not the exact reviewed SHA")
-    changes = git(SOURCE,"status","--porcelain","--untracked-files=all","--ignored=no","--ignore-submodules=all","--",".").decode("utf-8").strip()
-    if changes:
-        raise SystemExit("MacCI source checkout contains changes; refuse upgrade")
+    actual = verify_source_checkout(args.source, args.sha)
     if not owned_private(ROOT, False):
         raise SystemExit("Existing private MacCI data directory required")
     for name in (*REQUIRED_EXISTING, "publish_main.py", "github-token"):
@@ -181,7 +189,7 @@ def main():
     optional = ROOT / "preview_journal.py"
     if os.path.lexists(optional) and not owned_private(optional):
         raise SystemExit("Unsafe existing journal module")
-    desired = read_candidate_modules(SOURCE, args.sha)
+    desired = read_candidate_modules(args.source, args.sha)
     if args.check:
         print("Candidate module syntax checked only; no runtime changes or test approval")
         return 0

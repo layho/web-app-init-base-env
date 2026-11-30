@@ -21,3 +21,27 @@ class RuntimeDigestTests(unittest.TestCase):
         modules["preview_journal.py"]=b"changed"
         with self.assertRaises(ValueError):
             installer.verify_reviewed_digests(modules,*pins)
+
+    def test_source_requires_exact_clean_checkout_root(self):
+        import subprocess
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as temp:
+            checkout = Path(temp).resolve()
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            subprocess.run(
+                ["git", "-C", str(checkout), "-c", "user.name=Test",
+                 "-c", "user.email=test@example.invalid", "commit", "-qm",
+                 "candidate", "--allow-empty"], check=True
+            )
+            sha = installer.git(checkout, "rev-parse", "HEAD").decode().strip()
+            self.assertEqual(installer.verify_source_checkout(checkout, sha), sha)
+            with self.assertRaisesRegex(SystemExit, "exact reviewed SHA"):
+                installer.verify_source_checkout(checkout, "0" * 40)
+            subdir = checkout / "nested"
+            subdir.mkdir()
+            with self.assertRaisesRegex(SystemExit, "checkout root"):
+                installer.verify_source_checkout(subdir, sha)
+            (subdir / "dirty").touch()
+            with self.assertRaisesRegex(SystemExit, "contains changes"):
+                installer.verify_source_checkout(checkout, sha)
