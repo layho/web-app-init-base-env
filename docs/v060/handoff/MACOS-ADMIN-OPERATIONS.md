@@ -2,7 +2,9 @@
 
 Status checked 2026-11-30: `_basepreview` already exists as UID 487 and is not in the `admin` group. Do **not** run `sysadminctl -addUser` again. The four current Preview LaunchDaemons still set `UserName=layho`; DB, web and feedback were running, while updater was not running. The four staged plists under `/Users/layho/Projects/codex-dev/.v060-preview-migration/staged-plists` set `_basepreview` and passed `plutil -lint`. They have not been installed.
 
-These commands are for the owner to run in a local Mac mini Terminal. No password or token belongs in chat. No command changes Main jobs, data or network; one read-only permission predicate checks the observed non-Preview database socket. Stop if any precondition differs. The actual Preview service migration is **not** authorized by this preparation sheet alone; use it only at the previously approved Preview maintenance window, after the W07 candidate and account checks are ready.
+These commands are for the owner to run in a local Mac mini Terminal. No password or token belongs in chat. No command changes Main jobs, data or network. Main permission tests are a hard stop gate until the actual Main boundary is identified. The actual Preview service migration is **not** authorized by this preparation sheet alone; use it only at the previously approved Preview maintenance window, after the W07 candidate and account checks are ready.
+
+Main target identification is currently incomplete: the configured default checkout `/Users/layho/Projects/app-init/layho--web-app-init-base-env` does not exist, and the host has no non-Preview base-app LaunchDaemon. The observed PostgreSQL under `layho--macmini-office-app-panel` belongs to a different application and is not accepted as the base app's Main database. Do not substitute that path. Service migration must stop until the owner identifies the actual Main service, checkout and database boundary, or confirms Main is not hosted on this Mac mini.
 
 ## 1. Read-only gates and private backup
 
@@ -16,11 +18,7 @@ if /usr/sbin/dseditgroup -o checkmember -m _basepreview admin >/dev/null 2>&1; t
   echo 'STOP: _basepreview is an admin member' >&2
   exit 1
 fi
-sudo -l -U _basepreview
-test -d /Users/layho/Projects/app-init/layho--web-app-init-base-env
-sudo -u _basepreview /bin/test ! -w /Users/layho/Projects/app-init/layho--web-app-init-base-env
-test -d /private/tmp/com.appinit.dfb8175428c0
-sudo -u _basepreview /bin/test ! -x /private/tmp/com.appinit.dfb8175428c0
+test ! -e /Users/layho/Projects/app-init/layho--web-app-init-base-env
 for role in db web updater feedback; do
   file="/Library/LaunchDaemons/com.layho.basepreview.$role.plist"
   test "$(/usr/libexec/PlistBuddy -c 'Print :UserName' "$file")" = layho
@@ -28,7 +26,18 @@ for role in db web updater feedback; do
 done
 ```
 
-The database socket check uses the currently observed non-Preview socket. Before accepting it as the Main database boundary, inspect the current Main database process and its `-D`/`-k` arguments read-only. If either the service identity or socket differs, stop and update the reviewed target list; do not probe a guessed path. `sudo -l -U` must not grant `_basepreview` broad or passwordless administrative access. Also inspect Main service labels, process owner, checkout permissions and any ACLs before cutover.
+Separately inspect `sudo -l -U _basepreview`; it must not grant broad or passwordless administrative access. A no-entry exit status is expected, but inspect the diagnostic rather than treating any command error as proof. Before any cutover, independently identify Main service labels, process owner, actual checkout, database process and socket using read-only service/process inspection. Then fill these values from that evidence and run only the read-only denial predicates:
+
+```sh
+MAIN_ROOT=/absolute/path/verified/from/Main/service
+MAIN_DB_SOCKET=/absolute/socket/directory/verified/from/Main/postgres
+test -d "$MAIN_ROOT"
+test -d "$MAIN_DB_SOCKET"
+sudo -u _basepreview /bin/test ! -w "$MAIN_ROOT"
+sudo -u _basepreview /bin/test ! -x "$MAIN_DB_SOCKET"
+```
+
+The placeholder paths above are intentionally not runnable. Do not proceed until each maps to the actual Main service for this project. If Main is remote, record that fact and verify no local Main job, credential or mount is present instead.
 
 Create one private backup. It contains Preview launchd configuration only; do not copy or modify Main configuration.
 
@@ -163,8 +172,8 @@ At cutover, stop only `system/com.layho.basepreview.updater`, `feedback`, `web`,
 Read-only verification commands:
 
 ```sh
-sudo -u _basepreview /bin/test ! -w /Users/layho/Projects/app-init/layho--web-app-init-base-env
-sudo -u _basepreview /bin/test ! -x /private/tmp/com.appinit.dfb8175428c0
+sudo -u _basepreview /bin/test ! -w "$MAIN_ROOT"
+sudo -u _basepreview /bin/test ! -x "$MAIN_DB_SOCKET"
 sudo -u _basepreview /bin/test ! -w /etc/basepreview/host-id
 sudo -l -U _basepreview
 curl --noproxy '*' -fsS http://127.0.0.1:18000/api/version
