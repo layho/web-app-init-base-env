@@ -524,6 +524,12 @@ preview_exact_target() {
 }
 update() {
   local old new expected="${1:-}" fault="${2:-}"
+  if [ "${V060_JOINT_EXECUTE:-}" = "isolated" ]; then
+    test -z "$expected$fault" || return 2
+    control_journal record
+    log "isolated control journal recorded; refusing host service switch"
+    exit 0
+  fi
   if test -n "$fault"; then
     test "$fault" = --reject-healthy-switch &&
       preview_exact_target "$expected" &&
@@ -537,11 +543,6 @@ update() {
   if test -n "$expected" && ! preview_exact_target "$expected"; then
     log 'Exact update requires the dedicated Preview checkout and service'
     return 2
-  fi
-  if [ "${V060_JOINT_EXECUTE:-}" = "isolated" ]; then
-    control_journal record
-    log "isolated control journal recorded; refusing host service switch"
-    exit 0
   fi
   if [ -x "$ROOT/deploy/macmini/control_journal_adapter.sh" ]; then
     control_journal status >/dev/null 2>&1 || log "control journal adapter denied; existing update path is unchanged"
