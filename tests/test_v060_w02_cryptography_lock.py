@@ -14,6 +14,8 @@ A `python -I` version print from the interpreter that is already running
 these tests is not an install verification. The install check creates an
 empty directory outside the host prefix, installs the hashed requirement
 there with ``--ignore-installed``, and reads only that directory.
+MacCI supplies wheels downloaded and checked against the lock at image build
+time so the test can install in the network-disabled test container.
 """
 
 from __future__ import annotations
@@ -66,14 +68,18 @@ class CryptographyLockTests(unittest.TestCase):
             requirement.write_text("\n".join(block) + "\n", encoding="utf-8")
             env = os.environ.copy()
             env["PYTHONNOUSERSITE"] = "1"
+            wheelhouse = env.get("MACCI_TEST_WHEELHOUSE")
+            source = ["--no-index", "--find-links", wheelhouse] if wheelhouse else []
             installed = subprocess.run(
                 [
                     sys.executable, "-m", "pip", "install",
                     "--target", str(target),
                     "--ignore-installed",
                     "--require-hashes",
+                    "--only-binary=:all:",
                     "--no-deps",
                     "--disable-pip-version-check",
+                    *source,
                     "-r", str(requirement),
                 ],
                 check=False,

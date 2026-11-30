@@ -30,12 +30,14 @@ DOCKERFILE = '''FROM node:22-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv git && rm -rf /var/lib/apt/lists/*
 WORKDIR /work
 COPY requirements.txt /work/requirements.txt
-RUN python3 -m venv /opt/testenv && /opt/testenv/bin/python -m pip --isolated install --no-cache-dir --only-binary=:all: -r requirements.txt
+RUN python3 -m venv /opt/testenv \\
+ && /opt/testenv/bin/python -m pip --isolated download --no-cache-dir --only-binary=:all: --dest /opt/macci-wheels -r requirements.txt \\
+ && /opt/testenv/bin/python -m pip --isolated install --no-index --find-links /opt/macci-wheels --only-binary=:all: -r requirements.txt
 COPY frontend/package.json frontend/package-lock.json /work/frontend/
 RUN cd frontend && npm ci --ignore-scripts --no-audit --no-fund
 COPY --chown=node:node . /work
 RUN chown -R node:node /work
-ENV PATH=/opt/testenv/bin:$PATH DATABASE_URL=sqlite:////tmp/macmini-ci.sqlite3 PYTHONDONTWRITEBYTECODE=1
+ENV PATH=/opt/testenv/bin:$PATH DATABASE_URL=sqlite:////tmp/macmini-ci.sqlite3 PYTHONDONTWRITEBYTECODE=1 MACCI_TEST_WHEELHOUSE=/opt/macci-wheels
 USER node
 CMD ["bash", "-c", "python -m pytest -q || exit 41; python -m compileall -q app || exit 42; npm --prefix frontend run build || exit 43"]
 '''
