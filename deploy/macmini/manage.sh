@@ -205,8 +205,22 @@ test_app() {
   sha="$(git rev-parse HEAD)" || return 1
   output="$(mktemp "$ROOT/logs/.test-output.XXXXXX")" || return 1
   chmod 600 "$output" || { rm -f "$output"; return 1; }
-  env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 DATABASE_URL=sqlite:///:memory: PYTHONDONTWRITEBYTECODE=1 \
-    .venv/bin/python -m pytest -q --tb=no >"$output" 2>&1 || rc=$?
+  # Test the immutable Git tree outside the live checkout and deployment lock.
+  # Darwin's /tmp symlink and the live checkout's lock invalidate isolation tests.
+  local temp_base test_root
+  if [[ "$OSTYPE" == darwin* ]]; then
+    temp_base="$(getconf DARWIN_USER_TEMP_DIR)" || { rm -f "$output"; return 1; }
+  else
+    temp_base="${TMPDIR:-/tmp}"
+  fi
+  temp_base="$(cd "$temp_base" && pwd -P)" || { rm -f "$output"; return 1; }
+  test_root="$(mktemp -d "$temp_base/webapp-test.XXXXXX")" || { rm -f "$output"; return 1; }
+  if ! git archive "$sha" | tar -xf - -C "$test_root"; then
+    rm -rf "$test_root"; rm -f "$output"; return 1
+  fi
+  (cd "$test_root" && env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 TMPDIR="$temp_base" DATABASE_URL=sqlite:///:memory: PYTHONDONTWRITEBYTECODE=1 \
+    "$ROOT/.venv/bin/python" -m pytest -q --tb=no) >"$output" 2>&1 || rc=$?
+  rm -rf "$test_root" || { rm -f "$output"; return 1; }
   # Export only fixed-schema test identities, not traceback, assertion values or raw output.
   .venv/bin/python -I -c '
 import re,sys
