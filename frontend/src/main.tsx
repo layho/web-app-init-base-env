@@ -2,7 +2,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { AppstoreOutlined, HistoryOutlined, ProfileOutlined, CloudDownloadOutlined, UnorderedListOutlined } from '@ant-design/icons'
-import { Alert, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Form, Input, Layout, Modal, Popover, Select, Space, Table, Tag, Typography, theme } from 'antd'
+import { Alert, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Form, Input, Modal, Popover, Select, Space, Table, Tag, Typography, theme } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import 'antd/dist/reset.css'
 import { ReleasePage, SystemLogPage } from './OperationsPage'
@@ -15,6 +15,7 @@ import { WorkbenchPage } from './v2/workbench/WorkbenchPage'
 import { overviewEvidence } from './v2/workbench/facts'
 import { HostOpsPage } from './HostOpsPage'
 import { WorkspaceShell } from './WorkspaceShell'
+import { LoginPage } from './LoginPage'
 import { FeedbackDelivery } from './FeedbackDelivery'
 import { getWorkspaceTheme, parseTheme, resolveTheme, themeStorageKey } from './workspace-theme.ts'
 import type { ThemePreference } from './workspace-theme.ts'
@@ -387,19 +388,8 @@ function App({preference,onThemeChange}:AppearanceProps) {
   }
 
   if (loading) return <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center' }}>正在验证登录状态…</div>
-  if (!session) return (
-    <Layout style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', background: 'var(--app-bg)', padding: 20 }}>
-      <Card style={{ width: '100%', maxWidth: 390 }}>
-        <Space wrap style={{width:'100%',justifyContent:'space-between'}}><Typography.Title level={3}>{branding.reference_name}</Typography.Title><ThemeSelect preference={preference} onThemeChange={onThemeChange}/></Space>
-        {notice && <Alert type={notice.type} showIcon message={notice.text} style={{ marginBottom: 16 }} />}
-        <Form layout="vertical" initialValues={{ username: 'admin' }} onFinish={login}>
-          <Form.Item name="username" label="管理员账号" rules={[{ required: true }]}><Input autoComplete="username" size="large" /></Form.Item>
-          <Form.Item name="password" label="密码" rules={[{ required: true }]}><Input.Password autoComplete="current-password" size="large" /></Form.Item>
-          <Button type="primary" size="large" htmlType="submit" block loading={busy}>登录系统</Button>
-        </Form>
-      </Card>
-    </Layout>
-  )
+  if (!session) return <LoginPage brand={branding.reference_name} busy={busy} notice={notice} onLogin={login}
+    themeControl={<ThemeSelect preference={preference} onThemeChange={onThemeChange}/>}/>
 
   return (
     <WorkspaceShell
