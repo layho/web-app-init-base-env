@@ -278,7 +278,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
     const numbers=[...new Set([...(t.pr_numbers??[]),...(t.prs??[]).map(p=>p.number),...(t.pr_number?[t.pr_number]:[])])]
     const children:TreeRow[]=numbers.map(n=>{
       const tracked=data?.pr_tracking?.prs.find(p=>p.number===n)
-      const pr:LinkedPR=t.prs?.find(p=>p.number===n)??tracked??{number:n}
+      const pr:LinkedPR=tracked??t.prs?.find(p=>p.number===n)??{number:n}
       const rowKey=key+'-pr-'+n
       return {key:rowKey,kind:'pr',title:'#'+n+' '+(pr.title??tracked?.title??'关联代码'),task:t,pr,tracked,children:[
         {key:rowKey+'-test',kind:'test',title:'MacCI 测试',task:t,pr,tracked},
@@ -362,7 +362,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
         locale={{emptyText:'暂无匹配任务'}}
         columns={[
           {title:'任务 / 交付记录',dataIndex:'title',width:310,render:(title:string,r)=> <Space size={4}><Tag>{r.kind==='task'?(r.task.source==='pr'?'代码':'任务'):r.kind==='pr'?'PR':'记录'}</Tag><Typography.Text style={{overflowWrap:'anywhere'}}>{title}</Typography.Text></Space>},
-          {title:'负责人 / 执行者',width:140,render:(_,r)=>r.kind==='task'?r.task.owner||'未指定':r.kind==='pr'?r.pr?.owner||'未记录':r.kind==='test'?'MacCI':'未记录'},
+          {title:'负责人 / 执行者',width:140,render:(_,r)=>r.kind==='task'?r.task.owner||'未指定':r.kind==='pr'?r.pr?.owner||'未记录':r.kind==='test'&&r.tracked?.test.progress&&!r.tracked.test.progress.heartbeat_stale?'MacCI（有心跳）':'未记录'},
           {title:'当前阶段 / 动作',width:240,render:(_,r)=>r.kind==='task'?<Flex vertical gap={2}><Tag color={statusColors[r.task.status]??'default'}>{r.task.delivery_status??r.task.status}</Tag>{r.task.note&&<Typography.Text type="secondary" ellipsis={{tooltip:r.task.note}}>{r.task.note}</Typography.Text>}</Flex>:r.kind==='test'?(r.tracked?.test.progress?.phase?progressLabels[r.tracked.test.progress.phase]??r.tracked.test.progress.phase:phaseLabels[r.pr?.test?.phase??'']??'未记录'):r.kind==='merge'?(mergeLabels[r.pr?.merge_state??'']??'未记录'):r.kind==='deploy'?(deployLabels[r.pr?.deployment?.state??'']??'未记录'):(mergeLabels[r.pr?.merge_state??'']??'未记录')},
           {title:'测试',width:120,render:(_,r)=>r.kind==='merge'||r.kind==='deploy'?'—':r.tracked?receiptStatus(r.tracked,data?.pr_tracking?.stale??true):r.kind==='task'&&r.task.test_failures?.length?<Tag color="error">失败</Tag>:r.pr?.test?.state||r.task.test_state?ciTag(r.pr?.test?.state??r.task.test_state??'unknown'):'—'},
           {title:'交付',width:120,render:(_,r)=>r.kind==='test'?'—':<Tag>{deployLabels[r.pr?.deployment?.state??r.task.deployment_state??'']??'未记录'}</Tag>},
