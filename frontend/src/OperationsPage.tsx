@@ -24,6 +24,7 @@ function PreviewAttemptDiagnostics({data,onOpenTasks,onRefresh,loading}:{data?:P
   const [selected,setSelected]=useState<PreviewAttempt|null>(null)
   const records=data?.attempts??[]
   const pending=records.filter(r=>r.state==='PENDING').length
+  if (!data || data.state === 'not_configured') return null
   return <Card size="small" title="宿主合并执行回执" extra={<Select size="small" value={state} onChange={setState} options={[{value:'all',label:'全部状态'},...Object.entries(attemptLabels).map(([value,label])=>({value,label}))]} />}>
     {data?.state!=='available'?<Typography.Text type="secondary">{data?.state==='not_configured'?'尚未配置宿主回执来源':data?.state==='stale'?'宿主回执已过期，等待新心跳':'宿主回执暂不可用'}</Typography.Text>:<Space direction="vertical" style={{width:'100%'}}>
       {pending>0&&<Alert type="warning" showIcon message="存在未确认合并结果，等待宿主对账；不得直接重复推送。" action={<Button size="small" loading={loading} onClick={onRefresh}>刷新回执</Button>} />}
@@ -58,7 +59,8 @@ function PreviewAttemptDiagnostics({data,onOpenTasks,onRefresh,loading}:{data?:P
 const queueStateLabels:Record<string,string> = { QUEUED:'等待领取', CLAIMED:'已领取', PREPARED:'候选已准备', UNKNOWN:'结果未知 · 等待对账', INTEGRATED:'已集成', CANCELLED:'已取消' }
 const queueTime = (value:number|null) => value===null ? '未记录' : new Date(value*1000).toLocaleString()
 function IntegrationDiagnostics({ data }: {data?:QueueDiagnostics}) {
-  if (!data || data.state !== 'available') return <Card size="small" title="集成队列诊断"><Typography.Text type="secondary">{data?.state==='not_configured'?'尚未配置队列证据源':data?.state==='not_initialized'?'队列尚未初始化':'队列证据暂不可用'}</Typography.Text></Card>
+  if (!data || data.state === 'not_configured' || data.state === 'not_initialized') return null
+  if (data.state !== 'available') return <Card size="small" title="集成队列诊断"><Typography.Text type="secondary">{data?.state==='not_configured'?'尚未配置队列证据源':data?.state==='not_initialized'?'队列尚未初始化':'队列证据暂不可用'}</Typography.Text></Card>
   return <Card size="small" title={'集成队列诊断 · '+data.version}>
     <Space direction="vertical" size="middle" style={{width:'100%'}}>
       {data.truncated && <Alert type="info" message="仅展示最近 100 条任务和事件" />}
