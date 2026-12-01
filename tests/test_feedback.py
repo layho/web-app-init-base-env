@@ -205,3 +205,34 @@ def test_feedback_prefers_shared_token(monkeypatch):
     monkeypatch.delenv("APP_GITHUB_TOKEN")
     monkeypatch.delenv("APP_GITHUB_PR_TOKEN",raising=False)
     assert sync_feedback.feedback_token()=="legacy-test-token"
+
+
+def test_draft_is_editable_and_never_synced_until_submit(client, monkeypatch):
+    origin = {"Origin": "https://app.example.com"}
+    login = client.post("/api/login", headers=origin, json={
+        "username": "admin", "password": "secure-password-for-tests-123"})
+    headers = {**origin, "X-CSRF-Token": login.json()["csrf_token"]}
+    draft = client.post("/api/v1/feedback/drafts", headers=headers,
+                        json={"category":"suggestion","message":""}).json()
+    assert draft["status"] == "draft"
+    path = f"/api/v1/feedback/drafts/{draft['id']}"
+    payload = {"category":"bug","message":"Revised draft content"}
+    assert client.put(path, headers=headers, json=payload).status_code == 200
+    monkeypatch.setattr(sync_feedback, "TOKEN", "local-test-only")
+    calls = []
+    def github(method, path, data=None):
+        calls.append(method)
+        if method == "GET":
+            return []
+        return {"number": 99, "title": data["title"], "body": data["body"],
+                "author_association": "OWNER"}
+    monkeypatch.setattr(sync_feedback, "github", github)
+    assert sync_feedback.main() == 0
+    assert calls == []
+    assert client.get("/api/v1/feedback").json()[0]["overall_status"] == "draft"
+    assert client.post(path+"/submit", headers=headers, json=payload).json()["status"] == "pending"
+    assert client.put(path, headers=headers, json=payload).status_code == 409
+    assert client.post(path+"/submit", headers=headers, json=payload).status_code == 409
+    assert sync_feedback.main() == 0
+    assert calls == ["GET","POST"]
+    assert client.get("/api/v1/feedback").json()[0]["github_issue_number"] == 99
