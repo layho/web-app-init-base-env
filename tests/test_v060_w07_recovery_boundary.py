@@ -117,6 +117,8 @@ def test_provisioned_fence_blocks_exact_deploy_before_local_transaction(tmp_path
     protected.mkdir()
     monkeypatch.setattr(preview_execute, "RECOVERY_DIRECTORY", protected)
     monkeypatch.setattr(preview_execute.grp, "getgrnam", lambda _: SimpleNamespace(gr_gid=550))
+    from deploy.macci import preview_recovery_ipc
+    monkeypatch.setattr(preview_recovery_ipc, "require_protection_policy", lambda _: None)
     fence = Mock(side_effect=BlockingIOError)
     monkeypatch.setattr(preview_execute, "protected_fence", fence)
     local = tmp_path / "local-ledger"
@@ -139,6 +141,7 @@ def test_coordinator_timeout_persists_exact_attempt_and_next_tick_only_reconcile
     with pytest.raises(subprocess.TimeoutExpired):
         coordinator.merge_one("unused", 227, journal=journal)
     assert journal.pending()
+    monkeypatch.setattr(coordinator, "protected_dispatch", lambda: nullcontext(None))
     monkeypatch.setattr(coordinator, "ROOT", tmp_path)
     monkeypatch.setattr(coordinator, "read_token", lambda: "unused")
     monkeypatch.setattr(coordinator.sys, "argv", ["merge_preview.py"])
@@ -187,6 +190,7 @@ def test_restart_recovers_only_the_exact_persisted_pre_push_refusal(tmp_path, mo
     proof = journal.refusal_path(nonce)
     proof.write_text(nonce + "\n")
     proof.chmod(0o600)
+    monkeypatch.setattr(coordinator, "protected_dispatch", lambda: nullcontext(None))
     monkeypatch.setattr(coordinator, "ROOT", tmp_path)
     monkeypatch.setattr(coordinator, "read_token", lambda: "unused")
     monkeypatch.setattr(coordinator.sys, "argv", ["merge_preview.py"])

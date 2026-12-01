@@ -834,6 +834,8 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False, a
             if target is None or target["host_id"] != recovery.host_id:
                 gate_block(number, "protected_recovery_target_changed")
                 return False
+            from preview_recovery_ipc import require_protection_policy
+            require_protection_policy(PREVIEW_CONFIG)
             barrier = DispatchBarrier(RECOVERY_SOCKET.parent / "coordinator-state", target["reader_uid"])
             barrier.require_idle()
             dispatch_channel = grant.fd, barrier
@@ -870,7 +872,7 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False, a
                 return False
         nonce = secrets.token_hex(32)
         proof = journal.refusal_path(nonce)
-        seq = journal.prepare(number, head, base, merge, changed_files=changed_files, refusal_nonce=nonce)
+        seq = journal.prepare(number, head, base, merge, changed_files=changed_files, refusal_nonce=nonce, track_send=True)
         record = None
         if dispatch_channel is not None:
             fence, barrier = dispatch_channel
@@ -887,6 +889,7 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False, a
             resolve_barrier()
             gate_block(number, "protected_recovery_grant_expired")
             return True
+        journal.arm_send(seq)
         try:
             exact_push(folder, base, merge, refusal=(proof, nonce),
                        fence_fd=fence if dispatch_channel is not None else None,
@@ -960,6 +963,11 @@ def reconcile_before_dispatch(journals, read_preview):
     if not pending:
         return None
     journal, = pending
+    before_send = journal.pending_before_send()
+    if before_send is not None:
+        journal.reject_proven_push(*before_send)
+        print("Preview coordinator: interrupted before send; fresh gates required", flush=True)
+        return 0
     refused = journal.pending_refusal()
     if refused is not None:
         *attempt, nonce = refused
@@ -979,12 +987,9 @@ def reconcile_before_dispatch(journals, read_preview):
 @contextmanager
 def protected_dispatch():
     directory = RECOVERY_SOCKET.parent
-    try:
-        directory.lstat()
-    except FileNotFoundError:
-        yield None
-        return
-    from preview_recovery_ipc import DispatchBarrier, coordinator_fence
+    from preview_recovery_ipc import DispatchBarrier, coordinator_fence, require_protection_policy
+
+    require_protection_policy(PREVIEW_CONFIG)
 
     target = preview_target()
     if target is None:

@@ -3,12 +3,13 @@ from functools import partial
 import json
 from pathlib import Path
 import time
+import sys
 
 from deploy.hostops.preview_observer import protected_directory, read
 from deploy.hostops.preview_recovery_boundary import protected_fence
 from deploy.hostops.preview_recovery_witness import verify_running_activation
 from deploy.macci.preview_recovery_ipc import grant_fence
-from deploy.macci.preview_recovery_ipc import DispatchBarrier, RecoveryRequest
+from deploy.macci.preview_recovery_ipc import DispatchBarrier, RecoveryRequest, coordinator_fence, require_protection_policy
 
 
 def admit_recovery(request, *, authorization, observation, verify_activation, clock=time.time):
@@ -44,6 +45,7 @@ def grant_preview_recovery(connection, *, directory, reader_gid, coordinator_uid
     """Handler for an administrator-installed broker; never accepts target paths over IPC."""
     directory = Path(directory)
     observation_path = Path(observation_path)
+    require_protection_policy(directory.parent)
     protected_directory(directory)
     protected_directory(observation_path.parent)
 
@@ -74,6 +76,7 @@ def grant_preview_recovery(connection, *, directory, reader_gid, coordinator_uid
             return None
         return min(authorization["expires_at"], last["observed_at"] + 30)
 
-    grant_fence(connection, coordinator_uid=coordinator_uid,
-                fence=partial(protected_fence, directory, reader_gid=reader_gid),
+    fence = (partial(coordinator_fence, directory) if sys.platform == "darwin"
+             else partial(protected_fence, directory, reader_gid=reader_gid))
+    grant_fence(connection, coordinator_uid=coordinator_uid, fence=fence,
                 authorize=authorize)

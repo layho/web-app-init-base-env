@@ -1,5 +1,5 @@
 """Recovery transport tests use only local sockets and a private Git fixture."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from pathlib import Path
 import fcntl
@@ -138,6 +138,7 @@ def test_coordinator_keeps_broker_fence_from_revalidation_through_ack(tmp_path, 
         assert inside
         return {"commit": {"sha": M}} if path == "/branches/preview" else {"merged": True}
 
+    monkeypatch.setattr(runtime_ipc, "require_protection_policy", lambda _: None)
     monkeypatch.setattr(runtime_ipc, "request_fence", leased)
     barrier = Mock()
     monkeypatch.setattr(runtime_ipc, "DispatchBarrier", lambda *_: barrier)
@@ -182,6 +183,7 @@ def test_reconcile_inactive_dispatch_mode_before_any_new_work(tmp_path, monkeypa
     old = PreviewJournal(tmp_path / inactive)
     old.prepare(227, H, B, M)
     assert not (tmp_path / active).exists()
+    monkeypatch.setattr(coordinator, "protected_dispatch", lambda: nullcontext(None))
     monkeypatch.setattr(coordinator, "ROOT", tmp_path)
     monkeypatch.setattr(coordinator, "read_token", lambda: "unused")
     monkeypatch.setattr(coordinator.sys, "argv", ["merge_preview.py"])
@@ -270,3 +272,64 @@ def test_installed_cli_cannot_select_experimental_recovery(monkeypatch):
         coordinator.main()
     assert refusal.value.code == 2
     token.assert_not_called()
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_prearmed_crash_rejected_without_remote_even_after_marker(tmp_path, marked):
+    tmp_path.chmod(0o700)
+    journal = PreviewJournal(tmp_path / coordinator.JOURNAL_NAMES[0])
+    nonce = "3" * 64
+    seq = journal.prepare(227, H, B, M, refusal_nonce=nonce, track_send=True)
+    record = dict(mode=journal.path.name, seq=seq, pr=227, head=H, base=B, candidate=M,
+                  dispatch_id=hashlib.sha256(nonce.encode("ascii")).hexdigest())
+    barrier = Mock()
+    barrier.read.return_value = record if marked else None
+    reopened = PreviewJournal(journal.path)
+    remote = Mock(side_effect=AssertionError("pre-armed attempt never entered Git"))
+    assert coordinator.reconcile_dispatch_barrier((1, barrier), {journal.path.name: reopened}, remote) == 0
+    assert reopened.recorded_outcome(record) == "REJECTED"
+    remote.assert_not_called()
+    if marked:
+        barrier.resolve.assert_called_once_with(record, "REJECTED")
+    else:
+        barrier.resolve.assert_not_called()
+
+
+def test_armed_crash_does_not_use_old_remote_as_no_send_proof(tmp_path):
+    tmp_path.chmod(0o700)
+    journal = PreviewJournal(tmp_path / coordinator.JOURNAL_NAMES[0])
+    seq = journal.prepare(227, H, B, M, track_send=True)
+    journal.arm_send(seq)
+    reopened = PreviewJournal(journal.path)
+    assert coordinator.reconcile_before_dispatch([reopened], lambda: B) == 1
+    assert reopened.pending()
+
+
+def test_restart_cleans_marker_only_after_matching_committed_terminal(tmp_path):
+    tmp_path.chmod(0o700)
+    journal = PreviewJournal(tmp_path / coordinator.JOURNAL_NAMES[0])
+    nonce = "4" * 64
+    seq = journal.prepare(227, H, B, M, refusal_nonce=nonce, track_send=True)
+    journal.arm_send(seq)
+    journal.confirm(227, H, B, M, M)
+    record = dict(mode=journal.path.name, seq=seq, pr=227, head=H, base=B, candidate=M,
+                  dispatch_id=hashlib.sha256(nonce.encode("ascii")).hexdigest())
+    barrier = Mock()
+    barrier.read.return_value = record
+    assert coordinator.reconcile_dispatch_barrier(
+        (1, barrier), {journal.path.name: PreviewJournal(journal.path)},
+        Mock(side_effect=AssertionError("terminal state already proven")),
+    ) == 0
+    barrier.resolve.assert_called_once_with(record, "INTEGRATED")
+
+
+def test_missing_policy_cannot_open_coordinator_or_deployment(tmp_path, monkeypatch):
+    from deploy.hostops import preview_execute
+
+    monkeypatch.syspath_prepend(str(Path(ipc.__file__).parent))
+    monkeypatch.setattr(coordinator, "PREVIEW_CONFIG", tmp_path / "not-installed")
+    monkeypatch.setattr(preview_execute, "RECOVERY_DIRECTORY", tmp_path / "not-installed/recovery")
+    with pytest.raises(FileNotFoundError), coordinator.protected_dispatch():
+        pytest.fail("unprovisioned coordinator entered")
+    with pytest.raises(FileNotFoundError), preview_execute.exact_deployment_fence():
+        pytest.fail("unprovisioned deployer entered")

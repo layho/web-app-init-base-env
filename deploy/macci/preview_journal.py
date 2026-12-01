@@ -46,11 +46,13 @@ class PreviewJournal:
                 state TEXT NOT NULL, created INTEGER NOT NULL, finished INTEGER)""")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_pending_preview ON preview_attempts(state) WHERE state='PENDING'")
             db.execute("CREATE TABLE IF NOT EXISTS preview_refusal (seq INTEGER PRIMARY KEY, nonce TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS preview_send_phase (seq INTEGER PRIMARY KEY, armed INTEGER NOT NULL CHECK (armed IN (0,1)))")
 
     @contextmanager
     def tx(self):
         with closing(sqlite3.connect(self.path,timeout=5)) as db:
             db.row_factory=sqlite3.Row
+            db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
             try:
                 yield db
@@ -156,7 +158,7 @@ class PreviewJournal:
                 db.execute("INSERT INTO integration_events(job,event,at) VALUES(?,?,?)",(job,"PREPARED",now))
             return job
 
-    def prepare(self,number,head,base,candidate,changed_files=None,*,refusal_nonce=None):
+    def prepare(self,number,head,base,candidate,changed_files=None,*,refusal_nonce=None,track_send=False):
         """In managed mode, consume the exact PREPARED reservation atomically."""
 
         if type(number) is not int or number<=0:
@@ -188,7 +190,27 @@ class PreviewJournal:
                                 (number,head,base,candidate,int(time.time())))
             if refusal_nonce is not None:
                 db.execute("INSERT INTO preview_refusal VALUES (?,?)", (cursor.lastrowid, refusal_nonce))
+            if track_send:
+                db.execute("INSERT INTO preview_send_phase VALUES (?,0)", (cursor.lastrowid,))
             return cursor.lastrowid
+
+    def arm_send(self, seq):
+        with self.tx() as db:
+            result = db.execute(
+                "UPDATE preview_send_phase SET armed=1 WHERE seq=? AND armed=0 AND "
+                "EXISTS (SELECT 1 FROM preview_attempts WHERE seq=? AND state='PENDING')",
+                (seq, seq),
+            )
+            if result.rowcount != 1:
+                raise ValueError("Preview send phase could not be armed")
+
+    def pending_before_send(self):
+        with self.tx() as db:
+            row = db.execute(
+                "SELECT pr,head,base,candidate FROM preview_attempts JOIN preview_send_phase USING(seq) "
+                "WHERE state='PENDING' AND armed=0"
+            ).fetchone()
+            return tuple(row) if row is not None else None
 
     def recorded_outcome(self, record):
         with self.tx() as db:

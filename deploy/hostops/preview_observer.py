@@ -5,6 +5,7 @@ Install independently of the Preview checkout. See PREVIEW-OBSERVER.md.
 
 import argparse
 from contextlib import ExitStack, contextmanager
+import errno
 import fcntl
 import grp
 import hashlib
@@ -35,11 +36,34 @@ LINUX_LOADER_ENV = {"GLIBC_TUNABLES", "GCONV_PATH", "LOCPATH", "NLSPATH"}
 FAILURES = {"update_test_build_failed", "update_restart_failed", "update_dependencies_failed"}
 
 
+def protected_acl(path):
+    # This standalone root entry runs with -I and no external imports.
+    if sys.platform != "darwin":
+        return
+    import ctypes
+
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    get_acl = libc.acl_get_link_np
+    get_acl.argtypes = (ctypes.c_char_p, ctypes.c_int)
+    get_acl.restype = ctypes.c_void_p
+    libc.acl_free.argtypes = (ctypes.c_void_p,)
+    libc.acl_free.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    acl = get_acl(os.fsencode(path), 0x100)
+    if acl:
+        libc.acl_free(acl)
+        raise PermissionError("unexpected ACL on protected observer path")
+    if ctypes.get_errno() != errno.ENOENT:
+        raise PermissionError("unable to verify protected observer ACL")
+
+
+
 def protected_directory(path):
     for part in (path, *path.parents):
         info = part.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             raise PermissionError("unprotected observer directory")
+        protected_acl(part)
 
 
 def same_entry(before, after):
@@ -67,6 +91,8 @@ def regular_file(path, owner, *, mask, maximum=None, parent=None):
 
 
 def read(path, owner, limit, *, protected=False, tail=False, dir_fd=None):
+    if protected and owner == 0 and dir_fd is None:
+        protected_acl(path)
     with regular_file(path, owner, mask=0o222 if protected else 0o022,
                       maximum=None if tail else limit, parent=dir_fd) as (fd, info):
         with os.fdopen(os.dup(fd), "rb") as stream:
@@ -202,14 +228,26 @@ def systemd_identity(target):
     )
     result = dict(line.split("=", 1) for line in raw.splitlines())
     pid = int(result["MainPID"])
-    if (result["ActiveState"] != "active" or result["WorkingDirectory"] != target["checkout"]
-            or pid <= 1 or not INVOCATION.fullmatch(result["InvocationID"])):
+    if (result["ActiveState"] != "active" or pid <= 1 or not INVOCATION.fullmatch(result["InvocationID"])):
         raise ValueError("Preview service inactive or misbound")
     proc = Path(f"/proc/{pid}")
+    expected_cwd = target["checkout"]
+    if result["WorkingDirectory"] == "/":
+        selected = json.loads(read(CONFIG / "web-activation.json", 0, 4096, protected=True))
+        active = json.loads(read(STATE / "activation.json", 0, 4096, protected=True))
+        sha = selected["sha"]
+        if (not isinstance(sha, str) or not SHA.fullmatch(sha)
+                or active != {"host_id": target["host_id"], "uid": target["service_uid"], "sha": sha,
+                              "manifest": selected["manifest_sha256"], "invocation": result["InvocationID"]}
+                or not os.path.samestat((proc / "exe").stat(), Path("/usr/bin/python3").stat())):
+            raise ValueError("immutable Preview activation witness differs")
+        expected_cwd = str(Path("/var/lib/basepreview-releases") / sha)
+    elif result["WorkingDirectory"] != expected_cwd:
+        raise ValueError("Preview service working directory differs")
     process_status = (proc / "status").read_text()
     uid = target["service_uid"]
     if (not re.search(rf"^Uid:\s+{uid}\s+{uid}\s+{uid}\s+{uid}$", process_status, re.MULTILINE)
-            or str((proc / "cwd").resolve(strict=True)) != target["checkout"]):
+            or str((proc / "cwd").resolve(strict=True)) != expected_cwd):
         raise ValueError("Preview PID identity mismatch")
     listening = subprocess.check_output(
         ["/usr/bin/ss", "-H", "-ltnp", "sport = :18000"], timeout=3, text=True,
@@ -408,15 +446,12 @@ def transaction_fence(target):
 def deployment_recovery_fence(target):
     """Serialize periodic observation with a provisioned Linux recovery broker."""
     directory = CONFIG / "recovery"
-    try:
-        directory.lstat()
-    except FileNotFoundError:
-        yield
-        return
-    if sys.platform != "linux":
-        raise PermissionError("Preview recovery fence requires reviewed platform isolation")
+    protected_directory(CONFIG)
+    if read(CONFIG / "recovery-policy", 0, 64, protected=True) != b"basepreview-protected-v1\n":
+        raise PermissionError("invalid protected Preview policy")
     protected_directory(directory)
     reader_gid = grp.getgrnam("basepreview-fence").gr_gid
+    protected_acl(directory / "transaction.lock")
     with anchored_directory(directory, 0) as parent:
         with regular_file("transaction.lock", 0, mask=0o137, parent=parent) as (fd, info):
             if reader_gid == 0 or info.st_gid != reader_gid or stat.S_IMODE(info.st_mode) != 0o640:
@@ -427,6 +462,7 @@ def deployment_recovery_fence(target):
             if (not stat.S_ISDIR(entry.st_mode) or entry.st_uid != target["reader_uid"]
                     or entry.st_mode & 0o022):
                 raise PermissionError("unprotected Preview pending directory")
+            protected_acl(coordinator)
             if os.path.lexists(coordinator / "pending.json"):
                 raise BlockingIOError("Preview dispatch requires reconciliation")
             yield

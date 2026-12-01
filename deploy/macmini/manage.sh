@@ -397,6 +397,11 @@ feedback() {
   return "$tasks_rc"
 }
 restart_web() {
+  if test "${TRACK_BRANCH:-}" = preview &&
+     { test -e /etc/basepreview/web-activation.json || test -L /etc/basepreview/web-activation.json; }; then
+    log 'Immutable Preview activation requires the approved service authority'
+    return 2
+  fi
   if [[ "$OSTYPE" == linux* ]] && test "${TRACK_BRANCH:-}" = preview; then
     test "$WEB" = com.layho.basepreview.web &&
       test "$( /usr/bin/systemctl show basepreview-web.service --property=WorkingDirectory --value)" = "$ROOT" ||
@@ -542,8 +547,7 @@ update() {
     log "isolated control journal recorded; refusing host service switch"
     exit 0
   fi
-  if test "${TRACK_BRANCH:-}" = preview &&
-     { test -e /etc/basepreview/recovery || test -L /etc/basepreview/recovery; }; then
+  if test "${TRACK_BRANCH:-}" = preview; then
     test -n "$expected" && /usr/bin/python3 -m deploy.hostops.preview_execute verify-fence ||
       { log 'Preview deployment requires the provisioned transaction fence'; return 2; }
   fi

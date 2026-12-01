@@ -79,7 +79,7 @@ BOOTSTRAP = (
 
 
 def launch_immutable_linux(*, slot_root, sha, manifest, interpreter_sha256, uid, gid,
-                           host_id, invocation, evidence):
+                           host_id, invocation, evidence, service_environment=None):
     """Launch a pinned artifact with the dedicated UID and a fixed import path."""
     from deploy.hostops.preview_observer import atomic_write, protected_directory
 
@@ -106,6 +106,9 @@ def launch_immutable_linux(*, slot_root, sha, manifest, interpreter_sha256, uid,
     atomic_write(evidence, {"host_id": host_id, "sha": sha, "uid": uid,
                            "manifest": manifest_digest(manifest), "invocation": invocation}, 0o400)
 
+    additions = service_environment or {}
+    if additions.keys() - {"DATABASE_URL", "APP_PUBLIC_ORIGIN", "APP_PREVIEW_WEB_PORT"}:
+        raise PermissionError("unexpected Preview Web environment key")
     os.setgroups([])
     os.setgid(gid)
     os.setuid(uid)
@@ -114,4 +117,4 @@ def launch_immutable_linux(*, slot_root, sha, manifest, interpreter_sha256, uid,
     os.chdir(slot)
     os.umask(0o077)
     os.execve(interpreter, [str(interpreter), "-I", "-S", "-B", "-c", BOOTSTRAP, str(slot)],
-              {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "APP_BASE_PREVIEW": "1", "APP_RUNNING_SHA": sha})
+              {**additions, "PATH": "/usr/bin:/bin", "LC_ALL": "C", "APP_BASE_PREVIEW": "1", "APP_RUNNING_SHA": sha})

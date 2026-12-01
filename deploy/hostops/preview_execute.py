@@ -22,7 +22,7 @@ from deploy.hostops.preview_transaction import LinuxPreviewService, MacOSPreview
 
 APPROVAL = Path("/etc/basepreview/deployment.json")
 HOST_ID_FILE = Path("/etc/basepreview/host-id")
-RECOVERY_DIRECTORY = Path("/etc/basepreview/recovery")
+RECOVERY_DIRECTORY = Path("/private/etc/basepreview/recovery" if sys.platform == "darwin" else "/etc/basepreview/recovery")
 FENCE_GROUP = "basepreview-fence"
 REPOSITORY = "layho/web-app-init-base-env"
 
@@ -97,20 +97,16 @@ def verify_fault(approval, sha, now):
 @contextmanager
 def exact_deployment_fence():
     """Join a provisioned shared fence before opening the local deploy ledger."""
-    try:
-        RECOVERY_DIRECTORY.lstat()
-    except FileNotFoundError:
-        # Existing installations use the local ledger until maintenance
-        # provisions the protected recovery boundary.
-        yield
-        return
+    from app.preview_macci_target import read_target
+    from deploy.macci.preview_recovery_ipc import DispatchBarrier, coordinator_fence, require_protection_policy
+
+    require_protection_policy(RECOVERY_DIRECTORY.parent)
     reader_gid = grp.getgrnam(FENCE_GROUP).gr_gid
     if reader_gid == 0:
         raise PermissionError("Preview recovery requires its dedicated fence group")
-    from app.preview_macci_target import read_target
-    from deploy.macci.preview_recovery_ipc import DispatchBarrier
-
-    with protected_fence(RECOVERY_DIRECTORY, reader_gid=reader_gid) as fd:
+    guard = (coordinator_fence(RECOVERY_DIRECTORY) if sys.platform == "darwin"
+             else protected_fence(RECOVERY_DIRECTORY, reader_gid=reader_gid))
+    with guard as fd:
         target = read_target(role="service")
         DispatchBarrier(RECOVERY_DIRECTORY / "coordinator-state", target["reader_uid"]).require_idle()
         yield fd
@@ -119,15 +115,17 @@ def exact_deployment_fence():
 def verify_inherited_deployment_fence():
     """Revalidate the exact protected descriptor in the updater child."""
     from app.preview_macci_target import read_target
-    from deploy.macci.preview_recovery_ipc import DispatchBarrier
+    from deploy.macci.preview_recovery_ipc import (DispatchBarrier, no_extended_acl,
+                                                  protected_ancestors, require_protection_policy)
 
-    if sys.platform != "linux":
-        raise PermissionError("Preview updater fence requires reviewed platform isolation")
+    require_protection_policy(RECOVERY_DIRECTORY.parent)
+    protected_ancestors(RECOVERY_DIRECTORY)
     value = os.environ.get("APP_PREVIEW_FENCE_FD", "")
     if not re.fullmatch(r"[1-9][0-9]{0,6}", value) or int(value) < 3:
         raise PermissionError("Preview updater has no inherited fence")
     fd = int(value)
     path = RECOVERY_DIRECTORY / "transaction.lock"
+    no_extended_acl(path)
     current = path.lstat()
     descriptor = os.fstat(fd)
     group = grp.getgrnam(FENCE_GROUP).gr_gid
