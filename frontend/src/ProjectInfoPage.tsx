@@ -95,12 +95,12 @@ export function FoundationVersionPanel({ info, loading, onRefresh }: { info?: Fo
   const renderVersion = (ref: VersionRef | null | undefined) => ref
     ? <Flex vertical gap={4}><Typography.Text strong>v{ref.version}</Typography.Text><Typography.Text copyable style={{ wordBreak: 'break-all' }}>{ref.sha}</Typography.Text></Flex>
     : <Typography.Text type="secondary">未登记或未取得</Typography.Text>
-  const label = info?.status === 'current' ? '基座已一致'
+  const label = info?.role==='foundation' && info.status==='different' ? '基座验收环境与正式 Main 提交不同（正常候选迭代，不需要基座升级）' : info?.status === 'current' ? '基座已一致'
     : info?.status === 'different' ? '基座版本 / SHA 不同，待核对升级'
     : info?.status === 'unknown' ? '正式版本暂未核实' : '基座来源待登记'
   return <Flex vertical gap="middle">
     <Alert showIcon type={info?.status === 'current' ? 'success' : 'info'} message={label}
-      description="应用自身版本与基座版本独立。正式基座来源固定为 main，preview 不作为下游升级目标。" />
+      description={info?.role==='foundation'?'当前运行的是基座验收环境；正式发布以 Main 实际提交为准，通过更新记录完成验收。' : '应用自身版本与基座版本独立。正式基座来源固定为 main，preview 不作为下游升级目标。'} />
     <Descriptions bordered column={1} size="small" items={[
       { key: 'source', label: '基座仓库', children: <Typography.Link href="https://github.com/layho/web-app-init-base-env" target="_blank" rel="noreferrer">layho/web-app-init-base-env</Typography.Link> },
       { key: 'current', label: info?.role === 'foundation' ? '当前运行基座' : '当前应用基座', children: renderVersion(info?.current) },

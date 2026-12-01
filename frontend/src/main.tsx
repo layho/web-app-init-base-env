@@ -2,7 +2,7 @@
 import React, { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { AppstoreOutlined, HistoryOutlined, ProfileOutlined, CloudDownloadOutlined, UnorderedListOutlined } from '@ant-design/icons'
-import { Alert, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Form, Image, Input, Layout, Modal, Popover, Select, Space, Table, Tag, Typography, theme } from 'antd'
+import { Alert, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Form, Input, Layout, Modal, Popover, Select, Space, Table, Tag, Typography, theme } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import 'antd/dist/reset.css'
 import { ReleasePage, SystemLogPage } from './OperationsPage'
@@ -15,7 +15,6 @@ import { WorkbenchPage } from './v2/workbench/WorkbenchPage'
 import { overviewEvidence } from './v2/workbench/facts'
 import { HostOpsPage } from './HostOpsPage'
 import { WorkspaceShell } from './WorkspaceShell'
-import { ScreenshotPicker } from './ScreenshotPicker'
 import { FeedbackDelivery } from './FeedbackDelivery'
 import { workspaceTheme } from './workspace-theme.ts'
 import type { Delivery } from './FeedbackDelivery'
@@ -48,6 +47,7 @@ type Feedback = FeedbackInput & {
   delivery?: Delivery
 }
 const feedbackStatus: Record<string, { label: string; color: string }> = {
+  draft: { label: '草稿', color: 'default' },
   pending_sync: { label: '待同步', color: 'default' },
   awaiting_claim: { label: '待领取', color: 'default' },
   claimed: { label: '已领取', color: 'blue' },
@@ -68,6 +68,7 @@ const basePreview = import.meta.env.VITE_BASE_PREVIEW === "1"
 const appName = basePreview ? "基座验收中心" : "Web App Foundation"
 const navigation = [
   { key: 'workspace', label: '工作台', icon: <AppstoreOutlined /> },
+  { key: 'feedback', label: '需求管理', icon: <ProfileOutlined /> },
   { key: 'tasks', label: '开发任务', icon: <UnorderedListOutlined /> },
   { key: 'releases', label: '更新记录', icon: <HistoryOutlined /> },
   { key: 'logs', label: '运行诊断', icon: <ProfileOutlined /> },
@@ -116,7 +117,8 @@ function App() {
   const [page, setPage] = useState<Page>('workspace')
   const [records, setRecords] = useState<Feedback[]>([])
   const [feedbackOpen, setFeedbackOpen] = useState(false)
-  const [screenshots,setScreenshots]=useState<string[]>([])
+  const [draftId,setDraftId]=useState<number|null>(null)
+  const [feedbackFilter,setFeedbackFilter]=useState('all')
   const [selectedFeedbackId, setSelectedFeedbackId] = useState<number | null>(null)
   const [feedbackLoading, setFeedbackLoading] = useState(false)
   const selectedFeedback = records.find(row => row.id === selectedFeedbackId)
@@ -125,54 +127,6 @@ function App() {
   const [releaseHistory, setReleaseHistory] = useState<ReleaseHistory | null>(null)
   const [projectInfo, setProjectInfo] = useState<ProjectInfo | null>(null)
   const [developmentTasks, setDevelopmentTasks] = useState<TaskSnapshot | null>(null)
-  const [manualPrNumber, setManualPrNumber] = useState<number | null>(null)
-  const [manualPrBusy, setManualPrBusy] = useState(false)
-  const [manualPrResult, setManualPrResult] = useState<{type: 'success' | 'error'; text: string} | null>(null)
-  const manualPR = developmentTasks?.pr_tracking?.prs.find(row => row.number === manualPrNumber)
-  async function runManualPR(action: 'test' | 'merge') {
-    if (!session || !manualPR || !manualPR.base || manualPrBusy) return
-    if (developmentTasks?.pr_tracking?.stale || manualPR.conflict?.blocked ||
-      !/^[0-9a-f]{40}$/.test(manualPR.head) || !/^[0-9a-f]{40}$/.test(manualPR.base) ||
-      (action === 'merge' && (manualPR.merge_state !== 'open' || manualPR.test.state !== 'success'))) {
-      setManualPrResult({type:'error',text:'候选证据已过期、存在冲突或尚未满足合并条件，请刷新任务状态。'})
-      return
-    }
-    setManualPrBusy(true)
-    setManualPrResult(null)
-    try {
-      const response = await api<{message?: string}>(action === 'test' ? '/api/v1/pr-actions/test' : '/api/v1/pr-actions/merge-check',
-        {method: 'POST', body: JSON.stringify({number:manualPR.number,head:manualPR.head,base:manualPR.base})},
-        session.csrf_token)
-      setManualPrResult({type:'success',text:action === 'test'
-        ? (response.message ?? '测试请求已受理，请刷新查看实际 MacCI 结果；尚不代表测试通过。')
-        : '已唤醒安全合并检查，请刷新查看实际合并结果；尚不代表合并完成。'})
-      await loadOperations('tasks')
-    } catch (error) {
-      if (error instanceof TypeError) {
-        // Fetch rejected before an HTTP response was available. This does not
-        // prove that the server did not receive the POST: never auto-retry.
-        let diagnostic = '同源 API 连通性未确认'
-        try {
-          const probe = await fetch('/api/version', {
-            method: 'GET', credentials: 'same-origin', cache: 'no-store',
-            signal: AbortSignal.timeout(6000),
-          })
-          diagnostic = probe.ok
-            ? 'GET /api/version 正常；POST 请求链路、代理或连接可能中断'
-            : 'GET /api/version 返回 HTTP ' + probe.status
-        } catch {
-          diagnostic = 'GET /api/version 也无法连接；请检查本机 DNS、Cloudflare Tunnel 或网络'
-        }
-        setManualPrResult({type:'error',text:
-          '立即执行请求未取得 HTTP 回执（' + diagnostic + '）。无法确认测试是否已经受理，' +
-          '请先刷新 MacCI 状态，避免重复提交；若仍无记录，再检查浏览器 Network 中 ' +
-          (action === 'test' ? 'POST /api/v1/pr-actions/test' : 'POST /api/v1/pr-actions/merge-check') +
-          ' 的实际错误。'})
-      } else {
-        setManualPrResult({type:'error',text:error instanceof Error ? error.message : '操作失败，请刷新后重试'})
-      }
-    } finally {setManualPrBusy(false)}
-  }
   const [systemLogs, setSystemLogs] = useState<SystemLogs | null>(null)
   const [loadingOperations, setLoadingOperations] = useState<'releases' | 'logs' | 'tasks' | 'project' | null>(null)
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
@@ -195,7 +149,7 @@ function App() {
     return () => { active = false }
   }, [])
   useEffect(() => {
-    document.title = `${navigation.find(item => item.key === (page === 'feedback' ? 'tasks' : page))?.label ?? '工作台'} · ${branding.reference_name}`
+    document.title = `${navigation.find(item => item.key === (page))?.label ?? '工作台'} · ${branding.reference_name}`
   }, [branding.reference_name, page])
   useEffect(() => {
     if (!signedIn) return
@@ -367,23 +321,22 @@ function App() {
     }
   }
 
-  async function submitFeedback(values: FeedbackInput) {
-    setBusy(true)
-    setNotice(null)
+  function openFeedbackDraft(row?:Feedback) {
+    setDraftId(row?.id??null)
+    form.setFieldsValue({category:row?.category??'suggestion',message:row?.message??''})
+    setFeedbackOpen(true)
+  }
+  async function saveFeedback(values:FeedbackInput, draft:boolean) {
+    if(!session||busy)return
+    setBusy(true);setNotice(null)
     try {
-      const result = await api<Pick<Feedback, 'id' | 'status'>>(
-        '/api/v1/feedback', { method: 'POST', body: JSON.stringify({...values,screenshots}) }, session?.csrf_token,
-      )
-      form.resetFields()
-      setScreenshots([])
-      setFeedbackOpen(false)
-      setNotice({ type: 'success', text: `反馈 #${result.id} 已保存，等待同步到 GitHub。` })
+      const path=draft ? (draftId===null?'/api/v1/feedback/drafts':'/api/v1/feedback/drafts/'+draftId)
+        : (draftId===null?'/api/v1/feedback':'/api/v1/feedback/drafts/'+draftId+'/submit')
+      const result=await api<Pick<Feedback,'id'|'status'>>(path,{method:draft&&draftId!==null?'PUT':'POST',body:JSON.stringify(values)},session.csrf_token)
+      form.resetFields();setDraftId(null);setFeedbackOpen(false)
+      setNotice({type:'success',text:draft?'草稿已保存，不会同步 GitHub。':`需求 #${result.id} 已提交，等待同步 GitHub。`})
       await loadFeedback()
-    } catch (error) {
-      showError(error)
-    } finally {
-      setBusy(false)
-    }
+    }catch(error){showError(error)}finally{setBusy(false)}
   }
 
   useEffect(() => {
@@ -481,7 +434,7 @@ function App() {
       appName={branding.workspace_name}
       brandMark="应用"
       username={session.username}
-      activePage={page === 'feedback' ? 'tasks' : page}
+      activePage={page}
       navigation={navigation}
       onNavigate={navigate}
       onLogout={logout}
@@ -494,7 +447,7 @@ function App() {
            {deployStatus.automatic_deployment_replacement === 'disabled' &&
              <Space wrap>
                <span>自动替换已暂停。请提交失败 SHA、当前运行 SHA 和回滚结果，由仓库所有者复核并审批精确修复候选。</span>
-               <Button type="link" onClick={() => {navigate('feedback');setFeedbackOpen(true)}}>提交回滚反馈</Button>
+               <Button type="link" onClick={() => {navigate('feedback');openFeedbackDraft()}}>提交回滚反馈</Button>
              </Space>}
            {deployStatus.event.detail && <span>原因：{fetchReasonLabels[deployStatus.event.detail] ?? '未分类'}</span>}
            {deployStatus.state === 'update_fetch_failed' && <span>本次更新检查失败，不等于已运行版本部署失败；当前运行 SHA：{deployStatus.running_sha.slice(0,8)}。更新器后续将重试。</span>}
@@ -520,7 +473,6 @@ function App() {
       </>}
     >
       {runningVersion && /^[0-9a-f]{40}$/.test(import.meta.env.VITE_BUILD_SHA ?? '') && runningVersion.running_sha !== import.meta.env.VITE_BUILD_SHA && <Alert type="warning" showIcon message="系统已更新，当前页面仍使用旧版前端" description="请先保存未提交内容，再刷新页面。系统不会自动丢弃表单。" action={<Button onClick={()=>{if(window.confirm('请确认已保存未提交内容，是否重新加载？'))window.location.reload()}}>重新加载</Button>} style={{marginBottom:16}}/>}
-      {basePreview && <Alert type="warning" showIcon message="基座候选版本验收环境；反馈将同步到公开 GitHub 仓库，请勿填写敏感信息。" style={{ marginBottom: 16 }} />}
       {notice && <Alert type={notice.type} showIcon message={notice.text} style={{ marginBottom: 16 }} />}
       <Modal title="确认立即部署" open={deployConfirm} onCancel={() => setDeployConfirm(false)}
         onOk={() => void requestUpdate()} okText="确认部署" confirmLoading={requestingUpdate}
@@ -553,30 +505,10 @@ function App() {
       {page === 'workspace' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
           <WorkbenchPage embedded {...overviewEvidence(developmentTasks,deployStatus,systemLogs?.events ?? null)} metrics={workbenchMetrics(developmentTasks)} snapshotAt={developmentTasks?.synced_at} snapshotStale={developmentTasks?.stale ?? true} project={projectInfo} running={versionUnavailable ? null : runningVersion} versions={{running: versionUnavailable ? null : runningVersion?.version}} />
-          <Space wrap><Button onClick={() => void loadOperations('tasks', true)} loading={loadingOperations === 'tasks'}>刷新任务数据</Button><Button type="primary" onClick={() => navigate('tasks')}>开发任务</Button><Button onClick={() => {navigate('feedback');setFeedbackOpen(true)}}>提交需求</Button><Button onClick={() => navigate('releases')}>更新记录</Button><Button onClick={() => navigate('logs')}>运行诊断</Button></Space>
+          <Space wrap><Button onClick={() => void loadOperations('tasks', true)} loading={loadingOperations === 'tasks'}>刷新任务数据</Button><Button type="primary" onClick={() => navigate('tasks')}>开发任务</Button><Button onClick={() => {navigate('feedback');openFeedbackDraft()}}>提交需求</Button><Button onClick={() => navigate('releases')}>更新记录</Button><Button onClick={() => navigate('logs')}>运行诊断</Button></Space>
         </Space>
       ) : page === 'tasks' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
-          <Space wrap><Button type="primary" onClick={() => {navigate('feedback');setFeedbackOpen(true)}}>提交需求</Button><Button onClick={() => navigate('feedback')}>需求与反馈记录</Button></Space>
-          {developmentTasks?.pr_tracking?.manual_actions_available && <Card title="手动立即执行 · 不必等待定时任务">
-            <Space wrap>
-              <Select placeholder="选择要处理的 PR" style={{minWidth:250}}
-                value={manualPrNumber ?? undefined} onChange={value => {setManualPrNumber(value);setManualPrResult(null)}}
-                options={developmentTasks.pr_tracking.prs
-                  .filter(row => row.merge_state === 'open' || row.merge_state === 'draft')
-                  .map(row => ({value:row.number,label:'#' + row.number + ' · ' + row.title}))}/>
-              <Button loading={manualPrBusy} disabled={!manualPR || developmentTasks.pr_tracking.stale || manualPR.conflict?.blocked || !manualPR.base}
-                onClick={() => void runManualPR('test')}>立即测试</Button>
-              <Button type="primary" loading={manualPrBusy}
-                disabled={!manualPR || developmentTasks.pr_tracking.stale || manualPR.conflict?.blocked ||
-                  !manualPR.base || manualPR.merge_state !== 'open' || manualPR.test.state !== 'success'}
-                onClick={() => void runManualPR('merge')}>请求安全合并</Button>
-            </Space>
-            <Typography.Paragraph type="secondary" style={{margin:'10px 0 0'}}>
-              手动操作和自动调度使用同一套测试与发布安全规则。点击仅受理执行请求，完成情况以测试与发布追踪为准。
-            </Typography.Paragraph>
-            {manualPrResult && <Alert showIcon type={manualPrResult.type} message={manualPrResult.text} />}
-          </Card>}
         <DevelopmentTasksPage data={developmentTasks} loading={loadingOperations === 'tasks'}
           onRefresh={() => void loadOperations('tasks', true)}
           onRequestRepair={async (number, head, base) => {
@@ -614,17 +546,17 @@ function App() {
         <SystemLogPage data={systemLogs} loading={loadingOperations === 'logs'} onRefresh={() => void loadOperations('logs')} onOpenTasks={()=>navigate('tasks')} />
       ) : (
         <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-          <Card title="开发任务 · 需求与反馈记录" extra={<Space wrap>
-            <Button onClick={() => navigate('tasks')}>返回任务看板</Button>
+          <Card title="需求管理" extra={<Space wrap>
             <Button onClick={() => void loadFeedback()} loading={feedbackLoading}>刷新状态</Button>
-            <Button type="primary" onClick={() => setFeedbackOpen(true)}>提交反馈</Button>
+            <Button type="primary" onClick={() => openFeedbackDraft()}>新建需求</Button>
           </Space>}>
             <Typography.Paragraph type="secondary">一条反馈、一条交付链。点击详情查看提交 → 领取 → 开发 → 测试 → 合并 → 部署 → 验收的真实证据和任务执行状态。</Typography.Paragraph>
-            <Table<Feedback> rowKey="id" size="small" dataSource={records} loading={feedbackLoading}
+            <Space style={{marginBottom:12}}><Select value={feedbackFilter} onChange={setFeedbackFilter} options={[{value:'all',label:'全部需求'},{value:'draft',label:'草稿'},{value:'submitted',label:'已提交'}]}/></Space>
+            <Table<Feedback> rowKey="id" size="small" dataSource={records.filter(row=>feedbackFilter==='all'||(feedbackFilter==='draft'?row.status==='draft':row.status!=='draft'))} loading={feedbackLoading}
               scroll={{ x: 1050 }} pagination={{ pageSize: 15, showSizeChanger: true }} columns={[
                 { title: '编号', dataIndex: 'id', width: 80, render: (id: number) => '#' + id },
                 { title: '反馈内容', dataIndex: 'message', ellipsis: true, render: (message: string, row) =>
-                  <Button type="link" style={{ padding: 0, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', textAlign: 'left', display: 'block' }} onClick={() => setSelectedFeedbackId(row.id)}>{message}</Button> },
+                  <Button type="link" style={{ padding: 0, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', textAlign: 'left', display: 'block' }} onClick={() => row.status==='draft'?openFeedbackDraft(row):setSelectedFeedbackId(row.id)}>{message}</Button> },
                 { title: '当前交付阶段', key: 'phase', width: 190, render: (_, row) =>
                   <Space direction="vertical" size={0}><FeedbackStatus row={row} /><Typography.Text type="secondary" style={{fontSize:12}}>{
                     row.delivery?.current_stage === 'blocked' ? '需处理阻塞' :
@@ -642,13 +574,13 @@ function App() {
                     feedbackDate(row.delivery.executor.next_run_at) : '未取得调度回执'}</Typography.Text> },
                 { title: 'GitHub', key: 'issue', width: 120, render: (_, row) => row.github_issue_number
                   ? <a href={githubIssues + '/' + row.github_issue_number} target="_blank" rel="noopener noreferrer">Issue #{row.github_issue_number}</a>
-                  : <Typography.Text type="secondary">待同步</Typography.Text> },
+                  : <Typography.Text type="secondary">{row.status==='draft'?'未提交':'待同步'}</Typography.Text> },
                 { title: '操作', key: 'action', width: 100, render: (_, row) =>
-                  <Button type="link" onClick={() => setSelectedFeedbackId(row.id)}>查看链路</Button> },
+                  row.status==='draft'?<Button type="link" onClick={()=>openFeedbackDraft(row)}>编辑草稿</Button>:<Button type="link" onClick={() => setSelectedFeedbackId(row.id)}>查看链路</Button> },
               ]} />
           </Card>
           <Modal title="提交意见反馈" open={feedbackOpen} onCancel={() => { if (!busy) setFeedbackOpen(false) }} footer={null} width={640}>
-            <Form form={form} layout="vertical" onFinish={submitFeedback} initialValues={{ category: 'suggestion' }}>
+            <Form form={form} layout="vertical" onFinish={values=>void saveFeedback(values,false)} initialValues={{ category: 'suggestion' }}>
               <Form.Item name="category" label="类型" rules={[{ required: true }]}>
                 <Select options={[
                   { label: '需求 / 建议', value: 'suggestion' },
@@ -659,10 +591,10 @@ function App() {
               <Form.Item name="message" label="详细说明" rules={[{ required: true, whitespace: true, min: 5, max: 2000 }]}>
                 <Input.TextArea rows={6} maxLength={2000} showCount placeholder="描述操作步骤、实际结果与预期效果，请勿填写密码或密钥" />
               </Form.Item>
-              <Form.Item label="问题截图"><ScreenshotPicker value={screenshots} onChange={setScreenshots} disabled={busy}/></Form.Item>
               <Space style={{ display: 'flex', justifyContent: 'flex-end' }}>
                 <Button disabled={busy} onClick={() => setFeedbackOpen(false)}>取消</Button>
-                <Button type="primary" htmlType="submit" loading={busy}>提交意见</Button>
+                <Button disabled={busy} onClick={()=>void saveFeedback({category:form.getFieldValue('category')??'suggestion',message:form.getFieldValue('message')??''},true)}>保存草稿</Button>
+                <Button type="primary" htmlType="submit" loading={busy}>提交需求</Button>
               </Space>
             </Form>
           </Modal>
@@ -689,7 +621,6 @@ function App() {
                   : '尚未同步' },
               ]} />
               <Card size="small" title="你的意见"><Typography.Paragraph style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', marginBottom: 0 }}>{selectedFeedback.message}</Typography.Paragraph></Card>
-              {selectedFeedback.attachments?.length ? <Card size="small" title="截图附件"><Space wrap>{selectedFeedback.attachments.map(x=><Image key={x.id} width={120} src={x.url}/>)}</Space></Card> : null}
               <Card size="small" title="开发处理结果">
                 {selectedFeedback.developer_reply ? <Typography.Paragraph style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', marginBottom: 0 }}>{selectedFeedback.developer_reply}</Typography.Paragraph> : <Typography.Text type="secondary">尚无已同步的开发回复。已同步不代表已完成。</Typography.Text>}
                 {selectedFeedback.progress_stale && <Alert type="warning" showIcon message="开发状态尚未刷新，请稍后重试" style={{ marginTop: 12 }} />}

@@ -236,7 +236,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
   const [taskSelected, setTaskSelected] = useState<string | null>(null)
   const [filter, setFilter] = useState('current')
   const [search, setSearch] = useState('')
-  const [order,setOrder]=useState('work')
+  const [order,setOrder]=useState('number_desc')
   const [view,setView]=useState<'board'|'list'>('list')
   const [treeExpanded,setTreeExpanded]=useState<string[]>([])
   const [prDetail,setPRDetail]=useState<number|null>(null)
@@ -249,7 +249,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
   const priority:Record<string,number>={blocked:0,review:1,testing:2,active:3,todo:4,done:5,closed:6}
   const lanes=[{key:'blocked',label:'受阻 / 失败'},{key:'todo',label:'待开发'},{key:'active',label:'开发中'},{key:'testing',label:'测试中'},{key:'review',label:'待验收 / 发布'},{key:'done',label:'已完成'},{key:'closed',label:'已关闭'}]
   const urgencyOf=(t:DevelopmentTask)=>/\bP[0-3]\b/i.exec(t.title)?.[0].toUpperCase() ?? '未标记'
-  const allTasks=data?.tasks ?? []
+  const allTasks=(data?.tasks ?? []).filter(t=>t.number>=246 || category(t)==='done' || Boolean(t.prs?.some(p=>p.merge_state==='merged')) || t.merge_state==='merged')
   const counts=allTasks.reduce<Record<string,number>>((acc,t)=>{const key=category(t);acc[key]=(acc[key]??0)+1;return acc},{})
   const timestamp=(t:DevelopmentTask)=>{const ts=Date.parse(t.updated_at ?? '');return Number.isFinite(ts)?ts:0}
   const visibleTasks = [...allTasks].filter(t => {

@@ -61,15 +61,18 @@ def test_overlapping_uploads_release_slots():
 
 
 def test_slow_body_times_out_and_releases_upload_slot(monkeypatch):
-    monkeypatch.setattr(request_limits, "BODY_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(request_limits, "BODY_TIMEOUT_SECONDS", 0.2)
     async def scenario():
         async def chunks():
             yield b"{"
-            await asyncio.sleep(1)
+            await asyncio.sleep(2)
             yield b"}"
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
             response = await client.post("/api/v1/feedback", content=chunks())
             assert response.status_code == 408
+            # A normal request must not inherit the intentionally short
+            # timeout used to exercise the slow-upload branch.
+            monkeypatch.setattr(request_limits, "BODY_TIMEOUT_SECONDS", 30)
             response = await client.post("/api/v1/feedback", content=b"{}")
-            assert response.status_code != 408
+            assert response.status_code not in (408, 413)
     asyncio.run(scenario())
