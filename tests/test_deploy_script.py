@@ -617,3 +617,39 @@ def test_frontend_compiler_diagnostic_location_is_allowlisted(tmp_path):
     rows = operations.recent_operations(path)
     assert "detail" not in rows[0]
     assert rows[1]["detail"] == "src/main.tsx(492,26): TS2657"
+
+
+def test_host_regression_runs_in_export_without_live_deployment_lock(tmp_path):
+    root = tmp_path / "live"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    (root / "tracked.txt").write_text("reviewed")
+    subprocess.run(["git", "-C", str(root), "add", "tracked.txt"], check=True)
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=Fixture", "-c",
+                    "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], check=True)
+    (root / ".webapp-deploy.lock").mkdir()
+    (root / "logs").mkdir()
+    python = root / ".venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text("""#!/bin/bash
+set -eu
+if test "${1:-}" = -m && test "${2:-}" = pytest; then
+    test "$PWD" != "$(cd "$(dirname "$0")/../.." && pwd -P)"
+    test -f tracked.txt
+    test ! -e .webapp-deploy.lock
+    test "$TMPDIR" = "$(cd "$TMPDIR" && pwd -P)"
+    test "$DATABASE_URL" = sqlite:///:memory:
+    printf '%s' "$PWD" > "$(dirname "$0")/../../tested-tree"
+fi
+""")
+    python.chmod(0o700)
+    source = SCRIPT.read_text()
+    function = source[source.index("test_app() {"):source.index("\nbuild() {")]
+    result = subprocess.run(
+        ["bash", "-c", 'set -euo pipefail\nROOT="$PWD"\nlog() { :; }\nrecord_operation() { :; }\n'
+         + function + "\ntest_app"], cwd=root, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    exported = Path((root / "tested-tree").read_text())
+    assert not exported.exists()
+    assert (root / ".webapp-deploy.lock").is_dir()
