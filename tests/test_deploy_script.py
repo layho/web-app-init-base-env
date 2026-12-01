@@ -604,3 +604,16 @@ def test_host_test_failure_detail_is_allowlisted(tmp_path):
     assert "detail" not in rows[0]
     assert rows[1]["detail"].startswith("tests/test_pr_draft_controls.py::")
     assert "secret-example" not in str(rows)
+
+
+def test_frontend_compiler_diagnostic_location_is_allowlisted(tmp_path):
+    from app import operations
+    sha = "a" * 40
+    path = tmp_path / "operations.tsv"
+    path.write_text(
+        "2026-12-01T00:00:00Z\tfrontend_compile_failed\t" + sha + "\tsrc/main.tsx(492,26): TS2657\n"
+        "2026-12-01T00:00:01Z\tfrontend_compile_failed\t" + sha + "\tsrc/main.tsx(492,26): TS2657 secret-example\n"
+    )
+    rows = operations.recent_operations(path)
+    assert "detail" not in rows[0]
+    assert rows[1]["detail"] == "src/main.tsx(492,26): TS2657"
