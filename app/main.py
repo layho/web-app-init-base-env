@@ -341,10 +341,11 @@ def project_info(response: Response, refresh: bool = False):
 @app.get("/api/v1/development-tasks", dependencies=[Depends(authorize)])
 def list_development_tasks(response: Response, refresh: bool = False):
     response.headers["Cache-Control"] = "no-store"
-    from scripts.sync_development_tasks import refresh_status
+    from scripts.sync_development_tasks import refresh_status, active_refresh_status
     result = development_tasks.snapshot()
     if pr_tracking.enabled():
         result["refresh_status"] = refresh_status()
+        result["active_refresh_status"] = active_refresh_status()
         result["pr_tracking"] = pr_tracking.snapshot()
         # A completed combined snapshot is authoritative for Issue/PR
         # association. Deployment state is still calculated from live local
@@ -373,7 +374,7 @@ def list_development_tasks(response: Response, refresh: bool = False):
         result["tasks"] = development_tasks.unified_tasks(
             result.get("tasks", []), result["pr_tracking"])
         result["unified"] = True
-        result["stale"] = result["stale"] or result["pr_tracking"].get("stale", True)
+        result["stale"] = result["stale"] or result["pr_tracking"].get("stale", True) or result["active_refresh_status"].get("state") == "failed"
     return result
 
 
