@@ -99,3 +99,23 @@ test('stale snapshot remains visible with warning and translated events',()=>{
   const html=render({project,snapshotStale:true,snapshotAt:'2026-11-25T00:00:00Z',metrics:{tasks:3}})
   assert.match(html,/上次成功同步的缓存/)
 })
+
+
+test('theme preference defaults to system and manual choice overrides system changes', async()=>{
+  const {parseTheme,resolveTheme,getWorkspaceTheme}=await server.ssrLoadModule('/src/workspace-theme.ts')
+  for(const invalid of [null,undefined,'invalid','system']) assert.equal(parseTheme(invalid),'system')
+  assert.equal(resolveTheme('system',true),'dark')
+  assert.equal(resolveTheme('system',false),'light')
+  assert.equal(resolveTheme('light',true),'light')
+  assert.equal(resolveTheme('dark',false),'dark')
+  assert.equal(parseTheme('dark'),'dark')
+  assert.equal(parseTheme('light'),'light')
+  const light=getWorkspaceTheme('light'),dark=getWorkspaceTheme('dark')
+  assert.equal(light.algorithm,'light')
+  assert.equal(dark.algorithm,'dark')
+  assert.equal(light.components.Layout.headerBg,'#3548ac')
+  assert.equal(dark.components.Layout.headerBg,'#3548ac')
+  assert.notEqual(light.token.colorText,dark.token.colorText)
+  assert.notEqual(light.token.colorBgContainer,dark.token.colorBgContainer)
+  assert.equal(light.headerHeight,dark.headerHeight)
+})

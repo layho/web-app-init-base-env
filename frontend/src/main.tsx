@@ -16,7 +16,9 @@ import { overviewEvidence } from './v2/workbench/facts'
 import { HostOpsPage } from './HostOpsPage'
 import { WorkspaceShell } from './WorkspaceShell'
 import { FeedbackDelivery } from './FeedbackDelivery'
-import { workspaceTheme } from './workspace-theme.ts'
+import { getWorkspaceTheme, parseTheme, resolveTheme, themeStorageKey } from './workspace-theme.ts'
+import type { ThemePreference } from './workspace-theme.ts'
+import './appearance.css'
 import type { Delivery } from './FeedbackDelivery'
 
 type DeployStatus = { state: string; event: {at: string; code: string; sha: string; detail?: string} | null; last_successful_deployment?: {at:string; sha:string} | null; locked: boolean; age_seconds: number | null; requested_at: string | null; running_sha: string; rollback_failed: boolean; rollback_observer?: string | null; automatic_deployment_replacement?: "disabled" }
@@ -97,11 +99,16 @@ async function api<T>(path: string, init: RequestInit = {}, csrf?: string): Prom
   return data as T
 }
 
-function App() {
+const themeOptions = [{value:'light',label:'浅色'},{value:'dark',label:'深色'},{value:'system',label:'跟随系统'}]
+type AppearanceProps = { preference:ThemePreference; onThemeChange:(value:ThemePreference)=>void }
+function ThemeSelect({preference,onThemeChange}:AppearanceProps) {
+  return <Select<ThemePreference> aria-label="界面主题" size="small" value={preference} onChange={onThemeChange} options={themeOptions} style={{width:104}}/>
+}
+function App({preference,onThemeChange}:AppearanceProps) {
   const [session, setSession] = useState<Session | null>(null)
   const [branding, setBranding] = useState<AppBranding>({ workspace_name: appName, reference_name: appName })
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsTab, setSettingsTab] = useState<'branding' | 'password' | 'foundation'>('branding')
+  const [settingsTab, setSettingsTab] = useState<'branding' | 'password' | 'foundation' | 'appearance'>('branding')
   const [settingsSaving, setSettingsSaving] = useState(false)
   const [brandingForm] = Form.useForm<AppBranding>()
   const [passwordForm] = Form.useForm<{current_password: string; new_password: string; confirm_password: string}>()
@@ -416,9 +423,9 @@ function App() {
 
   if (loading) return <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center' }}>正在验证登录状态…</div>
   if (!session) return (
-    <Layout style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', background: '#0f1419', padding: 20 }}>
+    <Layout style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', background: 'var(--app-bg)', padding: 20 }}>
       <Card style={{ width: '100%', maxWidth: 390 }}>
-        <Typography.Title level={3}>{branding.reference_name}</Typography.Title>
+        <Space wrap style={{width:'100%',justifyContent:'space-between'}}><Typography.Title level={3}>{branding.reference_name}</Typography.Title><ThemeSelect preference={preference} onThemeChange={onThemeChange}/></Space>
         {notice && <Alert type={notice.type} showIcon message={notice.text} style={{ marginBottom: 16 }} />}
         <Form layout="vertical" initialValues={{ username: 'admin' }} onFinish={login}>
           <Form.Item name="username" label="管理员账号" rules={[{ required: true }]}><Input autoComplete="username" size="large" /></Form.Item>
@@ -440,6 +447,7 @@ function App() {
       onLogout={logout}
       logoutDisabled={busy}
       headerActions={<>
+        <ThemeSelect preference={preference} onThemeChange={onThemeChange}/>
         {deployStatus && <Popover trigger={['click']} title="更新及部署详情" content={deployStatus.event ? <Space direction="vertical" size={0}>
            <span>{new Date(deployStatus.event.at).toLocaleString()} · {deployStatus.event.sha.slice(0,8)}{deployStatus.locked ? ' · 更新锁占用' : ''}</span>
            {deployStatus.rollback_observer && rollbackObserverLabels[deployStatus.rollback_observer] &&
@@ -453,7 +461,7 @@ function App() {
            {deployStatus.state === 'update_fetch_failed' && <span>本次更新检查失败，不等于已运行版本部署失败；当前运行 SHA：{deployStatus.running_sha.slice(0,8)}。更新器后续将重试。</span>}
            {deployStatus.last_successful_deployment && <span>最近成功部署：{new Date(deployStatus.last_successful_deployment.at).toLocaleString()} · {deployStatus.last_successful_deployment.sha.slice(0,8)}</span>}
          </Space> : '等待本机更新器回执'} overlayStyle={{maxWidth: 'min(440px, 90vw)'}}>
-          <Button size="small" type="text" style={{maxWidth: 310, overflow: 'hidden', textOverflow: 'ellipsis', color: deployStatus.rollback_failed || /failed|held|unacknowledged|interrupted|mismatch/.test(deployStatus.state) ? '#faad14' : deployStatus.state === 'update_ok' || deployStatus.state === 'update_no_change' ? '#52c41a' : '#8ab4f8'}} aria-label="查看更新及部署详情">
+          <Button size="small" type="text" style={{maxWidth: 310, overflow: 'hidden', textOverflow: 'ellipsis', color: deployStatus.rollback_failed || /failed|held|unacknowledged|interrupted|mismatch/.test(deployStatus.state) ? '#ffe0a3' : deployStatus.state === 'update_ok' || deployStatus.state === 'update_no_change' ? '#a7f3d0' : '#e0e7ff'}} aria-label="查看更新及部署详情">
             {deployStatus.rollback_failed ? '回滚后服务恢复未确认' : (deployLabels[deployStatus.state] || '更新状态待核实')}{deployStatus.event && ` · ${new Date(deployStatus.event.at).toLocaleString()} · ${deployStatus.event.sha.slice(0,8)}`}{deployStatus.locked ? ' · 更新中' : ''}
           </Button>
         </Popover>}
@@ -484,10 +492,11 @@ function App() {
       <Modal title="系统设置" width={settingsTab === 'foundation' ? 760 : 520} open={settingsOpen} footer={null} onCancel={() => setSettingsOpen(false)} destroyOnHidden>
         <Space wrap style={{marginBottom:16}}>
           <Button type={settingsTab === 'branding' ? 'primary' : 'default'} onClick={() => setSettingsTab('branding')}>名称设置</Button>
+          <Button type={settingsTab === 'appearance' ? 'primary' : 'default'} onClick={()=>setSettingsTab('appearance')}>外观设置</Button>
           <Button type={settingsTab === 'password' ? 'primary' : 'default'} onClick={() => setSettingsTab('password')}>修改密码</Button>
           <Button type={settingsTab === 'foundation' ? 'primary' : 'default'} onClick={() => {setSettingsTab('foundation');void loadOperations('project')}}>基座升级</Button>
         </Space>
-        {settingsTab === 'branding' ? <Form form={brandingForm} layout="vertical" onFinish={saveBranding}>
+        {settingsTab === 'appearance' ? <Space direction="vertical" size="middle" style={{width:'100%'}}><Typography.Text strong>界面主题</Typography.Text><ThemeSelect preference={preference} onThemeChange={onThemeChange}/><Typography.Text type="secondary">主题切换立即生效，偏好保存在当前浏览器。跟随系统时自动响应系统外观变化。</Typography.Text></Space> : settingsTab === 'branding' ? <Form form={brandingForm} layout="vertical" onFinish={saveBranding}>
           <Form.Item name="workspace_name" label="工作台名称" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Form.Item name="reference_name" label="引用名称（浏览器 Title）" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Button type="primary" htmlType="submit" loading={settingsSaving}>保存</Button>
@@ -633,14 +642,30 @@ function App() {
   )
 }
 
-createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <ConfigProvider locale={zhCN} theme={{
-      algorithm: workspaceTheme.algorithm === 'dark' ? theme.darkAlgorithm : theme.defaultAlgorithm,
-      token: workspaceTheme.token,
-      components: workspaceTheme.components,
-    }}>
-      <App />
-    </ConfigProvider>
-  </React.StrictMode>,
-)
+function ThemedApp() {
+  const [preference,setPreference] = useState<ThemePreference>(() => {
+    try {return parseTheme(localStorage.getItem(themeStorageKey))} catch {return 'system'}
+  })
+  const [systemDark,setSystemDark] = useState(()=>window.matchMedia('(prefers-color-scheme: dark)').matches)
+  useEffect(()=>{
+    const media=window.matchMedia('(prefers-color-scheme: dark)')
+    const change=()=>setSystemDark(media.matches)
+    media.addEventListener('change',change);change()
+    return ()=>media.removeEventListener('change',change)
+  },[])
+  const mode=resolveTheme(preference,systemDark)
+  useEffect(()=>{
+    document.documentElement.dataset.appearance=mode
+    document.documentElement.style.colorScheme=mode
+  },[mode])
+  function onThemeChange(value:ThemePreference) {
+    setPreference(value)
+    try {localStorage.setItem(themeStorageKey,value)} catch { /* preference remains active for this session */ }
+  }
+  const palette=getWorkspaceTheme(mode)
+  return <ConfigProvider locale={zhCN} theme={{
+    algorithm: mode === 'dark' ? theme.darkAlgorithm : theme.defaultAlgorithm,
+    token:palette.token, components:palette.components,
+  }}><App preference={preference} onThemeChange={onThemeChange}/></ConfigProvider>
+}
+createRoot(document.getElementById('root')!).render(<React.StrictMode><ThemedApp/></React.StrictMode>)

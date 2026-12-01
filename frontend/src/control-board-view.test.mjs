@@ -1,7 +1,7 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {boardRows, emptyBecauseNoRows, enabledActions, failureRows, historyRows} from './controlBoardView.ts'
-import {workspaceTheme} from './workspace-theme.ts'
+import {workspaceTheme, getWorkspaceTheme} from './workspace-theme.ts'
 import {receiptPresentation} from './macciReceiptView.ts'
 
 test('an unconfigured board has no invented rows', () => {
@@ -44,11 +44,19 @@ test('rows keep the owner, time, and authority returned by the server', () => {
   assert.equal(emptyBecauseNoRows(body), false)
 })
 
-test('the shared shell uses the dark compact bar', () => {
+test('the shared shell preserves its compact bar across the approved indigo themes', () => {
   assert.equal(workspaceTheme.algorithm, 'dark')
-  assert.equal(workspaceTheme.headerHeight, 48)
-  assert.equal(workspaceTheme.token.colorBgLayout, '#0f1419')
-  assert.notEqual(workspaceTheme.token.colorBgContainer, '#ffffff')
+  const dark = getWorkspaceTheme('dark')
+  const light = getWorkspaceTheme('light')
+  assert.equal(dark.headerHeight, 48)
+  assert.equal(light.headerHeight, 48)
+  assert.equal(dark.token.colorBgLayout, '#111827')
+  assert.equal(light.token.colorBgLayout, '#f1f5fc')
+  assert.equal(dark.token.colorBgContainer, '#1c2435')
+  assert.equal(light.token.colorBgContainer, '#ffffff')
+  assert.equal(dark.components.Layout.headerBg, '#3548ac')
+  assert.equal(light.components.Layout.headerBg, '#3548ac')
+  assert.notEqual(dark.token.colorText, light.token.colorText)
 })
 
 
