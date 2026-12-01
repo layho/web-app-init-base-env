@@ -6,7 +6,7 @@ import { createServer } from 'vite'
 
 const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' })
 after(() => server.close())
-const { ReleasePage, releaseEvidence } = await server.ssrLoadModule('/src/OperationsPage.tsx')
+const { ReleasePage, releaseEvidence, releaseListRows } = await server.ssrLoadModule('/src/OperationsPage.tsx')
 
 function renderGate(state, reason, releaseVersion = '0.1.18') {
   return renderToStaticMarkup(createElement(ReleasePage, {
@@ -63,4 +63,25 @@ test('published but unaccepted version displays real main and no candidate rejec
   assert.ok(html.includes('已发布 · 待补验收'))
   assert.equal(html.includes('验收不通过'),false)
   assert.equal(releaseEvidence({acceptance:{main_sha:sha}}).main,sha)
+})
+
+
+test('same version deployments remain distinct by exact SHA without invented historical version metadata',()=>{
+  const a='a'.repeat(40),b='b'.repeat(40),c='c'.repeat(40)
+  const rows=releaseListRows({version:'0.6.0',running_sha:a,releases:[{version:'0.6.0',title:'当前更新',changes:[]}],acceptance:{enabled:true,state:'not_requested',preview_sha:c,main_sha:b},deployments:[{code:'update_ok',sha:a,at:'2026-12-01T02:00:00Z'},{code:'update_ok',sha:b,at:'2026-12-01T01:00:00Z'},{code:'update_ok',sha:b,at:'2026-12-01T00:00:00Z'}]})
+  assert.equal(rows[0].sha,a)
+  assert.equal(rows[0].current,true)
+  assert.equal(rows[0].version,'0.6.0')
+  assert.equal(rows.filter(row=>row.sha===b).length,1)
+  assert.equal(rows.find(row=>row.sha===b).version,undefined)
+  assert.equal(rows.find(row=>row.sha===c).state,'candidate')
+})
+
+test('only running candidate row offers acceptance controls',()=>{
+  const a='a'.repeat(40),b='b'.repeat(40)
+  const html=renderToStaticMarkup(createElement(ReleasePage,{data:{version:'0.6.0',running_sha:a,releases:[{version:'0.6.0',title:'当前更新',acceptance_required:true,changes:[]},{version:'0.5.0',title:'历史更新',acceptance_required:true,changes:[]}],deployments:[{code:'update_ok',sha:a,at:'2026-12-01T02:00:00Z'},{code:'update_ok',sha:b,at:'2026-12-01T01:00:00Z'}],acceptance:{enabled:true,state:'not_requested',ready:true,is_published:false,preview_sha:a,main_sha:b}},loading:false}))
+  const buttons=html.match(/<button\b[^>]*>(?:(?!<\/button>)[\s\S])*?<\/button>/g)??[]
+  assert.equal(buttons.filter(b=>b.includes('验收通过')).length,1)
+  assert.equal(buttons.filter(b=>b.includes('验收不通过')).length,1)
+  assert.ok(html.includes('版本与部署列表'))
 })
