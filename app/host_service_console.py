@@ -82,7 +82,21 @@ def log_paths(service_id):
         base = Path.home() / ".hostops"
     else:
         base = ROOT / "logs"
-    return [base / name for name in SERVICES[service_id][4]]
+    paths = [base / name for name in SERVICES[service_id][4]]
+    if service_id == "macci":
+        # Runner logs are per exact candidate; do not include other applications.
+        candidates = []
+        try:
+            for path in base.glob("layho--web-app-init-base-env-*.log"):
+                if not re.fullmatch(r"layho--web-app-init-base-env-\d+-[0-9a-f]{12}-[0-9a-f]{12}\.log", path.name):
+                    continue
+                info = path.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid():
+                    candidates.append((info.st_mtime, path))
+        except OSError:
+            pass
+        paths.extend(path for _, path in sorted(candidates, reverse=True)[:3])
+    return paths
 
 
 def safe_file(path):
@@ -118,6 +132,7 @@ def summary_line(line):
         r"\b(?:Health check failed|Startup checks passed|GitHub token absent|Development task sync did not complete|Active PR sync failed|trusted MacCI evidence channel is not configured|MacCI job active|Schema current: \d+ migrations)\b",
         r"\b(?:PermissionError|TimeoutError|ConnectionError|URLError|HTTPError|ConnectionRefusedError|ModuleNotFoundError|OperationalError|IntegrityError)\b",
         r"\b(?:permission denied|connection refused|timed out|could not resolve host|no space left on device)\b",
+        r"\bHostOps (?:service action failed|action requested): (?:web|database|tunnel|feedback|macci|preview|updater|publish|receipts|hostops) (?:run|restart)\b",
     )
     for pattern in patterns:
         match = re.search(pattern, line, re.I)
