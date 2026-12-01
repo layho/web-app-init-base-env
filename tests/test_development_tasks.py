@@ -575,3 +575,24 @@ def test_unverified_receipt_success_is_not_a_passed_active_task():
     assert development_tasks.display_test_state({**pr, "merge_state": "merged"}) == "success"
     pr["test"]["receipt_diagnostic"] = {"source": "github_raw_statuses", "matches": True, "reason": None}
     assert development_tasks.unified_tasks([], {"prs": [pr]})[0]["test_state"] == "success"
+
+
+def test_current_failure_report_marks_waiting_repair_without_claiming_agent_received():
+    pr = {"number": 259, "merge_state": "open", "head": "a"*40,
+          "test": {"state": "failure", "phase": "pytest-failed",
+                   "failure_report": {"run_id": "b"*32, "failures": []}}}
+    label = "测试回执已发 · 等待修复"
+    row = development_tasks.unified_tasks([], {"prs": [pr]})[0]
+    assert row["delivery_status"] == label
+    assert row["status"] == "受阻"
+    assert row["test_state"] == "failure"
+    issue = {"number": 258, "status": "开发中", "linked_prs": [259]}
+    row = development_tasks.unified_tasks([issue], {"prs": [pr]})[0]
+    assert row["delivery_status"] == label
+    assert development_tasks.unified_tasks([], {"prs": [pr], "stale": True})[0]["delivery_status"] != label
+    missing = {**pr, "test": {"state": "failure"}}
+    assert development_tasks.unified_tasks([], {"prs": [missing]})[0]["delivery_status"] != label
+    new_head = {**pr, "head": "c"*40, "test": {"state": "pending"}}
+    assert development_tasks.unified_tasks([], {"prs": [new_head]})[0]["delivery_status"] == "测试进行中"
+    closed = {**pr, "merge_state": "closed"}
+    assert development_tasks.unified_tasks([], {"prs": [closed]})[0]["delivery_status"] == "已关闭"

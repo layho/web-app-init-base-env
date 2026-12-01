@@ -6,11 +6,13 @@ import threading
 import time
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from . import auth
+from . import auth, host_service_console
+import logging
+import subprocess
 from .db import get_db
 from .hostops_tasks import TaskStore, TaskConflict, TaskCapacity
 import sqlite3
@@ -82,6 +84,60 @@ def settings():
     if os.getenv("HOSTOPS_ENABLED") != "true" or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}", host) or not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", secret):
         raise HTTPException(503, "HostOps not configured")
     return host, secret
+
+
+@router.get("/local-services")
+def local_services(request: Request, response: Response, db: Session = Depends(get_db)):
+    auth.authorize_session(request, db)
+    response.headers["Cache-Control"] = "no-store"
+    return host_service_console.inventory()
+
+
+@router.get("/local-services/{service_id}/logs")
+def local_service_logs(service_id: str, request: Request, response: Response, db: Session = Depends(get_db)):
+    auth.authorize_session(request, db)
+    response.headers["Cache-Control"] = "no-store"
+    if not host_service_console.enabled():
+        raise HTTPException(503, "本机服务诊断未启用")
+    if service_id not in host_service_console.SERVICES:
+        raise HTTPException(404, "未知服务")
+    return host_service_console.logs(service_id)
+
+
+class ServiceAction(StrictModel):
+    action: Literal["run", "restart"]
+
+
+def _restart_after_response(service_id, action, actor):
+    try:
+        host_service_console.trigger(service_id, action)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        logging.getLogger(__name__).warning("HostOps service action failed: %s %s", service_id, action)
+
+
+@router.post("/local-services/{service_id}/action", status_code=202)
+def local_service_action(service_id: str, payload: ServiceAction, request: Request,
+                         response: Response, background: BackgroundTasks, db: Session = Depends(get_db)):
+    actor = auth.authorize_session(request, db)
+    response.headers["Cache-Control"] = "no-store"
+    if not host_service_console.enabled():
+        raise HTTPException(503, "本机服务控制未启用")
+    if service_id not in host_service_console.SERVICES:
+        raise HTTPException(404, "未知服务")
+    try:
+        row = host_service_console.inventory_row(service_id)
+        if row["action"] != payload.action:
+            raise ValueError(row["action_reason"] or "该操作不可用")
+        logging.getLogger(__name__).info("HostOps action requested: %s %s by %s", service_id, payload.action, actor)
+        if service_id == "web":
+            background.add_task(_restart_after_response, service_id, payload.action, actor)
+        else:
+            host_service_console.trigger(service_id, payload.action)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except (OSError, subprocess.SubprocessError):
+        raise HTTPException(503, "服务操作请求失败，请核对服务状态及日志") from None
+    return {"state": "requested", "service_id": service_id, "action": payload.action}
 
 
 @router.post("/agent/heartbeat")

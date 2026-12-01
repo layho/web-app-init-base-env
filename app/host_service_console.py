@@ -1,0 +1,230 @@
+"""Local service console for the foundation Preview administrator.
+
+Only fixed launchd jobs and bounded diagnostic summaries. No arbitrary command,
+path, credentials, sudo or cross-user mutation.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+import platform
+import re
+import stat
+import subprocess
+
+from . import operations
+
+ROOT = Path(__file__).resolve().parents[1]
+# id: (display label, fixed launchd labels, interval seconds, control, log basenames)
+SERVICES = {
+    "web": ("Web 服务", ("com.layho.basepreview.web",), None, "restart", ("serve.out.log", "serve.err.log", "com.layho.basepreview.web.out", "com.layho.basepreview.web.err")),
+    "database": ("PostgreSQL 数据库", ("com.layho.basepreview.db",), None, None, ("com.layho.basepreview.db.out", "com.layho.basepreview.db.err")),
+    "tunnel": ("Cloudflare Tunnel", ("com.cloudflare.cloudflared", "homebrew.mxcl.cloudflared", "com.cloudflare.cloudflared.service"), None, None, ()),
+    "feedback": ("需求与反馈同步", ("com.layho.basepreview.feedback",), 60, "run", ("feedback.out.log", "feedback.err.log", "com.layho.basepreview.feedback.out", "com.layho.basepreview.feedback.err")),
+    "macci": ("MacCI 测试执行器", ("com.layho.macci",), None, "run", ("macci.log", "macci.stderr.log", "runner.log", "runner.stderr.log", "worker.log", "worker.stderr.log", "macci.out.log", "macci.err.log")),
+    "preview": ("Preview 合并协调器", ("com.layho.macci-preview-merge",), 60, "run", ("preview-merge.log", "preview-merge.stderr.log")),
+    "updater": ("Preview 部署更新器", ("com.layho.basepreview.updater",), 300, "run", ("update.out.log", "update.err.log", "com.layho.basepreview.updater.out", "com.layho.basepreview.updater.err")),
+    "publish": ("Main 发布协调器", ("com.layho.macci-main-publish",), 60, "run", ("main-publish.log", "main-publish.stderr.log")),
+    "receipts": ("MacCI 回执发送器", ("com.layho.macci-receipt-delivery",), 60, "run", ("receipt-delivery.log", "receipt-delivery.stderr.log")),
+    "hostops": ("HostOps Agent", ("com.layho.hostops.agent",), None, "restart", ("agent.log", "agent.stderr.log", "hostops.log", "hostops.stderr.log")),
+}
+RUNTIME_IDS = {"macci", "preview", "publish", "receipts"}
+MAX_BYTES = 65536
+
+
+def enabled():
+    return os.getenv("APP_BASE_PREVIEW") == "1" and platform.system() == "Darwin" and os.getuid() != 0
+
+
+def stamp(value):
+    return datetime.fromtimestamp(value, timezone.utc).isoformat()
+
+
+def run_launchctl(*args):
+    return subprocess.run(["/bin/launchctl", *args], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=4, check=False)
+
+
+def probe(labels):
+    """Never return launchctl environment or raw command arguments."""
+    unknown = False
+    for label in labels:
+        for domain in (f"gui/{os.getuid()}", "system"):
+            target = f"{domain}/{label}"
+            try:
+                result = run_launchctl("print", target)
+            except (OSError, subprocess.SubprocessError):
+                unknown = True
+                continue
+            if result.returncode:
+                if not re.search(r"could not find service|could not find domain", result.stderr, re.I):
+                    unknown = True
+                continue
+            raw = result.stdout
+            def number(key):
+                match = re.search(r"(?m)^\s*" + key + r"\s*=\s*(-?\d{1,10})(?:\s+seconds)?\s*$", raw)
+                return int(match[1]) if match else None
+            state = re.search(r"(?m)^\s*state\s*=\s*([a-z ]+)\s*$", raw)
+            pid, code = number("pid"), number("last exit code")
+            return {"target": target, "label": label, "pid": pid, "last_exit_code": code,
+                    "runs": number("runs"), "interval_seconds": number("run interval"),
+                    "state": "running" if pid or (state and state[1] == "running") else
+                    "last_exit_failed" if code not in (0, None) else "loaded_idle"}
+    return {"target": None, "label": labels[0], "state": "unknown" if unknown else "not_visible"}
+
+
+def log_paths(service_id):
+    if service_id not in SERVICES:
+        raise ValueError("unknown service")
+    if service_id in RUNTIME_IDS:
+        base = Path.home() / ".local/share/macmini-pr-tests"
+    elif service_id == "hostops":
+        base = Path.home() / ".hostops"
+    else:
+        base = ROOT / "logs"
+    paths = [base / name for name in SERVICES[service_id][4]]
+    if service_id == "macci":
+        # Runner logs are per exact candidate; do not include other applications.
+        candidates = []
+        try:
+            for path in base.glob("layho--web-app-init-base-env-*.log"):
+                if not re.fullmatch(r"layho--web-app-init-base-env-\d+-[0-9a-f]{12}-[0-9a-f]{12}\.log", path.name):
+                    continue
+                info = path.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid():
+                    candidates.append((info.st_mtime, path))
+        except OSError:
+            pass
+        paths.extend(path for _, path in sorted(candidates, reverse=True)[:3])
+    return paths
+
+
+def safe_file(path):
+    # No symlink traversal, special files or foreign-owner logs.
+    if path.resolve() != path.absolute():
+        raise OSError("non-canonical log path")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    stream = os.fdopen(fd, "rb")
+    info = os.fstat(stream.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        stream.close()
+        raise OSError("unsupported log owner or type")
+    return stream, info
+
+
+def summary_line(line):
+    """Extract bounded, recognized diagnostic fields, not arbitrary log text."""
+    when = re.match(r"^(\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:Z)?)", line)
+    prefix = when[1] + " " if when else ""
+    patterns = (
+        r"\bAcceptance #\d+: published main [0-9a-f]{40}\b",
+        r"\bAcceptance #\d+: (?:main baseline changed; no release|test/PR evidence missing or stale|blocked: [A-Za-z]{1,40})",
+        r"\bMain publisher blocked: [A-Za-z]{1,40}",
+        r"\bPR #\d+: (?:Preview updater signalled|preview advanced to tested SHA [0-9a-f]{40}; GitHub merged=(?:True|False))",
+        r"\b(?:DEPLOY_OK|ROLLBACK_OK|ROLLBACK_FAILED|Failed SHA held:|Already at tracked branch SHA) [0-9a-f]{40}",
+        r"\bHost pytest failed \(exit \d+\)",
+        r"\b(?:frontend|Frontend) (?:build|test) failed\b",
+        r"\b(?:HTTP Error|HTTPError:|HTTP status|HTTP) [45]\d\d\b",
+        r"\bcurl: \(\d+\)(?: The requested URL returned error: \d{3})?",
+        r"\b(?:tests/[A-Za-z0-9_/]{1,120}\.py::[A-Za-z_][A-Za-z0-9_:]{1,160})",
+        r"\b(?:frontend/)?(?:src|tests)/[A-Za-z0-9_./-]{1,180}\.(?:tsx?|jsx?|mjs|css)\(\d{1,7},\d{1,7}\): TS\d{4,5}",
+        r"\b\d+ passed(?:, \d+ skipped)?(?: in \d+(?:\.\d+)?s)?",
+        r"\b(?:Health check failed|Startup checks passed|GitHub token absent|Development task sync did not complete|Active PR sync failed|trusted MacCI evidence channel is not configured|MacCI job active|Schema current: \d+ migrations)\b",
+        r"\b(?:PermissionError|TimeoutError|ConnectionError|URLError|HTTPError|ConnectionRefusedError|ModuleNotFoundError|OperationalError|IntegrityError)\b",
+        r"\b(?:permission denied|connection refused|timed out|could not resolve host|no space left on device)\b",
+        r"\bHostOps (?:service action failed|action requested): (?:web|database|tunnel|feedback|macci|preview|updater|publish|receipts|hostops) (?:run|restart)\b",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, line, re.I)
+        if match:
+            return prefix + match[0]
+    return None
+
+
+def logs(service_id):
+    if service_id not in SERVICES:
+        raise ValueError("unknown service")
+    sources = []
+    for path in log_paths(service_id):
+        try:
+            stream, info = safe_file(path)
+            with stream:
+                offset = max(0, info.st_size - MAX_BYTES)
+                stream.seek(offset)
+                raw = stream.read(MAX_BYTES).decode("utf-8", "replace")
+            lines = raw.splitlines()[1 if offset else 0:]
+            selected = [value for line in lines if (value := summary_line(line))]
+            sources.append({"name": path.name, "modified_at": stamp(info.st_mtime),
+                            "lines": selected[-80:], "omitted": len(lines) - min(80, len(selected))})
+        except (OSError, ValueError):
+            continue
+    events = []
+    if service_id in {"web", "updater", "feedback"}:
+        try:
+            events = [e for e in operations.recent_operations(ROOT / "logs/operations.tsv")
+                      if (e["code"].startswith("feedback_") if service_id == "feedback" else
+                          e["code"] == "startup_ok" if service_id == "web" else
+                          not e["code"].startswith("feedback_"))][:60]
+        except OSError:
+            pass
+    return {"service_id": service_id, "sources": sources, "events": events}
+
+
+def action_for(service_id, row):
+    configured = SERVICES[service_id][3]
+    if not configured:
+        return None, "共享或系统级服务，仅诊断；未配置受权控制"
+    target = row.get("target") or ""
+    if row.get("state") == "running" and configured == "run":
+        return None, "正在执行，不重复启动"
+    if service_id == "updater" and target and operations.updater_target() == "local-signal":
+        return "run", None
+    if target.startswith(f"gui/{os.getuid()}/"):
+        return configured, None
+    return None, "当前服务未加载到同用户域，或没有系统级控制授权"
+
+
+def inventory_row(service_id):
+    name, labels, default_interval, _, _ = SERVICES[service_id]
+    row = probe(labels) if enabled() else {"state": "unsupported", "label": labels[0], "target": None}
+    action, reason = action_for(service_id, row) if enabled() else (None, "仅在 macOS 基座验收宿主启用")
+    last = None
+    for path in log_paths(service_id) if enabled() else []:
+        try:
+            stream, info = safe_file(path)
+            stream.close()
+            last = max(last or 0, info.st_mtime)
+        except (OSError, ValueError):
+            continue
+    # Expose interval and log update time, not a fabricated last/next run timestamp.
+    return {"service_id": service_id, "name": name, "label": row["label"], "state": row["state"],
+            "pid": row.get("pid"), "last_exit_code": row.get("last_exit_code"), "runs": row.get("runs"),
+            "interval_seconds": row.get("interval_seconds") or default_interval,
+            "last_log_at": stamp(last) if last is not None else None,
+            "action": action, "action_reason": reason,
+            "failure_reason": ("最近退出码 " + str(row["last_exit_code"])) if row["state"] == "last_exit_failed" else None}
+
+
+def inventory():
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        rows = list(pool.map(inventory_row, SERVICES))
+    return {"services": rows, "observed_at": stamp(datetime.now(timezone.utc).timestamp()), "enabled": enabled()}
+
+
+def trigger(service_id, action):
+    """Validate again at execution; never bootstrap, enable or escalate jobs."""
+    if not enabled() or service_id not in SERVICES:
+        raise ValueError("服务控制不可用")
+    row = probe(SERVICES[service_id][1])
+    allowed, reason = action_for(service_id, row)
+    if allowed != action or allowed is None:
+        raise ValueError(reason or "操作不受支持")
+    if service_id == "updater" and operations.updater_target() == "local-signal":
+        operations.request_update("local-signal")
+        return
+    target = row["target"]
+    if not target.startswith(f"gui/{os.getuid()}/"):
+        raise ValueError("没有同用户服务控制权限")
+    result = run_launchctl("kickstart", *(("-k",) if action == "restart" else ()), target)
+    if result.returncode:
+        raise ValueError("launchd 拒绝操作，退出码 " + str(result.returncode))

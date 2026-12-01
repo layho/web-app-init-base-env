@@ -112,6 +112,9 @@ def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch)
             for entry in node.names:
                 assert (repo / "app" / f"{entry.name}.py").is_file(), entry.name
     assert (repo / "tests/test_hostops_gateway.py").is_file()
+    assert (repo / "app/host_service_console.py").is_file()
+    assert (repo / "tests/test_host_service_console.py").is_file()
+    assert (repo / "frontend/src/HostServiceConsole.tsx").is_file()
     assert (repo / "app/hostops_tasks.py").is_file()
     assert (repo / "app/module_sdk.py").is_file()
     assert (repo / "app/integration_diagnostics.py").is_file()

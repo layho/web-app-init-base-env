@@ -65,7 +65,8 @@ PLAN_SCOPES = frozenset(
 RESERVED_SHA256 = {
     "deploy/app-init/bootstrap.sh": "328c620d64fa79ff1ea04d03ca59caacd59ce008923dd8b50956f9ff714f7d20",
     # Reviewed W07/W11 host preflight, isolated adapter, and generated helper files.
-    "deploy/app-init/app_init.py": "b79d5926b88baf270a81404e54150131bde29a7404f64ac0c3b877f6d15487da",
+    # Host service console and its regression tests are included in generated apps.
+    "deploy/app-init/app_init.py": "fa68b4d0c250f04c11f570ab78a6d0c279c91ea9f45de450eb88532e150783f1",
     "deploy/app-init/upgrade_plan.py": "e0ec81f5fd54863feb49c499bad81e70784993f1bc668150d623b5747e373959",
     "deploy/app-init/upgrade_pr.py": "db9155ef2ca73b3a6bb0a0b7fd2dc93db95cc5c6e529149b18bb1b8b1b2a7cc9",
     "deploy/app-init/upgrade_scheduler.py": "a08e620d272815792d870eb9b2a10bc653bd39eece960f94e3b38329eedd5052",
