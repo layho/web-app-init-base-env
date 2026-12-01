@@ -2,7 +2,7 @@
 import React, { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { AppstoreOutlined, HistoryOutlined, ProfileOutlined, CloudDownloadOutlined, UnorderedListOutlined, ProjectOutlined } from '@ant-design/icons'
-import { Alert, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Form, Image, Input, Layout, Modal, Select, Space, Table, Tag, Typography, theme } from 'antd'
+import { Alert, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Form, Image, Input, Layout, Modal, Popover, Select, Space, Table, Tag, Typography, theme } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import 'antd/dist/reset.css'
 import { ReleasePage, SystemLogPage } from './OperationsPage'
@@ -490,6 +490,23 @@ function App() {
       onLogout={logout}
       logoutDisabled={busy}
       headerActions={<>
+        {deployStatus && <Popover trigger={['click']} title="更新及部署详情" content={deployStatus.event ? <Space direction="vertical" size={0}>
+           <span>{new Date(deployStatus.event.at).toLocaleString()} · {deployStatus.event.sha.slice(0,8)}{deployStatus.locked ? ' · 更新锁占用' : ''}</span>
+           {deployStatus.rollback_observer && rollbackObserverLabels[deployStatus.rollback_observer] &&
+             <span>{rollbackObserverLabels[deployStatus.rollback_observer]}</span>}
+           {deployStatus.automatic_deployment_replacement === 'disabled' &&
+             <Space wrap>
+               <span>自动替换已暂停。请提交失败 SHA、当前运行 SHA 和回滚结果，由仓库所有者复核并审批精确修复候选。</span>
+               <Button type="link" onClick={() => {navigate('feedback');setFeedbackOpen(true)}}>提交回滚反馈</Button>
+             </Space>}
+           {deployStatus.event.detail && <span>原因：{fetchReasonLabels[deployStatus.event.detail] ?? '未分类'}</span>}
+           {deployStatus.state === 'update_fetch_failed' && <span>本次更新检查失败，不等于已运行版本部署失败；当前运行 SHA：{deployStatus.running_sha.slice(0,8)}。更新器后续将重试。</span>}
+           {deployStatus.last_successful_deployment && <span>最近成功部署：{new Date(deployStatus.last_successful_deployment.at).toLocaleString()} · {deployStatus.last_successful_deployment.sha.slice(0,8)}</span>}
+         </Space> : '等待本机更新器回执'} overlayStyle={{maxWidth: 'min(440px, 90vw)'}}>
+          <Button size="small" type="text" style={{maxWidth: 310, overflow: 'hidden', textOverflow: 'ellipsis', color: deployStatus.rollback_failed || /failed|held|unacknowledged|interrupted|mismatch/.test(deployStatus.state) ? '#faad14' : deployStatus.state === 'update_ok' || deployStatus.state === 'update_no_change' ? '#52c41a' : '#8ab4f8'}} aria-label="查看更新及部署详情">
+            {deployStatus.rollback_failed ? '回滚后服务恢复未确认' : (deployLabels[deployStatus.state] || '更新状态待核实')}{deployStatus.event && ` · ${new Date(deployStatus.event.at).toLocaleString()} · ${deployStatus.event.sha.slice(0,8)}`}{deployStatus.locked ? ' · 更新中' : ''}
+          </Button>
+        </Popover>
         <Button size="small" onClick={() => { brandingForm.setFieldsValue(branding); setSettingsTab('branding'); setSettingsOpen(true) }}>系统设置</Button>
         {runningVersion && !versionUnavailable ? (
           <Tag color="blue" title={runningVersion.running_sha}>
@@ -508,23 +525,6 @@ function App() {
       {runningVersion && /^[0-9a-f]{40}$/.test(import.meta.env.VITE_BUILD_SHA ?? '') && runningVersion.running_sha !== import.meta.env.VITE_BUILD_SHA && <Alert type="warning" showIcon message="系统已更新，当前页面仍使用旧版前端" description="请先保存未提交内容，再刷新页面。系统不会自动丢弃表单。" action={<Button onClick={()=>{if(window.confirm('请确认已保存未提交内容，是否重新加载？'))window.location.reload()}}>重新加载</Button>} style={{marginBottom:16}}/>}
       {basePreview && <Alert type="warning" showIcon message="基座候选版本验收环境；反馈将同步到公开 GitHub 仓库，请勿填写敏感信息。" style={{ marginBottom: 16 }} />}
       {notice && <Alert type={notice.type} showIcon message={notice.text} style={{ marginBottom: 16 }} />}
-      {deployStatus && <Alert showIcon
-        style={{ marginBottom: 12 }}
-        type={deployStatus.rollback_failed || /failed|held|unacknowledged|interrupted|mismatch/.test(deployStatus.state) ? 'warning' : deployStatus.state === 'update_ok' || deployStatus.state === 'update_no_change' ? 'success' : 'info'}
-        message={deployStatus.rollback_failed ? '回滚后服务恢复未确认，请查看系统日志' : (deployLabels[deployStatus.state] || '更新状态待核实')}
-        description={deployStatus.event ? <Space direction="vertical" size={0}>
-           <span>{new Date(deployStatus.event.at).toLocaleString()} · {deployStatus.event.sha.slice(0,8)}{deployStatus.locked ? ' · 更新锁占用' : ''}</span>
-           {deployStatus.rollback_observer && rollbackObserverLabels[deployStatus.rollback_observer] &&
-             <span>{rollbackObserverLabels[deployStatus.rollback_observer]}</span>}
-           {deployStatus.automatic_deployment_replacement === 'disabled' &&
-             <Space wrap>
-               <span>自动替换已暂停。请提交失败 SHA、当前运行 SHA 和回滚结果，由仓库所有者复核并审批精确修复候选。</span>
-               <Button type="link" onClick={() => {navigate('feedback');setFeedbackOpen(true)}}>提交回滚反馈</Button>
-             </Space>}
-           {deployStatus.event.detail && <span>原因：{fetchReasonLabels[deployStatus.event.detail] ?? '未分类'}</span>}
-           {deployStatus.state === 'update_fetch_failed' && <span>本次更新检查失败，不等于已运行版本部署失败；当前运行 SHA：{deployStatus.running_sha.slice(0,8)}。更新器后续将重试。</span>}
-           {deployStatus.last_successful_deployment && <span>最近成功部署：{new Date(deployStatus.last_successful_deployment.at).toLocaleString()} · {deployStatus.last_successful_deployment.sha.slice(0,8)}</span>}
-         </Space> : '等待本机更新器回执'} />}
       <Modal title="确认立即部署" open={deployConfirm} onCancel={() => setDeployConfirm(false)}
         onOk={() => void requestUpdate()} okText="确认部署" confirmLoading={requestingUpdate}
         okButtonProps={{ disabled: requestingUpdate || updateCheck?.state !== 'available' ||
