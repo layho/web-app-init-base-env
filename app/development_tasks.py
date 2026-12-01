@@ -7,7 +7,7 @@ import re
 from app.feedback_progress import progress_from_comments
 
 CACHE_PATH = Path(__file__).resolve().parents[1] / "logs" / "development-tasks.json"
-REFRESH_INTERVAL = timedelta(minutes=5)
+REFRESH_INTERVAL = timedelta(seconds=60)
 
 
 def parse_issue(issue: dict, repository: str, comments: list[dict] | None = None) -> dict | None:
