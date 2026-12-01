@@ -172,12 +172,12 @@ def head_status_diagnostic(statuses):
     return {"state": latest["state"], "at": latest["created_at"]}
 
 
-def log_summary(number, head, base, test, repo=None):
+def attempt_log(number, head, base, test, repo=None):
     # Exact repository and filenames only. Read a bounded tail without following
     # symlinks, return enumerated stages/counts, never arbitrary log text.
     if type(number) is not int or number <= 0 or not valid_sha(head) or not valid_sha(base):
         return None
-    if test.get("state") not in {"success", "failure"} or not test.get("started_at") or not test.get("finished_at"):
+    if test.get("state") not in {"success", "failure", "error"} or not test.get("started_at") or not test.get("finished_at"):
         return None
     repo = repo or REPO
     if not valid_repository(repo):
@@ -199,7 +199,13 @@ def log_summary(number, head, base, test, repo=None):
     # Old attempts are appended; inspect only the last recognizable test launch.
     if "+ git init --bare " not in text:
         return None
-    text = text.rsplit("+ git init --bare ", 1)[1]
+    return text.rsplit("+ git init --bare ", 1)[1]
+
+
+def log_summary(number, head, base, test, repo=None):
+    text = attempt_log(number, head, base, test, repo)
+    if text is None:
+        return None
     summaries = []
     for line in text.splitlines():
         # Real pytest -q terminal summary: all tokens must match the grammar.
@@ -213,6 +219,115 @@ def log_summary(number, head, base, test, repo=None):
     if counts and test.get("phase") not in {"passed", "pytest-failed", "compile-failed", "frontend-failed", "test-failed"}:
         counts = None
     return {"pytest": counts, "phase": test.get("phase"), "source": "MacCI local log summary"}
+
+
+
+# Diagnostic output is extracted rather than returning candidate-controlled raw
+# text. In particular assertion values, environment, URLs and tokens are omitted.
+def failure_log(number, head, base, test, repo):
+    if test.get("state") not in {"failure", "error"}:
+        return None
+    text = attempt_log(number, head, base, test, repo)
+    if text is None:
+        return None
+    patterns = (
+        r"^\s*(?:FAILED|ERROR)\s+((?:tests/)[A-Za-z0-9_/]{1,120}\.py::[A-Za-z_][A-Za-z0-9_:]{1,160})",
+        r"^\s*((?:tests/|app/|scripts/|deploy/)[A-Za-z0-9_/.-]{1,180}\.py:\d{1,7}):\s*([A-Za-z_][A-Za-z0-9_]{0,60}(?:Error|Exception))\b",
+        r"^\s*E\s+([A-Za-z_][A-Za-z0-9_]{0,60}(?:Error|Exception))\b",
+        r"^\s*E\s+assert\s+(-?\d{1,9}|True|False|None)\s*(==|!=|<=|>=|<|>)\s*(-?\d{1,9}|True|False|None)\s*$",
+        r"^\s*((?:frontend/)?(?:src|tests)/[A-Za-z0-9_./-]{1,180}\.tsx?\(\d{1,7},\d{1,7}\):\s*TS\d{4,5})\b",
+        r"^\s*(?:npm ERR!|npm error)\s+(code [A-Z0-9_]{1,40})\s*$",
+        r"^\s*(?:=+\s*)?(\d+ (?:passed|failed|errors?)(?:, \d+ (?:passed|failed|skipped|errors?|warnings?))* in \d+(?:\.\d+)?s)(?:\s*=+)?\s*$",
+    )
+    lines = []
+    for line in text.splitlines():
+        for pattern in patterns:
+            match = re.search(pattern, line)
+            if match:
+                value = " ".join(match.groups())
+                if value not in lines:
+                    lines.append(value)
+                break
+    return {"lines": lines[-100:], "source": "MacCI local log", "filtered": True}
+
+
+def current_failure(number, head, base):
+    """Select only a current cached failure in the foundation Preview."""
+    if target() != (REPO, "preview") or type(number) is not int or number <= 0 or not valid_sha(head) or not valid_sha(base):
+        raise ValueError("当前环境或候选不支持回执操作")
+    data = active_snapshot(snapshot())
+    if data.get("stale"):
+        raise ValueError("任务快照已过期，请先同步")
+    for row in data.get("prs", []):
+        if (row.get("number"), row.get("head"), row.get("base")) == (number, head, base):
+            test = row.get("test") or {}
+            if row.get("merge_state") in {"open", "draft"} and test.get("state") in {"failure", "error"} and valid_sha(test.get("tested_merge")):
+                return row
+    raise ValueError("当前候选已变化或没有失败测试，请刷新任务")
+
+
+def queued_report(number, head, base, test):
+    """Inspect the existing trusted sender outbox; never create a receipt."""
+    folder = LOG_ROOT / "report-outbox"
+    try:
+        info = folder.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return "unavailable"
+        end, start = instant(test.get("finished_at")), instant(test.get("started_at"))
+        if not end:
+            return "unavailable"
+        for path in sorted(folder.glob("*.json"))[:2000]:
+            if not re.fullmatch(r"[0-9a-f]{32}\.json", path.name):
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 16384:
+                        continue
+                    report = json.loads(stream.read(16385))
+                if (report.get("schema"), report.get("repository"), report.get("pr"), report.get("head"),
+                    report.get("base"), report.get("merge"), report.get("state"), report.get("phase"), report.get("run_id")) != (
+                    1, REPO, number, head, base, test.get("tested_merge"), test.get("state"), test.get("phase"), path.stem):
+                    continue
+                began, finished = report.get("started_at"), report.get("finished_at")
+                if type(began) is int and type(finished) is int and began <= finished and abs(finished-end.timestamp()) <= 120 and (not start or began >= start.timestamp()-5):
+                    return "queued"
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+        return "missing"
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "unavailable"
+
+
+def failure_delivery_detail(number, head, base):
+    row = current_failure(number, head, base)
+    test = row["test"]
+    delivered = bool(test.get("failure_report"))
+    queue = "delivered" if delivered else queued_report(number, head, base, test)
+    return {"delivery": queue, "report": test.get("failure_report"),
+            "log": failure_log(number, head, base, test, REPO)}
+
+
+def retry_failure_delivery(number, head, base):
+    import platform
+    import subprocess
+    detail = failure_delivery_detail(number, head, base)
+    if detail["delivery"] == "delivered":
+        return {"state": "delivered"}
+    if detail["delivery"] != "queued":
+        raise ValueError("未找到本次测试待发送回执，请同步任务并检查 MacCI 回执队列")
+    if platform.system() != "Darwin" or os.getuid() == 0:
+        raise ValueError("当前 Web 进程无法触发 MacCI 回执发送器")
+    # No forced restart, test execution, or change to candidate evidence.
+    result = subprocess.run(["/bin/launchctl", "kickstart", f"gui/{os.getuid()}/com.layho.macci-receipt-delivery"],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            timeout=5, check=False)
+    if result.returncode:
+        raise ValueError("回执发送器未接受请求，请检查宿主服务状态（退出码 "+str(result.returncode)+"）")
+    return {"state": "requested"}
 
 
 def explicit_issue_refs(body):

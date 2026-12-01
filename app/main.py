@@ -442,6 +442,30 @@ class ManualPRActionIn(BaseModel):
     base: str = Field(pattern=r"^[0-9a-f]{40}$")
 
 
+@app.get("/api/v1/pr-actions/failure-detail")
+def pr_failure_detail(number: int, head: str, base: str, request: Request, response: Response,
+                      db: Session = Depends(get_db)):
+    auth.authorize_session(request, db)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return pr_tracking.failure_delivery_detail(number, head, base)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
+@app.post("/api/v1/pr-actions/retry-receipt", status_code=202)
+def retry_pr_failure_receipt(req: ManualPRActionIn, request: Request, response: Response,
+                             db: Session = Depends(get_db)):
+    auth.authorize_session(request, db)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return pr_tracking.retry_failure_delivery(req.number, req.head, req.base)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except (OSError, subprocess.SubprocessError):
+        raise HTTPException(503, "回执发送器调用失败，请检查宿主服务") from None
+
+
 @app.post("/api/v1/pr-actions/test", status_code=202)
 def manual_test_pr(req: ManualPRActionIn, request: Request, response: Response,
                    db: Session = Depends(get_db)):
