@@ -7,7 +7,7 @@ import subprocess
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from . import admin_settings, auth, development_tasks, feedback_progress, feedback_delivery, foundation_version, operations, pr_tracking, pr_conflict_controls, manual_pr_actions, release_acceptance, pr_draft_controls
@@ -134,6 +134,44 @@ def submit_feedback(req: FeedbackIn, db: Session = Depends(get_db)):
     db.commit()
     return {"id": row.id, "status": row.status}
 
+class FeedbackDraftIn(BaseModel):
+    category: str = Field(pattern="^(bug|suggestion|acceptance)$")
+    message: str = Field(default="", max_length=2000)
+
+
+@app.post("/api/v1/feedback/drafts", dependencies=[Depends(authorize)])
+def create_feedback_draft(req: FeedbackDraftIn, db: Session = Depends(get_db)):
+    row = UserFeedback(category=req.category, message=req.message.strip(), status="draft")
+    db.add(row)
+    db.commit()
+    return {"id": row.id, "status": row.status}
+
+
+@app.put("/api/v1/feedback/drafts/{feedback_id}", dependencies=[Depends(authorize)])
+def edit_feedback_draft(feedback_id: int, req: FeedbackDraftIn, db: Session = Depends(get_db)):
+    result = db.execute(update(UserFeedback).where(UserFeedback.id == feedback_id,
+        UserFeedback.status == "draft", UserFeedback.github_issue_number.is_(None))
+        .values(category=req.category, message=req.message.strip()))
+    if result.rowcount != 1:
+        raise HTTPException(409, "Only unsent drafts can be edited")
+    db.commit()
+    return {"id": feedback_id, "status": "draft"}
+
+
+@app.post("/api/v1/feedback/drafts/{feedback_id}/submit", dependencies=[Depends(authorize)])
+def submit_feedback_draft(feedback_id: int, req: FeedbackDraftIn, db: Session = Depends(get_db)):
+    message = req.message.strip()
+    if len(message) < 5:
+        raise HTTPException(422, "Feedback too short")
+    result = db.execute(update(UserFeedback).where(UserFeedback.id == feedback_id,
+        UserFeedback.status == "draft", UserFeedback.github_issue_number.is_(None))
+        .values(category=req.category, message=message, status="pending"))
+    if result.rowcount != 1:
+        raise HTTPException(409, "Draft already submitted or unavailable")
+    db.commit()
+    return {"id": feedback_id, "status": "pending"}
+
+
 @app.get("/api/v1/attachments/{scope}/{key}/{attachment_id}", dependencies=[Depends(authorize)])
 def get_attachment(scope: str, key: str, attachment_id: str):
     try:
@@ -160,7 +198,8 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
              "github_issue_number": x.github_issue_number,
              "created_at": x.created_at.isoformat() if x.created_at else None,
              "synced_at": x.synced_at.isoformat() if x.synced_at else None,
-             **feedback_progress.feedback_details(progress, x.id, x.github_issue_number)} for x in rows]
+             **feedback_progress.feedback_details(progress, x.id, x.github_issue_number),
+             **({"overall_status": "draft"} if x.status == "draft" else {})} for x in rows]
 
 def deployment_block_reason(sha):
     status = operations.deploy_status(sha)
