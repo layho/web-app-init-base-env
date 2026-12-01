@@ -1,0 +1,373 @@
+"""Durable host registration, resource configuration and source delivery."""
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+PROTOCOL = 1
+NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}\Z")
+REPOSITORY = re.compile(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+\Z")
+TOKEN = re.compile(r"[a-zA-Z0-9_-]{43}\Z")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS host (
+    id INTEGER PRIMARY KEY CHECK (id = 1), identity TEXT NOT NULL,
+    controller TEXT NOT NULL, concurrency INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, repository TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS applications (
+    project TEXT NOT NULL REFERENCES projects(id), environment TEXT NOT NULL,
+    credential TEXT UNIQUE, enrolled INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project, environment)
+);
+CREATE TABLE IF NOT EXISTS sources (
+    project TEXT NOT NULL REFERENCES projects(id), id TEXT NOT NULL,
+    kind TEXT NOT NULL, location TEXT NOT NULL, scope TEXT NOT NULL, environment TEXT NOT NULL,
+    PRIMARY KEY (project, id),
+    FOREIGN KEY (project, environment) REFERENCES applications(project, environment)
+);
+CREATE TABLE IF NOT EXISTS source_cursors (
+    project TEXT NOT NULL, source TEXT NOT NULL, since TEXT NOT NULL,
+    PRIMARY KEY (project, source),
+    FOREIGN KEY (project, source) REFERENCES sources(project, id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS github_owner ON sources(location, scope)
+    WHERE kind = 'github';
+CREATE TABLE IF NOT EXISTS tasks (
+    project TEXT NOT NULL REFERENCES projects(id), id TEXT NOT NULL,
+    PRIMARY KEY (project, id)
+);
+CREATE TABLE IF NOT EXISTS source_tasks (
+    project TEXT NOT NULL, source TEXT NOT NULL, external_id TEXT NOT NULL,
+    task TEXT NOT NULL, PRIMARY KEY (project, source, external_id),
+    FOREIGN KEY (project, source) REFERENCES sources(project, id),
+    FOREIGN KEY (project, task) REFERENCES tasks(project, id)
+);
+CREATE TABLE IF NOT EXISTS events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL,
+    environment TEXT NOT NULL, source TEXT NOT NULL, event_id TEXT NOT NULL,
+    task TEXT NOT NULL, document TEXT NOT NULL,
+    acknowledged INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (project, source, event_id),
+    FOREIGN KEY (project, task) REFERENCES tasks(project, id),
+    FOREIGN KEY (project, environment) REFERENCES applications(project, environment)
+);
+CREATE INDEX IF NOT EXISTS pending_events
+    ON events(project, environment, acknowledged, sequence);
+CREATE TABLE IF NOT EXISTS accounts (
+    id TEXT PRIMARY KEY, concurrency INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agents (
+    id TEXT PRIMARY KEY, vendor TEXT NOT NULL, account TEXT NOT NULL
+        REFERENCES accounts(id), model TEXT, effort TEXT, enabled INTEGER NOT NULL
+);
+"""
+
+
+class ServiceError(ValueError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass(frozen=True)
+class Principal:
+    project: str | None = None
+    environment: str | None = None
+    enrolled: bool = False
+
+    @property
+    def controller(self):
+        return self.project is None
+
+
+def identifier(value):
+    if not isinstance(value, str) or NAME.fullmatch(value) is None:
+        raise ServiceError(400, "invalid identifier")
+    return value
+
+
+def environment(value):
+    if value not in ("preview", "main", "standalone"):
+        raise ServiceError(400, "invalid environment")
+    return value
+
+
+def repository(value):
+    if not isinstance(value, str) or len(value) > 200 or REPOSITORY.fullmatch(value) is None:
+        raise ServiceError(400, "invalid repository")
+    if any(part in (".", "..") for part in value.split("/")):
+        raise ServiceError(400, "invalid repository")
+    return value.lower()
+
+
+def digest(token):
+    return hashlib.sha256(token.encode("ascii")).hexdigest()
+
+
+def bounded_integer(value, maximum):
+    if type(value) is not int or not 1 <= value <= maximum:
+        raise ServiceError(400, "invalid integer")
+    return value
+
+
+class Store:
+    def __init__(self, path: Path):
+        self.path = path
+
+    @contextmanager
+    def transaction(self):
+        connection = sqlite3.connect(self.path, timeout=10)
+        connection.row_factory = sqlite3.Row
+        try:
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
+    def initialize(self, host_id, controller_token=None):
+        identifier(host_id)
+        with self.transaction() as db:
+            # Execute each DDL statement within the initialization transaction.
+            for statement in SCHEMA.split(";"):
+                if statement.strip():
+                    db.execute(statement)
+            existing = db.execute("SELECT identity FROM host").fetchone()
+            if existing:
+                if existing["identity"] != host_id:
+                    raise ServiceError(409, "host identity differs from persisted state")
+                return
+            if not isinstance(controller_token, str) or TOKEN.fullmatch(controller_token) is None:
+                raise ServiceError(400, "first start requires a provisioned controller token")
+            db.execute("INSERT INTO host (id, identity, controller) VALUES (1, ?, ?)",
+                       (host_id, digest(controller_token)))
+
+    def authenticate(self, db, token):
+        if not isinstance(token, str) or TOKEN.fullmatch(token) is None:
+            raise ServiceError(401, "invalid credential")
+        fingerprint = digest(token)
+        control = db.execute("SELECT controller FROM host").fetchone()["controller"]
+        if secrets.compare_digest(control, fingerprint):
+            return Principal()
+        app = db.execute(
+            "SELECT project, environment, enrolled FROM applications WHERE credential = ?",
+            (fingerprint,),
+        ).fetchone()
+        if app is None:
+            raise ServiceError(401, "invalid credential")
+        return Principal(app["project"], app["environment"], bool(app["enrolled"]))
+
+    def register(self, db, project, env, repo):
+        project, env, repo = identifier(project), environment(env), repository(repo)
+        db.execute("INSERT OR IGNORE INTO projects VALUES (?, ?)", (project, repo))
+        existing = db.execute("SELECT repository FROM projects WHERE id = ?", (project,)).fetchone()
+        if existing["repository"] != repo:
+            raise ServiceError(409, "project repository differs from its registration")
+        db.execute("INSERT OR IGNORE INTO applications (project, environment) VALUES (?, ?)",
+                   (project, env))
+        return {"project": project, "environment": env, "repository": repo}
+
+    def credential(self, db, project, env, enabled):
+        if type(enabled) is not bool:
+            raise ServiceError(400, "invalid enabled value")
+        token = secrets.token_urlsafe(32) if enabled else None
+        result = db.execute(
+            "UPDATE applications SET credential = ? WHERE project = ? AND environment = ?",
+            (digest(token) if token else None, identifier(project), environment(env)),
+        )
+        if result.rowcount != 1:
+            raise ServiceError(404, "application registration missing")
+        return {"token": token}
+
+    def identity(self, db, principal):
+        repo = db.execute("SELECT repository FROM projects WHERE id = ?", (principal.project,)).fetchone()[0]
+        host = db.execute("SELECT identity FROM host").fetchone()[0]
+        return {"host": host, "project": principal.project, "environment": principal.environment,
+                "repository": repo}
+
+    def enroll(self, db, principal, repo, env):
+        binding = self.identity(db, principal)
+        if binding["repository"] != repository(repo) or binding["environment"] != environment(env):
+            raise ServiceError(409, "installation differs from host registration")
+        db.execute("UPDATE applications SET enrolled = 1 WHERE project = ? AND environment = ?",
+                   (principal.project, principal.environment))
+        return binding
+
+    def source(self, db, project, source, kind, location, scope, env):
+        project, source, scope = map(identifier, (project, source, scope))
+        env = environment(env)
+        if kind == "github":
+            scope = scope.lower()
+            location = repository(location)
+            registered = db.execute("SELECT repository FROM projects WHERE id = ?", (project,)).fetchone()
+            if not registered or registered["repository"] != location:
+                raise ServiceError(400, "GitHub source differs from project repository")
+        elif kind in ("feedback", "custom"):
+            if not isinstance(location, str) or len(location) > 1000:
+                raise ServiceError(400, "invalid source URL")
+            try:
+                parsed = urlsplit(location)
+            except ValueError as error:
+                raise ServiceError(400, "invalid source URL") from error
+            if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                    or parsed.password is not None or parsed.query or parsed.fragment
+                    or any(ch.isspace() for ch in location)):
+                raise ServiceError(400, "invalid source URL")
+        else:
+            raise ServiceError(400, "invalid source kind")
+        existing = db.execute(
+            "SELECT kind, location, scope, environment FROM sources WHERE project = ? AND id = ?", (project, source),
+        ).fetchone()
+        if existing:
+            if tuple(existing) != (kind, location, scope, env):
+                raise ServiceError(409, "source identity is already registered with different settings")
+        else:
+            try:
+                db.execute("INSERT INTO sources VALUES (?, ?, ?, ?, ?, ?)",
+                           (project, source, kind, location, scope, env))
+            except sqlite3.IntegrityError as error:
+                raise ServiceError(409, "source ownership or project registration conflict") from error
+        return {"source": source}
+
+    def resource(self, db, data):
+        fields = set(data)
+        if fields == {"concurrency"}:
+            db.execute("UPDATE host SET concurrency = ?", (bounded_integer(data["concurrency"], 256),))
+        elif fields == {"account", "concurrency"}:
+            db.execute("INSERT INTO accounts VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET concurrency = excluded.concurrency",
+                       (identifier(data["account"]), bounded_integer(data["concurrency"], 256)))
+        elif fields == {"agent", "vendor", "account", "model", "effort", "enabled"}:
+            account = identifier(data["account"])
+            if db.execute("SELECT 1 FROM accounts WHERE id = ?", (account,)).fetchone() is None:
+                raise ServiceError(409, "agent account is missing")
+            if type(data["enabled"]) is not bool:
+                raise ServiceError(400, "invalid enabled value")
+            db.execute(
+                """INSERT INTO agents VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET vendor = excluded.vendor, account = excluded.account,
+                   model = excluded.model, effort = excluded.effort, enabled = excluded.enabled""",
+                (identifier(data["agent"]), identifier(data["vendor"]), account,
+                 identifier(data["model"]) if data["model"] is not None else None,
+                 identifier(data["effort"]) if data["effort"] is not None else None, data["enabled"]),
+            )
+        else:
+            raise ServiceError(400, "invalid resource configuration")
+        return self.resources(db)
+
+    def resources(self, db):
+        return {
+            "concurrency": db.execute("SELECT concurrency FROM host").fetchone()[0],
+            "accounts": [dict(row) for row in db.execute("SELECT * FROM accounts ORDER BY id")],
+            "agents": [dict(row) for row in db.execute("SELECT * FROM agents ORDER BY id")],
+        }
+
+    def app_sources(self, db, principal):
+        rows = db.execute(
+            """SELECT s.id, s.kind, s.location, s.scope, c.since FROM sources s
+               LEFT JOIN source_cursors c ON c.project = s.project AND c.source = s.id
+               WHERE s.project = ? AND s.environment = ? ORDER BY s.id""",
+            (principal.project, principal.environment),
+        )
+        return {"sources": [dict(row) for row in rows]}
+
+    def record_cursor(self, db, principal, source, since):
+        source = identifier(source)
+        if not isinstance(since, str) or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", since) is None:
+            raise ServiceError(400, "invalid source cursor")
+        if not any(row["id"] == source and row["kind"] == "github"
+                   for row in self.app_sources(db, principal)["sources"]):
+            raise ServiceError(404, "GitHub source is not authorized for this environment")
+        try:
+            time = datetime.fromisoformat(since.replace("Z", "+00:00"))
+        except ValueError as error:
+            raise ServiceError(400, "invalid source cursor") from error
+        if time > datetime.now(timezone.utc):
+            raise ServiceError(400, "source cursor is in the future")
+        db.execute(
+            """INSERT INTO source_cursors VALUES (?, ?, ?)
+               ON CONFLICT(project, source) DO UPDATE SET since = excluded.since
+               WHERE source_cursors.since < excluded.since""",
+            (principal.project, source, since),
+        )
+        return {"source": source}
+
+    def ingest(self, db, principal, data):
+        source = identifier(data["source"])
+        event_id = identifier(data["event_id"])
+        external_id = identifier(data["external_id"])
+        project, env = principal.project, principal.environment
+        authorized = db.execute(
+            "SELECT 1 FROM sources WHERE project = ? AND id = ? AND environment = ?",
+            (project, source, env),
+        ).fetchone()
+        if authorized is None:
+            raise ServiceError(404, "source is not authorized for this project")
+        if not isinstance(data["payload"], dict):
+            raise ServiceError(400, "event payload must be an object")
+        document = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+        if len(document) > 64_000:
+            raise ServiceError(413, "event exceeds the stored representation limit")
+        existing = db.execute(
+            "SELECT sequence, environment, task, document FROM events WHERE project = ? AND source = ? AND event_id = ?",
+            (project, source, event_id),
+        ).fetchone()
+        if existing:
+            if existing["document"] != document or existing["environment"] != env:
+                raise ServiceError(409, "event identity already used")
+            return {"sequence": existing["sequence"], "task": existing["task"]}
+        mapped = db.execute(
+            "SELECT task FROM source_tasks WHERE project = ? AND source = ? AND external_id = ?",
+            (project, source, external_id),
+        ).fetchone()
+        task = mapped["task"] if mapped else uuid4().hex
+        if mapped is None:
+            db.execute("INSERT INTO tasks VALUES (?, ?)", (project, task))
+            db.execute("INSERT INTO source_tasks VALUES (?, ?, ?, ?)", (project, source, external_id, task))
+        sequence = db.execute(
+            "INSERT INTO events (project, environment, source, event_id, task, document) VALUES (?, ?, ?, ?, ?, ?)",
+            (project, env, source, event_id, task, document),
+        ).lastrowid
+        return {"sequence": sequence, "task": task}
+
+    def link_source(self, db, project, source, external_id, task):
+        project, source, external_id, task = map(identifier, (project, source, external_id, task))
+        try:
+            db.execute("INSERT OR IGNORE INTO source_tasks VALUES (?, ?, ?, ?)",
+                       (project, source, external_id, task))
+        except sqlite3.IntegrityError as error:
+            raise ServiceError(404, "source or target task is missing from this project") from error
+        existing = db.execute(
+            "SELECT task FROM source_tasks WHERE project = ? AND source = ? AND external_id = ?",
+            (project, source, external_id),
+        ).fetchone()
+        if existing["task"] != task:
+            raise ServiceError(409, "external task already has a different mapping")
+        return {"task": task}
+
+    def pending(self, db, principal):
+        rows = db.execute(
+            """SELECT sequence, task, document FROM events
+               WHERE project = ? AND environment = ? AND acknowledged = 0
+               ORDER BY sequence LIMIT 50""",
+            (principal.project, principal.environment),
+        )
+        return {"events": [{"sequence": row["sequence"], "task": row["task"],
+                            **json.loads(row["document"])} for row in rows]}
+
+    def acknowledge(self, db, principal, sequence):
+        result = db.execute(
+            "UPDATE events SET acknowledged = 1 WHERE sequence = ? AND project = ? AND environment = ?",
+            (bounded_integer(sequence, 2**63 - 1), principal.project, principal.environment),
+        )
+        if result.rowcount != 1:
+            raise ServiceError(404, "event missing")
+        return {"sequence": sequence}

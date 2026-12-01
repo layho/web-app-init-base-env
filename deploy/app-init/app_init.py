@@ -664,6 +664,19 @@ def enroll_foundation_scheduler(root, meta):
     return True
 
 
+def discover_agent_service(root, meta):
+    """Discover a pre-authorized host registration without requiring an Agent."""
+    sys.path.insert(0, str(SOURCE))
+    try:
+        from deploy.agent_service.enrollment import discover
+    finally:
+        sys.path.pop(0)
+    status, _identity = discover(meta, root / ".git" / "agent-service-token")
+    if status not in ("registered", "unavailable"):
+        print(f"公共 Agent Service 未接入（{status}），应用仍可手动运行。", flush=True)
+    return status
+
+
 def application_directory(home: Path, repo_name: str) -> Path:
     slug = repo_name.replace("/", "--")
     preferred = home / "Projects" / "app-init" / slug
@@ -741,6 +754,7 @@ def main():
                 with initialization_lock(apps / ".init-lock"):
                     verify_public(root, domain, git(root, "rev-parse", "HEAD"), username, password, repo_name)
                     enroll_foundation_scheduler(root, meta)
+                    discover_agent_service(root, meta)
                 return 0
         config = None
         if not args.seed_only:
@@ -777,6 +791,7 @@ def main():
                 sync_rollback_test_fix(root)
                 deploy(root, meta, password, username, token, config)
                 enroll_foundation_scheduler(root, meta)
+                discover_agent_service(root, meta)
         return 0
     except (RuntimeError, OSError, ValueError, KeyError, EOFError, subprocess.SubprocessError) as error:
         print(f"初始化中止：{error}", file=sys.stderr)

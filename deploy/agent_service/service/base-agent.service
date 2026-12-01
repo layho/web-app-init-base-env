@@ -1,0 +1,21 @@
+[Unit]
+Description=Base Agent Service
+After=local-fs.target
+
+[Service]
+User=baseagent
+Group=baseagent
+WorkingDirectory=/usr/local/libexec/base-agent/current
+Environment=PYTHONNOUSERSITE=1
+ExecStart=/usr/bin/python3 -s -m deploy.agent_service.server --state /var/lib/base-agent --socket /run/base-agent/service.sock --host ${BASE_AGENT_HOST_ID} --controller-token-file /etc/base-agent/controller-token
+EnvironmentFile=/etc/base-agent/host.conf
+StateDirectory=base-agent
+StateDirectoryMode=0700
+RuntimeDirectory=base-agent
+RuntimeDirectoryMode=0750
+UMask=0077
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

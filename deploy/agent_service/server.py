@@ -1,0 +1,212 @@
+"""Versioned local HTTP API over a Unix socket."""
+
+import argparse
+from contextlib import contextmanager
+import fcntl
+from http.server import BaseHTTPRequestHandler
+import json
+import os
+from pathlib import Path
+from threading import BoundedSemaphore, Event
+import socketserver
+import stat
+import sys
+
+from .polling import load_sources, start_polling
+from .store import PROTOCOL, ServiceError, Store
+
+MAX_BODY = 64 * 1024
+MAX_CLIENTS = 8
+ROUTES = {
+    ("POST", "/v1/register"): ("controller", "register", ("project", "environment", "repository")),
+    ("POST", "/v1/credential"): ("controller", "credential", ("project", "environment", "enabled")),
+    ("POST", "/v1/source"): ("controller", "source", ("project", "source", "kind", "location", "scope", "environment")),
+    ("POST", "/v1/source/link"): ("controller", "link_source", ("project", "source", "external_id", "task")),
+    ("POST", "/v1/resources"): ("controller", "resource", None),
+    ("GET", "/v1/resources"): ("controller", "resources", ()),
+    ("GET", "/v1/sources"): ("application", "app_sources", ()),
+    ("POST", "/v1/sources/cursor"): ("application", "record_cursor", ("source", "since")),
+    ("POST", "/v1/events"): ("application", "ingest", ("source", "event_id", "external_id", "payload")),
+    ("GET", "/v1/events"): ("application", "pending", ()),
+    ("POST", "/v1/events/ack"): ("application", "acknowledge", ("sequence",)),
+    ("POST", "/v1/enroll"): ("application", "enroll", ("repository", "environment")),
+    ("GET", "/v1/identity"): ("application", "identity", ()),
+}
+
+
+def dispatch(store, method, path, token, data):
+    if (method, path) == ("GET", "/v1/health"):
+        return {"protocol": PROTOCOL}
+    route = ROUTES.get((method, path))
+    if route is None:
+        raise ServiceError(404, "unknown endpoint")
+    role, operation, fields = route
+    if not isinstance(data, dict) or (fields is not None and set(data) != set(fields)):
+        raise ServiceError(400, "invalid request fields")
+    with store.transaction() as db:
+        principal = store.authenticate(db, token)
+        if principal.controller != (role == "controller"):
+            raise ServiceError(403, "credential is out of scope")
+        if not principal.controller and not principal.enrolled and operation != "enroll":
+            raise ServiceError(403, "application must enroll with its installation identity")
+        function = getattr(store, operation)
+        if operation in ("resource", "ingest"):
+            args = (data,)
+        else:
+            args = tuple(data[key] for key in fields)
+        return function(db, *args) if principal.controller else function(db, principal, *args)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        self.request.settimeout(5)
+        super().setup()
+
+    def do_GET(self):
+        self.run_request()
+
+    def do_POST(self):
+        self.run_request()
+
+    def run_request(self):
+        try:
+            body = {}
+            if self.command == "POST":
+                lengths = self.headers.get_all("Content-Length", [])
+                if (len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal()
+                        or len(lengths[0]) > 6 or self.headers.get("Transfer-Encoding") is not None):
+                    raise ServiceError(400, "invalid Content-Length")
+                size = int(lengths[0])
+                if size > MAX_BODY:
+                    raise ServiceError(413, "request too large")
+                body = json.loads(self.rfile.read(size), parse_constant=self.invalid_constant)
+            authorization = self.headers.get("Authorization", "")
+            token = authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else None
+            result = dispatch(self.server.store, self.command, self.path, token, body)
+            status = 200
+        except ServiceError as error:
+            status, result = error.status, {"error": str(error)}
+        except (ValueError, RecursionError):
+            status, result = 400, {"error": "invalid JSON body"}
+        except TimeoutError:
+            status, result = 408, {"error": "request timed out"}
+        response = json.dumps(result, separators=(",", ":"), allow_nan=False).encode()
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+        except (ConnectionError, TimeoutError):
+            pass
+
+    @staticmethod
+    def invalid_constant(_value):
+        raise ValueError("not JSON")
+
+    def log_message(self, *_args):
+        # The payload, URI and Authorization header are never written to the service log.
+        pass
+
+
+class Server(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, path, store):
+        self.store = store
+        self.slots = BoundedSemaphore(MAX_CLIENTS)
+        super().__init__(str(path), Handler)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+    def handle_error(self, _request, _client_address):
+        print("agent-service: local request failed", file=sys.stderr, flush=True)
+
+
+def checked_directory(path, forbidden):
+    value = path.lstat()
+    if (not stat.S_ISDIR(value.st_mode) or value.st_uid != os.getuid()
+            or value.st_mode & forbidden or path.resolve() != path):
+        raise RuntimeError(f"unsafe service directory: {path}")
+
+
+@contextmanager
+def instance_lock(path):
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def serve(socket_path, state, host, token_path=None, source_config=None):
+    os.umask(0o077)
+    # Create the service directories during installation, using the service account.
+    checked_directory(state, 0o077)
+    checked_directory(socket_path.parent, 0o022)
+    sources = load_sources(source_config) if source_config else []
+    # The socket directory is fixed by the installer; lock it independently of the DB.
+    with instance_lock(socket_path.with_name(socket_path.name + ".lock")):
+        with instance_lock(state / "service.lock"):
+            store = Store(state / "state.sqlite3")
+            token = None
+            if token_path:
+                token_stat = token_path.lstat()
+                if (not stat.S_ISREG(token_stat.st_mode) or token_stat.st_uid != os.getuid()
+                        or token_stat.st_mode & 0o077 or token_stat.st_size > 80):
+                    raise RuntimeError("unsafe controller credential file")
+                token = token_path.read_text(encoding="ascii").strip()
+            store.initialize(host, token)
+            try:
+                socket_stat = socket_path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISSOCK(socket_stat.st_mode) or socket_stat.st_uid != os.getuid():
+                    raise RuntimeError("socket path is occupied")
+                socket_path.unlink()
+            with Server(socket_path, store) as server:
+                stop = Event()
+                try:
+                    socket_path.chmod(0o660)
+                    print(f"agent-service: ready (protocol {PROTOCOL})", flush=True)
+                    if sources:
+                        start_polling(socket_path, sources, stop)
+                    server.serve_forever()
+                finally:
+                    stop.set()
+                    socket_path.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state", required=True, type=Path)
+    parser.add_argument("--socket", required=True, type=Path)
+    parser.add_argument("--host", required=True)
+    parser.add_argument("--controller-token-file", type=Path)
+    parser.add_argument("--github-sources-file", type=Path)
+    args = parser.parse_args()
+    try:
+        serve(args.socket, args.state, args.host, args.controller_token_file, args.github_sources_file)
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.exit(1, f"agent-service: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
