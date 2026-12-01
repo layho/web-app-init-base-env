@@ -3,7 +3,10 @@ import { Alert, Button, Card, Descriptions, Drawer, Empty, Flex, Input, List, Mo
 
 type Operation = { at: string; code: string; sha: string; detail?: string }
 type ReleaseNote = { version: string; title: string; changes: string[]; validation?: string; date?: string; summary?: string; acceptance_required?: boolean; acceptance_status?: string; validation_steps?: string[]; validation_note?: string; reference_url?: string }
+type CandidateUpdate = {number:number;title:string;url:string;body?:string;test_state?:string|null}
 export type ReleaseHistory = {
+  candidate_mode?:boolean
+  candidate_updates?:Record<string,CandidateUpdate>
   version: string
   running_sha: string
   releases: ReleaseNote[]
@@ -166,7 +169,7 @@ export function releaseEvidence(data: ReleaseHistory | null) {
   return {running,preview,main,deployedAt:success ? new Date(success.at).toLocaleString('zh-CN',{hour12:false}) : '未记录',deployedSha:valid(success?.sha)}
 }
 
-type ReleaseListRow={key:string;version?:string;title:string;sha?:string;at?:string;state:string;current?:boolean;note?:ReleaseNote}
+type ReleaseListRow={key:string;version?:string;title:string;sha?:string;at?:string;state:string;current?:boolean;note?:ReleaseNote;update?:CandidateUpdate}
 
 export function releaseListRows(data:ReleaseHistory|null):ReleaseListRow[] {
   if(!data)return []
@@ -177,7 +180,8 @@ export function releaseListRows(data:ReleaseHistory|null):ReleaseListRow[] {
   const add=(sha:string,state:string,current=false)=>{
     if(!valid(sha)||rows.some(row=>row.sha===sha))return
     const records=(data.deployments??[]).filter(row=>row.sha===sha&&['update_ok','install_ok','rollback','update_test_build_failed','update_restart_failed','rollback_failed'].includes(row.code)).sort((a,b)=>Date.parse(b.at)-Date.parse(a.at))
-    rows.push({key:sha,sha,state,current,version:current?data.version:undefined,note:current?currentNote:undefined,title:current?(currentNote?.title??'当前运行版本'):state==='candidate'?'最新 Preview 候选':state==='published'?'Main 正式发布':'部署记录',at:records[0]?.at})
+    const update=data.candidate_updates?.[sha]
+    rows.push({key:sha,sha,state,current,version:current?data.version:undefined,note:current&&!data.candidate_mode?currentNote:undefined,update,title:update?.title||(current?(data.candidate_mode?'当前运行提交':currentNote?.title??'当前运行版本'):state==='candidate'?'最新 Preview 候选':state==='published'?'Main 正式发布':'部署记录'),at:records[0]?.at})
   }
   add(evidence.running,evidence.running===evidence.main?'published':'current',true)
   add(evidence.preview,'candidate')
@@ -187,7 +191,7 @@ export function releaseListRows(data:ReleaseHistory|null):ReleaseListRow[] {
     if(['update_ok','install_ok'].includes(event.code))add(event.sha,'deployed')
     else if(['rollback','update_test_build_failed','update_restart_failed','rollback_failed'].includes(event.code))add(event.sha,'failed')
   }
-  data.releases.forEach((note,i)=>{if(note===currentNote&&rows.some(r=>r.current))return;rows.push({key:'note-'+i+'-'+note.version,version:note.version,title:note.title,state:'history',note})})
+  data.releases.forEach((note,i)=>{if(note===currentNote&&rows.some(r=>r.current)&&!data.candidate_mode)return;rows.push({key:'note-'+i+'-'+note.version,version:note.version,title:note.title,state:'history',note})})
   return rows
 }
 
@@ -243,7 +247,7 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
   const rows = releaseListRows(data)
   const selectedRow = rows.find(row=>row.key===selectedKey)
   const selected = selectedRow?.note
-  const visibleReleases = rows.filter(row=>(releaseFilter==='all'||row.state===releaseFilter)&&[row.version,row.title,row.sha,row.state,row.note?.summary,...(row.note?.changes??[])].some(value=>String(value??'').toLowerCase().includes(releaseQuery.trim().toLowerCase())))
+  const visibleReleases = rows.filter(row=>(releaseFilter==='all'||row.state===releaseFilter)&&[row.version,row.title,row.sha,row.state,row.note?.summary,row.update?.number,row.update?.body,...(row.note?.changes??[])].some(value=>String(value??'').toLowerCase().includes(releaseQuery.trim().toLowerCase())))
   const stateLabels:Record<string,string>={current:'当前运行',candidate:'待部署候选',published:'正式版本',deployed:'历史部署',failed:'部署失败',history:'历史版本'}
   const statusTag=(row:ReleaseListRow)=>row.current&&acceptance?.enabled?<Tag color={acceptance.state==='rejected'||acceptance.state==='blocked'?'error':acceptance.state==='published'?'success':'warning'}>{acceptance.state==='published'?'验收通过 · 已发布 main':acceptance.state==='queued'?'验收已提交':acceptance.state==='rejected'?'验收不通过':acceptance.state==='blocked'?'发布受阻':acceptance.is_published?'已发布 · 待补验收':canAccept?'待验收':'待核验'}</Tag>:<Tag>{row.note?.acceptance_required?'需验收（历史结果未核实）':'未核实'}</Tag>
   return <Flex vertical gap={10}>
@@ -296,7 +300,13 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
         ]}/>
         {selectedRow.current&&acceptance?.reason&&<Alert showIcon type="warning" message={acceptance.reason}/>}
         {selectedRow.current&&acceptance?.issue&&<Typography.Link href={`https://github.com/layho/web-app-init-base-env/issues/${acceptance.issue}`} target="_blank" rel="noreferrer">查看验收或修复任务 #{acceptance.issue}</Typography.Link>}
-        {selected&&<><Card size="small" title="更新内容"><Typography.Paragraph>{selected.summary}</Typography.Paragraph><List size="small" dataSource={selected.changes??[]} renderItem={change=><List.Item>{change}</List.Item>}/></Card><Card size="small" title="测试与验收说明">{selected.validation_steps?.length?<ol>{selected.validation_steps.map((step,i)=><li key={i}>{step}</li>)}</ol>:null}<Typography.Paragraph>{selected.validation_note||selected.validation||'暂无验收说明'}</Typography.Paragraph>{safeReference(selected.reference_url)&&<Typography.Link href={safeReference(selected.reference_url)} target="_blank" rel="noreferrer">查看 GitHub 记录</Typography.Link>}</Card></>}
+        {selectedRow.sha&&data?.candidate_mode&&<><Card size="small" title="本次提交更新内容">
+          {selectedRow.update?<Flex vertical gap={8}><Typography.Text strong>PR #{selectedRow.update.number} · {selectedRow.update.title}</Typography.Text>{selectedRow.update.body?<Typography.Paragraph style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',margin:0}}>{selectedRow.update.body}</Typography.Paragraph>:<Typography.Text type="secondary">未取得该提交的 PR 详细说明。</Typography.Text>}<Typography.Link href={safeReference(selectedRow.update.url)} target="_blank" rel="noreferrer">查看本次 PR</Typography.Link></Flex>:<Typography.Text type="secondary">当前 SHA 的 PR 说明尚未取得，不引用其他版本的历史说明。</Typography.Text>}
+        </Card><Card size="small" title="本次测试与验收">
+          <Descriptions size="small" column={1} items={[{key:'test',label:'MacCI 记录',children:selectedRow.update?.test_state==='success'?<Tag color="success">已报告通过</Tag>:selectedRow.update?.test_state==='failure'?<Tag color="error">失败</Tag>:'尚无匹配记录'},{key:'deployment',label:'本机部署',children:(data.deployments??[]).some(e=>e.sha===selectedRow.sha&&['update_ok','install_ok'].includes(e.code))?'本机健康检查通过':'未取得部署成功记录'}]}/>
+          <Typography.Paragraph style={{margin:'8px 0 0'}}>请按本次 PR 的实际改动逐项验收。测试记录仅供查看，正式验收仍重新核验候选证据。</Typography.Paragraph>
+        </Card></>}
+        {selected&&<><Card size="small" title="版本历史说明"><Typography.Paragraph>{selected.summary}</Typography.Paragraph><List size="small" dataSource={selected.changes??[]} renderItem={change=><List.Item>{change}</List.Item>}/></Card><Card size="small" title="测试与验收说明">{selected.validation_steps?.length?<ol>{selected.validation_steps.map((step,i)=><li key={i}>{step}</li>)}</ol>:null}<Typography.Paragraph>{selected.validation_note||selected.validation||'暂无验收说明'}</Typography.Paragraph>{safeReference(selected.reference_url)&&<Typography.Link href={safeReference(selected.reference_url)} target="_blank" rel="noreferrer">查看 GitHub 记录</Typography.Link>}</Card></>}
         {selectedRow.sha&&<Card size="small" title="关联部署记录"><OperationTable records={(data?.deployments??[]).filter(row=>row.sha===selectedRow.sha)} loading={loading} onDetails={setDeployment}/></Card>}
       </Flex>}
     </Drawer>

@@ -120,6 +120,7 @@ def summary_line(line):
         r"\bAcceptance #\d+: published main [0-9a-f]{40}\b",
         r"\bAcceptance #\d+: (?:main baseline changed; no release|test/PR evidence missing or stale|blocked: [A-Za-z]{1,40})",
         r"\bMain publisher blocked: [A-Za-z]{1,40}",
+        r"\b(?:MacCI report delivery pending; will retry|MacCI report unavailable; local test log retained|Deployment status delivery pending; will retry|Deployment failure issue delivery pending; will retry|Administrator-pinned Preview evidence target is unavailable; will retry|Deployment journal delivery unavailable; will retry|Receipt delivery deferred; retry next tick|Another receipt sender is active; retry next tick|Receipt delivery lock unavailable; retry next tick|Preview integration trigger failed; scheduled coordinator can retry)\b",
         r"\bPR #\d+: (?:Preview updater signalled|preview advanced to tested SHA [0-9a-f]{40}; GitHub merged=(?:True|False))",
         r"\b(?:DEPLOY_OK|ROLLBACK_OK|ROLLBACK_FAILED|Failed SHA held:|Already at tracked branch SHA) [0-9a-f]{40}",
         r"\bHost pytest failed \(exit \d+\)",
@@ -184,6 +185,35 @@ def action_for(service_id, row):
     return None, "当前服务未加载到同用户域，或没有系统级控制授权"
 
 
+# These phrases are emitted by the existing trusted MacCI runner, not guesses
+# based on exit code 1. Log timestamps are file update timestamps only.
+RECEIPT_HINTS = {
+    "MacCI report delivery pending; will retry": "测试回执发送未完成；发送器会重试",
+    "MacCI report unavailable; local test log retained": "生成或保存测试回执失败；本机测试日志仍保留",
+    "Deployment status delivery pending; will retry": "部署状态回执未发送成功；将重试",
+    "Deployment failure issue delivery pending; will retry": "部署失败任务未同步；将重试",
+    "Administrator-pinned Preview evidence target is unavailable; will retry": "可信 Preview 证据目标不可用；请核对宿主配置",
+    "Deployment journal delivery unavailable; will retry": "部署证据日志不可读或校验失败；将重试",
+    "Receipt delivery deferred; retry next tick": "回执通道异常，原程序未记录具体异常类型；将重试",
+    "Another receipt sender is active; retry next tick": "已有另一个回执发送进程持锁；本轮延后",
+    "Receipt delivery lock unavailable; retry next tick": "回执发送锁不可用；将重试",
+}
+
+
+def receipt_diagnostic():
+    detail = logs("receipts")
+    events = []
+    for source in detail["sources"]:
+        for line in source["lines"]:
+            for marker, hint in RECEIPT_HINTS.items():
+                if marker in line:
+                    events.append((source["modified_at"], hint))
+    if events:
+        at, hint = max(enumerate(events), key=lambda x: (x[1][0], x[0]))[1]
+        return hint + "（最近可识别日志；不保证为本轮退出原因）"
+    return "退出码 1：回执未完全发送或发送锁未取得；尚无可识别日志，请查看日志详情"
+
+
 def inventory_row(service_id):
     name, labels, default_interval, _, _ = SERVICES[service_id]
     row = probe(labels) if enabled() else {"state": "unsupported", "label": labels[0], "target": None}
@@ -196,13 +226,18 @@ def inventory_row(service_id):
             last = max(last or 0, info.st_mtime)
         except (OSError, ValueError):
             continue
+    failure = ("最近退出码 " + str(row["last_exit_code"])) if row["state"] == "last_exit_failed" else None
+    if service_id == "receipts" and row["state"] == "last_exit_failed":
+        failure = receipt_diagnostic()
+    if service_id == "preview" and row["state"] == "not_visible":
+        reason = "独立合并服务未加载；MacCI 支持测试通过后直接触发合并，实际结果以 PR 回执为准"
     # Expose interval and log update time, not a fabricated last/next run timestamp.
     return {"service_id": service_id, "name": name, "label": row["label"], "state": row["state"],
             "pid": row.get("pid"), "last_exit_code": row.get("last_exit_code"), "runs": row.get("runs"),
-            "interval_seconds": row.get("interval_seconds") or default_interval,
+            "interval_seconds": row.get("interval_seconds") or (None if service_id == "preview" and row["state"] == "not_visible" else default_interval),
             "last_log_at": stamp(last) if last is not None else None,
             "action": action, "action_reason": reason,
-            "failure_reason": ("最近退出码 " + str(row["last_exit_code"])) if row["state"] == "last_exit_failed" else None}
+            "failure_reason": failure}
 
 
 def inventory():
