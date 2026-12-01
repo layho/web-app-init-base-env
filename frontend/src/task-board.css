@@ -1,6 +1,30 @@
 .task-page { border:0; box-shadow:none; background:transparent; min-width:0; }
-.task-page > .ant-card-body { padding: 0; }
-.task-page > .ant-card-head { padding-inline:0; border:0; min-height:64px; }
+.task-page { --task-page-inset: 20px; }
+.workspace-content .task-page > .ant-card-head {
+  padding: 12px var(--task-page-inset);
+  min-height: 64px;
+  border-bottom: 1px solid var(--app-border, #3c4043);
+}
+.workspace-content .task-page > .ant-card-body {
+  padding: 16px var(--task-page-inset) 20px;
+}
+.workspace-content .task-page > .ant-card-head .ant-card-head-title {
+  padding-block: 0;
+  min-width: 0;
+  white-space: normal;
+}
+.workspace-content .task-page > .ant-card-head .ant-card-head-wrapper {
+  gap: 16px;
+  align-items: center;
+}
+.workspace-content .task-page > .ant-card-head .ant-card-extra {
+  flex-shrink: 0;
+  padding-block: 0;
+}
+@media (max-width:767px) {
+  .task-page { --task-page-inset: 12px; }
+  .workspace-content .task-page > .ant-card-head .ant-card-head-wrapper { gap: 8px; }
+}
 .task-heading { display:flex; flex-direction:column; gap:4px; white-space:normal; }
 .task-heading strong { font-size:24px; color:#172033; }
 .task-heading small { font-size:12px; font-weight:400; color:#64748b; }
