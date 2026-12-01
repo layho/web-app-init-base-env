@@ -683,6 +683,35 @@ def definitive_push_rejection(exc):
                                    "[rejected] (non-fast-forward)", "[rejected] (fetch first)"))
 
 
+def request_preview_update():
+    """Wake the existing Preview updater through its installed WatchPaths signal."""
+    if sys.platform != "darwin":
+        return False
+    target = preview_target()
+    if target is not None:
+        checkout = Path(target["checkout"])
+        service_uid = target["service_uid"]
+    else:
+        # Existing same-user macOS installation predates the cross-UID channel.
+        checkout = Path.home() / "web-app-init-base-env-preview"
+        service_uid = os.getuid()
+    signal = checkout / "logs" / "update-request"
+    try:
+        for directory in (checkout, signal.parent):
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != service_uid or info.st_mode & 0o022:
+                return False
+        fd = os.open(signal, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "ab") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != service_uid or info.st_nlink != 1 or info.st_mode & 0o022:
+                return False
+            stream.write(b"1")
+        return True
+    except OSError:
+        return False
+
+
 def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
     gate = authorization(token, number)
     if gate is None:
@@ -740,6 +769,10 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
             return True
         if journal is not None:
             journal.confirm(number, head, base, merge, actual)
+        if request_preview_update():
+            print(f"PR #{number}: Preview updater signalled", flush=True)
+        else:
+            print(f"PR #{number}: Preview updater signal unavailable; scheduled updater remains fallback", flush=True)
         pr = api(token, f"/pulls/{number}")
         print(f"PR #{number}: preview advanced to tested SHA {merge}; GitHub merged={pr.get('merged') is True}", flush=True)
         return True
