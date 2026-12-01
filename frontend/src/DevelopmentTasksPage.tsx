@@ -3,7 +3,7 @@ import { receiptPresentation } from './macciReceiptView'
 import type { ReceiptDiagnostic } from './macciReceiptView'
 import { AppstoreOutlined, UnorderedListOutlined, ReloadOutlined, UserOutlined, BranchesOutlined, ClockCircleOutlined, RightOutlined } from '@ant-design/icons'
 import './task-board.css'
-import { Alert, Button, Card, Descriptions, Drawer, Empty, Flex, Modal, Select, Input, Space, Table, Tabs, Tag, Typography } from 'antd'
+import { Alert, Button, Card, Descriptions, Drawer, Empty, Flex, Modal, Select, Input, Space, Table, Tag, Typography } from 'antd'
 
 type LinkedPR = {number: number; title?: string; url?: string; owner?: string; test?: {state?: string; started_at?: string; finished_at?: string; phase?: string}; merge_state?: string; merged_at?: string | null; merge_sha?: string | null; deployment?: {state?: string; at?: string | null}; conflict?: {blocked?: boolean}}
 type DevelopmentTask = {
@@ -77,7 +77,7 @@ function formatDate(value: string | null) {
 }
 
 const ciLabels: Record<string, string> = { success: '通过', pending: '测试中', failure: '失败', error: '失效 / 异常', unknown: '待测试 / 未记录' }
-const mergeLabels: Record<string, string> = { merged: '已合并', draft: '草稿 · 等待开发审查', open: '待合并', closed: '已关闭' }
+const mergeLabels: Record<string, string> = { merged: '已合并', draft: '草稿 · 开发未完成', open: '待合并', closed: '已关闭' }
 const deployLabels: Record<string, string> = { running: '当前运行', deployed: '曾成功部署', failed: '部署失败 / 回退', unverified: '待核验', not_merged: '尚未合并' }
 const phaseLabels: Record<string, string> = { pending: '正在测试', passed: '后端测试、编译及前端构建通过', 'setup-failed': '环境准备失败', 'fetch-failed': '候选代码拉取失败', 'context-failed': '构建上下文失败', 'dependencies-failed': '依赖安装 / 镜像构建失败', 'pytest-failed': '后端测试失败', 'compile-failed': 'Python 编译失败', 'frontend-failed': '前端构建失败', 'test-failed': '容器测试失败', 'ref-changed': '分支已变更，回执无效' }
 const progressLabels: Record<string,string>={setup:'准备环境',fetch:'拉取精确候选',context:'准备构建上下文',dependencies:'依赖安装 / 镜像构建',test:'隔离容器测试及构建',cleanup:'清理测试环境'}
@@ -104,8 +104,7 @@ function receiptStatus(row: PRRecord, stale: boolean) {
     return <Tag color="warning" title={detail.hint}>成功信号 · {detail.label}</Tag>
   return ciTag(row.test.state)
 }
-function PRTrackingPage({data, tasks, onRefresh, onReleaseDraft, onRequestRepair}: {data: PRTracking; tasks: DevelopmentTask[]; onRefresh: () => void; onReleaseDraft: (number: number, head: string) => Promise<void>; onRequestRepair: (number: number, head: string, base: string) => Promise<{url: string; created: boolean}>}) {
-  const [selectedNumber, setSelectedNumber] = useState<number | null>(null)
+function PRTrackingPage({data, tasks, onRefresh, onReleaseDraft, onRequestRepair, selectedNumber, setSelectedNumber}: {data: PRTracking; tasks: DevelopmentTask[]; onRefresh: () => void; onReleaseDraft: (number: number, head: string) => Promise<void>; onRequestRepair: (number: number, head: string, base: string) => Promise<{url: string; created: boolean}>; selectedNumber:number|null; setSelectedNumber:(number:number|null)=>void}) {
   const [prSearch,setPrSearch]=useState('')
   const visiblePRs=[...data.prs].filter(p=>matchesSearch(prSearch,[p.number,p.title,p.head,p.base,p.merge_sha,p.head_branch,p.base_branch,ciLabels[p.test.state],phaseLabels[p.test.phase??''],mergeLabels[p.merge_state],deployLabels[p.deployment.state],...tasks.filter(t=>t.pr_numbers?.includes(p.number)).flatMap(t=>[t.number,t.title,t.owner])])).sort((a,b)=>Number(['open','draft'].includes(b.merge_state))-Number(['open','draft'].includes(a.merge_state))||b.number-a.number)
   const [repairNumber, setRepairNumber] = useState<number | null>(null)
@@ -116,23 +115,6 @@ function PRTrackingPage({data, tasks, onRefresh, onReleaseDraft, onRequestRepair
   const [releasing, setReleasing] = useState(false)
   const [releaseError, setReleaseError] = useState<string | null>(null)
   const [releasedNumbers, setReleasedNumbers] = useState<number[]>([])
-  const releaseOrdinal = (title: string) => {
-    const match = /\bv(\d+)\.(\d+)\.(\d+)\b/i.exec(title)
-    return match ? match.slice(1).map(Number) : null
-  }
-  const hasEarlierUnmergedRelease = (row: PRRecord) => {
-    const target = releaseOrdinal(row.title)
-    if (!target) return false
-    return data.prs.some(other => {
-      if (other.number === row.number || other.merge_state === 'merged' || other.merge_state === 'closed') return false
-      const previous = releaseOrdinal(other.title)
-      if (!previous) return false
-      for (let i = 0; i < 3; i++) {
-        if (previous[i] !== target[i]) return previous[i] < target[i]
-      }
-      return false
-    })
-  }
   const selected = data.prs.find(row => row.number === selectedNumber)
   const repairPR = data.prs.find(row => row.number === repairNumber)
   async function createRepairTask() {
@@ -148,7 +130,7 @@ function PRTrackingPage({data, tasks, onRefresh, onReleaseDraft, onRequestRepair
   }
   const proposed = data.prs.find(row => row.number === releaseNumber)
   async function approveDraft() {
-    if (!proposed || releasing || data.stale || proposed.merge_state !== 'draft' || hasEarlierUnmergedRelease(proposed)) return
+    if (!proposed || releasing || data.stale || proposed.merge_state !== 'draft') return
     setReleasing(true)
     setReleaseError(null)
     try {
@@ -162,40 +144,7 @@ function PRTrackingPage({data, tasks, onRefresh, onReleaseDraft, onRequestRepair
     }
   }
   return <Flex vertical gap="middle">
-    <Alert showIcon type={data.stale ? 'warning' : 'info'} message={data.stale ? '同步延迟或尚未同步，保留上次成功记录。' : 'GitHub 测试回执与本机部署记录'}
-      description={`活跃 PR 独立同步，历史记录后台增量更新。当前仓库：${data.repository ?? '待识别'}；目标分支：${data.branch ?? '待识别'}。未取得本机测试或部署证据时显示“未记录”，不推算。`} />
-    <Typography.Text type="secondary">活跃 PR 最近同步：{formatDate(data.active_synced_at ?? data.synced_at)} · 历史同步：{formatDate(data.history_synced_at ?? data.synced_at)}</Typography.Text>
-    <Space wrap><Input.Search allowClear value={prSearch} onChange={e=>setPrSearch(e.target.value)} placeholder="搜索 PR、任务、负责人、版本、SHA、测试状态" style={{width:350}}/><Typography.Text type="secondary">{visiblePRs.length} / {data.prs.length} 条</Typography.Text></Space>
-    <Table rowKey="number" size="small" dataSource={visiblePRs} scroll={{x: 1160}} locale={{emptyText: '暂无 PR 测试记录'}} columns={[
-      {title: '关联任务', width: 120, render: (_,row) => tasks.filter(t => t.source !== 'pr' && t.pr_numbers?.includes(row.number)).map(t => '#' + t.number).join('、') || '待关联'},
-      {title: 'PR', width: 280, render: (_,row) => <Typography.Link href={row.url} target="_blank" rel="noreferrer">#{row.number} {row.title}</Typography.Link>},
-      {title: '测试状态', width: 155, render: (_,row) =>
-        row.conflict?.blocked ? <Tag color="error">冲突阻止重新测试</Tag> :
-        row.test.state === 'unknown' && row.head_status?.state === 'failure'
-          ? <Tag color="error" title="GitHub 已记录本 HEAD 的 MacCI 失败，但精确 base/merge 回执尚未核实，不允许合并">失败 · 精确回执待核对</Tag>
-          : row.test.state === 'unknown' && row.head_status?.state === 'error'
-          ? <Tag color="error" title="GitHub 已记录本 HEAD 的 MacCI 异常，精确测试回执尚未核实">异常 · 精确回执待核对</Tag>
-          : row.test.state === 'unknown' && row.head_status?.state === 'success'
-          ? <Tag color="warning" title="GitHub 显示 success，但缺少与当前 base/merge 匹配的可信测试回执">成功信号 · 基线未核实</Tag>
-          : <Flex vertical gap={2}>{receiptStatus(row, data.stale)}{row.test.phase&&<Typography.Text type="secondary">{progressLabels[row.test.progress?.phase??'']??phaseLabels[row.test.phase]??row.test.phase}</Typography.Text>}{row.test.progress?.heartbeat_stale && <Tag color="warning">心跳超时 · 待核查</Tag>}</Flex>},
-      {title: '测试开始', width: 165, render: (_,row) => formatDate(row.test.started_at ?? null)},
-      {title: '测试结束', width: 165, render: (_,row) => formatDate(row.test.finished_at ?? null)},
-      {title: '耗时', width: 95, render: (_,row) => duration(row.test.progress?.elapsed_seconds ?? row.test.duration_seconds)},
-      {title: '通过率', width: 95, render: (_,row) => passRate(row)},
-      {title: '合并', width: 122, render: (_,row) => row.conflict?.blocked ?
-        <Tag color="error" title="Draft 已解除，但与当前 preview 存在冲突，MacCI/自动合并将暂停">存在冲突 · 待修复</Tag> :
-        <Tag color={row.merge_state === 'merged' ? 'success' : 'default'}>{mergeLabels[row.merge_state]}</Tag>},
-      {title: '操作', width: 134, render: (_,row) => row.conflict?.blocked ?
-        <Button danger size="small" disabled={data.stale}
-          onClick={() => { setRepairNumber(row.number); setRepairError(null); setRepairIssueUrl(null) }}>处理冲突</Button> :
-        data.can_release_draft && row.merge_state === 'draft' ?
-        releasedNumbers.includes(row.number) ? <Tag color="processing">已解除 · 待同步</Tag> :
-        <Button size="small" disabled={data.stale || hasEarlierUnmergedRelease(row)}
-          title={data.stale ? '同步已过期，请刷新' : hasEarlierUnmergedRelease(row) ? '存在更早的未合并版本，须先完成前置版本' : '确认后交由 MacCI 自动处理'}
-          onClick={() => { setReleaseError(null); setReleaseNumber(row.number) }}>解除 Draft</Button> : '—'},
-      {title: '部署', width: 125, render: (_,row) => <Tag color={row.deployment.state === 'running' || row.deployment.state === 'deployed' ? 'success' : row.deployment.state === 'failed' ? 'error' : 'default'}>{deployLabels[row.deployment.state]}</Tag>},
-      {title: '详情', width: 70, render: (_,row) => <Button type="link" onClick={() => setSelectedNumber(row.number)}>查看</Button>},
-    ]}/>
+    <Space wrap><Input.Search allowClear value={prSearch} onChange={e=>setPrSearch(e.target.value)} placeholder="定位 PR、任务、SHA 或测试状态" style={{width:280}}/><Select showSearch optionFilterProp="label" placeholder="选择 PR 查看详细回执及操作" style={{minWidth:260,maxWidth:'100%'}} value={selectedNumber ?? undefined} onChange={setSelectedNumber} options={visiblePRs.map(row=>({value:row.number,label:'#'+row.number+' '+row.title}))}/></Space>
     <Modal title={repairPR ? 'PR #' + repairPR.number + ' · 合并冲突处理' : '合并冲突'}
       open={repairNumber !== null} onCancel={() => { if (!repairing) setRepairNumber(null) }}
       onOk={() => void createRepairTask()} okText="创建 / 查看修复任务"
@@ -227,10 +176,7 @@ function PRTrackingPage({data, tasks, onRefresh, onReleaseDraft, onRequestRepair
       onCancel={() => { if (!releasing) setReleaseNumber(null) }}
       onOk={() => void approveDraft()} okText="解除 Draft"
       confirmLoading={releasing}
-      okButtonProps={{ disabled: !proposed || data.stale || proposed.merge_state !== 'draft' || hasEarlierUnmergedRelease(proposed) }}>
-      {proposed && hasEarlierUnmergedRelease(proposed) && <Alert type="warning" showIcon
-        message="前置版本尚未完成，当前禁止解除 Draft"
-        description="请先处理更早的版本 PR 和 MacCI 测试，避免候选版本乱序发布。" style={{marginBottom:12}}/>}
+      okButtonProps={{ disabled: !proposed || data.stale || proposed.merge_state !== 'draft' }}>
       <Typography.Paragraph>此操作仅解除 PR 草稿并记录当前 HEAD 的负责人审查授权，不会直接合并或部署。之后仍须 MacCI 针对最新 preview 基线重新测试，通过全部合并门禁才会自动合并。</Typography.Paragraph>
       <Typography.Paragraph strong>PR #{proposed?.number} · {proposed?.title}</Typography.Paragraph>
       <Typography.Text code copyable style={{overflowWrap:'anywhere'}}>{proposed?.head}</Typography.Text>
@@ -264,6 +210,10 @@ function PRTrackingPage({data, tasks, onRefresh, onReleaseDraft, onRequestRepair
               <Space><Button size="small" onClick={onRefresh}>立即同步</Button><Typography.Link href={selected.url} target="_blank" rel="noreferrer">核对 PR</Typography.Link></Space>
             </Flex>} />
         })()}
+        <Space wrap>
+          {selected.conflict?.blocked && <Button danger disabled={data.stale} onClick={()=>{setSelectedNumber(null);setRepairNumber(selected.number);setRepairError(null);setRepairIssueUrl(null)}}>处理冲突</Button>}
+          {data.can_release_draft && selected.merge_state==='draft' && <Button disabled={data.stale || releasedNumbers.includes(selected.number)} onClick={()=>{setReleaseError(null);setReleaseNumber(selected.number)}}>解除 Draft</Button>}
+        </Space>
         <Card size="small" title="测试日志安全摘要">
           {selected.test.failure_report && <Card size="small" title="MacCI 结构化失败报告">
             <Typography.Text type="secondary">运行 ID：{selected.test.failure_report.run_id}；诊断信息不作为合并授权。</Typography.Text>
@@ -287,7 +237,10 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
   const [filter, setFilter] = useState('current')
   const [search, setSearch] = useState('')
   const [order,setOrder]=useState('work')
-  const [view,setView]=useState<'board'|'list'>('board')
+  const [view,setView]=useState<'board'|'list'>('list')
+  const [treeExpanded,setTreeExpanded]=useState<string[]>([])
+  const [prDetail,setPRDetail]=useState<number|null>(null)
+  const [diagnosticsOpen,setDiagnosticsOpen]=useState(false)
   const [owner,setOwner]=useState('all')
   const [urgency,setUrgency]=useState('all')
   const [healthOpen,setHealthOpen]=useState(false)
@@ -319,7 +272,26 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
   const owners=[...new Set(allTasks.map(t=>t.owner || '未指定'))].sort()
   const taskKey=(t:DevelopmentTask)=>t.key ?? 'issue-'+t.number
   const shownLanes=lanes.filter(l=>filter==='all'||filter===l.key||(filter==='current'&&!['done','closed'].includes(l.key)))
-  const tasks = <Flex vertical gap="middle" className="task-dashboard">
+  type TreeRow = {key:string; kind:'task'|'pr'|'test'|'merge'|'deploy'; title:string; task:DevelopmentTask; pr?:LinkedPR; tracked?:PRRecord; children?:TreeRow[]}
+  const treeRows:TreeRow[]=visibleTasks.map(t=>{
+    const key=taskKey(t)
+    const numbers=[...new Set([...(t.pr_numbers??[]),...(t.prs??[]).map(p=>p.number),...(t.pr_number?[t.pr_number]:[])])]
+    const children:TreeRow[]=numbers.map(n=>{
+      const tracked=data?.pr_tracking?.prs.find(p=>p.number===n)
+      const pr:LinkedPR=tracked??t.prs?.find(p=>p.number===n)??{number:n}
+      const rowKey=key+'-pr-'+n
+      return {key:rowKey,kind:'pr',title:'#'+n+' '+(pr.title??tracked?.title??'关联代码'),task:t,pr,tracked,children:[
+        {key:rowKey+'-test',kind:'test',title:'MacCI 测试',task:t,pr,tracked},
+        {key:rowKey+'-merge',kind:'merge',title:'合并',task:t,pr,tracked},
+        {key:rowKey+'-deploy',kind:'deploy',title:'部署',task:t,pr,tracked},
+      ]}
+    })
+    return {key,kind:'task',title:'#'+t.number+' '+t.title,task:t,children:children.length?children:undefined}
+  })
+  const tasks = <Flex vertical gap={8} className="task-dashboard">
+      <Space wrap size={8}><Typography.Text type="secondary">运行 SHA：{data?.pr_tracking?.running_sha?.slice(0,10)??'未核实'} · 同步：{formatDate(data?.synced_at??null)}</Typography.Text><Tag color={data?.stale?'warning':'default'}>{data?.stale?'数据过期':'最近记录'}</Tag><Button size="small" danger={healthBad} onClick={()=>setDiagnosticsOpen(true)}>同步及异常诊断</Button></Space>
+      <Drawer title="同步及异常诊断" open={diagnosticsOpen} onClose={()=>setDiagnosticsOpen(false)} width="min(600px,100vw)">
+        <Flex vertical gap={8}>
       {sync && sync.state !== 'unknown' && <Alert showIcon
         type={sync.state === 'failed' || sync.state === 'interrupted' ? 'warning' : sync.state === 'success' ? 'success' : 'info'}
         message={syncing ? '后台同步中 · 可继续操作' : sync.state === 'success' ? '最近同步成功' : '同步未完成 · 保留已有记录'}
@@ -341,6 +313,8 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
         data?.synced_at ? '同步已延迟，以下为上次成功获取的记录。' : '等待从 GitHub 同步开发任务。'
       } />}
       {data?.synced_at && <Typography.Text type="secondary">GitHub 最近同步 {formatDate(data.synced_at)}</Typography.Text>}
+        </Flex>
+      </Drawer>
       <div className="task-kpis">{lanes.map(l=><button key={l.key} type="button" className={"task-kpi task-tone-"+l.key+(filter===l.key?" is-selected":"")} aria-pressed={filter===l.key} onClick={()=>setFilter(filter===l.key?"current":l.key)}><span>{l.label}</span><strong>{counts[l.key]??0}</strong></button>)}</div>
       <Space wrap className="task-toolbar">
         <Input.Search allowClear placeholder="搜索任务、PR、负责人、版本或状态" value={search} onChange={e=>setSearch(e.target.value)} className="task-search"/>
@@ -355,7 +329,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
         ]}/>
         <Select aria-label="负责人" value={owner} onChange={setOwner} style={{minWidth:130}} options={[{value:"all",label:"全部负责人"},...owners.map(v=>({value:v,label:v}))]}/>
         <Select aria-label="优先级" value={urgency} onChange={setUrgency} style={{minWidth:110}} options={[{value:"all",label:"全部优先级"},...["P0","P1","P2","P3","未标记"].map(v=>({value:v,label:v}))]}/>
-        <Space.Compact><Button aria-pressed={view==="board"} type={view==="board"?"primary":"default"} icon={<AppstoreOutlined/>} onClick={()=>setView("board")}>看板</Button><Button aria-pressed={view==="list"} type={view==="list"?"primary":"default"} icon={<UnorderedListOutlined/>} onClick={()=>setView("list")}>列表</Button></Space.Compact>
+        <Space.Compact><Button aria-pressed={view==="board"} type={view==="board"?"primary":"default"} icon={<AppstoreOutlined/>} onClick={()=>setView("board")}>看板</Button><Button aria-pressed={view==="list"} type={view==="list"?"primary":"default"} icon={<UnorderedListOutlined/>} onClick={()=>setView("list")}>任务树</Button></Space.Compact>
         <Typography.Text type="secondary">{visibleTasks.length} / {allTasks.length} 条</Typography.Text>
       </Space>
       {filter==='current'&&<Typography.Text type="secondary">历史任务已隐藏，可通过统计卡片或筛选查看。</Typography.Text>}
@@ -382,42 +356,23 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
             </div>
           </section>
         })}
-      </div> :       <Table
-        rowKey={task => task.key ?? 'issue-' + task.number}
-        size="small"
-        loading={loading}
-        dataSource={visibleTasks}
-        scroll={{ x: 1600 }}
-        locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={
-          data?.synced_at ? '暂无开发任务或 PR 记录' : '暂无同步记录'
-        } /> }}
+      </div> : <><Space wrap size={4}><Button size="small" onClick={()=>setTreeExpanded(treeRows.flatMap(r=>[r.key,...(r.children??[]).map(p=>p.key)]))}>全部展开</Button><Button size="small" onClick={()=>setTreeExpanded([])}>全部折叠</Button><Button size="small" onClick={()=>setTreeExpanded(treeRows.filter(r=>category(r.task)==='blocked').flatMap(r=>[r.key,...(r.children??[]).map(p=>p.key)]))}>展开异常</Button></Space>
+      <Table<TreeRow> rowKey="key" size="small" loading={loading} dataSource={treeRows} scroll={{x:1000}} pagination={{pageSize:20,showSizeChanger:true}}
+        expandable={{expandedRowKeys:treeExpanded,onExpandedRowsChange:keys=>setTreeExpanded(keys.map(String))}}
+        locale={{emptyText:'暂无匹配任务'}}
         columns={[
-          { title: '任务', dataIndex: 'title', width: 310, render: (title: string, task: DevelopmentTask) =>
-            <Typography.Link href={task.url} target="_blank" rel="noreferrer">#{task.number} {title}</Typography.Link> },
-          { title: '负责人', width: 110, render: (_, task: DevelopmentTask) => task.owner || '未指定' },
-          { title: '关联 PR', width: 110, render: (_, task: DevelopmentTask) => task.pr_numbers?.length ? task.pr_numbers.slice(0,3).map(n => '#' + n).join('、') + (task.pr_numbers.length>3? ' +'+(task.pr_numbers.length-3):'') : '—' },
-          { title: '操作', width: 84, render: (_, task: DevelopmentTask) => <Button type="link" size="small"
-            onClick={() => setTaskSelected(task.key ?? 'issue-' + task.number)}>查看链路</Button> },
-          { title: '来源', width: 85, render: (_, task: DevelopmentTask) =>
-            <Tag>{task.source === 'pr' ? '代码任务' : task.origin === 'feedback' ? '意见反馈' : '需求任务'}</Tag> },
-          { title: '当前阶段', width: 205, render: (_, task: DevelopmentTask) =>
-            <Tag color={statusColors[task.status] ?? 'default'}>{task.delivery_status ?? task.status}</Tag> },
-          { title: '测试', width: 220, render: (_, task: DevelopmentTask) =>
-            task.test_failures?.length ? <Flex vertical gap={4}>{task.test_failures.map(f=><div key={f.number}>
-              <Tag color="error">#{f.number} {phaseLabels[f.phase ?? ''] ?? '测试失败'}</Tag>
-              <Typography.Text type="secondary">{formatDate(f.at ?? null)} · {f.head?.slice(0,7) ?? 'SHA 未记录'}</Typography.Text>
-            </div>)}</Flex> : task.historical_test_failures?.length ? <Tag>历史失败 · 已关闭 PR</Tag> : task.test_state ? ciTag(task.test_state) : '—' },
-          { title: '合并', width: 100, render: (_, task: DevelopmentTask) =>
-            task.merge_state ? <Tag>{mergeLabels[task.merge_state] ?? task.merge_state}</Tag> : '—' },
-          { title: '部署', width: 115, render: (_, task: DevelopmentTask) =>
-            task.deployment_state ? <Tag>{deployLabels[task.deployment_state] ?? task.deployment_state}</Tag> : '—' },
-          { title: '最新进展', dataIndex: 'note', render: (note: string) => note || '—' },
-          { title: '更新时间', dataIndex: 'updated_at', width: 168, render: formatDate },
-        ]}
-      />}
+          {title:'任务 / 交付记录',dataIndex:'title',width:310,render:(title:string,r)=> <Space size={4}><Tag>{r.kind==='task'?(r.task.source==='pr'?'代码':'任务'):r.kind==='pr'?'PR':'记录'}</Tag><Typography.Text style={{overflowWrap:'anywhere'}}>{title}</Typography.Text></Space>},
+          {title:'负责人 / 执行者',width:140,render:(_,r)=>r.kind==='task'?r.task.owner||'未指定':r.kind==='pr'?r.pr?.owner||'未记录':r.kind==='test'&&r.tracked?.test.progress&&!r.tracked.test.progress.heartbeat_stale?'MacCI（有心跳）':'未记录'},
+          {title:'当前阶段 / 动作',width:240,render:(_,r)=>r.kind==='task'?<Flex vertical gap={2}><Tag color={statusColors[r.task.status]??'default'}>{r.task.delivery_status??r.task.status}</Tag>{r.task.note&&<Typography.Text type="secondary" ellipsis={{tooltip:r.task.note}}>{r.task.note}</Typography.Text>}</Flex>:r.kind==='test'?(r.tracked?.test.progress?.phase?progressLabels[r.tracked.test.progress.phase]??r.tracked.test.progress.phase:phaseLabels[r.pr?.test?.phase??'']??'未记录'):r.kind==='merge'?(mergeLabels[r.pr?.merge_state??'']??'未记录'):r.kind==='deploy'?(deployLabels[r.pr?.deployment?.state??'']??'未记录'):(mergeLabels[r.pr?.merge_state??'']??'未记录')},
+          {title:'测试',width:120,render:(_,r)=>r.kind==='merge'||r.kind==='deploy'?'—':r.tracked?receiptStatus(r.tracked,data?.pr_tracking?.stale??true):r.kind==='task'&&r.task.test_failures?.length?<Tag color="error">失败</Tag>:r.pr?.test?.state||r.task.test_state?ciTag(r.pr?.test?.state??r.task.test_state??'unknown'):'—'},
+          {title:'交付',width:120,render:(_,r)=>r.kind==='test'?'—':<Tag>{deployLabels[r.pr?.deployment?.state??r.task.deployment_state??'']??'未记录'}</Tag>},
+          {title:'最近活动',width:155,render:(_,r)=>formatDate(r.kind==='task'?r.task.updated_at:r.kind==='test'?r.pr?.test?.finished_at??r.pr?.test?.started_at??null:r.kind==='deploy'?r.pr?.deployment?.at??null:r.pr?.merged_at??null)},
+          {title:'操作',width:92,render:(_,r)=><Button type="link" size="small" onClick={()=>r.kind!=='task'&&r.tracked?setPRDetail(r.tracked.number):setTaskSelected(taskKey(r.task))}>查看详情</Button>},
+        ]}/></>}
     </Flex>
   return <Card className="task-page" title={<div className="task-heading"><strong>开发任务</strong><small>追踪开发、测试、验收与发布的完整交付链路</small></div>} extra={<Button icon={<ReloadOutlined/>} onClick={onRefresh} loading={loading} disabled={syncing}>{syncing ? "同步中" : "立即同步"}</Button>}>
-    {data?.pr_tracking ? <Tabs items={[{key:'tasks',label:'统一任务清单',children:tasks},{key:'tracking',label:'测试与发布追踪',children:<PRTrackingPage tasks={data.tasks} data={data.pr_tracking} onRefresh={onRefresh} onReleaseDraft={onReleaseDraft} onRequestRepair={onRequestRepair}/>}]} /> : tasks}
+    {tasks}
+    {data?.pr_tracking && <div style={{marginTop:8}}><PRTrackingPage tasks={data.tasks} data={data.pr_tracking} onRefresh={onRefresh} onReleaseDraft={onReleaseDraft} onRequestRepair={onRequestRepair} selectedNumber={prDetail} setSelectedNumber={setPRDetail}/></div>}
     <Drawer title={selectedTask ? '#' + selectedTask.number + ' · 完整交付链路' : '交付链路'}
       open={taskSelected !== null} onClose={() => setTaskSelected(null)} width="min(720px, 100vw)">
       {selectedTask ? <Flex vertical gap="middle">
