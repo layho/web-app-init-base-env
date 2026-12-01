@@ -91,7 +91,7 @@ const schedulerLabels: Record<string, string> = {
 }
 const schedulerMode: Record<string, string> = { create: '自动创建升级 PR', observe: '仅观察（不会创建 PR）', unregistered: '未登记' }
 
-function FoundationVersionPanel({ info, loading, onRefresh }: { info?: FoundationVersion; loading: boolean; onRefresh: () => void }) {
+export function FoundationVersionPanel({ info, loading, onRefresh }: { info?: FoundationVersion; loading: boolean; onRefresh: () => void }) {
   const renderVersion = (ref: VersionRef | null | undefined) => ref
     ? <Flex vertical gap={4}><Typography.Text strong>v{ref.version}</Typography.Text><Typography.Text copyable style={{ wordBreak: 'break-all' }}>{ref.sha}</Typography.Text></Flex>
     : <Typography.Text type="secondary">未登记或未取得</Typography.Text>
