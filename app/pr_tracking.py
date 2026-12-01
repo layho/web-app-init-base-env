@@ -418,6 +418,33 @@ def failure_report(comments, repo, number, head, base, test):
     return max(reports,key=lambda pair:pair[0])[1] if reports else None
 
 
+def list_updated_prs(github, prefix, since):
+    """GitHub pulls has no since parameter; stop at the overlapping watermark."""
+    rows = {}
+    page = 1
+    while True:
+        batch = github("GET", prefix + "/pulls?state=all&sort=updated&direction=desc&per_page=100&page=" + str(page))
+        if not isinstance(batch, list) or len(batch) > 100:
+            raise ValueError("Invalid updated PR page")
+        before = len(rows)
+        older = False
+        for row in batch:
+            if not isinstance(row, dict) or type(row.get("number")) is not int or row["number"] <= 0:
+                raise ValueError("Invalid PR entry")
+            updated = instant(row.get("updated_at"))
+            if updated is None:
+                raise ValueError("Missing PR update time")
+            if updated < since:
+                older = True
+            else:
+                rows[row["number"]] = row
+        if older or len(batch) < 100:
+            return list(rows.values())
+        if len(rows) == before:
+            raise ValueError("Updated PR pagination did not advance")
+        page += 1
+
+
 def collect(github, repo=None, branch=None, *, cached=None, listings=None):
     current = target() if repo is None else (repo, branch or "main")
     if current is None or not valid_repository(current[0]):
@@ -590,7 +617,7 @@ def merge_observations(history, active):
             order = (changed or datetime.min.replace(tzinfo=timezone.utc),
                      seen or datetime.min.replace(tzinfo=timezone.utc))
             if number not in rows or order >= stamps[number]:
-                rows[number] = row
+                rows[number] = {**row, **({"observed_at": seen.isoformat()} if seen else {})}
                 stamps[number] = order
     return sorted(rows.values(), key=lambda p: p["number"], reverse=True)
 
