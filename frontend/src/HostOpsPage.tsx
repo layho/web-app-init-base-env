@@ -86,7 +86,6 @@ export function HostOpsPage({load,taskApi,evidenceApi}: {load: (signal: AbortSig
           <Card size="small" title="宿主连接"><Typography.Title level={4}>{host?.host_id ?? '未连接'}</Typography.Title><Tag color={state.color}>{state.label}</Tag><Typography.Paragraph type="secondary" style={{marginTop:8}}>心跳年龄：{host?.age_seconds == null ? '未上报' : host.age_seconds+' 秒'}</Typography.Paragraph></Card>
           <Card size="small" title="系统环境"><Typography.Title level={4}>{snapshot?.system ?? '未上报'}</Typography.Title><Typography.Text type="secondary">{snapshot?.architecture ?? '架构未上报'}</Typography.Text></Card>
           <Card size="small" title="磁盘容量">{disk ? <><Typography.Title level={4}>{disk.free} GiB 可用</Typography.Title><Progress percent={disk.percent}/><Typography.Text type="secondary">总容量 {disk.total} GiB</Typography.Text></> : <Typography.Text type="secondary">未上报</Typography.Text>}</Card>
-          <Card size="small" title="CPU / 内存"><Typography.Title level={4}>未上报</Typography.Title><Typography.Text type="secondary">尚无实时利用率采集证据</Typography.Text></Card>
         </div>
         <Card title="服务状态">{serviceTable}</Card>
         <Card size="small" title="Agent 能力"><Space wrap>{snapshot?.capabilities.length ? snapshot.capabilities.map(c=><Tag key={c}>{c}</Tag>) : '暂无能力上报'}</Space></Card>
