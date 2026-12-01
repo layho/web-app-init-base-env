@@ -167,9 +167,33 @@ export function releaseEvidence(data: ReleaseHistory | null) {
   return {running,preview,main,deployedAt:success ? new Date(success.at).toLocaleString('zh-CN',{hour12:false}) : '未记录',deployedSha:valid(success?.sha)}
 }
 
+type ReleaseListRow={key:string;version?:string;title:string;sha?:string;at?:string;state:string;current?:boolean;note?:ReleaseNote}
+
+export function releaseListRows(data:ReleaseHistory|null):ReleaseListRow[] {
+  if(!data)return []
+  const evidence=releaseEvidence(data)
+  const valid=(sha:string)=>sha!=='未记录'
+  const rows:ReleaseListRow[]=[]
+  const currentNote=data.releases[0]?.version===data.version?data.releases[0]:undefined
+  const add=(sha:string,state:string,current=false)=>{
+    if(!valid(sha)||rows.some(row=>row.sha===sha))return
+    const records=(data.deployments??[]).filter(row=>row.sha===sha&&['update_ok','install_ok','rollback','update_test_build_failed','update_restart_failed','rollback_failed'].includes(row.code)).sort((a,b)=>Date.parse(b.at)-Date.parse(a.at))
+    rows.push({key:sha,sha,state,current,version:current?data.version:undefined,note:current?currentNote:undefined,title:current?(currentNote?.title??'当前运行版本'):state==='candidate'?'最新 Preview 候选':state==='published'?'Main 正式发布':'部署记录',at:records[0]?.at})
+  }
+  add(evidence.running,evidence.running===evidence.main?'published':'current',true)
+  add(evidence.preview,'candidate')
+  add(evidence.main,'published')
+  for(const event of [...(data.deployments??[])].sort((a,b)=>Date.parse(b.at)-Date.parse(a.at))){
+    if(!/^[0-9a-f]{40}$/.test(event.sha))continue
+    if(['update_ok','install_ok'].includes(event.code))add(event.sha,'deployed')
+    else if(['rollback','update_test_build_failed','update_restart_failed','rollback_failed'].includes(event.code))add(event.sha,'failed')
+  }
+  data.releases.forEach((note,i)=>{if(note===currentNote&&rows.some(r=>r.current))return;rows.push({key:'note-'+i+'-'+note.version,version:note.version,title:note.title,state:'history',note})})
+  return rows
+}
+
 export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: RefreshProps & { data: ReleaseHistory | null; onAccept: (sha: string, version: string) => Promise<void>; onReject:(sha:string,version:string,reason:string,screenshots:string[])=>Promise<void> }) {
   const [releaseQuery,setReleaseQuery] = useState('')
-  const [selectedVersion, setSelectedVersion] = useState<string | null>(null)
   const [deployment, setDeployment] = useState<Operation | null>(null)
   const [accepting, setAccepting] = useState(false)
   const [confirm, setConfirm] = useState<{sha: string; version: string} | null>(null)
@@ -212,35 +236,25 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
     if (acceptance.state === 'queued') return <Tag color="processing">验收已提交 · 等待发布 main</Tag>
     if (acceptance.state === 'blocked') return <Tag color="error">发布受阻，请查看验收任务</Tag>
     if (acceptance.state === 'unknown') return <Tag color="warning">发布状态待刷新</Tag>
-    if (!canAccept) return <Button disabled title={acceptance.reason || '候选未就绪'}>验收通过</Button>
-    return <Button type="primary" onClick={requestAcceptance} disabled={accepting || loading}>验收通过</Button>
+    if (!canAccept) return <Button size="small" disabled title={acceptance.reason || '候选未就绪'}>验收通过</Button>
+    return <Button size="small" type="primary" onClick={requestAcceptance} disabled={accepting || loading}>验收通过</Button>
   }
-  const selected = data?.releases.find(release => release.version === selectedVersion)
-  const awaitingAcceptance = Boolean(data?.releases[0]?.acceptance_required && acceptance?.state === 'not_requested' && acceptance.ready)
+  const [releaseFilter,setReleaseFilter]=useState('all')
+  const [selectedKey,setSelectedKey]=useState<string|null>(null)
   const evidence = releaseEvidence(data)
-  const visibleReleases = (data?.releases ?? []).filter(row=>[row.version,row.title,row.summary,...(row.changes ?? [])].some(value=>String(value ?? '').toLowerCase().includes(releaseQuery.trim().toLowerCase())))
-  return <Flex vertical gap="middle">
-    <div><Typography.Title level={3} style={{margin:'0 0 4px'}}>更新记录</Typography.Title><Typography.Text type="secondary">版本、部署证据与用户验收记录</Typography.Text></div>
-    <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(min(220px,100%),1fr))',gap:12}}>
-      {[
-        ['运行版本',data?.version || '未记录',evidence.running],
-        ['Preview 候选','候选 SHA',evidence.preview],
-        ['Main 正式发布','正式 SHA',evidence.main],
-        ['最近成功部署',evidence.deployedAt,evidence.deployedSha],
-      ].map(([label,value,sha])=><Card key={label} size="small"><Typography.Text type="secondary">{label}</Typography.Text><Typography.Title level={4} style={{margin:'8px 0',overflowWrap:'anywhere'}}>{value}</Typography.Title><Typography.Text code style={{overflowWrap:'anywhere'}}>{sha}</Typography.Text></Card>)}
+  const rows = releaseListRows(data)
+  const selectedRow = rows.find(row=>row.key===selectedKey)
+  const selected = selectedRow?.note
+  const visibleReleases = rows.filter(row=>(releaseFilter==='all'||row.state===releaseFilter)&&[row.version,row.title,row.sha,row.state,row.note?.summary,...(row.note?.changes??[])].some(value=>String(value??'').toLowerCase().includes(releaseQuery.trim().toLowerCase())))
+  const stateLabels:Record<string,string>={current:'当前运行',candidate:'待部署候选',published:'正式版本',deployed:'历史部署',failed:'部署失败',history:'历史版本'}
+  const statusTag=(row:ReleaseListRow)=>row.current&&acceptance?.enabled?<Tag color={acceptance.state==='rejected'||acceptance.state==='blocked'?'error':acceptance.state==='published'?'success':'warning'}>{acceptance.state==='published'?'验收通过 · 已发布 main':acceptance.state==='queued'?'验收已提交':acceptance.state==='rejected'?'验收不通过':acceptance.state==='blocked'?'发布受阻':acceptance.is_published?'已发布 · 待补验收':canAccept?'待验收':'待核验'}</Tag>:<Tag>{row.note?.acceptance_required?'需验收（历史结果未核实）':'未核实'}</Tag>
+  return <Flex vertical gap={10}>
+    <Flex align="center" justify="space-between"><Typography.Title level={3} style={{margin:0}}>更新记录</Typography.Title><Button onClick={onRefresh} loading={loading}>刷新</Button></Flex>
+    <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(min(230px,100%),1fr))',gap:8}}>
+      <Card size="small"><Typography.Text type="secondary">当前运行版本</Typography.Text><Flex align="center" gap={8}><Typography.Title level={4} style={{margin:'4px 0'}}>v{data?.version??'未记录'}</Typography.Title><Tag color="blue">运行 SHA</Tag></Flex><Typography.Text code copyable={evidence.running!=='未记录'}>{evidence.running}</Typography.Text></Card>
+      <Card size="small"><Typography.Text type="secondary">Main 正式发布</Typography.Text><Typography.Title level={4} style={{margin:'4px 0'}}>{evidence.main===evidence.running&&data?'v'+data.version:'正式 SHA'}</Typography.Title><Typography.Text code copyable={evidence.main!=='未记录'}>{evidence.main}</Typography.Text></Card>
     </div>
-    <Card title="当前运行版本" extra={<Space wrap>{acceptance?.is_published && acceptance.state==='not_requested' && <Tag color="blue">已发布 · 待补验收</Tag>}{awaitingAcceptance && <Tag color="warning">待验收 v{data?.version}</Tag>}{acceptanceAction()}{canReject&&<Button danger onClick={()=>{setRejectError('');setRejectTarget(data?{sha:data.running_sha,version:data.version}:null)}}>验收不通过</Button>}<Button onClick={onRefresh} loading={loading}>刷新</Button></Space>}>
-      {data ? <Flex wrap gap="small" align="center">
-        <Tag color="blue">{data.version}</Tag>
-        <Typography.Text copyable code style={{ overflowWrap: 'anywhere' }}>{data.running_sha === 'unknown' ? '未上报 Git SHA' : data.running_sha}</Typography.Text>
-      </Flex> : <Typography.Text type="secondary">暂无版本信息</Typography.Text>}
-    </Card>
-    {gateWarning ?
-      <Alert type="warning" showIcon message="当前页面暂不可验收" description={acceptance.reason || '正在核对 preview 和本机部署，请刷新后重试。'} /> :
-      <Alert type="info" showIcon message="代码已提交不等于线上已验收" description={acceptance?.enabled ? '仅在最新 preview 与运行 SHA 和部署记录一致时允许验收。' : '请核对当前运行版本和 Git SHA，以实际验证结果为准。'} />}
-    {acceptance?.is_published && acceptance.state==='not_requested' && <Alert type="info" showIcon message="正式发布与功能验收独立记录" description="当前版本已经发布；如发现问题，请通过开发任务提交需求或问题反馈，不使用未发布候选的拒绝流程。" />}
-    {acceptance?.issue && <Typography.Link href={`https://github.com/layho/web-app-init-base-env/issues/${acceptance.issue}`} target="_blank" rel="noopener noreferrer">{acceptance.state==='rejected'?'查看修复任务':'查看正式发布任务'} #{acceptance.issue}</Typography.Link>}
-    {acceptance?.state==='rejected'&&<Alert type="error" showIcon message="当前候选验收不通过" description={<Space direction="vertical"><span>{acceptance.reason}</span><Space wrap>{acceptance.attachments?.map(x=><Image key={x.id} width={100} src={x.url}/>)}</Space></Space>}/>}
+    {gateWarning&&<Alert type="warning" showIcon message={'当前页面暂不可验收：'+(acceptance?.reason||'正在核对运行候选，请刷新')} />}
     <Modal title="提交验收不通过" open={rejectTarget!==null} onCancel={()=>{if(!rejecting)setRejectTarget(null)}} confirmLoading={rejecting} okText="提交不通过" cancelText="取消"
       okButtonProps={{danger:true,disabled:!canReject||reason.trim().length<5}} onOk={async()=>{
         if(!data||!canReject||rejecting||!rejectTarget||data.running_sha!==rejectTarget.sha||data.version!==rejectTarget.version){setRejectError('候选已变化，请重新打开验收窗口');return}
@@ -262,42 +276,33 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
       <Typography.Paragraph code style={{ overflowWrap: 'anywhere' }}>{confirm?.sha}</Typography.Paragraph>
       {acceptError && <Alert type="error" showIcon message={acceptError} />}
     </Modal>
-    <Card size="small"><Space wrap><Typography.Text strong>版本时间线</Typography.Text><Input.Search allowClear value={releaseQuery} onChange={event=>setReleaseQuery(event.target.value)} placeholder="搜索版本、标题、更新内容" style={{maxWidth:'100%',width:280}}/><Typography.Text type="secondary">{visibleReleases.length} / {data?.releases.length ?? 0} 个版本</Typography.Text></Space></Card>
-    {visibleReleases.length ? visibleReleases.map(release =>
-      <Card key={release.version}
-        title={<Space wrap><Typography.Text strong>v{release.version}</Typography.Text><span>{release.title}</span></Space>}
-        extra={<Space wrap><Typography.Text type="secondary">{release.date || '日期未记录'}</Typography.Text>{release.version === data?.version && acceptance?.state === 'published' ? <Tag color="success">已验收</Tag> : acceptanceTag(release)}{release.version === data?.version ? acceptanceAction() : null}<Button type="link" onClick={() => setSelectedVersion(release.version)}>详情</Button></Space>}>
-        {release.summary && <Typography.Paragraph type="secondary">{release.summary}</Typography.Paragraph>}
-        <List size="small" dataSource={release.changes ?? []} renderItem={change =>
-          <List.Item><Typography.Text style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{change}</Typography.Text></List.Item>} />
-        {release.validation_steps?.length ? <div style={{ marginTop: 12, padding: 12, border: '1px solid #f5d591', background: '#fffdf5', borderRadius: 8 }}>
-          <Typography.Text strong>验收步骤</Typography.Text>
-          <ol>{release.validation_steps.map((step, i) => <li key={i} style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{step}</li>)}</ol>
-          <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>{release.validation_note || release.validation}</Typography.Paragraph>
-        </div> : <Typography.Paragraph type="secondary" style={{ margin: '12px 0 0' }}>{release.validation_note || release.validation || '暂无验收说明'}</Typography.Paragraph>}
-        {safeReference(release.reference_url) && <Typography.Link href={safeReference(release.reference_url)} target="_blank" rel="noopener noreferrer">查看 GitHub 记录</Typography.Link>}
-      </Card>
-    ) : <Card><Empty description={loading ? '正在读取更新记录…' : releaseQuery ? '未找到匹配版本' : '暂无更新记录'} /></Card>}
-    <Card title="本机发布记录">
-      <OperationTable records={data?.deployments ?? []} loading={loading} onDetails={setDeployment} />
+    <Card size="small" title="版本与部署列表">
+      <Space wrap style={{marginBottom:8}}><Input.Search allowClear value={releaseQuery} onChange={event=>setReleaseQuery(event.target.value)} placeholder="搜索版本、标题、SHA" style={{width:280,maxWidth:'100%'}}/><Select value={releaseFilter} onChange={setReleaseFilter} options={[{value:'all',label:'全部状态'},...Object.entries(stateLabels).map(([value,label])=>({value,label}))]}/><Typography.Text type="secondary">{visibleReleases.length} / {rows.length} 条</Typography.Text></Space>
+      <Table<ReleaseListRow> size="small" rowKey="key" loading={loading} dataSource={visibleReleases} scroll={{x:1050}} pagination={{pageSize:20,showSizeChanger:true,pageSizeOptions:[10,20,50]}} columns={[
+        {title:'版本',width:100,render:(_,row)=>row.version?'v'+row.version:'未记录'},
+        {title:'更新内容',dataIndex:'title',width:260,ellipsis:true},
+        {title:'SHA',width:125,render:(_,row)=>row.sha?<Typography.Text code title={row.sha}>{row.sha.slice(0,10)}</Typography.Text>:'—'},
+        {title:'部署时间',width:165,render:(_,row)=>row.at?new Date(row.at).toLocaleString('zh-CN',{hour12:false}):'未记录'},
+        {title:'验收状态',width:160,render:(_,row)=>statusTag(row)},
+        {title:'发布状态',width:120,render:(_,row)=><Tag color={row.state==='failed'?'error':row.state==='published'?'success':row.current?'blue':'default'}>{stateLabels[row.state]}</Tag>},
+        {title:'操作',width:255,render:(_,row)=><Space wrap size={4}>{row.current&&<>{acceptanceAction()}{canReject&&<Button size="small" danger disabled={loading||rejecting||accepting} onClick={()=>{setRejectError('');setRejectTarget(data?{sha:data.running_sha,version:data.version}:null)}}>验收不通过</Button>}</>}<Button type="link" size="small" onClick={()=>setSelectedKey(row.key)}>详情</Button></Space>},
+      ]}/>
     </Card>
-    <Drawer title={selected ? '版本 ' + selected.version + ' · ' + selected.title : '版本详情'} width={680}
-      open={selectedVersion !== null} onClose={() => setSelectedVersion(null)}>
-      {selected ? <Flex vertical gap="middle">
+    <Drawer title={selectedRow?.title??'版本详情'} width="min(720px,100vw)" open={selectedKey!==null} onClose={()=>setSelectedKey(null)}>
+      {selectedRow&&<Flex vertical gap={10}>
         <Descriptions bordered size="small" column={1} items={[
-          { key: 'version', label: '版本号', children: selected.version },
-          { key: 'date', label: '发布日期', children: selected.date || '未记录' },
-          { key: 'acceptance', label: '验收状态', children: selected.version === data?.version && acceptance?.state === 'published' ? <Tag color="success">已验收</Tag> : acceptanceTag(selected) },
-        ]} />
-        {selected.version === data?.version && acceptanceAction()}
-        {selected.summary && <Card size="small" title="版本摘要"><Typography.Paragraph style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{selected.summary}</Typography.Paragraph></Card>}
-        <Card size="small" title="更新内容"><List size="small" dataSource={selected.changes ?? []} renderItem={change => <List.Item><Typography.Text style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{change}</Typography.Text></List.Item>} /></Card>
-        <Card size="small" title="测试与验收">
-          {selected.validation_steps?.length ? <ol>{selected.validation_steps.map((step, i) => <li key={i} style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{step}</li>)}</ol> : null}
-          <Typography.Paragraph style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{selected.validation_note || selected.validation || '暂无验收说明'}</Typography.Paragraph>
-          {safeReference(selected.reference_url) && <a href={safeReference(selected.reference_url)} target="_blank" rel="noopener noreferrer">查看 GitHub 记录</a>}
-        </Card>
-      </Flex> : <Empty description="该版本暂不在当前记录中" />}
+          {key:'version',label:'版本',children:selectedRow.version??'未记录'},
+          {key:'sha',label:'完整 SHA',children:selectedRow.sha?<Typography.Text copyable>{selectedRow.sha}</Typography.Text>:'未记录'},
+          {key:'state',label:'发布状态',children:stateLabels[selectedRow.state]},
+          {key:'acceptance',label:'验收状态',children:statusTag(selectedRow)},
+          {key:'date',label:'部署时间',children:selectedRow.at?new Date(selectedRow.at).toLocaleString():'未记录'},
+        ]}/>
+        {selectedRow.current&&acceptance?.reason&&<Alert showIcon type="warning" message={acceptance.reason}/>}
+        {selectedRow.current&&acceptance?.issue&&<Typography.Link href={`https://github.com/layho/web-app-init-base-env/issues/${acceptance.issue}`} target="_blank" rel="noreferrer">查看验收或修复任务 #{acceptance.issue}</Typography.Link>}
+        {selectedRow.current&&acceptance?.attachments?.length&&<Space wrap>{acceptance.attachments.map(x=><Image key={x.id} width={100} src={x.url}/>)}</Space>}
+        {selected&&<><Card size="small" title="更新内容"><Typography.Paragraph>{selected.summary}</Typography.Paragraph><List size="small" dataSource={selected.changes??[]} renderItem={change=><List.Item>{change}</List.Item>}/></Card><Card size="small" title="测试与验收说明">{selected.validation_steps?.length?<ol>{selected.validation_steps.map((step,i)=><li key={i}>{step}</li>)}</ol>:null}<Typography.Paragraph>{selected.validation_note||selected.validation||'暂无验收说明'}</Typography.Paragraph>{safeReference(selected.reference_url)&&<Typography.Link href={safeReference(selected.reference_url)} target="_blank" rel="noreferrer">查看 GitHub 记录</Typography.Link>}</Card></>}
+        {selectedRow.sha&&<Card size="small" title="关联部署记录"><OperationTable records={(data?.deployments??[]).filter(row=>row.sha===selectedRow.sha)} loading={loading} onDetails={setDeployment}/></Card>}
+      </Flex>}
     </Drawer>
     <Drawer title="发布详情" width={580} open={deployment !== null} onClose={() => setDeployment(null)}>
       {deployment && <Descriptions bordered column={1} size="small" items={[
