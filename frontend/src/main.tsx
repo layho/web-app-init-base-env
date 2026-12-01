@@ -459,7 +459,10 @@ function App({preference,onThemeChange}:AppearanceProps) {
       ) : page === 'tasks' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
         <DevelopmentTasksPage data={developmentTasks} loading={loadingOperations === 'tasks'}
-          onRefresh={() => void loadOperations('tasks', true)}
+          onRefresh={() => void loadOperations('tasks', true)} failureApi={{
+            detail: (number,head,base,signal)=>api('/api/v1/pr-actions/failure-detail?'+new URLSearchParams({number:String(number),head,base}).toString(),{signal}),
+            retry: (number,head,base)=>api('/api/v1/pr-actions/retry-receipt',{method:'POST',body:JSON.stringify({number,head,base})},session.csrf_token),
+          }}
           onRequestRepair={async (number, head, base) => {
             if (!session) throw new Error('请先登录')
             const result = await api<{url: string; created: boolean}>('/api/v1/pr-conflicts/repair',
