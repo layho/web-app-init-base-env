@@ -193,3 +193,34 @@ def test_module_seed_first_upgrade_and_preservation(tmp_path):
 def test_module_seed_collision_fails_closed(observed):
     with pytest.raises(ValueError):
         p.module_seed_decisions({"app_modules/registry.py":b"seed"},observed)
+
+
+def test_frontend_build_inputs_are_included_in_upgrade_plan(tmp_path):
+    files = {
+        "frontend/package.json": b'{"scripts":{"test":"node --test src/example.test.mjs tests/release-page.test.mjs"}}',
+        "frontend/src/example.test.mjs": b"// test fixture",
+        "frontend/src/hostops-view.mjs": b"export const example = 1",
+        "frontend/tests/release-page.test.mjs": b"// release test fixture",
+    }
+    for relative, content in files.items():
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    new = p.generated_snapshot(tmp_path)
+    assert new == files
+    decisions = p.plan({}, new, {})
+    assert {d.path: d.result for d in decisions} == files
+    assert all(d.action == "add" for d in decisions)
+    assert p.plan({}, new, new) == []
+
+
+@pytest.mark.parametrize("path", [
+    "frontend/src/app-modules/custom.test.mjs",
+    "frontend/node_modules/example.mjs",
+    "frontend/tests/secrets/private.mjs",
+    "frontend/tests/private.pem",
+    "app/example.mjs",
+    "../frontend/tests/example.test.mjs",
+])
+def test_frontend_mjs_scope_does_not_adopt_app_owned_or_sensitive_files(path):
+    assert not p.managed(path)
