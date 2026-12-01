@@ -93,3 +93,29 @@ def test_local_api_requires_session_and_rejects_unknown_operations(monkeypatch):
     assert response.status_code == 202
     assert response.json()["state"] == "requested"
     assert calls == [("publish","run")]
+
+
+def test_receipt_failure_reason_exposes_existing_trusted_log_marker(tmp_path, monkeypatch):
+    monkeypatch.setattr(console, "enabled", lambda: True)
+    log = tmp_path.resolve() / "receipt-delivery.log"
+    log.write_text("Administrator-pinned Preview evidence target is unavailable; will retry\n")
+    monkeypatch.setattr(console, "log_paths", lambda service: [log])
+    monkeypatch.setattr(console, "probe", lambda labels: {
+        "state":"last_exit_failed","target":f"gui/{os.getuid()}/"+labels[0],
+        "label":labels[0],"last_exit_code":1})
+    row = console.inventory_row("receipts")
+    assert row["state"] == "last_exit_failed"
+    assert "可信 Preview 证据目标不可用" in row["failure_reason"]
+    assert row["action"] == "run"
+    assert "不保证为本轮退出原因" in row["failure_reason"]
+
+
+def test_missing_independent_preview_service_not_reported_as_healthy(monkeypatch):
+    monkeypatch.setattr(console, "enabled", lambda: True)
+    monkeypatch.setattr(console, "log_paths", lambda service: [])
+    monkeypatch.setattr(console, "probe", lambda labels: {"state":"not_visible","label":labels[0],"target":None})
+    row = console.inventory_row("preview")
+    assert row["state"] == "not_visible"
+    assert row["interval_seconds"] is None
+    assert "测试通过后直接触发" in row["action_reason"]
+    assert row["action"] is None
