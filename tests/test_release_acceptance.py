@@ -13,6 +13,8 @@ TREE = "f" * 40
 
 @pytest.fixture
 def github(monkeypatch, tmp_path):
+    from app import pr_tracking
+    monkeypatch.setattr(pr_tracking, "CACHE", tmp_path / "pr-tracking.json")
     monkeypatch.setattr(acceptance, "RECEIPTS", tmp_path / "receipts")
     monkeypatch.setenv("APP_BASE_PREVIEW", "1")
     monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://base.layho.com")
@@ -34,6 +36,9 @@ def github(monkeypatch, tmp_path):
             return commits[path.split("/")[-1]]
         if path == f"/commits/{HEAD}/statuses?per_page=100":
             return statuses
+        if path == f"/commits/{RUNNING}/pulls?per_page=100":
+            return []  # Optional PR metadata; deliberately no associated PR.
+
         if path.startswith("/issues?"):
             return issues
         if path == "/issues":
@@ -302,3 +307,23 @@ def test_candidate_update_details_never_reuses_unrelated_pr(monkeypatch):
     assert result[previous]["title"] == "old candidate"
     monkeypatch.delenv("APP_BASE_PREVIEW")
     assert main.candidate_update_details(sha) == {}
+
+
+def test_missing_candidate_metadata_does_not_block_acceptance_page(github, monkeypatch):
+    from fastapi import Response
+    from app import main
+
+    original = acceptance.api
+    def api(path, data=None):
+        if path == f"/commits/{RUNNING}/pulls?per_page=100":
+            raise acceptance.AcceptanceError("optional metadata unavailable")
+        return original(path, data)
+    monkeypatch.setattr(acceptance, "api", api)
+    monkeypatch.setattr(main.operations, "recent_operations", lambda *a, **kw: [
+        {"code": "update_ok", "sha": RUNNING}])
+    monkeypatch.setattr(main, "deployment_block_reason", lambda sha: "")
+    result = main.release_notes(Response())
+    assert result["candidate_updates"] == {}
+    assert result["acceptance"]["state"] == "not_requested"
+    assert result["acceptance"]["ready"] is True
+    assert result["acceptance"]["preview_sha"] == RUNNING
