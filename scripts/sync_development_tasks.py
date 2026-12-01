@@ -25,15 +25,25 @@ def sync(*, force=False, repository=None, request=None, incremental=False, colle
         return
 
     cached = {t["number"]: t for t in previous["tasks"]} if incremental and previous.get("repository") == repository else {}
-    tasks = []
+    last_full = pr_tracking.instant(previous.get("last_full_at")) if previous.get("repository") == repository else None
+    cursor = pr_tracking.instant(previous.get("scan_started_at")) if cached else None
+    delta = bool(incremental and cursor and last_full and now-last_full < timedelta(hours=24))
+    tasks = dict(cached) if delta else {}
+    seen = set()
     page = 1
     page_size = 100
     while True:
-        query = urlencode({"state": "all", "per_page": page_size, "page": page, "sort": "created", "direction": "asc"})
+        params = {"state": "all", "per_page": page_size, "page": page, "sort": "created", "direction": "asc"}
+        if delta:
+            params["since"] = (cursor-timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        query = urlencode(params)
         issues = request("GET", f"/repos/{repository}/issues?{query}")
         if not isinstance(issues, list):
             raise ValueError("Unexpected issue page")
         for issue in issues:
+            if issue["number"] in seen:
+                continue
+            seen.add(issue["number"])
             if "pull_request" in issue:
                 continue
             # GitHub user/login is shared by multiple AI workers. Structured
@@ -43,16 +53,18 @@ def sync(*, force=False, repository=None, request=None, incremental=False, colle
             if (old and issue.get("updated_at") and old.get("updated_at") == issue["updated_at"]
                     and old.get("comment_count") == issue.get("comments")
                     and (not issue.get("title","").startswith("[BASE-") or "release_evidence" in old)):
-                tasks.append(old)
+                tasks[issue["number"]] = old
                 continue
             task = fetch_task(issue, repository, request)
             if task:
-                tasks.append(task)
+                tasks[issue["number"]] = task
         if len(issues) < page_size:
             break
         page += 1
 
-    data = {"synced_at": datetime.now(timezone.utc).isoformat(), "repository": repository, "tasks": tasks}
+    data = {"synced_at": datetime.now(timezone.utc).isoformat(), "repository": repository,
+            "scan_started_at": now.isoformat(), "last_full_at": last_full.isoformat() if delta else now.isoformat(),
+            "tasks": list(tasks.values())}
     if collect_only:
         return data
     write_json(cache, data)
@@ -339,7 +351,12 @@ def run_refresh(force=False):
             state["phase"] = "pulls"
             write_status(state)
             cached = {} if force else {p["number"]: p for p in tracking.get("prs", [])}
+            scan_started = datetime.now(timezone.utc).isoformat()
             prs = pr_tracking.collect(request, *target, cached=cached)
+            # Preserve active observations already fetched while history was scanning.
+            # The active file remains independently merged on every read.
+            observed = pr_tracking.active_snapshot({**tracking, "repository":target[0], "branch":target[1]})
+            prs = pr_tracking.merge_observations({"prs":prs,"scan_started_at":scan_started}, observed)
             stamp = datetime.now(timezone.utc).isoformat()
             state["token_health"] = {**state["token_health"], "pulls": {"state": "ok", "checked_at": stamp}}
             state["token_health_checked_at"] = stamp
@@ -381,7 +398,7 @@ def run_refresh(force=False):
                     raise ValueError("Invalid official main")
                 published = publication_history(request, target[0], main_sha, tracking, prs)
             pr_data = {"synced_at": stamp, "repository": target[0], "branch": target[1], "prs": prs, "release_evidence": evidence,
-                       "published_main_sha":main_sha, "published_commits":published}
+                       "published_main_sha":main_sha, "published_commits":published, "scan_started_at":scan_started}
             # One atomic publication is authoritative for the unified page.
             write_json(development_tasks.CACHE_PATH, issues)
             write_json(pr_tracking.CACHE, pr_data)
@@ -401,6 +418,27 @@ def run_refresh(force=False):
                 state["token_health_checked_at"] = stamp
         write_status({**state, "elapsed_seconds": round(time.monotonic() - start, 1)})
         return int(state["state"] != "success")
+
+
+def active_refresh_status():
+    try:
+        value = json.loads((development_tasks.CACHE_PATH.parent / "pr-active-status.json").read_text())
+        return value if isinstance(value, dict) else {"state":"unknown"}
+    except (OSError, ValueError):
+        return {"state":"unknown"}
+
+
+def write_active_status(state, reason=None):
+    previous = active_refresh_status()
+    now = datetime.now(timezone.utc).isoformat()
+    data = {"state":state, "updated_at":now}
+    if state == "success":
+        data["last_success_at"] = now
+    else:
+        data["last_success_at"] = previous.get("last_success_at")
+        data["reason"] = reason
+        data["first_failed_at"] = previous.get("first_failed_at") or now
+    write_json(development_tasks.CACHE_PATH.parent / "pr-active-status.json", data)
 
 
 def enqueue_active_refresh():
@@ -437,7 +475,9 @@ def refresh_active(lock_fd=None):
         except (OSError,ValueError):
             old={}
         stamp=pr_tracking.instant(old.get("synced_at"))
-        if cooldown():
+        held = cooldown()
+        if held:
+            write_active_status("failed", held["reason"] + "；下次重试 " + held["retry_at"])
             return 1
         if stamp and (old.get("repository"),old.get("branch"))==target and (datetime.now(timezone.utc)-stamp).total_seconds()<25:
             return 0
@@ -456,6 +496,7 @@ def refresh_active(lock_fd=None):
         try:
             repo,branch=target
             prefix="/repos/"+repo
+            scan_started = datetime.now(timezone.utc).isoformat()
             listings=[]
             seen=set()
             for page in range(1,21):
@@ -484,9 +525,11 @@ def refresh_active(lock_fd=None):
             for row in old_rows.values():
                 if row["number"] not in {p["number"] for p in rows} and row.get("merge_state") in {"merged","closed"} and row["number"] not in {p["number"] for p in previous.get("prs",[])}:
                     rows.append(row)
-            write_json(path,{"repository":repo,"branch":branch,"synced_at":datetime.now(timezone.utc).isoformat(),"prs":rows})
+            write_json(path,{"repository":repo,"branch":branch,"scan_started_at":scan_started,"synced_at":datetime.now(timezone.utc).isoformat(),"prs":rows})
+            write_active_status("success")
             return 0
-        except (release_acceptance.AcceptanceError,OSError,ValueError,KeyError,TypeError):
+        except (release_acceptance.AcceptanceError,OSError,ValueError,KeyError,TypeError) as exc:
+            write_active_status("failed", str(exc) if isinstance(exc, release_acceptance.AcceptanceError) else type(exc).__name__)
             return 1
 
 
