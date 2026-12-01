@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import stat
+import sys
 import tarfile
 import time
 import threading
@@ -1128,6 +1129,13 @@ def main():
                             deliver_pending_reports(token)
                         except (OSError,ValueError,TypeError):
                             print("MacCI report unavailable; local test log retained",flush=True)
+                    if state == "success" and repo == "layho/web-app-init-base-env" and latest.get("draft") is False:
+                        # Run the installed trusted coordinator immediately, not candidate code.
+                        coordinator = Path(__file__).resolve().with_name("merge_preview.py")
+                        try:
+                            subprocess.run([sys.executable, str(coordinator)], check=True, timeout=180)
+                        except (OSError, subprocess.SubprocessError):
+                            print("Preview integration trigger failed; scheduled coordinator can retry", flush=True)
                     print(f'{state}: {logfile}', flush=True)
                     return 0 if state == 'success' else 1
             print('No eligible untested PRs (development hold, already tested, closed, or outside the trusted project profile)', flush=True)
