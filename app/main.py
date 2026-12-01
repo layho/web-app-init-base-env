@@ -210,6 +210,46 @@ def deployment_block_reason(sha):
     return ""
 
 
+def candidate_update_details(running_sha):
+    """Immutable merge-SHA metadata; version notes must not masquerade as PR changes."""
+    if os.getenv("APP_BASE_PREVIEW") != "1" or not pr_tracking.valid_sha(running_sha):
+        return {}
+    result = {}
+    data = pr_tracking.active_snapshot(pr_tracking.snapshot())
+    for row in data.get("prs", []):
+        sha = row.get("merge_sha")
+        number = row.get("number")
+        if row.get("merge_state") != "merged" or not pr_tracking.valid_sha(sha) or type(number) is not int or number <= 0:
+            continue
+        result[sha] = {"number": number, "title": str(row.get("title") or "")[:300],
+                       "url": f"https://github.com/layho/web-app-init-base-env/pull/{number}",
+                       "test_state": (row.get("test") or {}).get("state")}
+    if release_acceptance.enabled():
+        try:
+            # The association endpoint may also list unrelated containing PRs.
+            # Require the exact merged commit and the repository's Preview base.
+            rows = release_acceptance.api(f"/commits/{running_sha}/pulls?per_page=100")
+            for row in rows if isinstance(rows, list) else []:
+                number = row.get("number")
+                if (row.get("merge_commit_sha") != running_sha or not row.get("merged_at")
+                        or (row.get("base") or {}).get("ref") != "preview"
+                        or type(number) is not int or number <= 0):
+                    continue
+                # Fetch the precise PR to obtain the body if the association response omits it.
+                pr = row
+                if not isinstance(pr.get("body"), str):
+                    pr = release_acceptance.api(f"/pulls/{number}")
+                if pr.get("merge_commit_sha") != running_sha or not pr.get("merged_at"):
+                    continue
+                result[running_sha] = {**result.get(running_sha, {}), "number": number,
+                    "title": str(pr.get("title") or "")[:300], "body": str(pr.get("body") or "")[:4000],
+                    "url": f"https://github.com/layho/web-app-init-base-env/pull/{number}"}
+                break
+        except (release_acceptance.AcceptanceError, OSError, ValueError, TypeError, KeyError, AttributeError):
+            pass
+    return result
+
+
 @app.get("/api/release-notes", dependencies=[Depends(authorize)])
 def release_notes(response: Response):
     response.headers["Cache-Control"] = "no-store"
@@ -233,6 +273,8 @@ def release_notes(response: Response):
         "running_sha": running_sha,
         "releases": releases,
         "deployments": deployments,
+        "candidate_mode": os.getenv("APP_BASE_PREVIEW") == "1",
+        "candidate_updates": candidate_update_details(running_sha),
         "acceptance": {**acceptance, **readiness, "ready": readiness["ready"] and acceptance.get("state") == "not_requested" and "is_published" in acceptance},
     }
 
