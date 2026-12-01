@@ -33,7 +33,6 @@ const fetchReasonLabels: Record<string,string> = {proxy:'代理连接异常',aut
 const deployLabels: Record<string, string> = { request_waiting: "已登记请求，等待更新器领取", request_unacknowledged: "更新器未确认请求，请检查服务或锁", update_started: "更新器已开始检查", update_candidate: "已取得目标提交", update_dependencies: "检查依赖", update_test_build: "测试及构建中", update_restarting: "服务重启及健康验证中", update_ok: "本机部署成功", update_no_change: "已检查，无新提交", update_held: "目标提交被失败保护拦截", update_preflight_failed: "更新前置条件失败", update_fetch_failed: "更新检查拉取失败", update_fetch_retry: "Git 拉取重试中", update_dependencies_failed: "依赖检查失败", update_schema_failed: "数据库结构检查失败", update_test_build_failed: "测试或构建失败", update_restart_failed: "重启或健康检查失败", update_interrupted: "更新进程未完成", running_sha_mismatch: "运行版本与更新记录不一致", unknown: "尚无更新器回执" }
 
 type AppBranding = { workspace_name: string; reference_name: string }
-type UpdateCheck = { state: 'available' | 'current' | 'unavailable'; branch: string; running_sha?: string; remote_sha?: string; reason?: string }
 type RunningVersion = { version: string; running_sha: string; manual_update_available: boolean }
 type Session = { username: string; csrf_token: string }
 type FeedbackInput = { category: string; message: string }
@@ -116,10 +115,6 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [busy, setBusy] = useState(false)
   const [runningVersion, setRunningVersion] = useState<RunningVersion | null>(null)
   const [versionUnavailable, setVersionUnavailable] = useState(false)
-  const [requestingUpdate, setRequestingUpdate] = useState(false)
-  const [checkingUpdate, setCheckingUpdate] = useState(false)
-  const [updateCheck, setUpdateCheck] = useState<UpdateCheck | null>(null)
-  const [deployConfirm, setDeployConfirm] = useState(false)
   const [deployStatus, setDeployStatus] = useState<DeployStatus | null>(null)
   const [page, setPage] = useState<Page>('workspace')
   const [records, setRecords] = useState<Feedback[]>([])
@@ -196,47 +191,6 @@ function App({preference,onThemeChange}:AppearanceProps) {
     const timer = window.setInterval(() => void readDeployStatus(), 5000)
     return () => { active = false; window.clearInterval(timer) }
   }, [signedIn])
-
-  async function checkUpdate() {
-    if (!session || checkingUpdate) return
-    setCheckingUpdate(true)
-    setUpdateCheck(null)
-    try {
-      const result = await api<UpdateCheck>('/api/v1/deploy/check')
-      setUpdateCheck(result)
-      setNotice(result.state === 'unavailable'
-        ? { type: 'error', text: result.reason || '无法检查远程版本' }
-        : { type: 'success', text: result.state === 'available'
-          ? `检测到 ${result.branch} 新提交：${result.remote_sha?.slice(0, 12)}，可选择立即部署。`
-          : `当前已是 ${result.branch} 最新提交。` })
-    } catch (error) {
-      showError(error)
-    } finally {
-      setCheckingUpdate(false)
-    }
-  }
-
-  async function requestUpdate() {
-    if (!session || requestingUpdate) return
-    if (updateCheck?.state !== 'available' || updateCheck.running_sha !== runningVersion?.running_sha) {
-      setDeployConfirm(false)
-      setNotice({type:'error',text:'检查结果已失效，请重新检查版本'})
-      return
-    }
-    setDeployConfirm(false)
-    setRequestingUpdate(true)
-    setNotice(null)
-    try {
-      await api('/api/v1/deploy/update', { method: 'POST' }, session.csrf_token)
-      setUpdateCheck(null)
-      setNotice({ type: 'success', text: '部署请求已登记，等待本机更新器回执。' })
-      setDeployStatus(await api<DeployStatus>('/api/v1/deploy/status'))
-    } catch (error) {
-      showError(error)
-    } finally {
-      setRequestingUpdate(false)
-    }
-  }
 
   function showError(error: unknown) {
     if (error instanceof ApiError && error.status === 401 && session) {
@@ -471,24 +425,10 @@ function App({preference,onThemeChange}:AppearanceProps) {
             v{runningVersion.version}{runningVersion.running_sha !== 'unknown' && ` · ${runningVersion.running_sha.slice(0, 8)}`}
           </Tag>
         ) : <Tag>{versionUnavailable ? '版本暂不可用' : '读取版本中…'}</Tag>}
-        <Button onClick={() => void checkUpdate()} loading={checkingUpdate}
-          disabled={busy || versionUnavailable || !runningVersion}>检查更新</Button>
-        <Button type="primary" icon={<CloudDownloadOutlined />} onClick={() => setDeployConfirm(true)}
-          loading={requestingUpdate}
-          disabled={busy || versionUnavailable || !runningVersion?.manual_update_available ||
-            updateCheck?.state !== 'available' || updateCheck.running_sha !== runningVersion?.running_sha ||
-            Boolean(deployStatus?.locked)}>立即部署</Button>
       </>}
     >
       {runningVersion && /^[0-9a-f]{40}$/.test(import.meta.env.VITE_BUILD_SHA ?? '') && runningVersion.running_sha !== import.meta.env.VITE_BUILD_SHA && <Alert type="warning" showIcon message="系统已更新，当前页面仍使用旧版前端" description="请先保存未提交内容，再刷新页面。系统不会自动丢弃表单。" action={<Button onClick={()=>{if(window.confirm('请确认已保存未提交内容，是否重新加载？'))window.location.reload()}}>重新加载</Button>} style={{marginBottom:16}}/>}
       {notice && <Alert type={notice.type} showIcon message={notice.text} style={{ marginBottom: 16 }} />}
-      <Modal title="确认立即部署" open={deployConfirm} onCancel={() => setDeployConfirm(false)}
-        onOk={() => void requestUpdate()} okText="确认部署" confirmLoading={requestingUpdate}
-        okButtonProps={{ disabled: requestingUpdate || updateCheck?.state !== 'available' ||
-          updateCheck.running_sha !== runningVersion?.running_sha }}>
-        <Typography.Paragraph>即将请求 Mac mini 更新器部署当前应用最新 {updateCheck?.branch} 提交，可能执行测试、构建和重启。五分钟自动更新机制不受影响。</Typography.Paragraph>
-        <Typography.Paragraph>目标 SHA：<Typography.Text code>{updateCheck?.remote_sha}</Typography.Text></Typography.Paragraph>
-      </Modal>
       <Modal title="系统设置" width={settingsTab === 'foundation' ? 760 : 520} open={settingsOpen} footer={null} onCancel={() => setSettingsOpen(false)} destroyOnHidden>
         <Space wrap style={{marginBottom:16}}>
           <Button type={settingsTab === 'branding' ? 'primary' : 'default'} onClick={() => setSettingsTab('branding')}>名称设置</Button>
