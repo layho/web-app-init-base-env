@@ -1,13 +1,16 @@
 """Local trusted-repository PR test worker. No GitHub Actions or automatic merge."""
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 from getpass import getpass
+import http.client
 import io
 import json
 import os
 from pathlib import Path
 import re
+import socket
+import sqlite3
 import subprocess
 import stat
 import sys
@@ -944,6 +947,209 @@ def report_base_deployments(token):
     return delivered
 
 
+
+class DirectReceiptConnection(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=5)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
+
+
+def private_receipt_file(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("Unsafe direct receipt file")
+        payload = stream.read(limit + 1)
+        if len(payload) > limit:
+            raise ValueError("Oversize direct receipt file")
+        return payload
+
+
+class ManagedReceipts:
+    """Opt-in local terminal state with independently retried destinations."""
+
+    def __init__(self):
+        try:
+            self.routes = json.loads(private_receipt_file(ROOT / "agent-service.json", 65536))
+        except FileNotFoundError:
+            self.routes = {}
+        if not isinstance(self.routes, dict):
+            raise ValueError("Invalid direct receipt routing")
+        for repo, route in self.routes.items():
+            if (repo not in REPOS or not isinstance(route, dict) or set(route) != {"socket", "token_file"}
+                    or not all(isinstance(path, str) and Path(path).is_absolute() for path in route.values())):
+                raise ValueError("Invalid direct receipt routing")
+
+    @contextmanager
+    def database(self):
+        path = ROOT / "agent-service-receipts.sqlite3"
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ValueError("Unsafe direct receipt database")
+        finally:
+            os.close(fd)
+        with closing(sqlite3.connect(path, timeout=5)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS terminal (
+                    repository TEXT NOT NULL, pr INTEGER NOT NULL,
+                    head TEXT NOT NULL, base TEXT NOT NULL, merge TEXT NOT NULL, tree TEXT NOT NULL,
+                    run_id TEXT NOT NULL UNIQUE, local TEXT NOT NULL, verified TEXT,
+                    direct INTEGER NOT NULL DEFAULT 0, github INTEGER NOT NULL DEFAULT 0,
+                    checked INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (repository, pr, head, base, merge, tree)
+                )
+            """)
+            yield db
+
+    def request(self, repo, operation, data):
+        route = self.routes[repo]
+        token = private_receipt_file(Path(route["token_file"]), 128).decode("ascii").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+            raise ValueError("Invalid direct receipt credential")
+        with closing(DirectReceiptConnection(route["socket"])) as connection:
+            connection.request("POST", "/v1/macci/" + operation,
+                               json.dumps(data, ensure_ascii=True),
+                               {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+            response = connection.getresponse()
+            raw = response.read(32769)
+            if response.status == 404 and operation == "resolve":
+                return None
+            if response.status != 200 or len(raw) > 32768:
+                raise ValueError("Direct receipt operation is unavailable")
+            document = json.loads(raw)
+            if not isinstance(document, dict):
+                raise ValueError("Invalid direct receipt response")
+            return document
+
+    @staticmethod
+    def key(data):
+        return tuple(data[name] for name in ("repository", "pr", "head", "base", "merge", "tree"))
+
+    def resolve(self, repo, pr, candidate, token):
+        head, base, merge = candidate
+        tree = api(token, f"/repos/{repo}/git/commits/{merge}").get("tree", {}).get("sha")
+        if not isinstance(tree, str) or SHA.fullmatch(tree) is None:
+            raise ValueError("Exact merge tree is unavailable")
+        data = dict(repository=repo, pr=pr, head=head, base=base, merge=merge, tree=tree)
+        with self.database() as db:
+            if db.execute(
+                "SELECT 1 FROM terminal WHERE repository=? AND pr=? AND head=? AND base=? AND merge=? AND tree=?",
+                self.key(data),
+            ).fetchone():
+                return None
+        result = self.request(repo, "resolve", data)
+        if result is None:
+            return None
+        expected = {*data, "project", "environment", "task"}
+        if (set(result) != expected or any(result[name] != data[name] for name in data)
+                or any(not isinstance(result[name], str) or not result[name]
+                       for name in ("project", "environment", "task"))):
+            raise ValueError("Direct receipt service returned a different candidate")
+        return result
+
+    def persist(self, report):
+        document = json.dumps(report, ensure_ascii=True, separators=(",", ":"))
+        with self.database() as db:
+            db.execute("""INSERT INTO terminal (repository, pr, head, base, merge, tree, run_id, local)
+                          VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                       (*self.key(report), report["run_id"], document))
+
+    def verify(self, token, report):
+        repo, pr = report["repository"], report["pr"]
+        latest = api(token, f"/repos/{repo}/pulls/{pr}")
+        candidate = report["head"], report["base"], report["merge"]
+        if (eligible(repo, latest) and latest.get("draft") is False
+                and latest["head"]["sha"] == report["head"]):
+            observed = current_candidate(token, repo, latest)
+            if observed is None:
+                # GitHub may be recalculating the merge ref. Only definitive
+                # changes can invalidate the run, so defer delivery.
+                branch = latest["base"]["ref"]
+                base = api(token, f"/repos/{repo}/branches/{branch}")["commit"]["sha"]
+                if base == report["base"]:
+                    raise ValueError("GitHub merge identity is temporarily unavailable")
+            elif observed == candidate:
+                actual = api(token, f"/repos/{repo}/git/commits/{report['merge']}")["tree"]["sha"]
+                if actual == report["tree"]:
+                    return report
+        return {**report, "state": "error", "phase": "ref-changed", "failures": []}
+
+    def mirror(self, token, report):
+        repo, head, base, merge = (report[name] for name in ("repository", "head", "base", "merge"))
+        state, detail = report["state"], report["phase"]
+        if detail != "ref-changed":
+            # Recheck at the destination boundary. An old receipt must not
+            # supersede a newer candidate's latest GitHub status on this head.
+            if self.verify(token, report)["phase"] == "ref-changed":
+                return
+            statuses = api(token, f"/repos/{repo}/commits/{head}/statuses?per_page=100")
+            exact = description(base, merge, detail)
+            matching = next((item for item in statuses if item.get("context") == CONTEXT), None)
+            if (not matching or (matching.get("creator") or {}).get("login") != "layho"
+                    or (matching.get("state"), matching.get("description")) != (state, exact)):
+                status(token, repo, head, base, merge, state, detail)
+            if not finish_progress(token, repo, head, base, merge, state):
+                raise ValueError("Advisory terminal receipt is pending")
+        if state != "success":
+            report_keys = ("repository", "pr", "head", "base", "merge", "run_id",
+                           "state", "phase", "started_at", "finished_at", "failures")
+            save_report({"schema": 1, **{name: report[name] for name in report_keys}})
+
+    def flush(self, token):
+        if not self.routes and not (ROOT / "agent-service-receipts.sqlite3").exists():
+            return True
+        with self.database() as db:
+            pending = db.execute(
+                "SELECT * FROM terminal WHERE NOT direct OR NOT github ORDER BY checked, rowid LIMIT 20",
+            ).fetchall()
+        result = True
+        for row in pending:
+            with self.database() as db:
+                db.execute("UPDATE terminal SET checked=? WHERE run_id=?", (time.time_ns(), row["run_id"]))
+            report = json.loads(row["verified"] or row["local"])
+            try:
+                if row["verified"] is None:
+                    report = self.verify(token, report)
+                    with self.database() as db:
+                        db.execute("UPDATE terminal SET verified=? WHERE run_id=?",
+                                   (json.dumps(report), report["run_id"]))
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                result = False
+                print("Exact candidate verification pending; local MacCI result retained", flush=True)
+                continue
+            repo = report["repository"]
+            for destination in ("direct", "github"):
+                if row[destination]:
+                    continue
+                try:
+                    if destination == "direct":
+                        ack = self.request(repo, "results", report)
+                        if not ack or type(ack.get("sequence")) is not int or ack["sequence"] < 1:
+                            raise ValueError("Direct receipt was not durably acknowledged")
+                        update = "UPDATE terminal SET direct=1 WHERE run_id=?"
+                    else:
+                        self.mirror(token, report)
+                        update = "UPDATE terminal SET github=1 WHERE run_id=?"
+                    with self.database() as db:
+                        db.execute(update, (report["run_id"],))
+                except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, http.client.HTTPException):
+                    result = False
+                    print(f"MacCI {destination} receipt delivery pending; local result retained", flush=True)
+        with self.database() as db:
+            return result and db.execute(
+                "SELECT 1 FROM terminal WHERE NOT direct OR NOT github LIMIT 1",
+            ).fetchone() is None
+
+
 @contextmanager
 def receipt_lock():
     # Serialize senders, not tests. Never follow symlinks or accept shared locks.
@@ -957,16 +1163,20 @@ def receipt_lock():
         yield
 
 
+def flush_managed_receipts(token):
+    return ManagedReceipts().flush(token)
+
+
 def deliver_pending_reports(token):
     """Return true only when both channels report no outstanding delivery failure."""
     try:
         with receipt_lock():
             delivered = True
-            for deliver in (report_base_deployments, flush_reports):
+            for deliver in (flush_managed_receipts, report_base_deployments, flush_reports):
                 try:
                     if deliver(token) is not True:
                         delivered = False
-                except (OSError, ValueError, KeyError, TypeError):
+                except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
                     delivered = False
                     print('Receipt delivery deferred; retry next tick', flush=True)
             return delivered
@@ -1034,6 +1244,7 @@ def main():
             except (OSError, RuntimeError, subprocess.SubprocessError):
                 print('Docker unavailable; tests deferred, receipt delivery attempted', flush=True)
                 return 1
+            managed = ManagedReceipts()
             manual_requests = pending_preview_manual_requests() if args.pr is None else {}
             for repo in ([args.repo] if args.repo else REPOS):
                 if args.pr:
@@ -1073,7 +1284,9 @@ def main():
                         print(f'PR #{pr["number"]}: supplied candidate changed; no test dispatched', flush=True)
                         return 1
                     head, base, expected_merge = candidate
-                    request = manual_requests.get((pr.get("number"), head, base)) if repo == "layho/web-app-init-base-env" else None
+                    request = None
+                    if repo == "layho/web-app-init-base-env" and repo not in managed.routes:
+                        request = manual_requests.get((pr.get("number"), head, base))
                     request_matches = bool(request and (pr.get("user") or {}).get("login") == "layho"
                                            and request["head"] == head
                                            and request["base"] == base
@@ -1095,6 +1308,19 @@ def main():
                                             or not claim_preview_manual_request(request, candidate, statuses)):
                         print(f'PR #{pr["number"]}: manual request already claimed or local claim unavailable', flush=True)
                         continue
+                    binding = None
+                    if repo in managed.routes:
+                        # Managed candidates come from the project queue. Explicit
+                        # legacy Draft requests continue only on unmanaged profiles.
+                        if latest.get("draft") is not False:
+                            continue
+                        try:
+                            binding = managed.resolve(repo, pr["number"], candidate, token)
+                        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, http.client.HTTPException):
+                            print("Managed MacCI candidate lookup deferred", flush=True)
+                            continue
+                        if binding is None:
+                            continue
                     print(f'Testing {repo} PR #{pr["number"]}: {head} against {base}', flush=True)
                     status(token, repo, head, base, None, 'pending')
                     logfile = ROOT / f'{repo.replace("/", "--")}-{pr["number"]}-{head[:12]}-{base[:12]}.log'
@@ -1105,9 +1331,24 @@ def main():
                         with Progress(token,repo,head,base,expected_merge) as progress:
                             state, merge, detail = test_candidate(repo, pr, log, progress.update)
                     # Restrict extraction to this attempt and a bounded tail.
-                    with logfile.open('rb') as stream:
-                        stream.seek(max(offset,logfile.stat().st_size-262144))
-                        diagnostic=failure_summary(stream.read(262144).decode("utf-8",errors="replace"),detail)
+                    try:
+                        with logfile.open("rb") as stream:
+                            stream.seek(max(offset, logfile.stat().st_size - 262144))
+                            diagnostic = failure_summary(stream.read(262144).decode("utf-8", errors="replace"), detail)
+                    except OSError:
+                        diagnostic = []
+                        print("MacCI failure summary unavailable; terminal result retained", flush=True)
+                    if binding is not None:
+                        if state == "success" and merge != expected_merge:
+                            state, detail = "error", "ref-changed"
+                        managed.persist({
+                            **binding, "run_id": run_id, "state": state, "phase": detail,
+                            "started_at": int(started), "finished_at": max(int(started), int(time.time())),
+                            "failures": diagnostic if detail != "ref-changed" else [],
+                        })
+                        deliver_pending_reports(token)
+                        print(f"{state}: {logfile}", flush=True)
+                        return 0 if state == "success" else 1
                     try:
                         latest = api(token, f'/repos/{repo}/pulls/{pr["number"]}')
                         unchanged = (test_requested(latest, explicit=explicit or request_matches) and current_candidate(token, repo, latest) == candidate)

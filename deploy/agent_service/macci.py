@@ -1,0 +1,169 @@
+"""Direct MacCI receipts bound to exact registered Core candidates."""
+
+import json
+import re
+import secrets
+import sqlite3
+
+from .store import ServiceError, bounded_integer, digest, environment, identifier, repository
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS macci_credentials (
+    project TEXT NOT NULL, environment TEXT NOT NULL, credential TEXT NOT NULL UNIQUE,
+    PRIMARY KEY (project, environment),
+    FOREIGN KEY (project, environment) REFERENCES applications(project, environment)
+);
+CREATE TABLE IF NOT EXISTS macci_candidates (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, environment TEXT NOT NULL,
+    task TEXT NOT NULL, pr INTEGER NOT NULL, head TEXT NOT NULL, base TEXT NOT NULL,
+    merge TEXT NOT NULL, tree TEXT NOT NULL, current INTEGER NOT NULL DEFAULT 1,
+    UNIQUE (project, environment, pr, head, base, merge, tree),
+    FOREIGN KEY (project, task) REFERENCES tasks(project, id),
+    FOREIGN KEY (project, environment) REFERENCES applications(project, environment)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS macci_current_task
+    ON macci_candidates(project, environment, task) WHERE current = 1;
+CREATE TABLE IF NOT EXISTS macci_results (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL UNIQUE, candidate INTEGER NOT NULL REFERENCES macci_candidates(sequence),
+    document TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+SHA = re.compile(r"[0-9a-f]{40}\Z")
+RUN = re.compile(r"[0-9a-f]{32}\Z")
+EXACT = ("pr", "head", "base", "merge", "tree")
+BINDING = ("repository", "project", "environment", "task", *EXACT)
+FIELDS = {*BINDING, "run_id", "state", "phase", "started_at", "finished_at", "failures"}
+
+
+def install_credential(db, project, env, enabled):
+    project, env = identifier(project), environment(env)
+    if type(enabled) is not bool:
+        raise ServiceError(400, "invalid enabled value")
+    if not enabled:
+        db.execute("DELETE FROM macci_credentials WHERE project = ? AND environment = ?", (project, env))
+        return {"token": None}
+    token = secrets.token_urlsafe(32)
+    try:
+        db.execute(
+            """INSERT INTO macci_credentials VALUES (?, ?, ?)
+               ON CONFLICT(project, environment) DO UPDATE SET credential = excluded.credential""",
+            (project, env, digest(token)),
+        )
+    except sqlite3.IntegrityError as error:
+        raise ServiceError(404, "application registration missing") from error
+    return {"token": token}
+
+
+def exact(data):
+    bounded_integer(data["pr"], 2**31 - 1)
+    if not all(isinstance(data[name], str) and SHA.fullmatch(data[name])
+               for name in ("head", "base", "merge", "tree")):
+        raise ServiceError(400, "invalid exact candidate")
+    return tuple(data[name] for name in EXACT)
+
+
+def register_candidate(db, data):
+    if set(data) != set(BINDING):
+        raise ServiceError(400, "invalid candidate binding")
+    project, env, task = identifier(data["project"]), environment(data["environment"]), identifier(data["task"])
+    candidate = exact(data)
+    owner = db.execute(
+        """SELECT p.repository FROM projects p JOIN events e ON e.project = p.id
+           WHERE e.project = ? AND e.environment = ? AND e.task = ? LIMIT 1""",
+        (project, env, task),
+    ).fetchone()
+    if owner is None or owner["repository"] != repository(data["repository"]):
+        raise ServiceError(404, "task and repository are outside this environment")
+    existing = db.execute(
+        """SELECT sequence, task, current FROM macci_candidates
+           WHERE project = ? AND environment = ? AND pr = ? AND head = ? AND base = ? AND merge = ? AND tree = ?""",
+        (project, env, *candidate),
+    ).fetchone()
+    if existing:
+        if existing["task"] != task or not existing["current"]:
+            raise ServiceError(409, "candidate was already bound to another or superseded task")
+        return {"candidate": existing["sequence"]}
+    db.execute("UPDATE macci_candidates SET current = 0 WHERE project = ? AND environment = ? AND task = ?",
+               (project, env, task))
+    sequence = db.execute(
+        """INSERT INTO macci_candidates (project, environment, task, pr, head, base, merge, tree)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (project, env, task, *candidate),
+    ).lastrowid
+    return {"candidate": sequence}
+
+
+def runner_candidate(db, principal, data):
+    if set(data) != {"repository", *EXACT}:
+        raise ServiceError(400, "invalid candidate lookup")
+    repo = repository(data["repository"])
+    row = db.execute(
+        """SELECT c.task FROM macci_candidates c JOIN projects p ON p.id = c.project
+           WHERE c.project = ? AND c.environment = ? AND p.repository = ? AND c.current = 1
+                 AND c.pr = ? AND c.head = ? AND c.base = ? AND c.merge = ? AND c.tree = ?""",
+        (principal.project, principal.environment, repo, *exact(data)),
+    ).fetchone()
+    if row is None:
+        raise ServiceError(404, "exact candidate is not queued")
+    return {"repository": repo, "project": principal.project, "environment": principal.environment,
+            "task": row["task"], **{name: data[name] for name in EXACT}}
+
+
+def result(db, principal, data):
+    if set(data) != FIELDS:
+        raise ServiceError(400, "invalid MacCI result fields")
+    if (data["project"], data["environment"]) != (principal.project, principal.environment):
+        raise ServiceError(403, "MacCI credential is out of scope")
+    if not isinstance(data["run_id"], str) or RUN.fullmatch(data["run_id"]) is None:
+        raise ServiceError(400, "invalid MacCI run identity")
+    state, phase = data["state"], identifier(data["phase"])
+    if state not in ("success", "failure", "error") or (state == "success") != (phase == "passed"):
+        raise ServiceError(400, "inconsistent MacCI result")
+    started = bounded_integer(data["started_at"], 2**63 - 1)
+    finished = bounded_integer(data["finished_at"], 2**63 - 1)
+    if started > finished or not isinstance(data["failures"], list) or len(data["failures"]) > 12:
+        raise ServiceError(400, "invalid MacCI diagnostics")
+    document = json.dumps(data, sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+    if len(document) > 12_000:
+        raise ServiceError(413, "MacCI result exceeds size limit")
+    existing = db.execute("SELECT sequence, document FROM macci_results WHERE run_id = ?", (data["run_id"],)).fetchone()
+    if existing:
+        if existing["document"] != document:
+            raise ServiceError(409, "MacCI run already has a different result")
+        return {"sequence": existing["sequence"]}
+    candidate = db.execute(
+        """SELECT c.sequence, c.task FROM macci_candidates c JOIN projects p ON p.id = c.project
+           WHERE c.project = ? AND c.environment = ? AND p.repository = ?
+                 AND c.pr = ? AND c.head = ? AND c.base = ? AND c.merge = ? AND c.tree = ?""",
+        (principal.project, principal.environment, repository(data["repository"]), *exact(data)),
+    ).fetchone()
+    if candidate is None or candidate["task"] != data["task"]:
+        raise ServiceError(409, "MacCI task does not match a registered exact candidate")
+    sequence = db.execute("INSERT INTO macci_results (run_id, candidate, document) VALUES (?, ?, ?)",
+                          (data["run_id"], candidate["sequence"], document)).lastrowid
+    return {"sequence": sequence}
+
+
+def pending(db, principal):
+    rows = db.execute(
+        """SELECT r.sequence, r.document, c.current FROM macci_results r
+           JOIN macci_candidates c ON c.sequence = r.candidate
+           WHERE c.project = ? AND c.environment = ? AND r.acknowledged = 0
+           ORDER BY r.sequence LIMIT 50""",
+        (principal.project, principal.environment),
+    )
+    return {"results": [{"sequence": row["sequence"], "current": bool(row["current"]),
+                         **json.loads(row["document"])} for row in rows]}
+
+
+def acknowledge(db, principal, sequence):
+    changed = db.execute(
+        """UPDATE macci_results SET acknowledged = 1 WHERE sequence = ? AND candidate IN
+           (SELECT sequence FROM macci_candidates WHERE project = ? AND environment = ?)""",
+        (bounded_integer(sequence, 2**63 - 1), principal.project, principal.environment),
+    )
+    if changed.rowcount != 1:
+        raise ServiceError(404, "MacCI receipt missing")
+    return {"sequence": sequence}

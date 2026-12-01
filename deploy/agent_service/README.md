@@ -31,3 +31,11 @@ python3 -m deploy.agent_service.github --socket /private/tmp/base-agent-demo/ser
 `service/` 提供独立 macOS launchd 与 Linux systemd 服务定义。安装前先走现有 HostOps 可信维护流程，准备专用非管理员账户及服务组，核对批准版本、独立状态目录和 Socket 访问权限。应用仅需受控的 Socket 访问权限及自己的凭据，状态目录与控制凭据都不对应用开放。macOS 需将 plist 中的 `__HOST_ID__` 替换成可信宿主身份，Linux 在配置文件中注入 `BASE_AGENT_HOST_ID`。首次安装和更换运行代需要管理员授权。
 
 当前服务定义可用于隔离环境验证。正式安装器、受控升级及回滚和任务所有权迁移仍待接入。仅启动公共服务不会启用正式开发调度。
+
+## MacCI 正式回执直连契约
+
+控制实例预先登记 Core 队首的精确候选（仓库、项目、环境、任务、PR、Head、Base、Merge、Tree），为可信 MacCI 进程发放独立项目/环境凭据。应用凭据只能读取及确认本应用回执，提交回执须使用 MacCI 凭据。旧候选的结果保留为历史，消费者仍须核对当前 Core 候选。
+
+隔离验证时，可在 MacCI 私有目录建立 `0600` 的 `agent-service.json`，结构为 `{"owner/repo":{"socket":"/absolute/agent.sock","token_file":"/absolute/macci-token"}}`。配置涉及既有 Runner 仓库规则，启用项目必须先完成调度权交接。已配置项目仅测试 Agent Service 中排队的精确候选。其他项目继续按旧处理。测试结束先写 MacCI 本地持久结果，再同步公共服务及 GitHub。网络未知会保留原测试结果，续投时核对候选，无需重测；两个目的地各自确认。配置和部署新 Runner 走现有可信升级流程。
+
+当前已在隔离进程验证上报、镜像失败重试和跨项目拒绝。正式宿主尚未启用此路由，Core 消费以及通过回执自动修复、部署仍待接线。

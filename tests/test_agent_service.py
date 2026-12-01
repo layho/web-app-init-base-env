@@ -238,3 +238,121 @@ def test_periodic_poll_retry_is_independent_and_resumes_after_failure(tmp_path):
               clock=lambda: stop.ticks, poll_once=poll_once)
     assert calls == [(0, "token1"), (0, "token2"), (60, "token1"), (60, "token2"),
                      (120, "token1"), (120, "token2")]
+
+
+def test_mac_ci_results_require_runner_scope_and_keep_superseded_evidence(service):
+    call, provision, process, start, _, _ = service
+    app = provision("a", "preview", "example/a")
+    other = provision("b", "preview", "example/b")
+    call("source", project="a", source="issues", kind="github", location="example/a",
+         scope="agent-ready", environment="preview")
+    task = call("events", token=app, source="issues", external_id="1", event_id="opened", payload={})["task"]
+    runner = call("macci/credential", project="a", environment="preview", enabled=True)["token"]
+    other_runner = call("macci/credential", project="b", environment="preview", enabled=True)["token"]
+    candidate = dict(repository="example/a", project="a", environment="preview", task=task,
+                     pr=12, head="1" * 40, base="2" * 40, merge="3" * 40, tree="4" * 40)
+    assert call("macci/candidate", **candidate) == call("macci/candidate", **candidate)
+    exact = {k: candidate[k] for k in ("repository", "pr", "head", "base", "merge", "tree")}
+    assert call("macci/resolve", token=runner, **exact) == candidate
+    report = dict(candidate, run_id="a" * 32, state="failure", phase="pytest-failed",
+                  started_at=1, finished_at=2, failures=[])
+    with pytest.raises(RequestError, match="out of scope"):
+        call("macci/results", token=app, **report)
+    with pytest.raises(RequestError, match="out of scope"):
+        call("macci/results", token=other_runner, **report)
+    with pytest.raises(RequestError, match="does not match"):
+        call("macci/results", token=runner, **{**report, "tree": "f" * 40})
+    first = call("macci/results", token=runner, **report)
+    process.kill()
+    process.wait(timeout=5)
+    start()
+    assert call("macci/results", token=runner, **report) == first
+    assert call("macci/results", token=app)["results"] == [{**first, "current": True, **report}]
+    assert call("macci/results", token=other)["results"] == []
+    latest = dict(candidate, head="5" * 40, merge="6" * 40, tree="7" * 40)
+    call("macci/candidate", **latest)
+    with pytest.raises(RequestError, match="not queued"):
+        call("macci/resolve", token=runner, **exact)
+    assert call("macci/results", token=app)["results"][0]["current"] is False
+    with pytest.raises(RequestError, match="different result"):
+        call("macci/results", token=runner, **dict(report, state="success", phase="passed"))
+    terminal = dict(report, **latest)
+    terminal.update(run_id="b" * 32, state="success", phase="passed")
+    second = call("macci/results", token=runner, **terminal)
+    with pytest.raises(RequestError, match="missing"):
+        call("macci/results/ack", token=other, sequence=second["sequence"])
+    call("macci/results/ack", token=app, sequence=first["sequence"])
+    assert call("macci/results", token=app)["results"] == [{**second, "current": True, **terminal}]
+
+
+def test_installed_runner_contract_delivers_without_retesting_on_mirror_failure(service, tmp_path, monkeypatch):
+    from deploy.macci import runner
+
+    call, provision, process, start, socket, _ = service
+    repo = "layho/web-app-init-base-env"
+    app = provision("base", "preview", repo)
+    call("source", project="base", source="issues", kind="github", location=repo,
+         scope="agent-ready", environment="preview")
+    task = call("events", token=app, source="issues", external_id="1", event_id="opened", payload={})["task"]
+    token = call("macci/credential", project="base", environment="preview", enabled=True)["token"]
+    binding = dict(repository=repo, project="base", environment="preview", task=task, pr=12,
+                   head="1" * 40, base="2" * 40, merge="3" * 40, tree="4" * 40)
+    call("macci/candidate", **binding)
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    secret_path = tmp_path / "runner-token"
+    secret_path.touch(mode=0o600)
+    secret_path.write_text(token)
+    routes = tmp_path / "agent-service.json"
+    routes.touch(mode=0o600)
+    import json
+    routes.write_text(json.dumps({repo: {"socket": str(socket), "token_file": str(secret_path)}}))
+
+    worker = runner.ManagedReceipts()
+    candidate = binding["head"], binding["base"], binding["merge"]
+    upstream_broken = True
+
+    def upstream(_token, path, _data=None):
+        if path.endswith("/git/commits/" + candidate[2]):
+            if upstream_broken:
+                raise OSError("network interrupted")
+            return {"parents": [{"sha": candidate[1]}, {"sha": candidate[0]}],
+                    "tree": {"sha": binding["tree"]}}
+        if path.endswith("/branches/preview"):
+            return {"commit": {"sha": candidate[1]}}
+        if path.endswith("/pulls/12"):
+            return {"head": {"sha": candidate[0], "repo": {"full_name": repo}},
+                    "base": {"sha": candidate[1], "ref": "preview"}, "merge_commit_sha": candidate[2],
+                    "state": "open", "draft": False, "author_association": "OWNER", "number": 12}
+        if "/statuses" in path:
+            raise OSError("GitHub mirror unavailable")
+        pytest.fail(path)
+
+    monkeypatch.setattr(runner, "api", upstream)
+    upstream_broken = False
+    assert worker.resolve(repo, 12, candidate, "github-token") == binding
+    receipt = {**binding, "run_id": "a" * 32, "state": "success", "phase": "passed",
+               "started_at": 1, "finished_at": 2, "failures": []}
+    worker.persist(receipt)
+    upstream_broken = True
+    assert not worker.flush("github-token")
+    assert call("macci/results", token=app)["results"] == []
+    process.kill()
+    process.wait(timeout=5)
+    start()
+    upstream_broken = False
+    worker = runner.ManagedReceipts()
+    assert worker.resolve(repo, 12, candidate, "github-token") is None
+    assert not worker.flush("github-token")
+    first = call("macci/results", token=app)["results"]
+    assert len(first) == 1 and first[0]["run_id"] == receipt["run_id"]
+
+    mirrored = []
+    monkeypatch.setattr(runner.ManagedReceipts, "mirror", lambda _self, _token, row: mirrored.append(row))
+
+    def unexpected_direct(*_args):
+        pytest.fail("acknowledged direct receipt must not be resent")
+
+    monkeypatch.setattr(runner.ManagedReceipts, "request", unexpected_direct)
+    assert worker.flush("github-token")
+    assert mirrored == [receipt]
+    assert call("macci/results", token=app)["results"] == first

@@ -82,6 +82,7 @@ class Principal:
     project: str | None = None
     environment: str | None = None
     enrolled: bool = False
+    macci: bool = False
 
     @property
     def controller(self):
@@ -134,11 +135,11 @@ class Store:
         finally:
             connection.close()
 
-    def initialize(self, host_id, controller_token=None):
+    def initialize(self, host_id, controller_token=None, *, extensions=""):
         identifier(host_id)
         with self.transaction() as db:
             # Execute each DDL statement within the initialization transaction.
-            for statement in SCHEMA.split(";"):
+            for statement in (SCHEMA + extensions).split(";"):
                 if statement.strip():
                     db.execute(statement)
             existing = db.execute("SELECT identity FROM host").fetchone()
@@ -162,9 +163,13 @@ class Store:
             "SELECT project, environment, enrolled FROM applications WHERE credential = ?",
             (fingerprint,),
         ).fetchone()
-        if app is None:
-            raise ServiceError(401, "invalid credential")
-        return Principal(app["project"], app["environment"], bool(app["enrolled"]))
+        if app:
+            return Principal(app["project"], app["environment"], bool(app["enrolled"]))
+        runner = db.execute("SELECT project, environment FROM macci_credentials WHERE credential = ?",
+                            (fingerprint,)).fetchone()
+        if runner:
+            return Principal(runner["project"], runner["environment"], macci=True)
+        raise ServiceError(401, "invalid credential")
 
     def register(self, db, project, env, repo):
         project, env, repo = identifier(project), environment(env), repository(repo)
@@ -301,6 +306,8 @@ class Store:
         return {"source": source}
 
     def ingest(self, db, principal, data):
+        if set(data) != {"source", "event_id", "external_id", "payload"}:
+            raise ServiceError(400, "invalid source event fields")
         source = identifier(data["source"])
         event_id = identifier(data["event_id"])
         external_id = identifier(data["external_id"])
