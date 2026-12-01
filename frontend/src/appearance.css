@@ -1,0 +1,67 @@
+/* Application-owned appearance variables also cover portals mounted under body. */
+:root {
+  --app-bg:#f1f5fc; --app-surface:#fff; --app-ink:#24334b; --app-muted:#64748b;
+  --app-border:#dce4f0; --app-subtle:#edf2fa; --app-header:#3548ac;
+  --app-primary:#5366d5; --app-success:#0d8069; --app-warning:#a7630b; --app-error:#c43d50;
+}
+:root[data-appearance="dark"] {
+  --app-bg:#111827; --app-surface:#1c2435; --app-ink:#e6ecf8; --app-muted:#aebbd0;
+  --app-border:#354157; --app-subtle:#202a3d;
+  --app-primary:#a5b4fc; --app-success:#5ee0b7; --app-warning:#f4c16a; --app-error:#ff929b;
+}
+html,body,#root { background:var(--app-bg); color:var(--app-ink); }
+html .workspace-shell { background:var(--app-bg); color:var(--app-ink); }
+html .workspace-shell .workspace-header { background:var(--app-header); border-color:#495bbd; }
+html .workspace-header .workspace-name, html .workspace-header .workspace-user { color:#fff; }
+html .workspace-header .workspace-mark { background:#6375d8; color:#fff; }
+html .workspace-header .ant-btn-default { background:#fff; color:#3548ac; border-color:#dce4f0; }
+html .workspace-shell .workspace-sider { background:var(--app-surface); border-color:var(--app-border); }
+html .workspace-content .ant-card, html .workspace-content .ant-card-head { border-color:var(--app-border); }
+html .workspace-content .v2-board, html .workspace-content .v2-guide { color:var(--app-ink); }
+html .workspace-content :is(.v2-board-card,.v2-board-loading,.v2-board-ring b,.v2-guide-card,.v2-guide-hero,.v2-guide-loading,.v2-guide-summary > div,.v2-guide-steps li,.v2-guide-modules article,.v2-guide-loop li,.task-toolbar,.task-tile) {
+  background:var(--app-surface); color:var(--app-ink); border-color:var(--app-border);
+}
+html .workspace-content .task-lane { background:var(--app-subtle); color:var(--app-ink); border-color:var(--app-border); }
+html .workspace-content .task-lane > header strong, html .workspace-content .v2-board-ring { background:var(--app-subtle); color:var(--app-ink); }
+html .workspace-content .task-heading strong, html .workspace-content .task-tile-title { color:var(--app-ink)!important; }
+html .workspace-content :is(.task-heading small,.task-meta,.task-stage,.v2-board-heading p,.v2-board-card p span,.v2-board-health span,.v2-board-activity span,.v2-board-legend,.v2-board-empty) { color:var(--app-muted); }
+html .task-tile-footer { border-color:var(--app-border); }
+html .task-tone-todo, html .task-tone-closed { --tone:#475569; --tint:#eef2f7; }
+html .task-tone-active { --tone:#2861bf; --tint:#eaf2ff; }
+html .task-tone-testing { --tone:#a7630b; --tint:#fff4df; }
+html .task-tone-review { --tone:#7944b5; --tint:#f3ebff; }
+html .task-tone-done { --tone:#0d8069; --tint:#e5f8f1; }
+html .task-tone-blocked { --tone:#bd394d; --tint:#ffedf0; }
+html[data-appearance="dark"] .task-tone-todo, html[data-appearance="dark"] .task-tone-closed { --tone:#b7c3d6; --tint:#293344; }
+html[data-appearance="dark"] .task-tone-active { --tone:#a1c5ff; --tint:#203657; }
+html[data-appearance="dark"] .task-tone-testing { --tone:#f4c16a; --tint:#40331e; }
+html[data-appearance="dark"] .task-tone-review { --tone:#d8b7ff; --tint:#35274c; }
+html[data-appearance="dark"] .task-tone-done { --tone:#5ee0b7; --tint:#183d37; }
+html[data-appearance="dark"] .task-tone-blocked { --tone:#ff929b; --tint:#462a36; }
+html .workspace-content .task-kpi { background:var(--tint); border-color:var(--app-border); color:var(--app-ink); }
+html .workspace-content .task-kpi:hover, html .workspace-content .task-kpi.is-selected { border-color:var(--tone); }
+html .workspace-content .task-kpi strong { color:var(--tone); }
+html .task-blocked { background:var(--tint); color:var(--tone); }
+html .workspace-content .v2-board-metrics article { background:var(--app-surface); border-color:var(--app-border); color:var(--app-ink); }
+html .workspace-content .v2-board-metrics article:nth-child(1) { background:#eaf2ff; }
+html .workspace-content .v2-board-metrics article:nth-child(2) { background:#eaf2ff; }
+html .workspace-content .v2-board-metrics article:nth-child(3) { background:#f3ebff; }
+html .workspace-content .v2-board-metrics article:nth-child(4) { background:#e5f8f1; }
+html .workspace-content .v2-board-metrics article:nth-child(5) { background:#ffedf0; }
+html[data-appearance="dark"] .workspace-content .v2-board-metrics article:nth-child(1),
+html[data-appearance="dark"] .workspace-content .v2-board-metrics article:nth-child(2) { background:#203657; }
+html[data-appearance="dark"] .workspace-content .v2-board-metrics article:nth-child(3) { background:#35274c; }
+html[data-appearance="dark"] .workspace-content .v2-board-metrics article:nth-child(4) { background:#183d37; }
+html[data-appearance="dark"] .workspace-content .v2-board-metrics article:nth-child(5) { background:#462a36; }
+html .tone-brand, html .tone-brand svg { color:var(--app-primary); }
+html .tone-success, html .tone-success svg, html .is-ok strong { color:var(--app-success); }
+html .tone-warning, html .tone-warning svg, html .is-warn strong { color:var(--app-warning); }
+html .tone-danger, html .tone-danger svg, html .is-error strong { color:var(--app-error); }
+html .workspace-menu .ant-menu-item:nth-child(1) .anticon { color:var(--app-primary); }
+html .workspace-menu .ant-menu-item:nth-child(2) .anticon { color:var(--app-success); }
+html .workspace-menu .ant-menu-item:nth-child(3) .anticon { color:var(--app-primary); }
+html .workspace-menu .ant-menu-item:nth-child(4) .anticon { color:#9461d8; }
+html[data-appearance="dark"] .workspace-menu .ant-menu-item:nth-child(4) .anticon { color:#d8b7ff; }
+html .workspace-menu .ant-menu-item:nth-child(5) .anticon { color:var(--app-warning); }
+html .workspace-menu .ant-menu-item:nth-child(6) .anticon { color:var(--app-primary); }
+@media(max-width:767px) { html .workspace-shell .workspace-header { height:auto; min-height:48px; padding-block:6px; } }
