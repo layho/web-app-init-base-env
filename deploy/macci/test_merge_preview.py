@@ -36,6 +36,42 @@ def preview_target(root, service_uid=None):
             "reader_uid": os.getuid(), "checkout": str(root / "private-preview"),
             "evidence_dir": str(evidence)}
 
+class PreviewUpdateSignalTests(unittest.TestCase):
+    def test_confirmed_merge_requests_update(self):
+        with patch.object(m, "authorization", return_value=(H,B,C,"owner-continuous-preview")), \
+                patch.object(m, "verify_candidate"), patch.object(m, "git"), \
+                patch.object(m, "api", side_effect=[{"commit":{"sha":C}}, {"merged":True}]), \
+                patch.object(m, "request_preview_update", return_value=True) as signal:
+            self.assertTrue(m.merge_one("fake", 7))
+            signal.assert_called_once_with()
+
+    def test_dry_run_never_requests_update(self):
+        with patch.object(m, "authorization", return_value=(H,B,C,"owner-continuous-preview")), \
+                patch.object(m, "verify_candidate"), patch.object(m, "git"), \
+                patch.object(m, "request_preview_update") as signal:
+            self.assertFalse(m.merge_one("fake", 7, dry_run=True))
+            signal.assert_not_called()
+
+    def test_existing_same_user_signal_and_no_symlink(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            logs = home / "web-app-init-base-env-preview" / "logs"
+            logs.mkdir(parents=True, mode=0o700)
+            signal = logs / "update-request"
+            signal.touch(mode=0o600)
+            with patch.object(m.sys, "platform", "darwin"), \
+                    patch.object(m, "preview_target", return_value=None), \
+                    patch.object(m.Path, "home", return_value=home):
+                self.assertTrue(m.request_preview_update())
+                self.assertEqual(signal.read_bytes(), b"1")
+                signal.unlink()
+                target = logs / "other"
+                target.write_bytes(b"unchanged")
+                signal.symlink_to(target)
+                self.assertFalse(m.request_preview_update())
+                self.assertEqual(target.read_bytes(), b"unchanged")
+
+
 class MergeTests(unittest.TestCase):
     def test_freeze_when_preview_release_is_ahead_of_main(self):
         def api(token, path):
@@ -225,23 +261,15 @@ class MergeTests(unittest.TestCase):
         self.assertFalse(m.merge_one("fake",7))
         self.assertFalse(any(call.args[1]=="push" for call in git.call_args_list))
     
-    @patch.object(m,"api")
-    @patch.object(m,"verify_candidate")
-    @patch.object(m,"git")
-    @patch.object(m,"authorization",return_value=(H,B,C,B))
-    @patch.object(m,"preview_frozen",side_effect=[False,True])
-    @patch.object(m,"replacement_allowed",return_value=False)
-    def test_freeze_appears_during_merge_no_push(self,replacement,frozen,auth,git,verify,api):
-        self.assertFalse(m.merge_one("fake",7))
-        self.assertFalse(any(call.args[1] == "push" for call in git.call_args_list))
-
-    @patch.object(m,"git")
-    @patch.object(m,"authorization",return_value=(H,B,C,B))
-    @patch.object(m,"preview_frozen",return_value=True)
-    @patch.object(m,"replacement_allowed",return_value=False)
-    def test_frozen_candidate_without_replacement_never_pushes(self,replacement,frozen,auth,git):
-        self.assertFalse(m.merge_one("fake",7))
-        git.assert_not_called()
+    def test_unaccepted_preview_allows_exact_tested_next_candidate(self):
+        with patch.object(m, "authorization", return_value=(H, B, C, "owner-continuous-preview")), \
+                patch.object(m, "preview_frozen", return_value=True) as frozen, \
+                patch.object(m, "verify_candidate"), patch.object(m, "git") as git, \
+                patch.object(m, "api", side_effect=[{"commit":{"sha":C}}, {"merged":True}]):
+            self.assertTrue(m.merge_one("fake", 7))
+            frozen.assert_not_called()
+            self.assertEqual([call.args[1:] for call in git.call_args_list if call.args[1]=="push"],
+                             [("push","--porcelain",m.REMOTE,C+":refs/heads/preview")])
 
     def test_replacement_requires_exact_rejection_and_exact_repair_review(self):
         issue={"number":130,"title":f"[BASE-REJECTION {B}]","author_association":"OWNER",
@@ -354,19 +382,13 @@ class MergeTests(unittest.TestCase):
                 self.assertEqual(matcher.call_args.args[4]["started"], started)
                 self.assertEqual(matcher.call_args.args[4]["finished"], finished)
 
-    def test_automatic_replacement_never_reaches_push_when_freeze_appears_after_fetch(self):
-        refs = {"/branches/preview": B, "/branches/main": D}
+    def test_continuous_preview_still_stops_when_exact_gate_changes(self):
         journal = unittest.mock.Mock()
-        with patch.object(m, "authorization", return_value=(H, B, C, B)), \
-                patch.object(m, "preview_frozen", side_effect=[False, True]), \
-                patch.object(m, "verify_candidate"), patch.object(m, "git") as git, \
-                patch.object(m, "api", side_effect=lambda _, path: {"commit": {"sha": refs[path]}}), \
-                patch.object(m, "all_pages", return_value=[]), \
-                patch.object(m, "deployment_replacement_allowed", return_value=True) as evidence:
+        with patch.object(m, "authorization", side_effect=[(H,B,C,"owner-continuous-preview"), None]), \
+                patch.object(m, "verify_candidate"), patch.object(m, "git") as git:
             self.assertFalse(m.merge_one("fake", 7, journal=journal))
         self.assertFalse(any(call.args[1] == "push" for call in git.call_args_list))
         journal.prepare.assert_not_called()
-        evidence.assert_not_called()
 
     def test_local_remote_rejects_concurrent_divergent_preview_update(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -441,7 +463,7 @@ class MergeTests(unittest.TestCase):
     def test_gate_diagnostics_missing_review_and_test(self):
         from io import StringIO
         from contextlib import redirect_stdout
-        for reviews, statuses, reason in [([], [], 'owner_review_missing_or_revoked'), ([comment()], [], 'exact_test_receipt_missing_or_invalid')]:
+        for reviews, statuses, reason in [([], [], 'exact_test_receipt_missing_or_invalid'), ([comment()], [], 'exact_test_receipt_missing_or_invalid')]:
             output = StringIO()
             with patch.object(m, 'api', side_effect=[pr(), {'commit': {'sha': B}}, {'parents': [{'sha': B}, {'sha': H}]}, statuses]), patch.object(m, 'all_pages', return_value=reviews), patch.object(m, 'automatic_paths', return_value=frozenset()), redirect_stdout(output):
                 self.assertIsNone(m.authorization('fake', 7))
@@ -496,7 +518,7 @@ class AutomaticPolicyTests(unittest.TestCase):
         with patch.object(m, "all_pages", return_value=[]), patch.object(m, "automatic_paths", return_value={"docs/guide.md"}), patch.object(m, "api", side_effect=prefix+[[]]):
             self.assertIsNone(m.authorization("fake", 7))
         with patch.object(m, "all_pages", return_value=[]), patch.object(m, "automatic_paths", return_value={"docs/guide.md"}), patch.object(m, "api", side_effect=prefix+[[success()], {"commit": {"sha": B}}]):
-            self.assertEqual(m.authorization("fake", 7), (H, B, C, "automatic-path-policy"))
+            self.assertEqual(m.authorization("fake", 7), (H, B, C, "owner-continuous-preview"))
 
     def test_real_git_diff_format(self):
         from tempfile import TemporaryDirectory
