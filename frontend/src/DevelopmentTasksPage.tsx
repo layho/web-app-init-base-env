@@ -5,7 +5,7 @@ import { AppstoreOutlined, UnorderedListOutlined, ReloadOutlined, UserOutlined, 
 import './task-board.css'
 import { Alert, Button, Card, Descriptions, Drawer, Empty, Flex, Modal, Select, Input, Space, Table, Tag, Typography } from 'antd'
 
-type LinkedPR = {number: number; title?: string; url?: string; owner?: string; test?: {state?: string; started_at?: string; finished_at?: string; phase?: string}; merge_state?: string; merged_at?: string | null; merge_sha?: string | null; deployment?: {state?: string; at?: string | null}; conflict?: {blocked?: boolean}}
+type LinkedPR = {number: number; delivery_state?: string; title?: string; url?: string; owner?: string; test?: {state?: string; started_at?: string; finished_at?: string; phase?: string}; merge_state?: string; merged_at?: string | null; merge_sha?: string | null; deployment?: {state?: string; at?: string | null}; conflict?: {blocked?: boolean}}
 type DevelopmentTask = {
   owner?: string
   issue_state?: string
@@ -23,6 +23,7 @@ type DevelopmentTask = {
   test_failures?: {number:number; head?:string; phase?:string; at?:string}[]
   historical_test_failures?: {number:number; head?:string; phase?:string; at?:string}[]
   merge_state?: string | null
+  delivery_state?: string | null
   deployment_state?: string | null
   number: number
   title: string
@@ -78,7 +79,12 @@ function formatDate(value: string | null) {
 
 const ciLabels: Record<string, string> = { success: '通过', pending: '测试中', failure: '失败', error: '失效 / 异常', unknown: '待测试 / 未记录' }
 const mergeLabels: Record<string, string> = { merged: '已合并', draft: '草稿 · 开发未完成', open: '待合并', closed: '已关闭' }
-const deployLabels: Record<string, string> = { running: '当前运行', deployed: '曾成功部署', failed: '部署失败 / 回退', unverified: '待核验', not_merged: '尚未合并' }
+const deployLabels: Record<string, string> = { running: '当前运行', deployed: '曾成功部署', failed: '部署失败 / 回退', unverified: '无部署证据', not_merged: '尚未合并' }
+const deliveryLabels: Record<string,string> = {published:'已正式发布',awaiting_main:'验收通过 · 待发布',awaiting_acceptance:'已部署 · 待验收',awaiting_deploy:'已合并 · 待部署确认',failed:'部署异常',rejected:'验收不通过',not_merged:'待合并',closed:'已关闭',not_started:'未开始',running:'当前运行',deployed:'已部署',mixed:'部分已发布',unverified:'无交付证据'}
+function deliveryTag(state?:string|null) {
+  const key=state??'unverified'
+  return <Tag color={['published','running','deployed'].includes(key)?'success':['failed','rejected'].includes(key)?'error':['awaiting_main','awaiting_acceptance','awaiting_deploy'].includes(key)?'processing':'default'} style={{whiteSpace:'normal'}}>{deliveryLabels[key]??deployLabels[key]??'无交付证据'}</Tag>
+}
 const phaseLabels: Record<string, string> = { pending: '正在测试', passed: '后端测试、编译及前端构建通过', 'setup-failed': '环境准备失败', 'fetch-failed': '候选代码拉取失败', 'context-failed': '构建上下文失败', 'dependencies-failed': '依赖安装 / 镜像构建失败', 'pytest-failed': '后端测试失败', 'compile-failed': 'Python 编译失败', 'frontend-failed': '前端构建失败', 'test-failed': '容器测试失败', 'ref-changed': '分支已变更，回执无效' }
 const progressLabels: Record<string,string>={setup:'准备环境',fetch:'拉取精确候选',context:'准备构建上下文',dependencies:'依赖安装 / 镜像构建',test:'隔离容器测试及构建',cleanup:'清理测试环境'}
 function duration(seconds?: number | null) { return seconds == null ? '未记录' : seconds < 60 ? seconds + '秒' : Math.floor(seconds / 60) + '分' + seconds % 60 + '秒' }
@@ -367,7 +373,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
           {title:'负责人 / 执行者',width:140,render:(_,r)=>r.kind==='task'?r.task.owner||'未指定':r.kind==='pr'?r.pr?.owner||'未记录':r.kind==='test'&&r.tracked?.test.progress&&!r.tracked.test.progress.heartbeat_stale?'MacCI（有心跳）':'未记录'},
           {title:'当前阶段 / 动作',width:240,render:(_,r)=>r.kind==='task'?<Flex vertical gap={2}><Tag color={statusColors[r.task.status]??'default'}>{r.task.delivery_status??r.task.status}</Tag>{r.task.note&&<Typography.Text type="secondary" ellipsis={{tooltip:r.task.note}}>{r.task.note}</Typography.Text>}</Flex>:r.kind==='test'?(r.tracked?.test.progress?.phase?progressLabels[r.tracked.test.progress.phase]??r.tracked.test.progress.phase:phaseLabels[r.pr?.test?.phase??'']??'未记录'):r.kind==='merge'?(mergeLabels[r.pr?.merge_state??'']??'未记录'):r.kind==='deploy'?(deployLabels[r.pr?.deployment?.state??'']??'未记录'):(mergeLabels[r.pr?.merge_state??'']??'未记录')},
           {title:'测试',width:190,render:(_,r)=>r.kind==='merge'||r.kind==='deploy'?'—':r.tracked?receiptStatus(r.tracked,data?.pr_tracking?.stale??true):r.kind==='task'&&r.task.test_failures?.length?<Tag color="error" style={{whiteSpace:'normal'}}>{!data?.pr_tracking?.stale&&r.task.delivery_status==='测试回执已发 · 等待修复'?'测试回执已发 · 等待修复':'失败'}</Tag>:r.pr?.test?.state||r.task.test_state?ciTag(r.pr?.test?.state??r.task.test_state??'unknown'):'—'},
-          {title:'交付',width:120,render:(_,r)=>r.kind==='test'?'—':<Tag>{deployLabels[r.pr?.deployment?.state??r.task.deployment_state??'']??'未记录'}</Tag>},
+          {title:'交付',width:165,render:(_,r)=>r.kind==='test'||r.kind==='merge'?'—':r.kind==='deploy'?deliveryTag(r.pr?.deployment?.state):deliveryTag(r.kind==='task'?r.task.delivery_state:r.pr?.delivery_state)},
           {title:'最近活动',width:155,render:(_,r)=>formatDate(r.kind==='task'?r.task.updated_at:r.kind==='test'?r.pr?.test?.finished_at??r.pr?.test?.started_at??null:r.kind==='deploy'?r.pr?.deployment?.at??null:r.pr?.merged_at??null)},
           {title:'操作',width:92,render:(_,r)=><Button type="link" size="small" onClick={()=>r.kind!=='task'&&r.tracked?setPRDetail(r.tracked.number):setTaskSelected(taskKey(r.task))}>查看详情</Button>},
         ]}/></>}
