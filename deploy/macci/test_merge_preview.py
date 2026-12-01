@@ -36,6 +36,42 @@ def preview_target(root, service_uid=None):
             "reader_uid": os.getuid(), "checkout": str(root / "private-preview"),
             "evidence_dir": str(evidence)}
 
+class PreviewUpdateSignalTests(unittest.TestCase):
+    def test_confirmed_merge_requests_update(self):
+        with patch.object(m, "authorization", return_value=(H,B,C,"owner-continuous-preview")), \
+                patch.object(m, "verify_candidate"), patch.object(m, "git"), \
+                patch.object(m, "api", side_effect=[{"commit":{"sha":C}}, {"merged":True}]), \
+                patch.object(m, "request_preview_update", return_value=True) as signal:
+            self.assertTrue(m.merge_one("fake", 7))
+            signal.assert_called_once_with()
+
+    def test_dry_run_never_requests_update(self):
+        with patch.object(m, "authorization", return_value=(H,B,C,"owner-continuous-preview")), \
+                patch.object(m, "verify_candidate"), patch.object(m, "git"), \
+                patch.object(m, "request_preview_update") as signal:
+            self.assertFalse(m.merge_one("fake", 7, dry_run=True))
+            signal.assert_not_called()
+
+    def test_existing_same_user_signal_and_no_symlink(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            logs = home / "web-app-init-base-env-preview" / "logs"
+            logs.mkdir(parents=True, mode=0o700)
+            signal = logs / "update-request"
+            signal.touch(mode=0o600)
+            with patch.object(m.sys, "platform", "darwin"), \
+                    patch.object(m, "preview_target", return_value=None), \
+                    patch.object(m.Path, "home", return_value=home):
+                self.assertTrue(m.request_preview_update())
+                self.assertEqual(signal.read_bytes(), b"1")
+                signal.unlink()
+                target = logs / "other"
+                target.write_bytes(b"unchanged")
+                signal.symlink_to(target)
+                self.assertFalse(m.request_preview_update())
+                self.assertEqual(target.read_bytes(), b"unchanged")
+
+
 class MergeTests(unittest.TestCase):
     def test_freeze_when_preview_release_is_ahead_of_main(self):
         def api(token, path):
