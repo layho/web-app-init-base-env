@@ -114,6 +114,7 @@ def copy_foundation(source, target, repository, title, domain, port, label):
             if path.is_file()
         ]
     paths += [path.relative_to(source).as_posix() for path in sorted((source / "frontend/src").rglob("*")) if path.is_file()]
+    paths += [path.relative_to(source).as_posix() for path in sorted((source / "frontend/tests").rglob("*.mjs")) if path.is_file()]
     paths += [f"frontend/{path}" for path in ("index.html", "package.json", "package-lock.json", "tsconfig.json", "vite.config.ts")]
     for name in paths:
         file = target / name
