@@ -6,6 +6,8 @@ import { HostOpsTasks } from './HostOpsTasks'
 import type { TaskApi } from './HostOpsTasks'
 import { HostOpsPolicy, HostOpsModules } from './HostOpsEvidence'
 import type { EvidenceApi } from './HostOpsEvidence'
+import { HostServiceConsole } from './HostServiceConsole'
+import type { LocalServiceApi } from './HostServiceConsole'
 
 type Disk = { total_bytes: number; used_bytes: number; free_bytes: number }
 type Service = { service_id: string; state: string; last_exit_code?: number | null }
@@ -17,7 +19,7 @@ const serviceNames: Record<string,string> = {
   'macci.publish':'Main 发布协调器', 'macci.receipts':'回执发送器', 'panel.merge':'Panel 合并协调器',
 }
 
-export function HostOpsPage({load,taskApi,evidenceApi}: {load: (signal: AbortSignal) => Promise<HostResponse>; taskApi:TaskApi;evidenceApi:EvidenceApi}) {
+export function HostOpsPage({load,taskApi,evidenceApi,serviceApi}: {load: (signal: AbortSignal) => Promise<HostResponse>; taskApi:TaskApi;evidenceApi:EvidenceApi;serviceApi:LocalServiceApi}) {
   const loader = useRef(load)
   loader.current = load
   const controller = useRef<AbortController | null>(null)
@@ -87,11 +89,11 @@ export function HostOpsPage({load,taskApi,evidenceApi}: {load: (signal: AbortSig
           <Card size="small" title="系统环境"><Typography.Title level={4}>{snapshot?.system ?? '未上报'}</Typography.Title><Typography.Text type="secondary">{snapshot?.architecture ?? '架构未上报'}</Typography.Text></Card>
           <Card size="small" title="磁盘容量">{disk ? <><Typography.Title level={4}>{disk.free} GiB 可用</Typography.Title><Progress percent={disk.percent}/><Typography.Text type="secondary">总容量 {disk.total} GiB</Typography.Text></> : <Typography.Text type="secondary">未上报</Typography.Text>}</Card>
         </div>
-        <Card title="服务状态">{serviceTable}</Card>
+        <Card size="small" title="服务管理" extra={<Button type="link" onClick={()=>setTab('services')}>查看服务清单、执行与日志</Button>}>{serviceTable}</Card>
         <Card size="small" title="Agent 能力"><Space wrap>{snapshot?.capabilities.length ? snapshot.capabilities.map(c=><Tag key={c}>{c}</Tag>) : '暂无能力上报'}</Space></Card>
       </Flex>},
       {key:'terminal',label:'远程终端',children:tab==='terminal'?<HostOpsTasks api={taskApi} host={host?.host_id} online={host?.state==='online'} mode="terminal"/>:null},
-      {key:'services',label:'服务管理',children:<Card title="服务清单"><Alert type="info" showIcon message="当前仅支持读取服务状态；跨用户服务控制需要独立可信 broker，尚未开放" style={{marginBottom:12}}/>{serviceTable}</Card>},
+      {key:'services',label:'服务管理',children:tab==='services'?<HostServiceConsole api={serviceApi}/>:null},
       {key:'upgrade',label:'模块升级',children:tab==='upgrade'?<HostOpsModules api={evidenceApi}/>:null},
       {key:'records',label:'执行记录',children:tab==='records'?<HostOpsTasks api={taskApi} host={host?.host_id} online={host?.state==='online'} mode="records"/>:null},
       {key:'security',label:'安全授权',children:tab==='security'?<HostOpsPolicy api={evidenceApi}/>:null},
