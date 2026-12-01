@@ -278,3 +278,77 @@ def test_receipt_diagnostic_latest_identity_and_exact_candidate():
     assert result == {"reason": None, "matches": True, "source": "github_raw_statuses",
                       "at": "2026-11-22T03:15:20+00:00"}
     assert "layho" not in str(result)
+
+
+
+def test_failure_detail_log_is_exact_and_filtered(tmp_path, monkeypatch):
+    monkeypatch.setattr(p, "LOG_ROOT", tmp_path)
+    log = tmp_path / f"layho--web-app-init-base-env-19-{H[:12]}-{B[:12]}.log"
+    log.write_text("+ git init --bare older\nFAILED tests/old.py::test_old\n"
+                   "+ git init --bare current\nE AssertionError: secret-private-value\n"
+                   "E assert 1 == 2\nFAILED tests/test_example.py::test_example - secret-private-value\n"
+                   "tests/test_example.py:42: AssertionError\n1 failed in 2.0s\n")
+    ts = datetime(2026,11,22,3,15,19,tzinfo=timezone.utc).timestamp()
+    os.utime(log,(ts,ts))
+    test = p.evidence([status("failure","2026-11-22T03:15:20Z",phase="pytest-failed"),
+                       status("pending","2026-11-22T03:14:50Z",phase="pending",merge="unknown")],B)
+    result = p.failure_log(19,H,B,test,p.REPO)
+    assert "AssertionError" in result["lines"]
+    assert "1 == 2" in result["lines"]
+    assert "tests/test_example.py:42 AssertionError" in result["lines"]
+    assert "test_old" not in str(result)
+    assert "secret-private-value" not in str(result)
+    assert p.failure_log(20,H,B,test,p.REPO) is None
+    os.utime(log,(ts+1000,ts+1000))
+    assert p.failure_log(19,H,B,test,p.REPO) is None
+
+
+def test_exact_outbox_retry_uses_existing_sender_not_test_runner(tmp_path, monkeypatch):
+    import json
+    import platform
+    import subprocess
+    from types import SimpleNamespace
+    import pytest
+    monkeypatch.setattr(p,"LOG_ROOT",tmp_path)
+    monkeypatch.setattr(p,"target",lambda:(p.REPO,"preview"))
+    monkeypatch.setattr(p,"snapshot",lambda:{})
+    test = p.evidence([status("failure","2026-11-22T03:15:20Z",phase="pytest-failed"),
+                       status("pending","2026-11-22T03:14:50Z",phase="pending",merge="unknown")],B)
+    row={"number":19,"head":H,"base":B,"merge_state":"open","test":test}
+    cache={"stale":False,"prs":[row]}
+    monkeypatch.setattr(p,"active_snapshot",lambda data:cache)
+    assert p.failure_delivery_detail(19,H,B)["delivery"]=="missing"
+    with pytest.raises(ValueError):
+        p.retry_failure_delivery(19,H,B)
+    folder=tmp_path/"report-outbox"
+    folder.mkdir(mode=0o700)
+    run="d"*32
+    report={"schema":1,"repository":p.REPO,"pr":19,"head":H,"base":B,"merge":M,
+            "state":"failure","phase":"pytest-failed","run_id":run,
+            "started_at":int(p.instant(test["started_at"]).timestamp()),
+            "finished_at":int(p.instant(test["finished_at"]).timestamp()),"failures":[]}
+    path=folder/(run+".json")
+    path.write_text(json.dumps(report));path.chmod(0o600)
+    assert p.failure_delivery_detail(19,H,B)["delivery"]=="queued"
+    calls=[]
+    monkeypatch.setattr(platform,"system",lambda:"Darwin")
+    monkeypatch.setattr(os,"getuid",lambda:folder.stat().st_uid)
+    monkeypatch.setattr(subprocess,"run",lambda args,**kwargs:calls.append(args) or SimpleNamespace(returncode=0))
+    # The test environment may run as root; preserve the actual file-owner
+    # validation above and only simulate the non-root guard for invocation.
+    if os.getuid()!=0:
+        assert p.retry_failure_delivery(19,H,B)=={"state":"requested"}
+        assert calls==[["/bin/launchctl","kickstart",f"gui/{os.getuid()}/com.layho.macci-receipt-delivery"]]
+    else:
+        with pytest.raises(ValueError):
+            p.retry_failure_delivery(19,H,B)
+        assert not calls
+    with pytest.raises(ValueError):
+        p.retry_failure_delivery(19,"e"*40,B)
+    cache["stale"]=True
+    with pytest.raises(ValueError):
+        p.retry_failure_delivery(19,H,B)
+    cache["stale"]=False
+    test["failure_report"]={"run_id":run,"failures":[]}
+    assert p.retry_failure_delivery(19,H,B)=={"state":"delivered"}
+    assert path.is_file()
