@@ -1,6 +1,5 @@
 import { useState } from 'react'
-import { ScreenshotPicker } from './ScreenshotPicker'
-import { Alert, Button, Card, Descriptions, Drawer, Empty, Flex, Input, Image, List, Modal, Select, Space, Table, Tag, Typography } from 'antd'
+import { Alert, Button, Card, Descriptions, Drawer, Empty, Flex, Input, List, Modal, Select, Space, Table, Tag, Typography } from 'antd'
 
 type Operation = { at: string; code: string; sha: string; detail?: string }
 type ReleaseNote = { version: string; title: string; changes: string[]; validation?: string; date?: string; summary?: string; acceptance_required?: boolean; acceptance_status?: string; validation_steps?: string[]; validation_note?: string; reference_url?: string }
@@ -201,7 +200,6 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
   const [rejecting,setRejecting]=useState(false)
   const [rejectTarget,setRejectTarget]=useState<{sha:string;version:string}|null>(null)
   const [reason,setReason]=useState('')
-  const [screenshots,setScreenshots]=useState<string[]>([])
   const [rejectError,setRejectError]=useState('')
   const acceptance = data?.acceptance
   const canReject=Boolean(acceptance?.enabled&&acceptance.state==='not_requested'&&acceptance.ready===true&&acceptance.is_published===false&&data&&/^[0-9a-f]{40}$/.test(data.running_sha)&&data.releases[0]?.acceptance_required)
@@ -259,14 +257,13 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
       okButtonProps={{danger:true,disabled:!canReject||reason.trim().length<5}} onOk={async()=>{
         if(!data||!canReject||rejecting||!rejectTarget||data.running_sha!==rejectTarget.sha||data.version!==rejectTarget.version){setRejectError('候选已变化，请重新打开验收窗口');return}
         setRejecting(true);setRejectError('')
-        try{await onReject(rejectTarget.sha,rejectTarget.version,reason,screenshots);setRejectTarget(null);setReason('');setScreenshots([])}
+        try{await onReject(rejectTarget.sha,rejectTarget.version,reason,[]);setRejectTarget(null);setReason('')}
         catch(e){setRejectError(e instanceof Error?e.message:'提交失败')}
         finally{setRejecting(false)}
       }}>
       <Space direction="vertical" style={{width:'100%'}}>
         <Typography.Text>v{rejectTarget?.version} · {rejectTarget?.sha}</Typography.Text>
         <Input.TextArea rows={5} maxLength={2000} showCount value={reason} onChange={e=>setReason(e.target.value)} placeholder="必填：描述验收失败原因"/>
-        <ScreenshotPicker value={screenshots} onChange={setScreenshots} disabled={rejecting}/>
         {rejectError&&<Alert type="error" message={rejectError}/>}
       </Space>
     </Modal>
@@ -299,7 +296,6 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
         ]}/>
         {selectedRow.current&&acceptance?.reason&&<Alert showIcon type="warning" message={acceptance.reason}/>}
         {selectedRow.current&&acceptance?.issue&&<Typography.Link href={`https://github.com/layho/web-app-init-base-env/issues/${acceptance.issue}`} target="_blank" rel="noreferrer">查看验收或修复任务 #{acceptance.issue}</Typography.Link>}
-        {selectedRow.current&&acceptance?.attachments?.length&&<Space wrap>{acceptance.attachments.map(x=><Image key={x.id} width={100} src={x.url}/>)}</Space>}
         {selected&&<><Card size="small" title="更新内容"><Typography.Paragraph>{selected.summary}</Typography.Paragraph><List size="small" dataSource={selected.changes??[]} renderItem={change=><List.Item>{change}</List.Item>}/></Card><Card size="small" title="测试与验收说明">{selected.validation_steps?.length?<ol>{selected.validation_steps.map((step,i)=><li key={i}>{step}</li>)}</ol>:null}<Typography.Paragraph>{selected.validation_note||selected.validation||'暂无验收说明'}</Typography.Paragraph>{safeReference(selected.reference_url)&&<Typography.Link href={safeReference(selected.reference_url)} target="_blank" rel="noreferrer">查看 GitHub 记录</Typography.Link>}</Card></>}
         {selectedRow.sha&&<Card size="small" title="关联部署记录"><OperationTable records={(data?.deployments??[]).filter(row=>row.sha===selectedRow.sha)} loading={loading} onDetails={setDeployment}/></Card>}
       </Flex>}
