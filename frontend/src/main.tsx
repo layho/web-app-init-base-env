@@ -18,7 +18,6 @@ import { HostOpsPage } from './HostOpsPage'
 import { WorkspaceShell } from './WorkspaceShell'
 import { ScreenshotPicker } from './ScreenshotPicker'
 import { FeedbackDelivery } from './FeedbackDelivery'
-import { ControlBoardPanel } from './ControlBoardPanel'
 import { workspaceTheme } from './workspace-theme.ts'
 import type { Delivery } from './FeedbackDelivery'
 
@@ -581,7 +580,6 @@ function App() {
             </Typography.Paragraph>
             {manualPrResult && <Alert showIcon type={manualPrResult.type} message={manualPrResult.text} />}
           </Card>}
-        <ControlBoardPanel csrf={session.csrf_token} />
         <DevelopmentTasksPage data={developmentTasks} loading={loadingOperations === 'tasks'}
           onRefresh={() => void loadOperations('tasks', true)}
           onRequestRepair={async (number, head, base) => {
