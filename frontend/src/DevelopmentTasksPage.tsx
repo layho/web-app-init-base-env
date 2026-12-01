@@ -102,6 +102,8 @@ function receiptStatus(row: PRRecord, stale: boolean) {
   const detail = receiptPresentation(row.test.receipt_diagnostic, stale)
   if (active && row.test.state === 'success' && !detail.matched)
     return <Tag color="warning" title={detail.hint}>成功信号 · {detail.label}</Tag>
+  if (active && !stale && ['failure','error'].includes(row.test.state) && row.test.failure_report)
+    return <Tag color="error" style={{whiteSpace:'normal'}}>测试回执已发 · 等待修复</Tag>
   return ciTag(row.test.state)
 }
 function PRTrackingPage({data, tasks, onRefresh, onReleaseDraft, onRequestRepair, selectedNumber, setSelectedNumber}: {data: PRTracking; tasks: DevelopmentTask[]; onRefresh: () => void; onReleaseDraft: (number: number, head: string) => Promise<void>; onRequestRepair: (number: number, head: string, base: string) => Promise<{url: string; created: boolean}>; selectedNumber:number|null; setSelectedNumber:(number:number|null)=>void}) {
@@ -364,7 +366,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
           {title:'任务 / 交付记录',dataIndex:'title',width:310,render:(title:string,r)=> <Space size={4}><Tag>{r.kind==='task'?(r.task.source==='pr'?'代码':'任务'):r.kind==='pr'?'PR':'记录'}</Tag><Typography.Text style={{overflowWrap:'anywhere'}}>{title}</Typography.Text></Space>},
           {title:'负责人 / 执行者',width:140,render:(_,r)=>r.kind==='task'?r.task.owner||'未指定':r.kind==='pr'?r.pr?.owner||'未记录':r.kind==='test'&&r.tracked?.test.progress&&!r.tracked.test.progress.heartbeat_stale?'MacCI（有心跳）':'未记录'},
           {title:'当前阶段 / 动作',width:240,render:(_,r)=>r.kind==='task'?<Flex vertical gap={2}><Tag color={statusColors[r.task.status]??'default'}>{r.task.delivery_status??r.task.status}</Tag>{r.task.note&&<Typography.Text type="secondary" ellipsis={{tooltip:r.task.note}}>{r.task.note}</Typography.Text>}</Flex>:r.kind==='test'?(r.tracked?.test.progress?.phase?progressLabels[r.tracked.test.progress.phase]??r.tracked.test.progress.phase:phaseLabels[r.pr?.test?.phase??'']??'未记录'):r.kind==='merge'?(mergeLabels[r.pr?.merge_state??'']??'未记录'):r.kind==='deploy'?(deployLabels[r.pr?.deployment?.state??'']??'未记录'):(mergeLabels[r.pr?.merge_state??'']??'未记录')},
-          {title:'测试',width:120,render:(_,r)=>r.kind==='merge'||r.kind==='deploy'?'—':r.tracked?receiptStatus(r.tracked,data?.pr_tracking?.stale??true):r.kind==='task'&&r.task.test_failures?.length?<Tag color="error">失败</Tag>:r.pr?.test?.state||r.task.test_state?ciTag(r.pr?.test?.state??r.task.test_state??'unknown'):'—'},
+          {title:'测试',width:190,render:(_,r)=>r.kind==='merge'||r.kind==='deploy'?'—':r.tracked?receiptStatus(r.tracked,data?.pr_tracking?.stale??true):r.kind==='task'&&r.task.test_failures?.length?<Tag color="error" style={{whiteSpace:'normal'}}>{!data?.pr_tracking?.stale&&r.task.delivery_status==='测试回执已发 · 等待修复'?'测试回执已发 · 等待修复':'失败'}</Tag>:r.pr?.test?.state||r.task.test_state?ciTag(r.pr?.test?.state??r.task.test_state??'unknown'):'—'},
           {title:'交付',width:120,render:(_,r)=>r.kind==='test'?'—':<Tag>{deployLabels[r.pr?.deployment?.state??r.task.deployment_state??'']??'未记录'}</Tag>},
           {title:'最近活动',width:155,render:(_,r)=>formatDate(r.kind==='task'?r.task.updated_at:r.kind==='test'?r.pr?.test?.finished_at??r.pr?.test?.started_at??null:r.kind==='deploy'?r.pr?.deployment?.at??null:r.pr?.merged_at??null)},
           {title:'操作',width:92,render:(_,r)=><Button type="link" size="small" onClick={()=>r.kind!=='task'&&r.tracked?setPRDetail(r.tracked.number):setTaskSelected(taskKey(r.task))}>查看详情</Button>},
