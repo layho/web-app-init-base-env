@@ -93,6 +93,16 @@ def display_test_state(pr: dict) -> str:
     return state
 
 
+def failure_delivery_label(pr: dict, *, stale: bool = False) -> str:
+    """A verified current failure report on GitHub is the delivery evidence."""
+    test = pr.get("test") or {}
+    if not stale and pr.get("merge_state") in {"open", "draft"} and test.get("state") in {"failure", "error"}:
+        report = test.get("failure_report")
+        if isinstance(report, dict) and isinstance(report.get("run_id"), str) and re.fullmatch(r"[0-9a-f]{32}", report["run_id"]):
+            return "测试回执已发 · 等待修复"
+    return "测试未通过"
+
+
 def pr_stage(pr: dict) -> tuple[str, str]:
     test = pr.get("test") or {}
     merge = pr.get("merge_state") or "unknown"
@@ -104,7 +114,7 @@ def pr_stage(pr: dict) -> tuple[str, str]:
     if (pr.get("conflict") or {}).get("blocked"):
         return "合并冲突", "受阻"
     if merge == "draft" and test.get("state") in {"failure","error"}:
-        return "测试未通过", "受阻"
+        return failure_delivery_label(pr), "受阻"
     if merge == "draft":
         return "等待开发确认", "开发中"
     if merge == "merged":
@@ -115,8 +125,8 @@ def pr_stage(pr: dict) -> tuple[str, str]:
         if deploy == "failed":
             return "部署失败", "受阻"
         return "已合并 · 部署待核验", "待验收"
-    if test.get("state") == "failure":
-        return "测试未通过", "受阻"
+    if test.get("state") in {"failure", "error"}:
+        return failure_delivery_label(pr), "受阻"
     if test.get("state") == "pending":
         return "测试进行中", "开发中"
     if test.get("state") == "success":
@@ -184,7 +194,7 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
         elif any((p.get("conflict") or {}).get("blocked") for p in active):
             stage = "关联代码存在冲突"
         elif any(x in {"failure", "error"} for x in tests):
-            stage = "关联代码测试失败"
+            stage = ("测试回执已发 · 等待修复" if any(failure_delivery_label(p, stale=bool(tracking.get("stale"))) == "测试回执已发 · 等待修复" for p in active) else "关联代码测试失败")
         elif any(x != "merged" for x in merges):
             stage = "代码开发与合并中"
         elif any(x == "failed" for x in deploys):
@@ -215,6 +225,8 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
         if pr["number"] in attached:
             continue
         stage, status = pr_stage(pr)
+        if tracking.get("stale") and stage == "测试回执已发 · 等待修复":
+            stage = "测试未通过"
         test = pr.get("test") or {}
         deploy = (pr.get("deployment") or {}).get("state") or "unverified"
         result.append({
