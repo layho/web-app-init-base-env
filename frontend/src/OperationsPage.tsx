@@ -83,6 +83,7 @@ function IntegrationDiagnostics({ data }: {data?:QueueDiagnostics}) {
 
 const labels: Record<string, string> = {
   host_test_case_failed: '宿主测试用例失败',
+  frontend_compile_failed: '前端编译失败',
   startup_ok: '启动自检通过',
   schema_check_failed: '数据库迁移检查失败',
   frontend_missing: '缺少前端构建产物',
@@ -102,6 +103,22 @@ const labels: Record<string, string> = {
   feedback_failed: '反馈同步失败',
 }
 
+function diagnosticExplanation(row: Operation): string {
+  if (row.code === 'host_test_case_failed' && row.detail) return '失败用例：' + row.detail
+  if (row.code === 'frontend_compile_failed' && row.detail) return '编译位置：' + row.detail
+  if (row.code === 'update_test_build_failed') return row.detail === 'host_test_failed' ? '宿主测试失败；请查看同一提交的失败用例。' : row.detail === 'frontend_build_failed' ? '前端构建失败；请查看同一提交的编译错误。' : '测试或构建失败，历史记录未保存具体输出。'
+  if (row.detail) return row.detail
+  const explanations: Record<string,string> = {
+    rollback_failed: '回滚后的服务健康检查未通过；原始检查输出未保存。',
+    update_restart_failed: '重启或健康检查失败；原始检查输出未保存。',
+    update_dependencies_failed: '依赖安装失败；原始安装输出未保存。',
+    update_schema_failed: '数据库结构检查失败；请核对迁移状态。',
+    update_preflight_failed: '部署前置检查失败；原始检查输出未保存。',
+    feedback_failed: '反馈同步失败；原始接口错误未保存。',
+  }
+  return explanations[row.code] ?? (diagnosticSeverity(row.code) === 'error' ? '历史事件未采集具体错误，无法还原。' : '—')
+}
+
 function OperationTable({ records, loading, onDetails }: { records: Operation[]; loading: boolean; onDetails?: (row: Operation) => void }) {
   return <Table
     rowKey={(_, index) => String(index)}
@@ -115,7 +132,7 @@ function OperationTable({ records, loading, onDetails }: { records: Operation[];
       { title: '事件', dataIndex: 'code', render: (code: string) => <Tag color={
         diagnosticSeverity(code) === 'error' ? 'error' : diagnosticSeverity(code) === 'warning' ? 'warning' : diagnosticSeverity(code) === 'success' ? 'success' : 'default'
       }>{labels[code] ?? code}</Tag> },
-      { title: '错误详情', render: (_,row) => row.detail ? <Typography.Text code copyable>{row.detail}</Typography.Text> : '—' },
+      { title: '错误详情', render: (_,row) => <Typography.Text style={{overflowWrap:'anywhere'}}>{diagnosticExplanation(row)}</Typography.Text> },
       { title: '关联提交', dataIndex: 'sha', width: 120, render: (sha: string) => <code title={sha}>{sha.slice(0, 10)}</code> },
       ...(onDetails ? [{ title: '操作', key: 'action', width: 80, render: (_: unknown, row: Operation) => <Button type="link" onClick={() => onDetails(row)}>详情</Button> }] : []),
     ]}
@@ -295,7 +312,7 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
 
 export function diagnosticCategory(code: string) {
   if (/^feedback_/.test(code)) return 'GitHub / 反馈'
-  if (/test|build/.test(code)) return '测试与构建'
+  if (/test|build|compile/.test(code)) return '测试与构建'
   if (/rollback|restart|update_|install_/.test(code)) return '部署与恢复'
   if (/schema|startup|frontend/.test(code)) return '运行环境'
   return '其他'
@@ -310,7 +327,7 @@ export function diagnosticSeverity(code: string) {
 export function SystemLogPage({ data, loading, onRefresh, onOpenTasks }: RefreshProps & { data: SystemLogs | null; onOpenTasks:()=>void }) {
   const [query,setQuery] = useState('')
   const [category,setCategory] = useState('all')
-  const [severity,setSeverity] = useState('all')
+  const [severity,setSeverity] = useState('error')
   const [selected,setSelected] = useState<Operation | null>(null)
   const events = data?.events ?? []
   const filtered = events.filter(row =>
@@ -324,6 +341,7 @@ export function SystemLogPage({ data, loading, onRefresh, onOpenTasks }: Refresh
     ['警告事件', events.filter(row => diagnosticSeverity(row.code) === 'warning').length],
     ['成功事件', events.filter(row => diagnosticSeverity(row.code) === 'success').length],
   ] as const
+  const related = selected ? events.filter(row => row.sha === selected.sha && row !== selected && diagnosticSeverity(row.code) === 'error') : []
   return <Flex vertical gap="middle">
     <div><Typography.Title level={3} style={{margin:'0 0 4px'}}>运行诊断</Typography.Title><Typography.Text type="secondary">查看真实系统事件、错误原因及关联提交。</Typography.Text></div>
     <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(min(150px,100%),1fr))',gap:12}}>
@@ -350,6 +368,7 @@ export function SystemLogPage({ data, loading, onRefresh, onOpenTasks }: Refresh
         {key:'sha',label:'关联 SHA',children:<Typography.Text copyable style={{overflowWrap:'anywhere'}}>{selected.sha || '未记录'}</Typography.Text>},
         {key:'detail',label:'接口返回详情',children:<Typography.Text style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{selected.detail || '未记录'}</Typography.Text>},
       ]}/>}
+      {related.length > 0 && <Card size="small" title="同一提交的相关失败" style={{marginTop:12}}><List size="small" dataSource={related} renderItem={row=><List.Item><Space direction="vertical" size={2}><Typography.Text>{new Date(row.at).toLocaleString()} · {labels[row.code] ?? row.code}</Typography.Text>{diagnosticExplanation(row)}</Space></List.Item>}/></Card>}
     </Drawer>
   </Flex>
 }
