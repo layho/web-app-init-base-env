@@ -596,3 +596,23 @@ def test_current_failure_report_marks_waiting_repair_without_claiming_agent_rece
     assert development_tasks.unified_tasks([], {"prs": [new_head]})[0]["delivery_status"] == "测试进行中"
     closed = {**pr, "merge_state": "closed"}
     assert development_tasks.unified_tasks([], {"prs": [closed]})[0]["delivery_status"] == "已关闭"
+
+
+def test_delivery_state_prioritizes_publication_and_real_acceptance():
+    base = {"number": 259, "merge_state": "merged", "release_acceptance_enabled": True,
+            "deployment": {"state": "unverified"}}
+    assert development_tasks.delivery_state(base) == "awaiting_deploy"
+    assert development_tasks.delivery_state({**base, "published_in_main": True}) == "published"
+    deployed = {**base, "deployment": {"state": "running"}}
+    assert development_tasks.delivery_state(deployed) == "awaiting_acceptance"
+    accepted = {**deployed, "acceptance": {"decision": "accepted"}}
+    assert development_tasks.delivery_state(accepted) == "awaiting_main"
+    rejected = {**deployed, "acceptance": {"decision": "rejected"}}
+    assert development_tasks.delivery_state(rejected) == "rejected"
+    assert development_tasks.delivery_state({**deployed, "deployment":{"state":"failed"}}) == "failed"
+    rows = development_tasks.unified_tasks([], {"prs": [{**base, "published_in_main": True}]})
+    assert rows[0]["delivery_state"] == "published"
+    assert rows[0]["prs"][0]["delivery_state"] == "published"
+    issue = {"number": 42, "status": "开发中", "linked_prs": [259]}
+    row = development_tasks.unified_tasks([issue], {"prs": [accepted]})[0]
+    assert row["delivery_state"] == "awaiting_main"
