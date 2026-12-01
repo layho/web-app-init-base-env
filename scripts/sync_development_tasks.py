@@ -352,7 +352,21 @@ def run_refresh(force=False):
             write_status(state)
             cached = {} if force else {p["number"]: p for p in tracking.get("prs", [])}
             scan_started = datetime.now(timezone.utc).isoformat()
-            prs = pr_tracking.collect(request, *target, cached=cached)
+            last_full = pr_tracking.instant(tracking.get("last_full_at"))
+            cursor = pr_tracking.instant(tracking.get("scan_started_at"))
+            scan_time = pr_tracking.instant(scan_started)
+            delta = bool(not force and last_full and cursor and scan_time-last_full < timedelta(hours=24))
+            if delta:
+                prefix = "/repos/" + target[0]
+                listings = pr_tracking.list_updated_prs(request, prefix, cursor-timedelta(minutes=2))
+                seen = {p["number"] for p in listings}
+                # Commit statuses can change without PR updated_at changing.
+                for old in cached.values():
+                    if old.get("merge_state") in {"open","draft"} and old["number"] not in seen:
+                        listings.append(request("GET", prefix + "/pulls/" + str(old["number"])))
+                prs = pr_tracking.collect(request, *target, cached=cached, listings=listings)
+            else:
+                prs = pr_tracking.collect(request, *target, cached=cached)
             # Preserve active observations already fetched while history was scanning.
             # The active file remains independently merged on every read.
             observed = pr_tracking.active_snapshot({**tracking, "repository":target[0], "branch":target[1]})
@@ -398,7 +412,8 @@ def run_refresh(force=False):
                     raise ValueError("Invalid official main")
                 published = publication_history(request, target[0], main_sha, tracking, prs)
             pr_data = {"synced_at": stamp, "repository": target[0], "branch": target[1], "prs": prs, "release_evidence": evidence,
-                       "published_main_sha":main_sha, "published_commits":published, "scan_started_at":scan_started}
+                       "published_main_sha":main_sha, "published_commits":published, "scan_started_at":scan_started,
+                        "last_full_at":last_full.isoformat() if delta else scan_started}
             # One atomic publication is authoritative for the unified page.
             write_json(development_tasks.CACHE_PATH, issues)
             write_json(pr_tracking.CACHE, pr_data)
@@ -450,10 +465,14 @@ def enqueue_active_refresh():
         except BlockingIOError:
             return {"state": "running"}
         fd = lock.fileno()
-        with (folder / "pr-active-worker.log").open("ab") as log:
-            subprocess.Popen([sys.executable, "-m", "scripts.sync_development_tasks", "--active", str(fd)],
-                             cwd=str(development_tasks.CACHE_PATH.parent.parent), stdin=subprocess.DEVNULL,
-                             stdout=log, stderr=log, start_new_session=True, pass_fds=(fd,))
+        try:
+            with (folder / "pr-active-worker.log").open("ab") as log:
+                subprocess.Popen([sys.executable, "-m", "scripts.sync_development_tasks", "--active", str(fd)],
+                                 cwd=str(development_tasks.CACHE_PATH.parent.parent), stdin=subprocess.DEVNULL,
+                                 stdout=log, stderr=log, start_new_session=True, pass_fds=(fd,))
+        except OSError:
+            write_active_status("failed", "WorkerStartFailed")
+            return {"state":"failed","reason":"WorkerStartFailed"}
     return {"state": "requested"}
 
 
@@ -522,9 +541,9 @@ def refresh_active(lock_fd=None):
                     listings.append(request("GET",prefix+"/pulls/"+str(number)))
             rows=pr_tracking.collect(request,repo,branch,listings=listings)
             # Carry forward recent terminal transitions until history catches up.
-            for row in old_rows.values():
-                if row["number"] not in {p["number"] for p in rows} and row.get("merge_state") in {"merged","closed"} and row["number"] not in {p["number"] for p in previous.get("prs",[])}:
-                    rows.append(row)
+            # Preserve terminal transitions with their original observation time.
+            terminal = [row for row in old.get("prs",[]) if row.get("merge_state") in {"merged","closed"}] if (old.get("repository"),old.get("branch"))==target else []
+            rows = pr_tracking.merge_observations({"prs":terminal,"synced_at":old.get("synced_at")}, {"prs":rows,"scan_started_at":scan_started})
             write_json(path,{"repository":repo,"branch":branch,"scan_started_at":scan_started,"synced_at":datetime.now(timezone.utc).isoformat(),"prs":rows})
             write_active_status("success")
             return 0
