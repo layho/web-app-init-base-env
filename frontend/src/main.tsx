@@ -1,5 +1,5 @@
 /// <reference types="vite/client" />
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { AppstoreOutlined, HistoryOutlined, ProfileOutlined, CloudDownloadOutlined, UnorderedListOutlined } from '@ant-design/icons'
 import { Alert, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Form, Input, Modal, Popover, Select, Space, Table, Tag, Typography, theme } from 'antd'
@@ -130,6 +130,9 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [releaseHistory, setReleaseHistory] = useState<ReleaseHistory | null>(null)
   const [projectInfo, setProjectInfo] = useState<ProjectInfo | null>(null)
   const [developmentTasks, setDevelopmentTasks] = useState<TaskSnapshot | null>(null)
+  const [taskReadError,setTaskReadError]=useState(false)
+  const taskReadSequence=useRef(0)
+  const taskAppliedSequence=useRef(0)
   const [systemLogs, setSystemLogs] = useState<SystemLogs | null>(null)
   const [loadingOperations, setLoadingOperations] = useState<'releases' | 'logs' | 'tasks' | 'project' | null>(null)
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
@@ -302,23 +305,30 @@ function App({preference,onThemeChange}:AppearanceProps) {
   }
 
   useEffect(() => {
-    if (!signedIn || page !== 'tasks') return
+    if (!signedIn) {setTaskReadError(false);return}
     let active = true
     let pending = false
     let lastActiveRequest = 0
-    const timer = window.setInterval(async () => {
+    async function readTasks() {
       if (pending) return
       pending = true
+      const sequence=++taskReadSequence.current
       try {
-        if(session && Date.now()-lastActiveRequest>=30000){
+        if(session && page==='tasks' && Date.now()-lastActiveRequest>=30000){
           lastActiveRequest=Date.now()
           await api('/api/v1/development-tasks/active-refresh',{method:'POST'},session.csrf_token).catch(()=>undefined)
         }
         const result = await api<TaskSnapshot>('/api/v1/development-tasks')
-        if (active) setDevelopmentTasks(result)
-      } catch { /* retain last visible snapshot */ }
-      finally { pending = false }
-    }, 3000)
+        if (active && sequence>taskAppliedSequence.current) {
+          taskAppliedSequence.current=sequence
+          setDevelopmentTasks(result);setTaskReadError(false)
+        }
+      } catch {
+        if(active && sequence>taskAppliedSequence.current) setTaskReadError(true)
+      } finally { pending = false }
+    }
+    void readTasks()
+    const timer=window.setInterval(()=>void readTasks(),page==='tasks'?3000:30000)
     return () => { active = false; window.clearInterval(timer) }
   }, [signedIn, page])
 
@@ -330,13 +340,11 @@ function App({preference,onThemeChange}:AppearanceProps) {
       if (pending) return
       pending = true
       try {
-        const [tasks, project, logs] = await Promise.allSettled([
-          api<TaskSnapshot>('/api/v1/development-tasks'),
+        const [project, logs] = await Promise.allSettled([
           api<ProjectInfo>('/api/v1/project-info'),
           api<SystemLogs>('/api/v1/system-logs'),
         ])
         if (!active) return
-        setDevelopmentTasks(tasks.status === 'fulfilled' ? tasks.value : null)
         setProjectInfo(project.status === 'fulfilled' ? project.value : null)
         setSystemLogs(logs.status === 'fulfilled' ? logs.value : null)
       } finally { pending = false }
@@ -357,10 +365,13 @@ function App({preference,onThemeChange}:AppearanceProps) {
           await api('/api/v1/development-tasks/active-refresh',{method:'POST'},session.csrf_token)
           await api('/api/v1/development-tasks/refresh', {method:'POST'}, session.csrf_token)
         }
-        setDevelopmentTasks(await api<TaskSnapshot>('/api/v1/development-tasks'))
+        const sequence=++taskReadSequence.current
+        const result=await api<TaskSnapshot>('/api/v1/development-tasks')
+        if(sequence>taskAppliedSequence.current){taskAppliedSequence.current=sequence;setDevelopmentTasks(result);setTaskReadError(false)}
       }
       else setProjectInfo(await api<ProjectInfo>(refresh ? '/api/v1/project-info?refresh=true' : '/api/v1/project-info'))
     } catch (error) {
+      if(key==='tasks')setTaskReadError(true)
       showError(error)
     } finally {
       setLoadingOperations(current => current === key ? null : current)
@@ -419,6 +430,9 @@ function App({preference,onThemeChange}:AppearanceProps) {
     >
       {runningVersion && /^[0-9a-f]{40}$/.test(import.meta.env.VITE_BUILD_SHA ?? '') && runningVersion.running_sha !== import.meta.env.VITE_BUILD_SHA && <Alert type="warning" showIcon message="系统已更新，当前页面仍使用旧版前端" description="请先保存未提交内容，再刷新页面。系统不会自动丢弃表单。" action={<Button onClick={()=>{if(window.confirm('请确认已保存未提交内容，是否重新加载？'))window.location.reload()}}>重新加载</Button>} style={{marginBottom:16}}/>}
       {notice && <Alert type={notice.type} showIcon message={notice.text} style={{ marginBottom: 16 }} />}
+      {taskReadError&&<Alert type="error" showIcon message="开发任务数据读取失败 · 已保留上次记录" description="系统将自动重试；当前记录可能不是最新。" style={{marginBottom:12}}/>}
+      {page!=='tasks'&&developmentTasks?.active_refresh_status?.state==='failed'&&<Alert type="error" showIcon message="活跃任务同步失败" description={developmentTasks.active_refresh_status.reason??'原因未记录'} action={<Button size="small" onClick={()=>navigate('tasks')}>查看任务诊断</Button>} style={{marginBottom:12}}/>}
+      {page!=='tasks'&&['failed','interrupted'].includes(developmentTasks?.refresh_status?.state??'')&&<Alert type="error" showIcon message="历史任务同步失败" description={developmentTasks?.refresh_status?.reason??'同步中断'} action={<Button size="small" onClick={()=>navigate('tasks')}>查看任务诊断</Button>} style={{marginBottom:12}}/>}
       <Modal title="系统设置" width={settingsTab === 'foundation' ? 760 : 520} open={settingsOpen} footer={null} onCancel={() => setSettingsOpen(false)} destroyOnHidden>
         <Space wrap style={{marginBottom:16}}>
           <Button type={settingsTab === 'branding' ? 'primary' : 'default'} onClick={() => setSettingsTab('branding')}>名称设置</Button>

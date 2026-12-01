@@ -37,7 +37,7 @@ type DevelopmentTask = {
 
 type PRRecord = { head_branch?: string | null; base_branch?: string | null; number: number; title: string; url: string; head: string; base: string | null; test: {state: string; receipt_diagnostic?: ReceiptDiagnostic; started_at?: string; finished_at?: string; duration_seconds?: number | null; phase?: string; tested_merge?: string | null; progress?: {phase:string;heartbeat_at:string;heartbeat_stale:boolean;elapsed_seconds:number}|null; failure_report?: {run_id:string; failures:{file:string;category:string;test?:string;line?:number;column?:number}[]}|null}; head_status?: {state: string; at: string | null}; log?: {pytest: Record<string, number> | null; phase: string} | null; merge_state: string; merge_blocked?: boolean; mergeability?: string; conflict?: {blocked: boolean; base_sha: string; candidate_files: string[]; file_scope: string; reason: string | null}; merged_at: string | null; merge_sha: string | null; deployment: {state: string; at: string | null} }
 type PRTracking = { active_synced_at?: string; history_synced_at?: string|null; running_sha?: string | null; synced_at: string | null; stale: boolean; prs: PRRecord[]; repository?: string; branch?: string; can_release_draft?: boolean; manual_actions_available?: boolean }
-export type TaskSnapshot = { refresh_status?: {state: string; token_health_checked_at?: string | null; phase?: string; requests?: number; elapsed_seconds?: number; reason?: string; token_health?: Record<string, {state:string; reason?:string; login?:string; permission?:string; remaining?:number; limit?:number; permissions?:Record<string,boolean>; elapsed_seconds?:number}>}; synced_at: string | null; stale: boolean; tasks: DevelopmentTask[]; pr_tracking?: PRTracking }
+export type TaskSnapshot = { active_refresh_status?: {state:string;reason?:string;updated_at?:string;first_failed_at?:string;last_success_at?:string|null}; refresh_status?: {state: string; token_health_checked_at?: string | null; phase?: string; requests?: number; elapsed_seconds?: number; reason?: string; token_health?: Record<string, {state:string; reason?:string; login?:string; permission?:string; remaining?:number; limit?:number; permissions?:Record<string,boolean>; elapsed_seconds?:number}>}; synced_at: string | null; stale: boolean; tasks: DevelopmentTask[]; pr_tracking?: PRTracking }
 
 export function taskCategory(t: DevelopmentTask) {
     const stage=t.delivery_status ?? ''
@@ -302,7 +302,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
   const priority:Record<string,number>={blocked:0,review:1,testing:2,active:3,todo:4,done:5,closed:6}
   const lanes=[{key:'blocked',label:'受阻 / 失败'},{key:'todo',label:'待开发'},{key:'active',label:'开发中'},{key:'testing',label:'测试中'},{key:'review',label:'待验收 / 发布'},{key:'done',label:'已完成'},{key:'closed',label:'已关闭'}]
   const urgencyOf=(t:DevelopmentTask)=>/\bP[0-3]\b/i.exec(t.title)?.[0].toUpperCase() ?? '未标记'
-  const allTasks=(data?.tasks ?? []).filter(t=>t.number>=246 || category(t)==='done' || Boolean(t.prs?.some(p=>p.merge_state==='merged')) || t.merge_state==='merged')
+  const allTasks=data?.tasks ?? []
   const counts=allTasks.reduce<Record<string,number>>((acc,t)=>{const key=category(t);acc[key]=(acc[key]??0)+1;return acc},{})
   const timestamp=(t:DevelopmentTask)=>{const ts=Date.parse(t.updated_at ?? '');return Number.isFinite(ts)?ts:0}
   const visibleTasks = [...allTasks].filter(t => {
@@ -310,7 +310,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
     return (owner==='all' || (t.owner || '未指定')===owner) && (urgency==='all' || urgencyOf(t)===urgency) && (filter==='all' || (filter==='current' && c!=='done' && c!=='closed') || filter===c) &&
       matchesSearch(search,[t.number,t.title,t.owner,t.github_actor,t.note,t.status,t.delivery_status,...(t.pr_numbers??[]),...(t.prs??[]).flatMap(p=>[p.number,p.title,p.merge_sha,phaseLabels[p.test?.phase??'']]),...(data?.pr_tracking?.prs??[]).filter(p=>t.pr_numbers?.includes(p.number)).flatMap(p=>[p.head,p.base,p.head_branch,p.title,ciLabels[p.test.state],phaseLabels[p.test.phase??'']])])
   }).sort((a,b)=>{
-    if(order==='number_desc')return b.number-a.number
+    if(order==='number_desc')return Math.max(b.number,...(b.pr_numbers??[]))-Math.max(a.number,...(a.pr_numbers??[]))||b.number-a.number
     if(order==='number_asc')return a.number-b.number
     if(order==='work'){
       const diff=priority[category(a)]-priority[category(b)]
@@ -321,7 +321,8 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
   const selectedTask = data?.tasks.find(task => (task.key ?? 'issue-' + task.number) === taskSelected)
   const sync = data?.refresh_status
   const syncing = sync?.state === 'queued' || sync?.state === 'running'
-  const healthBad=sync?.state==='failed'||sync?.state==='interrupted'||Object.values(sync?.token_health ?? {}).some(item=>item.state!=='ok')
+  const activeSync=data?.active_refresh_status
+  const healthBad=activeSync?.state==='failed'||sync?.state==='failed'||sync?.state==='interrupted'||Object.values(sync?.token_health ?? {}).some(item=>item.state!=='ok')
   const owners=[...new Set(allTasks.map(t=>t.owner || '未指定'))].sort()
   const taskKey=(t:DevelopmentTask)=>t.key ?? 'issue-'+t.number
   const shownLanes=lanes.filter(l=>filter==='all'||filter===l.key||(filter==='current'&&!['done','closed'].includes(l.key)))
@@ -343,6 +344,8 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
   })
   const tasks = <Flex vertical gap={8} className="task-dashboard">
       <Space wrap size={8}><Typography.Text type="secondary">运行 SHA：{data?.pr_tracking?.running_sha?.slice(0,10)??'未核实'} · 同步：{formatDate(data?.synced_at??null)}</Typography.Text><Tag color={data?.stale?'warning':'default'}>{data?.stale?'数据过期':'最近记录'}</Tag><Button size="small" danger={healthBad} onClick={()=>setDiagnosticsOpen(true)}>同步及异常诊断</Button></Space>
+      {activeSync?.state==='failed'&&<Alert type="error" showIcon message="活跃任务同步失败 · 保留已有记录" description={activeSync.reason??'原因未记录'} action={<Button size="small" onClick={onRefresh}>重试同步</Button>}/>}
+      {(sync?.state==='failed'||sync?.state==='interrupted')&&<Alert type="error" showIcon message="历史任务同步失败 · 保留已有记录" description={sync.reason??'同步中断，原因未记录'} action={<Button size="small" onClick={onRefresh}>重试同步</Button>}/>}
       <Drawer title="同步及异常诊断" open={diagnosticsOpen} onClose={()=>setDiagnosticsOpen(false)} width="min(600px,100vw)">
         <Flex vertical gap={8}>
       {sync && sync.state !== 'unknown' && <Alert showIcon

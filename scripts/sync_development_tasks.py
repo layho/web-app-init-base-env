@@ -25,15 +25,26 @@ def sync(*, force=False, repository=None, request=None, incremental=False, colle
         return
 
     cached = {t["number"]: t for t in previous["tasks"]} if incremental and previous.get("repository") == repository else {}
-    tasks = []
+    last_full = pr_tracking.instant(previous.get("last_full_at")) if previous.get("repository") == repository else None
+    cursor = pr_tracking.instant(previous.get("scan_started_at")) if cached else None
+    delta = bool(incremental and cursor and last_full and now-last_full < timedelta(hours=24))
+    tasks = dict(cached) if delta else {}
+    seen = set()
     page = 1
     page_size = 100
     while True:
-        query = urlencode({"state": "all", "per_page": page_size, "page": page, "sort": "created", "direction": "asc"})
+        params = {"state": "all", "per_page": page_size, "page": page, "sort": "created", "direction": "asc"}
+        if delta:
+            params["since"] = (cursor-timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        query = urlencode(params)
         issues = request("GET", f"/repos/{repository}/issues?{query}")
         if not isinstance(issues, list):
             raise ValueError("Unexpected issue page")
+        before = len(seen)
         for issue in issues:
+            if issue["number"] in seen:
+                continue
+            seen.add(issue["number"])
             if "pull_request" in issue:
                 continue
             # GitHub user/login is shared by multiple AI workers. Structured
@@ -43,16 +54,20 @@ def sync(*, force=False, repository=None, request=None, incremental=False, colle
             if (old and issue.get("updated_at") and old.get("updated_at") == issue["updated_at"]
                     and old.get("comment_count") == issue.get("comments")
                     and (not issue.get("title","").startswith("[BASE-") or "release_evidence" in old)):
-                tasks.append(old)
+                tasks[issue["number"]] = old
                 continue
             task = fetch_task(issue, repository, request)
             if task:
-                tasks.append(task)
+                tasks[issue["number"]] = task
         if len(issues) < page_size:
             break
+        if len(seen) == before:
+            raise ValueError("Issue pagination did not advance")
         page += 1
 
-    data = {"synced_at": datetime.now(timezone.utc).isoformat(), "repository": repository, "tasks": tasks}
+    data = {"synced_at": datetime.now(timezone.utc).isoformat(), "repository": repository,
+            "scan_started_at": now.isoformat(), "last_full_at": last_full.isoformat() if delta else now.isoformat(),
+            "tasks": list(tasks.values())}
     if collect_only:
         return data
     write_json(cache, data)
@@ -107,7 +122,7 @@ def refresh_status():
             stamp = datetime.fromisoformat(data["updated_at"])
             if datetime.now(timezone.utc) - stamp > timedelta(minutes=15):
                 return {**data, "state": "interrupted",
-                        "force_requested": data.get("force_requested") is True or data.get("state") == "queued"}
+                        "force_requested": data.get("force_requested") is True or (data.get("state") == "queued" and "force_requested" not in data)}
         return data
     except (OSError, ValueError, KeyError, TypeError):
         return {"state": "unknown"}
@@ -175,7 +190,7 @@ class LocalCooldown(release_acceptance.AcceptanceError):
     """A local hold, not a new GitHub response."""
 
 
-def enqueue_refresh():
+def enqueue_refresh(*, full=True):
     folder = development_tasks.CACHE_PATH.parent
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / "task-sync-request.lock").open("a") as gate:
@@ -187,23 +202,24 @@ def enqueue_refresh():
                 return refresh_status()
             if refresh_status().get("state") == "queued":
                 return refresh_status()
+            prior = refresh_status()
+            full = bool(full or prior.get("force_requested") is True)
             held = cooldown()
             if held:
                 write_status({**refresh_status(), "state": "failed", "phase": "rate_limit", "requests": 0,
-                              "force_requested": True, "reason": held["reason"] + "；下次重试 " + held["retry_at"]})
+                              "force_requested": full, "reason": held["reason"] + "；下次重试 " + held["retry_at"]})
                 return refresh_status()
-            prior = refresh_status()
-            write_status({"state": "queued", "requests": 0, "force_requested": True,
+            write_status({"state": "queued", "requests": 0, "force_requested": full,
                           "token_health": prior.get("token_health", {}),
                           "token_health_checked_at": prior.get("token_health_checked_at")})
             try:
                 with (folder / "task-sync-worker.log").open("ab") as log:
-                    subprocess.Popen([sys.executable, "-m", "scripts.sync_development_tasks", "--force"],
+                    subprocess.Popen([sys.executable, "-m", "scripts.sync_development_tasks", "--force" if full else "--now"],
                                      cwd=str(development_tasks.CACHE_PATH.parent.parent),
                                      stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                      start_new_session=True)
             except OSError:
-                write_status({"state": "failed", "reason": "WorkerStartFailed", "force_requested": True})
+                write_status({"state": "failed", "reason": "WorkerStartFailed", "force_requested": full})
             return refresh_status()
 
 
@@ -271,7 +287,7 @@ def publication_history(request, repository, main_sha, tracking, prs):
     return published
 
 
-def run_refresh(force=False):
+def run_refresh(force=False, immediate=False):
     from app import release_acceptance
     folder = development_tasks.CACHE_PATH.parent
     folder.mkdir(parents=True, exist_ok=True)
@@ -284,7 +300,7 @@ def run_refresh(force=False):
         # Acquiring the exclusive worker lock proves no other worker owns
         # the refresh. A leftover running record is therefore recoverable.
         recovering = prior_status.get("state") in {"failed", "interrupted", "running", "queued"}
-        force = force or prior_status.get("state") == "queued" or prior_status.get("force_requested") is True
+        force = force or (prior_status.get("state") == "queued" and prior_status.get("force_requested", True) is True) or prior_status.get("force_requested") is True
         held = cooldown()
         if held:
             write_status({**prior_status, "state": "failed", "phase": "rate_limit", "requests": 0,
@@ -293,7 +309,7 @@ def run_refresh(force=False):
         target = pr_tracking.target()
         previous = development_tasks.snapshot()
         tracking = pr_tracking.snapshot() if target else {}
-        if not force and not recovering and not previous.get("stale") and not tracking.get("stale", True):
+        if not force and not immediate and not recovering and not previous.get("stale") and not tracking.get("stale", True):
             if all(datetime.now(timezone.utc) - datetime.fromisoformat(x["synced_at"]) < development_tasks.REFRESH_INTERVAL for x in (previous, tracking)):
                 return 0
         start = time.monotonic()
@@ -339,7 +355,26 @@ def run_refresh(force=False):
             state["phase"] = "pulls"
             write_status(state)
             cached = {} if force else {p["number"]: p for p in tracking.get("prs", [])}
-            prs = pr_tracking.collect(request, *target, cached=cached)
+            scan_started = datetime.now(timezone.utc).isoformat()
+            last_full = pr_tracking.instant(tracking.get("last_full_at"))
+            cursor = pr_tracking.instant(tracking.get("scan_started_at"))
+            scan_time = pr_tracking.instant(scan_started)
+            delta = bool(not force and last_full and cursor and scan_time-last_full < timedelta(hours=24))
+            if delta:
+                prefix = "/repos/" + target[0]
+                listings = pr_tracking.list_updated_prs(request, prefix, cursor-timedelta(minutes=2))
+                seen = {p["number"] for p in listings}
+                # Commit statuses can change without PR updated_at changing.
+                for old in cached.values():
+                    if old.get("merge_state") in {"open","draft"} and old["number"] not in seen:
+                        listings.append(request("GET", prefix + "/pulls/" + str(old["number"])))
+                prs = pr_tracking.collect(request, *target, cached=cached, listings=listings)
+            else:
+                prs = pr_tracking.collect(request, *target, cached=cached)
+            # Preserve active observations already fetched while history was scanning.
+            # The active file remains independently merged on every read.
+            observed = pr_tracking.active_snapshot({**tracking, "repository":target[0], "branch":target[1]})
+            prs = pr_tracking.merge_observations({"prs":prs,"scan_started_at":scan_started}, observed)
             stamp = datetime.now(timezone.utc).isoformat()
             state["token_health"] = {**state["token_health"], "pulls": {"state": "ok", "checked_at": stamp}}
             state["token_health_checked_at"] = stamp
@@ -381,7 +416,8 @@ def run_refresh(force=False):
                     raise ValueError("Invalid official main")
                 published = publication_history(request, target[0], main_sha, tracking, prs)
             pr_data = {"synced_at": stamp, "repository": target[0], "branch": target[1], "prs": prs, "release_evidence": evidence,
-                       "published_main_sha":main_sha, "published_commits":published}
+                       "published_main_sha":main_sha, "published_commits":published, "scan_started_at":scan_started,
+                        "last_full_at":last_full.isoformat() if delta else scan_started}
             # One atomic publication is authoritative for the unified page.
             write_json(development_tasks.CACHE_PATH, issues)
             write_json(pr_tracking.CACHE, pr_data)
@@ -403,6 +439,27 @@ def run_refresh(force=False):
         return int(state["state"] != "success")
 
 
+def active_refresh_status():
+    try:
+        value = json.loads((development_tasks.CACHE_PATH.parent / "pr-active-status.json").read_text())
+        return value if isinstance(value, dict) else {"state":"unknown"}
+    except (OSError, ValueError):
+        return {"state":"unknown"}
+
+
+def write_active_status(state, reason=None):
+    previous = active_refresh_status()
+    now = datetime.now(timezone.utc).isoformat()
+    data = {"state":state, "updated_at":now}
+    if state == "success":
+        data["last_success_at"] = now
+    else:
+        data["last_success_at"] = previous.get("last_success_at")
+        data["reason"] = reason
+        data["first_failed_at"] = previous.get("first_failed_at") or now
+    write_json(development_tasks.CACHE_PATH.parent / "pr-active-status.json", data)
+
+
 def enqueue_active_refresh():
     folder = development_tasks.CACHE_PATH.parent
     folder.mkdir(parents=True, exist_ok=True)
@@ -412,10 +469,14 @@ def enqueue_active_refresh():
         except BlockingIOError:
             return {"state": "running"}
         fd = lock.fileno()
-        with (folder / "pr-active-worker.log").open("ab") as log:
-            subprocess.Popen([sys.executable, "-m", "scripts.sync_development_tasks", "--active", str(fd)],
-                             cwd=str(development_tasks.CACHE_PATH.parent.parent), stdin=subprocess.DEVNULL,
-                             stdout=log, stderr=log, start_new_session=True, pass_fds=(fd,))
+        try:
+            with (folder / "pr-active-worker.log").open("ab") as log:
+                subprocess.Popen([sys.executable, "-m", "scripts.sync_development_tasks", "--active", str(fd)],
+                                 cwd=str(development_tasks.CACHE_PATH.parent.parent), stdin=subprocess.DEVNULL,
+                                 stdout=log, stderr=log, start_new_session=True, pass_fds=(fd,))
+        except OSError:
+            write_active_status("failed", "WorkerStartFailed")
+            raise
     return {"state": "requested"}
 
 
@@ -437,7 +498,9 @@ def refresh_active(lock_fd=None):
         except (OSError,ValueError):
             old={}
         stamp=pr_tracking.instant(old.get("synced_at"))
-        if cooldown():
+        held = cooldown()
+        if held:
+            write_active_status("failed", held["reason"] + "；下次重试 " + held["retry_at"])
             return 1
         if stamp and (old.get("repository"),old.get("branch"))==target and (datetime.now(timezone.utc)-stamp).total_seconds()<25:
             return 0
@@ -456,6 +519,7 @@ def refresh_active(lock_fd=None):
         try:
             repo,branch=target
             prefix="/repos/"+repo
+            scan_started = datetime.now(timezone.utc).isoformat()
             listings=[]
             seen=set()
             for page in range(1,21):
@@ -473,20 +537,21 @@ def refresh_active(lock_fd=None):
             # Resolve previously open PRs that just closed/merged, so the fast
             # overlay cannot leave a ghost Draft or pending merge indefinitely.
             previous=pr_tracking.snapshot()
-            old_rows={p["number"]:p for p in previous.get("prs",[])}
-            if (old.get("repository"),old.get("branch"))==target:
-                old_rows.update({p["number"]:p for p in old.get("prs",[])})
+            retained = pr_tracking.merge_observations(previous,old) if (old.get("repository"),old.get("branch"))==target else previous.get("prs",[])
+            old_rows={p["number"]:p for p in retained}
             for number,row in old_rows.items():
                 if row.get("merge_state") in {"open","draft"} and number not in seen:
                     listings.append(request("GET",prefix+"/pulls/"+str(number)))
             rows=pr_tracking.collect(request,repo,branch,listings=listings)
             # Carry forward recent terminal transitions until history catches up.
-            for row in old_rows.values():
-                if row["number"] not in {p["number"] for p in rows} and row.get("merge_state") in {"merged","closed"} and row["number"] not in {p["number"] for p in previous.get("prs",[])}:
-                    rows.append(row)
-            write_json(path,{"repository":repo,"branch":branch,"synced_at":datetime.now(timezone.utc).isoformat(),"prs":rows})
+            # Preserve terminal transitions with their original observation time.
+            terminal = [row for row in old.get("prs",[]) if row.get("merge_state") in {"merged","closed"}] if (old.get("repository"),old.get("branch"))==target else []
+            rows = pr_tracking.merge_observations({"prs":terminal,"synced_at":old.get("synced_at")}, {"prs":rows,"scan_started_at":scan_started})
+            write_json(path,{"repository":repo,"branch":branch,"scan_started_at":scan_started,"synced_at":datetime.now(timezone.utc).isoformat(),"prs":rows})
+            write_active_status("success")
             return 0
-        except (release_acceptance.AcceptanceError,OSError,ValueError,KeyError,TypeError):
+        except (release_acceptance.AcceptanceError,OSError,ValueError,KeyError,TypeError) as exc:
+            write_active_status("failed", str(exc) if isinstance(exc, release_acceptance.AcceptanceError) else type(exc).__name__)
             return 1
 
 
@@ -494,4 +559,4 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     if args[:1] == ["--active"]:
         raise SystemExit(refresh_active(int(args[1]) if len(args) > 1 else None))
-    raise SystemExit(run_refresh(force="--force" in args))
+    raise SystemExit(run_refresh(force="--force" in args, immediate="--now" in args))

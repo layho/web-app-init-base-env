@@ -418,6 +418,33 @@ def failure_report(comments, repo, number, head, base, test):
     return max(reports,key=lambda pair:pair[0])[1] if reports else None
 
 
+def list_updated_prs(github, prefix, since):
+    """GitHub pulls has no since parameter; stop at the overlapping watermark."""
+    rows = {}
+    page = 1
+    while True:
+        batch = github("GET", prefix + "/pulls?state=all&sort=updated&direction=desc&per_page=100&page=" + str(page))
+        if not isinstance(batch, list) or len(batch) > 100:
+            raise ValueError("Invalid updated PR page")
+        before = len(rows)
+        older = False
+        for row in batch:
+            if not isinstance(row, dict) or type(row.get("number")) is not int or row["number"] <= 0:
+                raise ValueError("Invalid PR entry")
+            updated = instant(row.get("updated_at"))
+            if updated is None:
+                raise ValueError("Missing PR update time")
+            if updated < since:
+                older = True
+            else:
+                rows[row["number"]] = row
+        if older or len(batch) < 100:
+            return list(rows.values())
+        if len(rows) == before:
+            raise ValueError("Updated PR pagination did not advance")
+        page += 1
+
+
 def collect(github, repo=None, branch=None, *, cached=None, listings=None):
     current = target() if repo is None else (repo, branch or "main")
     if current is None or not valid_repository(current[0]):
@@ -433,6 +460,7 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
     rows = []
     cached = cached or {}
     for listing in prs:
+        observed_at = datetime.now(timezone.utc).isoformat()
         number = listing["number"]
         # GitHub's list endpoint may omit mergeable/mergeable_state. Refresh
         # open PR details or the UI can silently hide a dirty Draft PR.
@@ -476,7 +504,7 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
                 and old.get("test", {}).get("state") == "success"):
             # Historical success is display evidence, never merge authority.
             # Manual refresh bypasses this cache.
-            rows.append({**old, "title": str(pr.get("title", ""))[:300],
+            rows.append({**old, "observed_at": observed_at, "title": str(pr.get("title", ""))[:300],
                          "linked_issues": explicit_issue_refs(pr.get("body"))})
             continue
         statuses = github("GET", prefix + "/commits/" + head + "/statuses?per_page=100")
@@ -491,7 +519,7 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
             comments = github("GET", prefix + "/issues/" + str(number) + "/comments?per_page=100")
             if isinstance(comments,list):
                 test["failure_report"] = failure_report(comments,repo,number,head,base,test)
-        rows.append({"number": number, "title": str(pr.get("title", ""))[:300],
+        rows.append({"number": number, "observed_at": observed_at, "title": str(pr.get("title", ""))[:300],
                      "created_at": pr.get("created_at"), "github_updated_at": pr.get("updated_at"),
                      "url": "https://github.com/" + repo + "/pull/" + str(number),
                      "owner": str((pr.get("user") or {}).get("login") or "未指定")[:100],
@@ -570,24 +598,48 @@ def snapshot(data=None):
             "can_release_draft": current == (REPO, "preview"),
             "stale": (datetime.now(timezone.utc) - dt).total_seconds() > 600}
 
+def merge_observations(history, active):
+    """Merge by PR identity and observation time, not batch completion.
+
+    An older history scan can finish after a newer active scan. Missing rows
+    are never evidence of deletion; an explicit newer observation replaces
+    a row, including its exact candidate test evidence.
+    """
+    rows = {}
+    stamps = {}
+    for source in (history, active):
+        for row in source.get("prs", []):
+            number = row["number"]
+            seen = instant(row.get("observed_at")) or instant(source.get("scan_started_at")) or instant(source.get("synced_at"))
+            changed = instant(row.get("github_updated_at"))
+            # GitHub update time orders metadata; observation time orders
+            # statuses even when GitHub PR updated_at did not change.
+            order = (changed or datetime.min.replace(tzinfo=timezone.utc),
+                     seen or datetime.min.replace(tzinfo=timezone.utc))
+            if number not in rows or order >= stamps[number]:
+                rows[number] = {**row, **({"observed_at": seen.isoformat()} if seen else {})}
+                stamps[number] = order
+    return sorted(rows.values(), key=lambda p: p["number"], reverse=True)
+
+
 def active_snapshot(data):
-    """Overlay independently fetched current PRs, never erase history on failure."""
+    """Merge independent observations without dropping newly observed PRs."""
     current = target()
     try:
         raw = json.loads((CACHE.parent / "pr-active.json").read_text())
         stamp = instant(raw["synced_at"])
         if not current or (raw["repository"],raw["branch"]) != current or not stamp:
             return data
-        if instant(data.get("synced_at")) and stamp < instant(data["synced_at"]):
+        history_stamp = instant(data.get("synced_at"))
+        if data.get("repository") not in (None,current[0]) or data.get("branch") not in (None,current[1]):
             return data
-        rows = {p["number"]:p for p in data.get("prs",[])}
-        for p in raw["prs"]:
-            rows[p["number"]] = p
+        rows = merge_observations(data, raw)
+        latest = max(stamp, history_stamp) if history_stamp else stamp
         result = snapshot({**data, "repository":current[0],"branch":current[1],
-                           "synced_at":raw["synced_at"],"prs":sorted(rows.values(),key=lambda p:p["number"],reverse=True)})
+                           "synced_at":latest.isoformat(),"prs":rows})
         result["active_synced_at"] = raw["synced_at"]
         result["history_synced_at"] = data.get("synced_at")
-        result["stale"] = (datetime.now(timezone.utc)-stamp).total_seconds()>120
+        result["stale"] = (datetime.now(timezone.utc)-latest).total_seconds()>120
         return result
     except (OSError, ValueError, TypeError, KeyError):
         return data
