@@ -505,7 +505,7 @@ function App() {
           <Button size="small" type="text" style={{maxWidth: 310, overflow: 'hidden', textOverflow: 'ellipsis', color: deployStatus.rollback_failed || /failed|held|unacknowledged|interrupted|mismatch/.test(deployStatus.state) ? '#faad14' : deployStatus.state === 'update_ok' || deployStatus.state === 'update_no_change' ? '#52c41a' : '#8ab4f8'}} aria-label="查看更新及部署详情">
             {deployStatus.rollback_failed ? '回滚后服务恢复未确认' : (deployLabels[deployStatus.state] || '更新状态待核实')}{deployStatus.event && ` · ${new Date(deployStatus.event.at).toLocaleString()} · ${deployStatus.event.sha.slice(0,8)}`}{deployStatus.locked ? ' · 更新中' : ''}
           </Button>
-        </Popover>
+        </Popover>}
         <Button size="small" onClick={() => { brandingForm.setFieldsValue(branding); setSettingsTab('branding'); setSettingsOpen(true) }}>系统设置</Button>
         {runningVersion && !versionUnavailable ? (
           <Tag color="blue" title={runningVersion.running_sha}>
