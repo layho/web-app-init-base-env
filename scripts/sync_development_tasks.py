@@ -40,6 +40,7 @@ def sync(*, force=False, repository=None, request=None, incremental=False, colle
         issues = request("GET", f"/repos/{repository}/issues?{query}")
         if not isinstance(issues, list):
             raise ValueError("Unexpected issue page")
+        before = len(seen)
         for issue in issues:
             if issue["number"] in seen:
                 continue
@@ -60,6 +61,8 @@ def sync(*, force=False, repository=None, request=None, incremental=False, colle
                 tasks[issue["number"]] = task
         if len(issues) < page_size:
             break
+        if len(seen) == before:
+            raise ValueError("Issue pagination did not advance")
         page += 1
 
     data = {"synced_at": datetime.now(timezone.utc).isoformat(), "repository": repository,
@@ -119,7 +122,7 @@ def refresh_status():
             stamp = datetime.fromisoformat(data["updated_at"])
             if datetime.now(timezone.utc) - stamp > timedelta(minutes=15):
                 return {**data, "state": "interrupted",
-                        "force_requested": data.get("force_requested") is True or data.get("state") == "queued"}
+                        "force_requested": data.get("force_requested") is True or (data.get("state") == "queued" and "force_requested" not in data)}
         return data
     except (OSError, ValueError, KeyError, TypeError):
         return {"state": "unknown"}
@@ -187,7 +190,7 @@ class LocalCooldown(release_acceptance.AcceptanceError):
     """A local hold, not a new GitHub response."""
 
 
-def enqueue_refresh():
+def enqueue_refresh(*, full=True):
     folder = development_tasks.CACHE_PATH.parent
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / "task-sync-request.lock").open("a") as gate:
@@ -199,23 +202,24 @@ def enqueue_refresh():
                 return refresh_status()
             if refresh_status().get("state") == "queued":
                 return refresh_status()
+            prior = refresh_status()
+            full = bool(full or prior.get("force_requested") is True)
             held = cooldown()
             if held:
                 write_status({**refresh_status(), "state": "failed", "phase": "rate_limit", "requests": 0,
-                              "force_requested": True, "reason": held["reason"] + "；下次重试 " + held["retry_at"]})
+                              "force_requested": full, "reason": held["reason"] + "；下次重试 " + held["retry_at"]})
                 return refresh_status()
-            prior = refresh_status()
-            write_status({"state": "queued", "requests": 0, "force_requested": True,
+            write_status({"state": "queued", "requests": 0, "force_requested": full,
                           "token_health": prior.get("token_health", {}),
                           "token_health_checked_at": prior.get("token_health_checked_at")})
             try:
                 with (folder / "task-sync-worker.log").open("ab") as log:
-                    subprocess.Popen([sys.executable, "-m", "scripts.sync_development_tasks", "--force"],
+                    subprocess.Popen([sys.executable, "-m", "scripts.sync_development_tasks", "--force" if full else "--now"],
                                      cwd=str(development_tasks.CACHE_PATH.parent.parent),
                                      stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                      start_new_session=True)
             except OSError:
-                write_status({"state": "failed", "reason": "WorkerStartFailed", "force_requested": True})
+                write_status({"state": "failed", "reason": "WorkerStartFailed", "force_requested": full})
             return refresh_status()
 
 
@@ -283,7 +287,7 @@ def publication_history(request, repository, main_sha, tracking, prs):
     return published
 
 
-def run_refresh(force=False):
+def run_refresh(force=False, immediate=False):
     from app import release_acceptance
     folder = development_tasks.CACHE_PATH.parent
     folder.mkdir(parents=True, exist_ok=True)
@@ -296,7 +300,7 @@ def run_refresh(force=False):
         # Acquiring the exclusive worker lock proves no other worker owns
         # the refresh. A leftover running record is therefore recoverable.
         recovering = prior_status.get("state") in {"failed", "interrupted", "running", "queued"}
-        force = force or prior_status.get("state") == "queued" or prior_status.get("force_requested") is True
+        force = force or (prior_status.get("state") == "queued" and prior_status.get("force_requested", True) is True) or prior_status.get("force_requested") is True
         held = cooldown()
         if held:
             write_status({**prior_status, "state": "failed", "phase": "rate_limit", "requests": 0,
@@ -305,7 +309,7 @@ def run_refresh(force=False):
         target = pr_tracking.target()
         previous = development_tasks.snapshot()
         tracking = pr_tracking.snapshot() if target else {}
-        if not force and not recovering and not previous.get("stale") and not tracking.get("stale", True):
+        if not force and not immediate and not recovering and not previous.get("stale") and not tracking.get("stale", True):
             if all(datetime.now(timezone.utc) - datetime.fromisoformat(x["synced_at"]) < development_tasks.REFRESH_INTERVAL for x in (previous, tracking)):
                 return 0
         start = time.monotonic()
@@ -533,9 +537,8 @@ def refresh_active(lock_fd=None):
             # Resolve previously open PRs that just closed/merged, so the fast
             # overlay cannot leave a ghost Draft or pending merge indefinitely.
             previous=pr_tracking.snapshot()
-            old_rows={p["number"]:p for p in previous.get("prs",[])}
-            if (old.get("repository"),old.get("branch"))==target:
-                old_rows.update({p["number"]:p for p in old.get("prs",[])})
+            retained = pr_tracking.merge_observations(previous,old) if (old.get("repository"),old.get("branch"))==target else previous.get("prs",[])
+            old_rows={p["number"]:p for p in retained}
             for number,row in old_rows.items():
                 if row.get("merge_state") in {"open","draft"} and number not in seen:
                     listings.append(request("GET",prefix+"/pulls/"+str(number)))
@@ -556,4 +559,4 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     if args[:1] == ["--active"]:
         raise SystemExit(refresh_active(int(args[1]) if len(args) > 1 else None))
-    raise SystemExit(run_refresh(force="--force" in args))
+    raise SystemExit(run_refresh(force="--force" in args, immediate="--now" in args))
