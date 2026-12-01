@@ -136,6 +136,41 @@ def pr_stage(pr: dict) -> tuple[str, str]:
     return "等待测试", "开发中"
 
 
+def delivery_state(pr):
+    """Separate delivery progress from the narrower local deployment evidence."""
+    merge = pr.get("merge_state")
+    deploy = (pr.get("deployment") or {}).get("state")
+    accepted = (pr.get("acceptance") or {}).get("decision")
+    if merge == "closed":
+        return "closed"
+    if merge != "merged":
+        return "not_merged" if merge in {"open", "draft"} else "unverified"
+    if pr.get("published_in_main"):
+        return "published"
+    if accepted == "rejected":
+        return "rejected"
+    if deploy == "failed":
+        return "failed"
+    if accepted == "accepted":
+        return "awaiting_main"
+    if deploy in {"running", "deployed"}:
+        return "awaiting_acceptance" if pr.get("release_acceptance_enabled") else deploy
+    return "awaiting_deploy"
+
+
+def aggregate_delivery(prs, linked):
+    states = {delivery_state(pr) for pr in prs}
+    if not states:
+        return "closed" if linked else "not_started"
+    if len(states) == 1:
+        return next(iter(states))
+    for state in ("failed", "rejected", "not_merged", "unverified", "awaiting_deploy",
+                  "awaiting_acceptance", "awaiting_main"):
+        if state in states:
+            return state
+    return "deployed" if states <= {"deployed", "running"} else "mixed"
+
+
 def test_failures(prs):
     return [{"number": p["number"], "head": p.get("head"),
              "phase": (p.get("test") or {}).get("phase"),
@@ -218,6 +253,7 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
                           "success" if tests and all(x == "success" for x in tests) else None,
             "merge_state": "merged" if merges and all(x == "merged" for x in merges) else
                            "draft" if "draft" in merges else "open" if merges else "closed" if linked else None,
+            "delivery_state": aggregate_delivery(active, linked),
             "deployment_state": "running" if deploys and all(x == "running" for x in deploys) else
                                 "unverified" if deploys else None,
         })
@@ -242,6 +278,7 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
             "test_failures": test_failures([pr]) if pr.get("merge_state") != "closed" else [],
             "historical_test_failures": test_failures([pr]) if pr.get("merge_state") == "closed" else [],
             "merge_state": pr.get("merge_state", "unknown"),
+            "delivery_state": delivery_state(pr),
             "deployment_state": deploy, "head": pr.get("head"), "base": pr.get("base"),
         })
     return result
@@ -249,7 +286,7 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
 
 def pr_detail(pr: dict) -> dict:
     """Structured evidence for the task's delivery drawer, including history."""
-    return {key: pr.get(key) for key in
+    return {"delivery_state": delivery_state(pr), **{key: pr.get(key) for key in
             ("number", "title", "url", "owner", "head", "base", "test",
              "merge_state", "merge_sha", "merged_at", "deployment", "conflict",
-             "linked_issues", "review_state", "reviewed_at", "accepted_at", "acceptance", "published_in_main")}
+             "linked_issues", "review_state", "reviewed_at", "accepted_at", "acceptance", "published_in_main")}}
