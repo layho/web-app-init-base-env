@@ -239,7 +239,26 @@ build() {
     log 'Reviewed frontend/package-lock.json required'; return 1
   fi
   rm -rf frontend/dist.next || return 1
-  (cd frontend && VITE_BUILD_SHA="$(git rev-parse HEAD)" npm run build -- --outDir dist.next) || return 1
+  local build_output build_rc=0 sha
+  sha="$(git rev-parse HEAD)" || return 1
+  build_output="$(mktemp "$ROOT/logs/.build-output.XXXXXX")" || return 1
+  chmod 600 "$build_output" || { rm -f "$build_output"; return 1; }
+  (cd frontend && VITE_BUILD_SHA="$sha" npm run build -- --outDir dist.next) >"$build_output" 2>&1 || build_rc=$?
+  if test "$build_rc" != 0; then
+    local location
+    while IFS= read -r location; do
+      record_operation frontend_compile_failed "$sha" "$location"
+    done < <(.venv/bin/python -I -c '
+import re,sys
+from pathlib import Path
+for line in Path(sys.argv[1]).read_text(errors="replace").splitlines():
+    m=re.match(r"((?:frontend/)?(?:src|tests)/[A-Za-z0-9_./-]{1,180}\.(?:tsx?|jsx?|mjs|css)\([0-9]{1,7},[0-9]{1,7}\): TS[0-9]{4,5})(?:\s|:|$)",line)
+    if m:
+        print(m[1])
+' "$build_output")
+  fi
+  rm -f "$build_output"
+  test "$build_rc" = 0 || return "$build_rc"
   printf "%s\\n" "$(git rev-parse HEAD)" > frontend/dist.next/build-sha.txt || return 1
   test -s frontend/dist.next/index.html
 }
