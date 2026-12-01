@@ -390,12 +390,12 @@ def request_active_refresh(request: Request, db: Session = Depends(get_db)):
         raise HTTPException(503,"活跃PR同步进程启动失败") from None
 
 @app.post("/api/v1/development-tasks/refresh", status_code=202)
-def request_task_refresh(request: Request, db: Session = Depends(get_db)):
+def request_task_refresh(request: Request, db: Session = Depends(get_db), full: bool = False):
     auth.authorize_session(request, db)
     if not pr_tracking.enabled():
         raise HTTPException(503, "No verified repository")
     from scripts.sync_development_tasks import enqueue_refresh
-    return enqueue_refresh()
+    return enqueue_refresh(full=full)
 
 
 class DraftReleaseIn(BaseModel):
