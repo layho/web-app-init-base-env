@@ -1,0 +1,59 @@
+/* Approved V1 login layout, scoped to the unauthenticated page. */
+.foundation-login {
+  color-scheme: dark;
+  color:#e8eef5;
+  background:#0b1017;
+  font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+  min-height:100vh;min-height:100dvh;
+  display:flex;flex-direction:column;
+}
+.foundation-login *{box-sizing:border-box}
+.foundation-login .login-header{min-height:76px;display:flex;align-items:center;gap:12px;padding:12px clamp(24px,5vw,72px);border-bottom:1px solid #263445}
+.foundation-login .login-header>svg{width:32px;flex:none}
+.foundation-login .login-header>strong{min-width:0;overflow-wrap:anywhere;font-size:16px}
+.foundation-login .login-header>small{margin-left:auto;color:#8193a8;letter-spacing:2px;font-size:12px}
+.foundation-login .login-theme{flex:none}
+.foundation-login .login-theme .ant-select-selector{background:#121b26!important;border-color:#304054!important;color:#e8eef5!important}
+.foundation-login .login-theme .ant-select-arrow{color:#8193a8}
+.foundation-login .login-main{flex:1;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:center;gap:clamp(40px,8vw,120px);max-width:1220px;width:100%;margin:auto;padding:48px clamp(24px,5vw,72px)}
+.foundation-login .login-eyebrow{color:#4295ff;letter-spacing:2px;font-size:12px;font-weight:600}
+.foundation-login h1{font-size:clamp(36px,4vw,60px);line-height:1.25;margin:20px 0;color:#e8eef5;font-weight:700}
+.foundation-login p{color:#8193a8;line-height:1.6}
+.foundation-login .login-art{width:100%;max-width:440px;margin-top:20px}
+.foundation-login .login-card{width:100%;max-width:400px;margin:auto;padding:36px;background:#121b26;border:1px solid #263445;border-radius:12px;min-width:0}
+.foundation-login h2{font-size:26px;margin:0 0 6px;color:#e8eef5;line-height:1.4;font-weight:600}
+.foundation-login .login-subtitle{margin:0 0 28px;font-size:14px;overflow-wrap:anywhere}
+.foundation-login label{display:block;font-size:14px;color:#c4d0df;margin:18px 0 8px}
+.foundation-login .login-field{display:flex;align-items:center;gap:10px;background:#0b121c;border:1px solid #304054;border-radius:8px;padding:0 12px;min-height:48px}
+.foundation-login .login-field:focus-within{border-color:#4295ff;box-shadow:0 0 0 2px #4295ff22}
+.foundation-login .login-field svg{width:18px;flex:none;color:#8193a8}
+.foundation-login input{min-width:0;width:100%;background:none;border:0;color:#e8eef5;font:inherit;outline:0;line-height:1.6}
+.foundation-login input::placeholder{color:#8193a8}
+.foundation-login input:autofill{box-shadow:0 0 0 40px #0b121c inset;color:#e8eef5}
+.foundation-login input:-webkit-autofill{-webkit-box-shadow:0 0 0 40px #0b121c inset;-webkit-text-fill-color:#e8eef5}
+.foundation-login button{font:inherit;cursor:pointer}
+.foundation-login button:disabled{cursor:not-allowed;opacity:.65}
+.foundation-login button:focus-visible{outline:2px solid #75b1ff;outline-offset:3px}
+.foundation-login .login-eye{background:none;border:0;color:#8193a8;padding:8px;display:flex;flex:none}
+.foundation-login .login-submit{width:100%;min-height:48px;background:#347fe8;color:white;border:0;border-radius:8px;margin-top:24px;font-weight:600}
+.foundation-login .login-submit:hover:not(:disabled){background:#4295ff}
+.foundation-login .login-hint{display:flex;align-items:center;justify-content:center;gap:7px;text-align:center;color:#8193a8;font-size:12px;margin-top:20px}
+.foundation-login .login-hint svg{width:16px;height:16px}
+.foundation-login .login-notice{color:#ffb4b4;font-size:13px;line-height:1.6;margin-top:12px;overflow-wrap:anywhere}
+.foundation-login .login-notice.success{color:#79dcb5}
+.foundation-login .login-footer{text-align:center;color:#8193a8;padding:24px;font-size:12px}
+@media(max-width:760px){
+  .foundation-login .login-main{grid-template-columns:minmax(0,1fr);gap:0;padding:24px}
+  .foundation-login .login-intro{display:none}
+  .foundation-login .login-card{padding:28px}
+  .foundation-login .login-header{min-height:64px;flex-wrap:wrap}
+  .foundation-login .login-header>small{font-size:10px}
+  .foundation-login .login-footer{padding:16px}
+}
+@media(max-width:390px){
+  .foundation-login .login-main{padding:16px}
+  .foundation-login .login-card{padding:22px}
+  .foundation-login .login-header{padding-inline:16px;gap:8px}
+  .foundation-login .login-header>small{display:none}
+  .foundation-login .login-theme{margin-left:auto}
+}
