@@ -1294,3 +1294,27 @@ def test_c3_forged_role_wrong_tree_rejected_acceptance_and_frozen_repair(world):
     assert repaired["evidence_copied"] is False
     assert repaired["production_enabled"] is False
     assert any(event["event_type"] == "intervention.recorded" and event["state"] == "AUTHORIZED" for event in events.events)
+
+
+def test_v070_has_no_independent_review_phase_and_retains_exact_test_gate(tmp_path):
+    root = tmp_path / "v070"
+    root.mkdir(mode=0o700)
+    auth, events = AuthDouble(Clock()), EventDouble()
+    scheduler = Scheduler.open(root, auth, events, repo_id=REPO, delivery_flow="v070")
+    version = "0.7.0"
+    boot(scheduler, version)
+    register(scheduler)
+    assert not scheduler.claim_next(version=version, phase="test", caller=caller())["claimed"]
+    assert not scheduler.claim_next(version=version, phase="test", caller=caller(), allow_human=True)["claimed"]
+    with pytest.raises(SchedulerError) as error:
+        scheduler.claim_next(version=version, phase="review", caller=caller())
+    assert error.value.code == "SCHEMA_UNSUPPORTED"
+    run_phase(scheduler, version, "develop")
+    assert not scheduler.advance_serial(version)["advanced"]
+    run_phase(scheduler, version, "test")
+    assert scheduler.advance_serial(version)["advanced"]
+    assert {row["phase"] for row in scheduler.snapshot(version)["rounds"]} == {"develop", "test"}
+
+    legacy = Scheduler.open(root, auth, events, repo_id=REPO)
+    with pytest.raises(ValueError, match="differs from persisted policy"):
+        legacy.claim_next(version=version, phase="review", caller=caller())

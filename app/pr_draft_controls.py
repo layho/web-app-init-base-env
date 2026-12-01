@@ -83,12 +83,13 @@ def release_order_gate(title):
         raise DraftReleaseError(f"版本顺序受阻：当前正式版 V{'.'.join(map(str,current))}，请先完成 V{current[0]}.{current[1]}.{current[2] + 1} 的测试与发布")
 
 
-def mark_ready(node_id):
+def mark_ready(node_id, *, token=None):
     if not isinstance(node_id, str) or not re.fullmatch(r"PR_[A-Za-z0-9_]+", node_id):
         raise DraftReleaseError("PR 标识无效，不能解除 Draft")
     # Feedback tokens commonly grant Issues write but not Pull requests write.
     # A dedicated owner PR token can be supplied independently.
-    token = release_acceptance.github_token()
+    if token is None:
+        token = release_acceptance.github_token()
     if not token:
         raise DraftReleaseError("GH-TOKEN-MISSING：基座服务未配置 GitHub Token，无法解除 Draft")
     data = json.dumps({
@@ -173,3 +174,45 @@ def release(number, expected_head):
             "merge_blocked": conflict,
             "message": "已解除 Draft，但当前存在冲突，需修复后才能进入测试与自动合并" if conflict
                        else "已解除 Draft，等待新基线 MacCI 测试及自动合并"}
+
+
+def promote_development_ready(*, read_pull, change_draft, number, repository, branch, author,
+                              expected_head, local_check_head, paused):
+    """Converge the trusted Core's completed local check to a Ready PR.
+
+    The caller provides the project-authorized GitHub transport and a verified
+    local check binding. This operation never merges or modifies another ref.
+    """
+    if type(paused) is not bool or paused:
+        raise DraftReleaseError("任务已暂停，保留当前 Draft 状态")
+    if (not isinstance(expected_head, str) or SHA.fullmatch(expected_head) is None
+            or expected_head != local_check_head):
+        raise DraftReleaseError("本地测试记录与当前 HEAD 不一致")
+    if type(number) is not int or not 1 <= number <= 1_000_000:
+        raise DraftReleaseError("PR 编号无效")
+
+    def exact(pr):
+        head, base = pr.get("head") or {}, pr.get("base") or {}
+        if (pr.get("number") != number or pr.get("state") != "open"
+                or type(pr.get("draft")) is not bool
+                or (pr.get("user") or {}).get("login") != author
+                or head.get("sha") != expected_head
+                or (head.get("repo") or {}).get("full_name") != repository
+                or (base.get("repo") or {}).get("full_name") != repository
+                or base.get("ref") != branch):
+            raise DraftReleaseError("PR 或当前候选已变化，无法确认 Ready")
+        return pr
+
+    original = exact(read_pull(number))
+    if original["draft"] is False:
+        return {"ready": True, "head": expected_head, "changed": False}
+    try:
+        change_draft(original.get("node_id"))
+    except DraftReleaseError:
+        # The network reply may be lost after GitHub has applied the write.
+        if exact(read_pull(number))["draft"] is True:
+            raise
+    else:
+        if exact(read_pull(number))["draft"] is True:
+            raise DraftReleaseError("GitHub 尚未确认 Ready，待自动对账")
+    return {"ready": True, "head": expected_head, "changed": True}

@@ -1,5 +1,7 @@
 """Durable host registration, resource configuration and source delivery."""
 
+from __future__ import annotations
+
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -83,10 +85,11 @@ class Principal:
     environment: str | None = None
     enrolled: bool = False
     macci: bool = False
+    agent: str | None = None
 
     @property
     def controller(self):
-        return self.project is None
+        return self.project is None and self.agent is None
 
 
 def identifier(value):
@@ -169,6 +172,9 @@ class Store:
                             (fingerprint,)).fetchone()
         if runner:
             return Principal(runner["project"], runner["environment"], macci=True)
+        actor = db.execute("SELECT agent FROM executor_credentials WHERE credential = ?", (fingerprint,)).fetchone()
+        if actor:
+            return Principal(agent=actor["agent"])
         raise ServiceError(401, "invalid credential")
 
     def register(self, db, project, env, repo):

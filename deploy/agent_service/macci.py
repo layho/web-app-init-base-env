@@ -5,6 +5,7 @@ import re
 import secrets
 import sqlite3
 
+from .execution import request_repair
 from .store import ServiceError, bounded_integer, digest, environment, identifier, repository
 
 SCHEMA = """
@@ -134,7 +135,7 @@ def result(db, principal, data):
             raise ServiceError(409, "MacCI run already has a different result")
         return {"sequence": existing["sequence"]}
     candidate = db.execute(
-        """SELECT c.sequence, c.task FROM macci_candidates c JOIN projects p ON p.id = c.project
+        """SELECT c.sequence, c.task, c.current FROM macci_candidates c JOIN projects p ON p.id = c.project
            WHERE c.project = ? AND c.environment = ? AND p.repository = ?
                  AND c.pr = ? AND c.head = ? AND c.base = ? AND c.merge = ? AND c.tree = ?""",
         (principal.project, principal.environment, repository(data["repository"]), *exact(data)),
@@ -143,6 +144,8 @@ def result(db, principal, data):
         raise ServiceError(409, "MacCI task does not match a registered exact candidate")
     sequence = db.execute("INSERT INTO macci_results (run_id, candidate, document) VALUES (?, ?, ?)",
                           (data["run_id"], candidate["sequence"], document)).lastrowid
+    if candidate["current"]:
+        request_repair(db, data, candidate["sequence"])
     return {"sequence": sequence}
 
 

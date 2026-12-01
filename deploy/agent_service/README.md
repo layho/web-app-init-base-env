@@ -39,3 +39,15 @@ python3 -m deploy.agent_service.github --socket /private/tmp/base-agent-demo/ser
 隔离验证时，可在 MacCI 私有目录建立 `0600` 的 `agent-service.json`，结构为 `{"owner/repo":{"socket":"/absolute/agent.sock","token_file":"/absolute/macci-token"}}`。配置涉及既有 Runner 仓库规则，启用项目必须先完成调度权交接。已配置项目仅测试 Agent Service 中排队的精确候选。其他项目继续按旧处理。测试结束先写 MacCI 本地持久结果，再同步公共服务及 GitHub。网络未知会保留原测试结果，续投时核对候选，无需重测；两个目的地各自确认。配置和部署新 Runner 走现有可信升级流程。
 
 当前已在隔离进程验证上报、镜像失败重试和跨项目拒绝。正式宿主尚未启用此路由，Core 消费以及通过回执自动修复、部署仍待接线。
+
+## Codex 执行及 Ready 契约
+
+`codex.invoke` 在预先登记的独立任务工作区运行 Codex，支持精确会话 ID 恢复、结构化会话事件、显式模型/推理档位和进程组超时清理。独立工作 UID 的认证目录由宿主配置；受控代理只用于提供方请求，工具 Shell 的网络默认关闭。Agent 的回复只提供开发与诊断信息。真正的本地前置检查、正式测试和发布由可信调用方记录。
+
+Core 的 V0.7 调度模式在首次创建隔离账本时绑定。完成开发自查及本地测试后，Ready 操作核对仓库、目标分支、PR、作者和 exact Head，超时后读取 GitHub 状态再决定下一步。Ready 后的正式测试仍以 MacCI 精确回执为准。既有调度账本需要显式交接。
+
+宿主控制实例通过 `/v1/execution/credential` 发放执行实例专用凭据，通过 `/v1/execution/grant` 绑定该实例可访问的项目与环境。隔离应用可以通过 `/v1/execution/automatic` 开启登记 GitHub 来源自动入队，也可以由 Core 明确请求处理某个已收录来源事件。未授权或未配置 Agent 时，新路径不占用执行资源。
+
+`python3 -m deploy.agent_service.executor --watch …` 从宿主领取执行租约，在预置的 `<workspace-root>/<project>/<environment>/<task>` Git 工作区运行。宿主、实例、账户上限在同一事务检查，测试及用户验收不占执行槽。编译、前端或 pytest 失败的当前精确 MacCI 回执会在一个事务内唤醒原 Agent 会话，重复回执及过期候选不会产生新的执行。执行器必须使用独立非生产 UID 和宿主可信启动器，正式路径通过 `--token-fd` 获取凭据。实际 MacCI 通过、自动部署以及发布仍由 Core/HostOps 处理。
+
+已验证的阶段包括真实 GitHub 只读采集与重投去重、真实 Codex 临时仓库修改及同一会话恢复、隔离服务自动领取与实际 Codex 执行。正式 W03 闭环、运行时交接和宿主部署未完成。进程失联后未确认旧执行停止时保留租约围栏，自动对账、跨 Agent 接管和宿主重启恢复留待后续联调。

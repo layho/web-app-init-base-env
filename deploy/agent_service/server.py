@@ -12,7 +12,7 @@ import socketserver
 import stat
 import sys
 
-from . import macci
+from . import execution, macci
 from .polling import load_sources, start_polling
 from .store import PROTOCOL, ServiceError, Store
 
@@ -35,7 +35,15 @@ ROUTES = {
 }
 
 
-MACCI_ROUTES = {
+HOST_ROUTES = {
+    ("POST", "/v1/execution/automatic"): ("controller", execution.automatic, ("project", "environment", "enabled")),
+    ("POST", "/v1/execution/credential"): ("controller", execution.provision, ("agent", "enabled")),
+    ("POST", "/v1/execution/grant"): ("controller", execution.allow, ("agent", "project", "environment", "enabled")),
+    ("POST", "/v1/execution/request"): ("application", execution.request_development, ("sequence",)),
+    ("POST", "/v1/execution/claim"): ("executor", execution.claim, ()),
+    ("POST", "/v1/execution/heartbeat"): ("executor", execution.heartbeat, ("id", "generation", "lease", "session")),
+    ("POST", "/v1/execution/stop"): ("executor", execution.stop, ("id", "generation", "lease")),
+    ("POST", "/v1/execution/finish"): ("executor", execution.finish, ("id", "generation", "lease", "outcome")),
     ("POST", "/v1/macci/credential"): ("controller", macci.install_credential, ("project", "environment", "enabled")),
     ("POST", "/v1/macci/candidate"): ("controller", macci.register_candidate, None),
     ("POST", "/v1/macci/resolve"): ("macci", macci.runner_candidate, None),
@@ -48,7 +56,7 @@ MACCI_ROUTES = {
 def dispatch(store, method, path, token, data):
     if (method, path) == ("GET", "/v1/health"):
         return {"protocol": PROTOCOL}
-    route = ROUTES.get((method, path)) or MACCI_ROUTES.get((method, path))
+    route = ROUTES.get((method, path)) or HOST_ROUTES.get((method, path))
     if route is None:
         raise ServiceError(404, "unknown endpoint")
     role, operation, fields = route
@@ -56,12 +64,21 @@ def dispatch(store, method, path, token, data):
         raise ServiceError(400, "invalid request fields")
     with store.transaction() as db:
         principal = store.authenticate(db, token)
-        actual_role = "controller" if principal.controller else "macci" if principal.macci else "application"
+        if principal.controller:
+            actual_role = "controller"
+        elif principal.macci:
+            actual_role = "macci"
+        else:
+            actual_role = "executor" if principal.agent else "application"
         if actual_role != role:
             raise ServiceError(403, "credential is out of scope")
         if actual_role == "application" and not principal.enrolled and operation != "enroll":
             raise ServiceError(403, "application must enroll with its installation identity")
         arguments = (data,) if fields is None else tuple(data[key] for key in fields)
+        if operation == "ingest":
+            receipt = store.ingest(db, principal, data)
+            execution.from_source(db, principal, data["source"], receipt["sequence"])
+            return receipt
         if isinstance(operation, str):
             operation = getattr(store, operation)
         if actual_role == "controller":
@@ -184,7 +201,7 @@ def serve(socket_path, state, host, token_path=None, source_config=None):
                         or token_stat.st_mode & 0o077 or token_stat.st_size > 80):
                     raise RuntimeError("unsafe controller credential file")
                 token = token_path.read_text(encoding="ascii").strip()
-            store.initialize(host, token, extensions=macci.SCHEMA)
+            store.initialize(host, token, extensions=macci.SCHEMA + execution.SCHEMA)
             try:
                 socket_stat = socket_path.lstat()
             except FileNotFoundError:

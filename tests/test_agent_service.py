@@ -356,3 +356,64 @@ def test_installed_runner_contract_delivers_without_retesting_on_mirror_failure(
     assert worker.flush("github-token")
     assert mirrored == [receipt]
     assert call("macci/results", token=app)["results"] == first
+
+
+def test_execution_routes_current_macci_failure_to_original_session(service, tmp_path):
+    from deploy.agent_service.codex import Turn
+    from deploy.agent_service.executor import run_once
+
+    call, provision, _, _, socket, _ = service
+    app = provision("a", "preview", "example/a")
+    other = provision("b", "preview", "example/b")
+    call("resources", account="account1", concurrency=1)
+    for agent in ("codex1", "codex2"):
+        call("resources", agent=agent, vendor="codex", account="account1", model=None, effort=None, enabled=True)
+    worker = call("execution/credential", agent="codex1", enabled=True)["token"]
+    second = call("execution/credential", agent="codex2", enabled=True)["token"]
+    for project, agent in (("a", "codex1"), ("a", "codex2"), ("b", "codex2")):
+        call("execution/grant", project=project, environment="preview", agent=agent, enabled=True)
+    call("source", project="a", source="issues", kind="github", location="example/a",
+         scope="ready", environment="preview")
+    call("execution/automatic", project="a", environment="preview", enabled=True)
+    origin = call("events", token=app, source="issues", external_id="4", event_id="opened",
+                  payload={"title": "Add feature"})
+    with pytest.raises(RequestError, match="outside this application"):
+        call("execution/request", token=other, sequence=origin["sequence"])
+    task_dir = tmp_path / "a" / "preview" / origin["task"]
+    (task_dir / ".git").mkdir(parents=True)
+    session = "11111111-1111-1111-1111-111111111111"
+    observed = []
+
+    def worker_turn(_binary, worktree, _home, _codex_home, prompt, **options):
+        assert worktree == task_dir
+        assert "Add feature" in prompt
+        assert request(socket, "/v1/execution/claim", token=second, data={})["assignment"] is None
+        options["on_session"](session)
+        observed.append((prompt, options["session"]))
+        return Turn(session, "changed", {})
+
+    kwargs = dict(workspace_root=tmp_path, binary=tmp_path, home=tmp_path,
+                  codex_home=tmp_path, run_turn=worker_turn)
+    result = run_once(socket, worker, **kwargs)
+    assert result["outcome"] == "completed"
+    job = call("execution/request", token=app, sequence=origin["sequence"])
+    assert result["execution"] == job["execution"]
+
+    candidate = dict(repository="example/a", project="a", environment="preview", task=origin["task"],
+                     pr=4, head="a" * 40, base="b" * 40, merge="c" * 40, tree="d" * 40)
+    call("macci/candidate", **candidate)
+    runner = call("macci/credential", project="a", environment="preview", enabled=True)["token"]
+    failure = dict(candidate, run_id="e" * 32, state="failure", phase="pytest-failed",
+                   started_at=1, finished_at=2, failures=[{"test": "test_triggered"}])
+    call("macci/results", token=runner, **failure)
+    call("macci/results", token=runner, **failure)
+    assert request(socket, "/v1/execution/claim", token=second, data={})["reason"] == "empty"
+    repair = run_once(socket, worker, **kwargs)
+    assert repair["execution"] != job["execution"]
+    assert repair["outcome"] == "completed"
+    assert [item[1] for item in observed] == [None, session]
+    assert "test_triggered" in observed[1][0]
+    newer = {**candidate, "head": "f" * 40, "merge": "1" * 40}
+    call("macci/candidate", **newer)
+    call("macci/results", token=runner, **{**failure, "run_id": "2" * 32})
+    assert request(socket, "/v1/execution/claim", token=worker, data={})["reason"] == "empty"
