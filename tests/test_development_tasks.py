@@ -616,3 +616,85 @@ def test_delivery_state_prioritizes_publication_and_real_acceptance():
     issue = {"number": 42, "status": "开发中", "linked_prs": [259]}
     row = development_tasks.unified_tasks([issue], {"prs": [accepted]})[0]
     assert row["delivery_state"] == "awaiting_main"
+
+
+def test_history_completion_cannot_remove_new_pr_or_overwrite_newer_head(tmp_path, monkeypatch):
+    from app import pr_tracking
+    monkeypatch.setattr(pr_tracking, "CACHE", tmp_path / "pr.json")
+    monkeypatch.setattr(pr_tracking, "target", lambda: ("owner/repo", "main"))
+    now = datetime.now(timezone.utc)
+    old = (now-timedelta(seconds=40)).isoformat()
+    newer = (now-timedelta(seconds=20)).isoformat()
+    history = {"repository":"owner/repo","branch":"main","synced_at":now.isoformat(),
+               "scan_started_at":old,"prs":[
+                   {"number":1,"merge_state":"merged","observed_at":old},
+                   {"number":2,"merge_state":"open","head":"a"*40,"observed_at":old,
+                    "github_updated_at":old,"test":{"state":"failure"}},
+                   {"number":3,"merge_state":"merged","observed_at":now.isoformat(),
+                    "github_updated_at":now.isoformat()},
+               ]}
+    active = {"repository":"owner/repo","branch":"main","synced_at":newer,"prs":[
+        {"number":2,"merge_state":"open","head":"b"*40,"observed_at":newer,
+         "github_updated_at":newer,"test":{"state":"pending"}},
+        {"number":3,"merge_state":"open","observed_at":newer,"github_updated_at":newer},
+        {"number":4,"merge_state":"draft","observed_at":newer},
+    ]}
+    (tmp_path/"pr-active.json").write_text(json.dumps(active))
+    result=pr_tracking.active_snapshot(history)
+    rows={p["number"]:p for p in result["prs"]}
+    assert set(rows)=={1,2,3,4}
+    assert rows[2]["head"]=="b"*40 and rows[2]["test"]["state"]=="pending"
+    assert rows[3]["merge_state"]=="merged"
+
+
+def test_issue_delta_retains_absent_records_and_preserves_watermark_on_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(development_tasks,"CACHE_PATH",tmp_path/"tasks.json")
+    repo="owner/repo"
+    initial={**ISSUE,"number":42,"comments":0}
+    new={**ISSUE,"number":43,"comments":0}
+    sync_development_tasks.sync(force=True,repository=repo,request=lambda *a:[initial],incremental=True)
+    before=development_tasks.snapshot()
+    def request(method,path):
+        assert "since=" in path
+        return [new]
+    sync_development_tasks.sync(force=True,repository=repo,request=request,incremental=True)
+    after=development_tasks.snapshot()
+    assert {row["number"] for row in after["tasks"]}=={42,43}
+    assert after["last_full_at"]==before["last_full_at"]
+    with pytest.raises(OSError):
+        sync_development_tasks.sync(force=True,repository=repo,request=lambda *a: (_ for _ in ()).throw(OSError("offline")),incremental=True)
+    assert development_tasks.snapshot()["scan_started_at"]==after["scan_started_at"]
+    assert {row["number"] for row in development_tasks.snapshot()["tasks"]}=={42,43}
+
+
+def test_active_sync_failure_is_durable_and_keeps_existing_snapshot(tmp_path, monkeypatch):
+    from app import pr_tracking
+    monkeypatch.setattr(development_tasks,"CACHE_PATH",tmp_path/"tasks.json")
+    monkeypatch.setattr(pr_tracking,"target",lambda:("owner/repo","main"))
+    monkeypatch.setattr(sync_development_tasks,"cooldown",lambda *a:None)
+    path=tmp_path/"pr-active.json"
+    saved={"repository":"owner/repo","branch":"main",
+           "synced_at":(datetime.now(timezone.utc)-timedelta(minutes=1)).isoformat(),
+           "prs":[{"number":265,"merge_state":"open"}]}
+    path.write_text(json.dumps(saved))
+    def fail(*args):
+        raise OSError("private detail")
+    monkeypatch.setattr(sync_development_tasks.release_acceptance,"github",fail)
+    assert sync_development_tasks.refresh_active()==1
+    result=sync_development_tasks.active_refresh_status()
+    assert result["state"]=="failed" and result["reason"]=="OSError"
+    assert json.loads(path.read_text())==saved
+    sync_development_tasks.write_active_status("success")
+    assert sync_development_tasks.active_refresh_status()["state"]=="success"
+
+
+def test_pr_delta_stops_at_overlap_cutoff():
+    from app import pr_tracking
+    now=datetime.now(timezone.utc)
+    calls=[]
+    def request(method,path):
+        calls.append(path)
+        return [{"number":2,"updated_at":now.isoformat()},
+                {"number":1,"updated_at":(now-timedelta(minutes=5)).isoformat()}]
+    assert [p["number"] for p in pr_tracking.list_updated_prs(request,"/repos/owner/repo",now-timedelta(minutes=2))]==[2]
+    assert len(calls)==1 and "sort=updated" in calls[0]
