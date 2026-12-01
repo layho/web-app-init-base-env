@@ -1,7 +1,7 @@
 /// <reference types="vite/client" />
 import React, { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { AppstoreOutlined, HistoryOutlined, ProfileOutlined, CloudDownloadOutlined, UnorderedListOutlined, ProjectOutlined } from '@ant-design/icons'
+import { AppstoreOutlined, HistoryOutlined, ProfileOutlined, CloudDownloadOutlined, UnorderedListOutlined } from '@ant-design/icons'
 import { Alert, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Form, Image, Input, Layout, Modal, Popover, Select, Space, Table, Tag, Typography, theme } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import 'antd/dist/reset.css'
@@ -9,9 +9,8 @@ import { ReleasePage, SystemLogPage } from './OperationsPage'
 import type { ReleaseHistory, SystemLogs } from './OperationsPage'
 import { DevelopmentTasksPage, workbenchMetrics } from './DevelopmentTasksPage'
 import type { TaskSnapshot } from './DevelopmentTasksPage'
-import { ProjectInfoPage } from './ProjectInfoPage'
+import { FoundationVersionPanel } from './ProjectInfoPage'
 import type { ProjectInfo } from './ProjectInfoPage'
-import { UsageGuidePage } from './v2/usage-guide/UsageGuidePage'
 import { WorkbenchPage } from './v2/workbench/WorkbenchPage'
 import { overviewEvidence } from './v2/workbench/facts'
 import { HostOpsPage } from './HostOpsPage'
@@ -69,7 +68,6 @@ const basePreview = import.meta.env.VITE_BASE_PREVIEW === "1"
 const appName = basePreview ? "基座验收中心" : "Web App Foundation"
 const navigation = [
   { key: 'workspace', label: '工作台', icon: <AppstoreOutlined /> },
-  { key: 'project', label: '使用指南', icon: <ProjectOutlined /> },
   { key: 'tasks', label: '开发任务', icon: <UnorderedListOutlined /> },
   { key: 'releases', label: '更新记录', icon: <HistoryOutlined /> },
   { key: 'logs', label: '运行诊断', icon: <ProfileOutlined /> },
@@ -102,7 +100,7 @@ function App() {
   const [session, setSession] = useState<Session | null>(null)
   const [branding, setBranding] = useState<AppBranding>({ workspace_name: appName, reference_name: appName })
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsTab, setSettingsTab] = useState<'branding' | 'password'>('branding')
+  const [settingsTab, setSettingsTab] = useState<'branding' | 'password' | 'foundation'>('branding')
   const [settingsSaving, setSettingsSaving] = useState(false)
   const [brandingForm] = Form.useForm<AppBranding>()
   const [passwordForm] = Form.useForm<{current_password: string; new_password: string; confirm_password: string}>()
@@ -460,7 +458,7 @@ function App() {
     setSelectedFeedbackId(null)
     setNotice(null)
     if (key === 'feedback') void loadFeedback()
-    if (key === 'releases' || key === 'logs' || key === 'tasks' || key === 'project') void loadOperations(key)
+    if (key === 'releases' || key === 'logs' || key === 'tasks') void loadOperations(key)
   }
 
   if (loading) return <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center' }}>正在验证登录状态…</div>
@@ -531,16 +529,17 @@ function App() {
         <Typography.Paragraph>即将请求 Mac mini 更新器部署当前应用最新 {updateCheck?.branch} 提交，可能执行测试、构建和重启。五分钟自动更新机制不受影响。</Typography.Paragraph>
         <Typography.Paragraph>目标 SHA：<Typography.Text code>{updateCheck?.remote_sha}</Typography.Text></Typography.Paragraph>
       </Modal>
-      <Modal title="系统设置" open={settingsOpen} footer={null} onCancel={() => setSettingsOpen(false)} destroyOnHidden>
-        <Space style={{marginBottom:16}}>
+      <Modal title="系统设置" width={settingsTab === 'foundation' ? 760 : 520} open={settingsOpen} footer={null} onCancel={() => setSettingsOpen(false)} destroyOnHidden>
+        <Space wrap style={{marginBottom:16}}>
           <Button type={settingsTab === 'branding' ? 'primary' : 'default'} onClick={() => setSettingsTab('branding')}>名称设置</Button>
           <Button type={settingsTab === 'password' ? 'primary' : 'default'} onClick={() => setSettingsTab('password')}>修改密码</Button>
+          <Button type={settingsTab === 'foundation' ? 'primary' : 'default'} onClick={() => {setSettingsTab('foundation');void loadOperations('project')}}>基座升级</Button>
         </Space>
         {settingsTab === 'branding' ? <Form form={brandingForm} layout="vertical" onFinish={saveBranding}>
           <Form.Item name="workspace_name" label="工作台名称" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Form.Item name="reference_name" label="引用名称（浏览器 Title）" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Button type="primary" htmlType="submit" loading={settingsSaving}>保存</Button>
-        </Form> : <Form form={passwordForm} layout="vertical" onFinish={changePassword}>
+        </Form> : settingsTab === 'foundation' ? <FoundationVersionPanel info={projectInfo?.foundation_version} loading={loadingOperations === 'project'} onRefresh={() => void loadOperations('project', true)} /> : <Form form={passwordForm} layout="vertical" onFinish={changePassword}>
           <Form.Item name="current_password" label="当前密码" rules={[{required:true}]}><Input.Password autoComplete="current-password"/></Form.Item>
           <Form.Item name="new_password" label="新密码（至少12位）" rules={[{required:true,min:12,max:256}]}><Input.Password autoComplete="new-password"/></Form.Item>
           <Form.Item name="confirm_password" label="确认新密码" dependencies={['new_password']}
@@ -556,8 +555,6 @@ function App() {
           <WorkbenchPage embedded {...overviewEvidence(developmentTasks,deployStatus,systemLogs?.events ?? null)} metrics={workbenchMetrics(developmentTasks)} snapshotAt={developmentTasks?.synced_at} snapshotStale={developmentTasks?.stale ?? true} project={projectInfo} running={versionUnavailable ? null : runningVersion} versions={{running: versionUnavailable ? null : runningVersion?.version}} />
           <Space wrap><Button onClick={() => void loadOperations('tasks', true)} loading={loadingOperations === 'tasks'}>刷新任务数据</Button><Button type="primary" onClick={() => navigate('tasks')}>开发任务</Button><Button onClick={() => {navigate('feedback');setFeedbackOpen(true)}}>提交需求</Button><Button onClick={() => navigate('releases')}>更新记录</Button><Button onClick={() => navigate('logs')}>运行诊断</Button></Space>
         </Space>
-      ) : page === 'project' ? (
-        <Space direction="vertical" size="middle" style={{width:'100%'}}><UsageGuidePage embedded onNavigate={key => navigate(key === 'guide' ? 'project' : key === 'diagnostics' ? 'logs' : key)} project={projectInfo} loading={loadingOperations === 'project'} running={versionUnavailable ? null : runningVersion} /><Card title="详细配置与原操作指南"><ProjectInfoPage data={projectInfo} loading={loadingOperations === 'project'} issueBase={githubIssues} onOpenTasks={() => navigate('tasks')} onRefresh={() => void loadOperations('project', true)} /></Card></Space>
       ) : page === 'tasks' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
           <Space wrap><Button type="primary" onClick={() => {navigate('feedback');setFeedbackOpen(true)}}>提交需求</Button><Button onClick={() => navigate('feedback')}>需求与反馈记录</Button></Space>
