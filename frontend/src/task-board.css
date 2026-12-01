@@ -39,3 +39,8 @@
 .task-tile-footer { display:flex; justify-content:flex-end; border-top:1px solid #edf1f5; padding-top:4px; }
 @container (max-width:600px) { .task-board { grid-template-columns:1fr; } .task-kpis { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media(max-width:767px) { .task-toolbar { padding:8px; } .task-heading strong { font-size:20px; } .task-heading small { display:none; } .task-search { width:min(230px,100%); } }
+
+.workspace-content .task-heading strong { color: #e8eaed; }
+.workspace-content .task-heading small { color: #aeb8c5; }
+.workspace-content .task-tile-title { color: #e8eaed !important; }
+.workspace-content .task-meta, .workspace-content .task-stage { color: #aeb8c5; }
