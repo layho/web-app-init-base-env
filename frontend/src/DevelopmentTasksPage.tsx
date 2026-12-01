@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { receiptPresentation } from './macciReceiptView'
 import type { ReceiptDiagnostic } from './macciReceiptView'
 import { AppstoreOutlined, UnorderedListOutlined, ReloadOutlined, UserOutlined, BranchesOutlined, ClockCircleOutlined, RightOutlined } from '@ant-design/icons'
@@ -104,7 +104,50 @@ function receiptStatus(row: PRRecord, stale: boolean) {
     return <Tag color="warning" title={detail.hint}>成功信号 · {detail.label}</Tag>
   return ciTag(row.test.state)
 }
-function PRTrackingPage({data, tasks, onRefresh, onReleaseDraft, onRequestRepair, selectedNumber, setSelectedNumber}: {data: PRTracking; tasks: DevelopmentTask[]; onRefresh: () => void; onReleaseDraft: (number: number, head: string) => Promise<void>; onRequestRepair: (number: number, head: string, base: string) => Promise<{url: string; created: boolean}>; selectedNumber:number|null; setSelectedNumber:(number:number|null)=>void}) {
+type FailureDetail = {delivery:'delivered'|'queued'|'missing'|'unavailable';report?:PRRecord['test']['failure_report'];log?:{lines:string[];source:string;filtered:boolean}|null}
+type FailureApi = {detail:(number:number,head:string,base:string,signal:AbortSignal)=>Promise<FailureDetail>;retry:(number:number,head:string,base:string)=>Promise<{state:string}>}
+
+function FailureReceiptPanel({row,stale,api,onRefresh}:{row:PRRecord;stale:boolean;api:FailureApi;onRefresh:()=>void}) {
+  const ref=useRef(api);ref.current=api
+  const [detail,setDetail]=useState<FailureDetail|null>(null)
+  const [error,setError]=useState('')
+  const [notice,setNotice]=useState('')
+  const [loading,setLoading]=useState(false)
+  const [sending,setSending]=useState(false)
+  const [revision,setRevision]=useState(0)
+  const base=row.base
+  const report=row.test.failure_report
+  const eligible=!stale&&!!base&&['open','draft'].includes(row.merge_state)&&['failure','error'].includes(row.test.state)
+  useEffect(()=>{
+    setDetail(null);setError('')
+    if(!eligible||!base){setLoading(false);return}
+    const controller=new AbortController();setLoading(true)
+    ref.current.detail(row.number,row.head,base,controller.signal).then(value=>{if(!controller.signal.aborted)setDetail(value)}).catch(e=>{if(!controller.signal.aborted)setError(e instanceof Error?e.message:'读取失败日志失败')}).finally(()=>{if(!controller.signal.aborted)setLoading(false)})
+    return()=>controller.abort()
+  },[eligible,row.number,row.head,base,row.test.finished_at,report?.run_id,revision])
+  async function retry(){
+    if(!base||!eligible||sending||detail?.delivery!=='queued')return
+    setSending(true);setError('');setNotice('')
+    try{const result=await ref.current.retry(row.number,row.head,base);setNotice(result.state==='delivered'?'GitHub 已确认回执送达':'已请求发送器重试；以 GitHub 实际回执为准。');setRevision(n=>n+1);onRefresh()}
+    catch(e){setError(e instanceof Error?e.message:'重新发送失败')}
+    finally{setSending(false)}
+  }
+  const actual=detail?.report??report
+  const status=actual?'回执已发 · 等待修复':detail?.delivery==='queued'?'回执待发送 / 发送未确认':detail?.delivery==='missing'?'未找到待发送回执':detail?.delivery==='unavailable'?'回执队列不可读取':'回执尚未核实'
+  return <Card size="small" title="失败日志与回执" extra={<Space wrap><Button size="small" loading={loading} onClick={()=>{setRevision(n=>n+1);onRefresh()}}>刷新</Button><Button size="small" type="primary" loading={sending} disabled={!eligible||detail?.delivery!=='queued'} onClick={()=>void retry()}>重新发送</Button></Space>}>
+    <Flex vertical gap={8}>
+      <Tag color={actual?'blue':'warning'}>{stale?'快照过期 · '+status:status}</Tag>
+      {error&&<Alert type="error" showIcon message={error}/>}
+      {notice&&<Alert type="info" showIcon message={notice}/>}
+      <Typography.Text type="secondary">重新发送仅触发现有回执发送器，不会重新测试或改变合并门禁。已发送表示 GitHub 有匹配回执，不代表 Agent 已领取。</Typography.Text>
+      {actual&&<><Typography.Text type="secondary">运行 ID：{actual.run_id}</Typography.Text>{actual.failures.map((item,i)=><Typography.Text key={i} code>{item.file}{item.line?':'+item.line+':'+item.column:''}{item.test?'::'+item.test:''} · {item.category}</Typography.Text>)}</>}
+      {detail?.log?.lines.length?<pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:320,overflow:'auto',margin:0}}>{detail.log.lines.join('\n')}</pre>:<Typography.Text type="secondary">{loading?'正在读取本次失败日志…':'未取得可核实的本次本机失败日志。'}</Typography.Text>}
+      <Typography.Text type="secondary">只显示匹配当前测试的安全诊断字段（文件、行号、异常类别、有限断言与编译错误）；不展示凭据或任意原始文本。</Typography.Text>
+    </Flex>
+  </Card>
+}
+
+function PRTrackingPage({data, tasks, onRefresh, onReleaseDraft, onRequestRepair, failureApi, selectedNumber, setSelectedNumber}: {failureApi:FailureApi;data: PRTracking; tasks: DevelopmentTask[]; onRefresh: () => void; onReleaseDraft: (number: number, head: string) => Promise<void>; onRequestRepair: (number: number, head: string, base: string) => Promise<{url: string; created: boolean}>; selectedNumber:number|null; setSelectedNumber:(number:number|null)=>void}) {
   const [prSearch,setPrSearch]=useState('')
   const visiblePRs=[...data.prs].filter(p=>matchesSearch(prSearch,[p.number,p.title,p.head,p.base,p.merge_sha,p.head_branch,p.base_branch,ciLabels[p.test.state],phaseLabels[p.test.phase??''],mergeLabels[p.merge_state],deployLabels[p.deployment.state],...tasks.filter(t=>t.pr_numbers?.includes(p.number)).flatMap(t=>[t.number,t.title,t.owner])])).sort((a,b)=>Number(['open','draft'].includes(b.merge_state))-Number(['open','draft'].includes(a.merge_state))||b.number-a.number)
   const [repairNumber, setRepairNumber] = useState<number | null>(null)
@@ -214,6 +257,7 @@ function PRTrackingPage({data, tasks, onRefresh, onReleaseDraft, onRequestRepair
           {selected.conflict?.blocked && <Button danger disabled={data.stale} onClick={()=>{setSelectedNumber(null);setRepairNumber(selected.number);setRepairError(null);setRepairIssueUrl(null)}}>处理冲突</Button>}
           {data.can_release_draft && selected.merge_state==='draft' && <Button disabled={data.stale || releasedNumbers.includes(selected.number)} onClick={()=>{setReleaseError(null);setReleaseNumber(selected.number)}}>解除 Draft</Button>}
         </Space>
+        {['failure','error'].includes(selected.test.state)&&<FailureReceiptPanel key={selected.number+selected.head} row={selected} stale={data.stale} api={failureApi} onRefresh={onRefresh}/>}
         <Card size="small" title="测试日志安全摘要">
           {selected.test.failure_report && <Card size="small" title="MacCI 结构化失败报告">
             <Typography.Text type="secondary">运行 ID：{selected.test.failure_report.run_id}；诊断信息不作为合并授权。</Typography.Text>
@@ -226,7 +270,8 @@ function PRTrackingPage({data, tasks, onRefresh, onReleaseDraft, onRequestRepair
   </Flex>
 }
 
-export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft, onRequestRepair }: {
+export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft, onRequestRepair, failureApi }: {
+  failureApi: FailureApi
   data: TaskSnapshot | null
   loading: boolean
   onRefresh: () => void
@@ -372,7 +417,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
     </Flex>
   return <Card className="task-page" title={<div className="task-heading"><strong>开发任务</strong><small>追踪开发、测试、验收与发布的完整交付链路</small></div>} extra={<Button icon={<ReloadOutlined/>} onClick={onRefresh} loading={loading} disabled={syncing}>{syncing ? "同步中" : "立即同步"}</Button>}>
     {tasks}
-    {data?.pr_tracking && <div style={{marginTop:8}}><PRTrackingPage tasks={data.tasks} data={data.pr_tracking} onRefresh={onRefresh} onReleaseDraft={onReleaseDraft} onRequestRepair={onRequestRepair} selectedNumber={prDetail} setSelectedNumber={setPRDetail}/></div>}
+    {data?.pr_tracking && <div style={{marginTop:8}}><PRTrackingPage tasks={data.tasks} data={data.pr_tracking} onRefresh={onRefresh} onReleaseDraft={onReleaseDraft} onRequestRepair={onRequestRepair} failureApi={failureApi} selectedNumber={prDetail} setSelectedNumber={setPRDetail}/></div>}
     <Drawer title={selectedTask ? '#' + selectedTask.number + ' · 完整交付链路' : '交付链路'}
       open={taskSelected !== null} onClose={() => setTaskSelected(null)} width="min(720px, 100vw)">
       {selectedTask ? <Flex vertical gap="middle">
@@ -408,6 +453,10 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
             {key:'deploy',label:'部署状态',children:deployLabels[pr.deployment?.state || ''] || '尚未核实'},
             {key:'deployAt',label:'部署时间',children:formatDate(pr.deployment?.at ?? null)},
           ]}/>
+          {(() => {
+            const tracked=data?.pr_tracking?.prs.find(r=>r.number===pr.number)
+            return tracked&&['failure','error'].includes(tracked.test.state)?<FailureReceiptPanel key={tracked.number+tracked.head} row={tracked} stale={data?.pr_tracking?.stale??true} api={failureApi} onRefresh={onRefresh}/>:null
+          })()}
         </Card>)}
         {!selectedTask.prs?.length && <Alert type="info" showIcon message="尚未找到明确关联的 PR"
           description="不会根据任务标题或编号猜测关联关系。代码提交需明确填写所对应的 Issue 编号。" />}
