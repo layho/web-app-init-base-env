@@ -74,7 +74,8 @@ RESERVED_SHA256 = {
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
     "app/foundation_version.py": "01ef135f6562e126e6e8615642b2cebd3321732ceb6da07456c13b2f1366ec76",
     "app/auth.py": "4ebd6b43e360bdbf7c8c2ea4aecd8c4ec3050b388acd8bcd88ea9ffe82075d9e",
-    "app/operations.py": "6a37a664fe2ac61d249104b76cf5b8a0d4d737cb866398fe381e1f3043b4ac34",
+    # #236 adds an allowlisted TypeScript diagnostic event; W09 isolation assertions still apply.
+    "app/operations.py": "274590b6cbaf02553d414d25de897a76247bc85575bb71543d149a0b780881b6",
 }
 INIT_NAMES = [
     "README.md",
