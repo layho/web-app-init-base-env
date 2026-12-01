@@ -115,6 +115,14 @@ def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch)
     assert (repo / "app/host_service_console.py").is_file()
     assert (repo / "tests/test_host_service_console.py").is_file()
     assert (repo / "frontend/src/HostServiceConsole.tsx").is_file()
+    # Every explicit Node test entry must be included in a generated application.
+    frontend_package = json.loads((repo / "frontend/package.json").read_text(encoding="utf-8"))
+    test_entries = [entry for entry in frontend_package["scripts"]["test"].split()
+                    if entry.endswith(".mjs")]
+    assert test_entries
+    assert any(entry.startswith("tests/") for entry in test_entries)
+    for entry in test_entries:
+        assert (repo / "frontend" / entry).is_file(), entry
     assert (repo / "app/hostops_tasks.py").is_file()
     assert (repo / "app/module_sdk.py").is_file()
     assert (repo / "app/integration_diagnostics.py").is_file()

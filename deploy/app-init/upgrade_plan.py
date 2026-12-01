@@ -19,7 +19,7 @@ ROOT_FILES = {".gitignore", "requirements.txt", "frontend/index.html", "frontend
               "frontend/package-lock.json", "frontend/tsconfig.json", "frontend/vite.config.ts"}
 APP_OWNED_PREFIXES = ("app_modules/", "frontend/src/app-modules/", "migrations/modules/")
 MODULE_SEEDS = {"app_modules/__init__.py", "app_modules/registry.py"}
-PREFIXES = ("app/", "frontend/src/", "scripts/", "deploy/macmini/", "migrations/", "tests/")
+PREFIXES = ("app/", "frontend/src/", "frontend/tests/", "scripts/", "deploy/macmini/", "migrations/", "tests/")
 
 
 def app_owned(path):
@@ -33,6 +33,8 @@ def managed(path):
             or any(x in {"__pycache__", "node_modules", "dist", "logs", "data", "secrets"} for x in p.parts)
             or p.suffix.lower() in {".db", ".sqlite", ".sqlite3", ".pem", ".key", ".p12"}):
         return False
+    if p.suffix == ".mjs":
+        return path.startswith(("frontend/src/", "frontend/tests/"))
     return path in ROOT_FILES or (path.startswith(PREFIXES) and p.suffix in {".py", ".ts", ".tsx", ".css", ".json", ".sql", ".sh", ".html", ".md"})
 
 
