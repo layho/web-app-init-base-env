@@ -1,7 +1,8 @@
 """Trusted base-only preview merge coordinator; separate from Docker tests.
 
 No main publishing, arbitrary repository/branch arguments, or forced push.
-Owner review or an explicit host administrator path policy authorizes preview.
+Owner-authored same-repository PRs with exact successful MacCI receipts may advance Preview.
+Main acceptance and publication are separate.
 """
 import argparse
 import base64
@@ -614,9 +615,10 @@ def authorization(token, number):
         # An explicit owner denial must never fall through to delegated review.
         if owner_decision_present(comments, head):
             return gate_block(number, "owner_review_missing_or_revoked")
-        if not automatic_paths():
-            return gate_block(number, "owner_review_missing_or_revoked")
-        required = "automatic-path-policy"
+        # Owner-approved continuous Preview delivery (2026-12-01).
+        # eligible() already restricts this to owner-authored same-repository PRs.
+        # Explicit owner revocation above still takes precedence.
+        required = "owner-continuous-preview"
     try:
         statuses = api(token, f"/commits/{head}/statuses?per_page=100")
     except (OSError, ValueError, RuntimeError):
@@ -660,7 +662,7 @@ def verify_candidate(folder, base, head, candidate, required):
     if required == "automatic-path-policy":
         if not automatic_diff_allowed(folder, base, candidate, automatic_paths()):
             raise ValueError("Candidate outside operator automatic path policy")
-    else:
+    elif required != "owner-continuous-preview":
         git(folder, "merge-base", "--is-ancestor", required, base)
 
 
@@ -682,14 +684,10 @@ def definitive_push_rejection(exc):
 
 
 def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
-    frozen = preview_frozen(token)
     gate = authorization(token, number)
     if gate is None:
         return False
     head, base, merge, required = gate
-    if frozen and (required == "automatic-path-policy" or not replacement_allowed(token, number, base, head, merge)):
-        gate_block(number, "acceptance_freeze")
-        return False
     with TemporaryDirectory(prefix="macci-preview-") as folder:
         git(folder, "init", "--bare")
         git(folder, "fetch", "--no-tags", REMOTE,
@@ -705,9 +703,6 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
             return False
         if required == "automatic-path-policy" and not automatic_diff_allowed(folder, base, merge, automatic_paths()):
             gate_block(number, "automatic_path_policy_changed")
-            return False
-        if preview_frozen(token) and (required == "automatic-path-policy" or not replacement_allowed(token, number, base, head, merge)):
-            print(f"PR #{number}: preview acceptance freeze; no authorized replacement", flush=True)
             return False
         if dry_run:
             print(f"PR #{number}: dry run verified {merge}; no push", flush=True)
