@@ -476,7 +476,7 @@ def enqueue_active_refresh():
                                  stdout=log, stderr=log, start_new_session=True, pass_fds=(fd,))
         except OSError:
             write_active_status("failed", "WorkerStartFailed")
-            return {"state":"failed","reason":"WorkerStartFailed"}
+            raise
     return {"state": "requested"}
 
 

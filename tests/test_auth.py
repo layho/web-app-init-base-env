@@ -552,3 +552,27 @@ def test_failed_preview_deploy_exposes_disabled_automatic_replacement(client, mo
     }
     monkeypatch.delenv("APP_BASE_PREVIEW")
     assert "automatic_deployment_replacement" not in client.get(path).json()
+
+
+def test_active_refresh_spawn_error_returns_unavailable(client, monkeypatch, tmp_path):
+    from app import development_tasks, pr_tracking
+    from scripts import sync_development_tasks
+
+    monkeypatch.setattr(development_tasks, "CACHE_PATH", tmp_path / "tasks.json")
+    monkeypatch.setattr(pr_tracking, "enabled", lambda: True)
+
+    def fail(*args, **kwargs):
+        raise OSError("private worker startup details")
+
+    monkeypatch.setattr(sync_development_tasks.subprocess, "Popen", fail)
+    origin = {"Origin": "https://webapp.example"}
+    login = client.post("/api/login", headers=origin, json={
+        "username": "admin", "password": "A-very-strong-passphrase-123",
+    })
+    assert login.status_code == 200
+    response = client.post("/api/v1/development-tasks/active-refresh", headers={
+        **origin, "X-CSRF-Token": login.json()["csrf_token"],
+    })
+    assert response.status_code == 503
+    assert response.json() == {"detail": "活跃PR同步进程启动失败"}
+    assert sync_development_tasks.active_refresh_status()["reason"] == "WorkerStartFailed"

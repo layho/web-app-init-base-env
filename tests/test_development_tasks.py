@@ -31,6 +31,10 @@ def test_active_refresh_starts_one_worker_and_releases_lock(monkeypatch, tmp_pat
     monkeypatch.setattr(sync_development_tasks.subprocess, "Popen", fail)
     with pytest.raises(OSError, match="worker unavailable"):
         sync_development_tasks.enqueue_active_refresh()
+    failure = sync_development_tasks.active_refresh_status()
+    assert failure["state"] == "failed"
+    assert failure["reason"] == "WorkerStartFailed"
+    assert failure["first_failed_at"] == failure["updated_at"]
     monkeypatch.setattr(sync_development_tasks.subprocess, "Popen", launch)
     assert sync_development_tasks.enqueue_active_refresh() == {"state": "requested"}
     os.close(inherited.pop())
