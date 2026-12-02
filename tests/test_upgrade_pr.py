@@ -242,3 +242,41 @@ def test_inventory_blocks_case_alias_and_preserves_business_files():
         assert not u.verify_upgrade_inventory(".",A,B,before,after,decisions)["ok"]
     with patch.object(u,"git",return_value=entry("App/business.py")+entry("app/core.py")):
         assert not u.verify_upgrade_inventory(".",A,B,before,after,decisions)["ok"]
+
+
+@pytest.mark.parametrize("path", [
+    "frontend/tests/diagnostics-page.test.mjs",
+    "frontend/tests/release-page.test.mjs",
+])
+def test_repaired_frontend_test_adopts_exact_omitted_old_source(path):
+    params = dict(repository="example/app", domain="app.example.com",
+                  label="com.test.app", port=18123, title="Example")
+    historical = b"// historical upstream test\n"
+    latest = b"// historical upstream test\n// new regression\n"
+    with patch.object(u, "blob", return_value=historical) as read:
+        before = u.adopt_verified_template_baselines("source", A, params, {},
+                                                    {path: latest}, {path: historical})
+    read.assert_called_once_with("source", A, path)
+    assert before == {path: historical}
+    decisions = u.planner.plan(before, {path: latest}, {path: historical})
+    assert len(decisions) == 1
+    assert decisions[0].action == "replace"
+    assert decisions[0].result == latest
+
+
+@pytest.mark.parametrize("path,local,missing", [
+    ("frontend/tests/release-page.test.mjs", b"// local edit", False),
+    ("frontend/tests/release-page.test.mjs", b"// historical", True),
+    ("frontend/tests/business.test.mjs", b"// historical", False),
+])
+def test_repaired_frontend_test_never_adopts_unproven_local_content(path, local, missing):
+    params = dict(repository="example/app", domain="app.example.com",
+                  label="com.test.app", port=18123, title="Example")
+    with patch.object(u, "blob", return_value=b"// historical",
+                      side_effect=ValueError("missing") if missing else None):
+        before = u.adopt_verified_template_baselines("source", A, params, {},
+                                                    {path: b"// new"}, {path: local})
+    assert before == {}
+    decisions = u.planner.plan(before, {path: b"// new"}, {path: local})
+    assert len(decisions) == 1 and decisions[0].action == "conflict"
+    assert decisions[0].result is None
