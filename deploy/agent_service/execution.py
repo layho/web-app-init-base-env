@@ -148,7 +148,12 @@ def handoff(db, project, env, expected, owner):
         raise ServiceError(409, "development owner changed")
     busy = db.execute(
         """SELECT 1 FROM executions e LEFT JOIN execution_checks c ON c.execution=e.id
-           WHERE e.project=? AND e.environment=? AND (e.state IN ('pending','leased') OR c.delivered=0)
+           WHERE e.project=? AND e.environment=? AND (
+             e.state IN ('pending','leased') OR (c.delivered=0 AND NOT EXISTS (
+               SELECT 1 FROM executions newer JOIN execution_checks proof ON proof.execution=newer.id
+               WHERE newer.project=e.project AND newer.environment=e.environment AND newer.task=e.task AND newer.id>e.id
+             ))
+           )
            LIMIT 1""", scope,
     ).fetchone()
     if busy or db.execute(
@@ -251,8 +256,8 @@ def request_integration(db, principal, job, base):
     ).fetchone()
     if existing:
         return {"execution": existing["id"]}
-    if row["delivered"]:
-        raise ServiceError(409, "checked execution has already been delivered")
+    if row["delivered"] or superseded_check(db, principal, row["task"], job):
+        raise ServiceError(409, "checked execution has already been delivered or superseded")
     detail = json.dumps({"kind": "integration", "head": row["head"], "base": base})
     created = db.execute(
         """INSERT INTO executions (project, environment, task, source_sequence, trigger, repair, preferred_agent)
@@ -555,7 +560,12 @@ def pending_checks(db, principal):
         """SELECT e.id, e.task, c.head AS checked_head FROM execution_checks c
            JOIN executions e ON e.id=c.execution
            JOIN projects p ON p.id=e.project
-           WHERE e.project=? AND e.environment=? AND c.delivered=0 AND NOT EXISTS (
+           WHERE e.project=? AND e.environment=? AND c.delivered=0
+           AND NOT EXISTS (
+               SELECT 1 FROM executions newer JOIN execution_checks proof ON proof.execution=newer.id
+               WHERE newer.project=e.project AND newer.environment=e.environment AND newer.task=e.task AND newer.id>e.id
+           )
+           AND NOT EXISTS (
                SELECT 1 FROM macci_delivery_slots d JOIN projects owner ON owner.id=d.project
                WHERE owner.repository=p.repository AND d.environment=e.environment
                  AND (d.project!=e.project OR d.task!=e.task)
@@ -653,3 +663,10 @@ def control(db, principal, job, action):
     db.execute("UPDATE executions SET state=?, reason=? WHERE id=?", (state, reason, job))
     record(db, job, reason)
     return {"execution": job, "state": state}
+
+def superseded_check(db, principal, task, job):
+    return db.execute(
+        """SELECT 1 FROM executions e JOIN execution_checks c ON c.execution=e.id
+           WHERE e.project=? AND e.environment=? AND e.task=? AND e.id>? LIMIT 1""",
+        (principal.project, principal.environment, task, job),
+    ).fetchone() is not None

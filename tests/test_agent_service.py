@@ -723,3 +723,24 @@ def test_web_pause_holds_lease_until_worker_stops_then_resumes_with_new_fence(se
     assert resumed["session"] == "11111111-1111-1111-1111-111111111111"
     with pytest.raises(RequestError, match="superseded"):
         call("execution/stop", token=tokens["first"], **fence)
+
+
+def test_followup_check_replaces_stale_local_head_before_delivery(service):
+    call, tokens, original = provision_recovery(service)
+    socket = service[4]
+    app = call("credential", project="recovery", environment="preview", enabled=True)["token"]
+    call("enroll", token=app, repository="example/recovery", environment="preview")
+    fence = {key: original[key] for key in ("id", "generation", "lease")}
+    call("execution/checked", token=tokens["first"], head="a" * 40, **fence)
+    new = call("execution/instruction", token=app, id=original["id"],
+               instruction_id="refreshed-head", text="Update the feature.")
+    claimed = ipc(socket, "/v1/execution/claim", token=tokens["first"], data={})["assignment"]
+    newer = {key: claimed[key] for key in ("id", "generation", "lease")}
+    assert newer["id"] == new["execution"]
+    call("execution/checked", token=tokens["first"], head="b" * 40, **newer)
+    assert [row["id"] for row in call("execution/checked", token=app)["jobs"]] == [newer["id"]]
+    exact = {"pr": 1, "head": "a" * 40, "base": "c" * 40, "merge": "d" * 40, "tree": "e" * 40}
+    with pytest.raises(RequestError, match="superseded"):
+        call("execution/delivered", token=app, id=original["id"], candidate=exact)
+    assert "candidate" in call("execution/delivered", token=app, id=newer["id"],
+                               candidate={**exact, "head": "b" * 40})

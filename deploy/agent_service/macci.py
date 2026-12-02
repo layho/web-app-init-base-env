@@ -5,7 +5,7 @@ import re
 import secrets
 import sqlite3
 
-from .execution import request_repair
+from .execution import request_repair, superseded_check
 from .store import ServiceError, bounded_integer, digest, environment, identifier, repository
 
 SCHEMA = """
@@ -204,6 +204,8 @@ def submit_checked_candidate(db, principal, job, data):
         if existing:
             return {"candidate": existing["sequence"]}
         raise ServiceError(409, "local check was already delivered for a different candidate")
+    if superseded_check(db, principal, row["task"], job):
+        raise ServiceError(409, "local check has been superseded")
     slot = db.execute(
         """SELECT d.project, d.task FROM macci_delivery_slots d JOIN projects p ON p.id=d.project
            WHERE p.repository=? AND d.environment=?""",
