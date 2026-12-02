@@ -52,6 +52,8 @@ Core 的 V0.7 调度模式在首次创建隔离账本时绑定。完成开发自
 
 已在隔离应用验证 GitHub 任务领取、Codex 本地检查、MacCI 失败后的会话恢复和精确版本交付。跨 Agent 接管要求旧工作区锁已释放。Linux 常驻服务可从宿主重启前的持久记录恢复队列及调度权。
 
+Grok Build 使用 `--vendor grok --grok-home <独立认证目录>` 登记的执行实例。使用 Grok 的 `strict` 沙箱和文件工具许可；本地检查仍由执行器在模型进程之外完成。未取得同一会话的结构化结束事件时，执行器保留租约、按失败路径报告。宿主需先验证该 CLI 版本的沙箱可用性及账户登录状态。
+
 ## W03 隔离交付
 
 项目侧运行 `python3 -m deploy.agent_service.project --watch --socket … --token-file … --repository … --workspaces …`。来源事件先准备任务分支，再幂等入队并确认。执行器配置 `--check-command`（必须置于命令末尾），在提交后独立运行项目本地测试，随后登记精确的已检查 HEAD。项目侧使用单独的 GitHub 认证推送任务分支、创建 PR、解除 Draft，并在 GitHub 生成精确合并候选后登记 MacCI。
@@ -71,5 +73,7 @@ W04 项目级队列保持独立。不同应用可共享执行额度，普通待�
 项目 HEAD 落后于最新 Preview 时，项目桥会取回精确基线，将任务交回原实例执行 Git 合并和联合回归。文本冲突和合并成功后的回归失败分别作为真实证据交给实例。联合检查通过前不会提交新的正式 MacCI 候选。
 
 配置 `BASE_AGENT_SOCKET` 与 `BASE_AGENT_CONTROLLER_TOKEN_FILE` 后，已登录主站管理员能在「宿主机管理 → Agent 资源池」管理主机并发、账户、实例、应用、来源及授权。应用部署使用自己的 `BASE_AGENT_APP_TOKEN_FILE`，只显示本应用任务、会话和轮询更新的结构化执行日志。指令作为有作用域的任务继续执行，「立即执行」提高待领取任务优先级。隔离 Preview 验收按钮绑定已核对的运行 SHA，项目桥消费一次持久化验收记录并复核运行状态后发布。凭据只能从当前用户拥有的私有绝对路径读取。
+
+应用自己的任务来源、会话与日志位于「系统设置 → Agent 设置」。宿主控制页面和各个管理接口都需要单独的 controller 凭据。服务离线时，已配置可信 HostOps 身份的 controller 仍可查看宿主诊断。
 
 宿主操作员可用 `deploy/agent_service/install.py` 计算部署包摘要。首次可信安装时，将已核验的独立安装器置于宿主受保护路径。通过既有 HostOps 授权配置服务账户、系统服务目录和控制凭据后，由获准操作员执行 `/usr/bin/python3 -I /usr/local/sbin/base-agent-install <候选源码目录> --digest <固定摘要> --host <已登记宿主>`。安装器会分离版本与数据，以已实际通过健康校验的版本作为回滚目标。Linux 使用随包的 systemd 服务，macOS 使用随包的系统 LaunchDaemon。旧调度先排空，按上文的项目/环境所有权接口交接；仅安装公共服务不会切走现有调度。

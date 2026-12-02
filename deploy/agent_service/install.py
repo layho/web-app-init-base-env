@@ -20,7 +20,7 @@ FILES = (
     "app/__init__.py", "app/agent_service_client.py",
     *("deploy/agent_service/" + name for name in (
         "__init__.py", "client.py", "codex.py", "enrollment.py", "execution.py", "executor.py",
-        "github.py", "macci.py", "polling.py", "project.py", "release.py", "server.py", "store.py",
+        "github.py", "grok.py", "macci.py", "polling.py", "project.py", "release.py", "server.py", "store.py",
         "service/base-agent.service", "service/com.layho.base-agent.plist",
     )),
 )

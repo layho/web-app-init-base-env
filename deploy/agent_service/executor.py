@@ -1,4 +1,4 @@
-"""Run leased Codex turns under a separately provisioned task user."""
+"""Run leased provider turns under a separately provisioned task user."""
 
 import argparse
 from contextlib import nullcontext
@@ -15,6 +15,7 @@ from .client import RequestError, ServiceUnavailable, request
 from .codex import ENV_PATH, TurnError, invoke
 from .execution import fence_path, hold_guard
 from .github import read_token
+from .grok import invoke as invoke_grok
 from .project import ancestor, integration_ref, task_branch
 from .store import identifier
 
@@ -112,8 +113,13 @@ def check_and_commit(checkout, task, command, home, cancelled, guard_fd=None):
     return head
 
 
-def run_once(socket, token, *, workspace_root, binary, home, codex_home, provider_proxy=None,
-             run_turn=invoke, check_command=None, guard_root=None):
+def run_once(socket, token, *, workspace_root, binary, home, codex_home=None, grok_home=None,
+             vendor="codex", provider_proxy=None, run_turn=None, check_command=None, guard_root=None):
+    provider_home = {"codex": codex_home, "grok": grok_home}.get(vendor)
+    if provider_home is None:
+        raise TurnError("configured Agent provider home is required")
+    if run_turn is None:
+        run_turn = invoke if vendor == "codex" else invoke_grok
     def call(operation, data):
         return request(socket, "/v1/execution/" + operation, token=token, data=data)
 
@@ -132,11 +138,11 @@ def run_once(socket, token, *, workspace_root, binary, home, codex_home, provide
     else:
         lock = nullcontext()
     with lock as guard_fd:
-        return execute_job(call, job, workspace_root, binary, home, codex_home, provider_proxy,
+        return execute_job(call, job, workspace_root, binary, home, vendor, provider_home, provider_proxy,
                            run_turn, check_command, guard_fd)
 
 
-def execute_job(call, job, workspace_root, binary, home, codex_home, provider_proxy,
+def execute_job(call, job, workspace_root, binary, home, vendor, provider_home, provider_proxy,
                 run_turn, check_command, guard_fd):
     fence = {key: job[key] for key in ("id", "generation", "lease")}
     stopped = Event()
@@ -178,8 +184,8 @@ def execute_job(call, job, workspace_root, binary, home, codex_home, provider_pr
     try:
         if guard_fd is not None:
             renew_now(None)
-        if job["vendor"] != "codex":
-            raise TurnError("this executor requires a Codex instance")
+        if job["vendor"] != vendor:
+            raise TurnError("executor provider does not match the registered instance")
         checkout = task_checkout(workspace_root, job)
         guard_options = {"guard_fd": guard_fd} if guard_fd is not None else {}
         integration = None
@@ -187,7 +193,7 @@ def execute_job(call, job, workspace_root, binary, home, codex_home, provider_pr
             if not check_command:
                 raise TurnError("integration requires a project regression command")
             integration = integration_context(checkout, job["repair"], check_command, home, guard_fd)
-        turn = run_turn(binary, checkout, home, codex_home, task_prompt(job, integration),
+        turn = run_turn(binary, checkout, home, provider_home, task_prompt(job, integration),
                         model=job["model"], effort=job["effort"], session=job["session"],
                         provider_proxy=provider_proxy, cancelled=lost, on_session=renew_now, **guard_options)
         if lost.is_set():
@@ -244,12 +250,17 @@ def main():
     parser.add_argument("--workspace-root", type=Path, required=True)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--home", type=Path, required=True)
-    parser.add_argument("--codex-home", type=Path, required=True)
+    parser.add_argument("--vendor", choices=("codex", "grok"), default="codex")
+    parser.add_argument("--codex-home", type=Path)
+    parser.add_argument("--grok-home", type=Path)
     parser.add_argument("--provider-proxy")
     parser.add_argument("--execution-guards", type=Path)
     parser.add_argument("--check-command", nargs=argparse.REMAINDER)
     parser.add_argument("--watch", action="store_true")
     args = parser.parse_args()
+    if ((args.vendor == "codex" and (not args.codex_home or args.grok_home))
+            or (args.vendor == "grok" and (not args.grok_home or args.codex_home))):
+        parser.error("configure only the selected provider's home")
     try:
         if args.token_fd is not None:
             if args.token_fd < 3:
@@ -263,7 +274,8 @@ def main():
             try:
                 result = run_once(
                     args.socket, token, workspace_root=args.workspace_root,
-                    binary=args.binary, home=args.home, codex_home=args.codex_home,
+                    binary=args.binary, home=args.home, vendor=args.vendor,
+                    codex_home=args.codex_home, grok_home=args.grok_home,
                     provider_proxy=args.provider_proxy, check_command=args.check_command, guard_root=args.execution_guards,
                 )
             except ServiceUnavailable:
