@@ -90,6 +90,17 @@ def test_isolated_release_recovers_after_push_and_accepts_exact_sha(tmp_path, mo
     def delivery():
         return IsolatedRelease(project, tmp_path / "delivery.sqlite", deploy, observed.get)
 
+    interrupted = delivery()
+
+    def push_not_sent(*_):
+        raise subprocess.TimeoutExpired("fixture push not sent", 1)
+
+    interrupted.advance = push_not_sent
+    with pytest.raises(subprocess.TimeoutExpired):
+        interrupted.tick()
+    with pytest.raises(ProjectError, match="not verified"):
+        delivery().tick(accept_sha=merge)
+    assert git(origin, "rev-parse", "refs/heads/preview") == base
     assert delivery().tick() == {"state": "recovering", "sha": merge}
     assert delivery().tick() == {"state": "recovering", "sha": merge}
     assert attempts == [("preview", merge)]

@@ -141,6 +141,8 @@ class IsolatedRelease:
                 if completed:
                     return {"state": "complete", "sha": accept_sha}
                 raise ProjectError("acceptance does not match the running Preview")
+            if accept_sha and current["state"] == "pending":
+                raise ProjectError("Preview deployment is not verified")
             for result in self.project.call("macci/results")["results"]:
                 if (result["project"], result["environment"], result["repository"]) != (
                     self.project.identity["project"], "preview", self.project.repo,
