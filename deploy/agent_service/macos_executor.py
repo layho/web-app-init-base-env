@@ -434,8 +434,11 @@ def access_report(measurement):
 
 
 def require_operator(user):
-    service = pwd.getpwnam(SERVICE_NAME)
-    executor = pwd.getpwnam(EXECUTOR_NAME)
+    try:
+        service = pwd.getpwnam(SERVICE_NAME)
+        executor = pwd.getpwnam(EXECUTOR_NAME)
+    except KeyError:
+        raise RuntimeError("measurement identity") from None
     require(
         user.pw_name == "layho" and user.pw_uid > 0 and user.pw_gid > 0
         and user.pw_uid not in (service.pw_uid, executor.pw_uid),

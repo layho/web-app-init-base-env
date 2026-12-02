@@ -154,12 +154,35 @@ def test_root_drop_clears_groups_and_rejects_a_process_that_stays_root(monkeypat
     monkeypatch.setattr(os, "setgroups", lambda groups: seen.append(("setgroups", tuple(groups))))
     monkeypatch.setattr(os, "setgid", lambda gid: seen.append(("setgid", gid)))
     monkeypatch.setattr(os, "setuid", lambda uid: seen.append(("setuid", uid)))
-    user = pwd.getpwnam("layho")
+    accounts = {
+        "_baseagent": pwd.struct_passwd(("_baseagent", "x", 499, 499, "", "/var/empty", "/usr/bin/false")),
+        "_basecodex": pwd.struct_passwd(("_basecodex", "x", 498, 498, "", "/var/empty", "/usr/bin/false")),
+    }
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: accounts[name])
+    user = pwd.struct_passwd(("layho", "x", 501, 20, "layho", "/Users/layho", "/bin/zsh"))
     with pytest.raises(RuntimeError, match="identity"):
         drop_privileges(user)
     assert seen[:3] == [("setgroups", ()), ("setgid", user.pw_gid), ("setuid", user.pw_uid)]
 
 
+def test_missing_service_account_stops_before_measurement(monkeypatch):
+    def missing(name):
+        raise KeyError(name)
+
+    monkeypatch.setattr(pwd, "getpwnam", missing)
+
+    def forbid(*_args, **_kwargs):
+        raise AssertionError("measurement created a directory")
+
+    monkeypatch.setattr(tempfile, "mkdtemp", forbid)
+    user = pwd.struct_passwd(("layho", "x", 501, 20, "layho", "/Users/layho", "/bin/zsh"))
+    with pytest.raises(RuntimeError, match="identity"):
+        require_operator(user)
+    with pytest.raises(RuntimeError, match="identity"):
+        measure_for_install(user)
+
+
+@pytest.mark.skipif(pwd.getpwuid(os.geteuid()).pw_name != "layho", reason="host operator measurement")
 def test_install_measurement_runs_in_a_dropped_child():
     completed = subprocess.run(
         ["/usr/bin/python3", "-I", "-c",
