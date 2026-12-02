@@ -726,6 +726,15 @@ def test_web_pool_actions_and_exact_acceptance_use_scoped_service_tokens(service
     assert "credential" not in pool.text
     assert client.post(web_route, json={"action": "resources", "values": {"concurrency": 2}}).json()["concurrency"] == 2
     binding = dict(project="web", environment="preview")
+    budget_url = web_route + "/github-budget"
+    monkeypatch.delenv("BASE_GITHUB_BUDGET_ENABLED", raising=False)
+    assert client.get(budget_url).json()["runtime"] == "disabled"
+    monkeypatch.setenv("BASE_GITHUB_BUDGET_ENABLED", "true")
+    assert client.get(budget_url).json()["missing"] == ["core", "feedback"]
+    call("github/budget/bind", **binding, consumer="core", subject="test-user", reserve=3)
+    assert client.get(budget_url).json()["missing"] == ["feedback"]
+    call("github/budget/bind", **binding, consumer="feedback", subject="test-user", reserve=3)
+    assert client.get(budget_url).json()["runtime"] == "enabled"
     call("source", **binding, source="issues", kind="github", location="example/web", scope="ready")
     event = call("events", token=web_token, source="issues", external_id="1", event_id="open", payload={})
     job = call("execution/request", token=web_token, sequence=event["sequence"])["execution"]

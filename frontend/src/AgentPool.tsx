@@ -184,6 +184,8 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
         <Typography.Text code>{project.delivery.merge}</Typography.Text>
         {project.delivery.state === 'preview' && <Button type="primary" loading={acting}
           onClick={() => void act({action: 'accept', values: {merge: project.delivery?.merge}})}>验收并发布 Main</Button>}
+        {['recovering', 'recovering_accepted'].includes(project.delivery.state) && <Tag color="warning">Preview 正在恢复，暂停验收及发布</Tag>}
+        {project.delivery.state === 'changed' && <Tag color="error">Preview 分支已变化，原验收失效</Tag>}
         {project.delivery.state === 'accepted' && <Tag color="processing">正在发布 Main</Tag>}
         {project.delivery.state === 'complete' && <Tag color="success">已发布并复核</Tag>}
       </Space>}
@@ -232,7 +234,10 @@ type BudgetMetric = {
   project: string; environment: string; consumer: string; bucket: string; operation: string; repository: string; subject?: string
   admitted: number; requests: number; errors: number; denied: number; cache_hits: number
 }
-type BudgetSnapshot = { windows: BudgetWindow[]; metrics: BudgetMetric[] }
+type BudgetSnapshot = {
+  windows: BudgetWindow[]; metrics: BudgetMetric[]
+  runtime?: 'disabled' | 'unbound' | 'enabled' | 'unavailable'; missing?: string[]
+}
 
 export function GitHubBudget({load}: {load: (signal: AbortSignal) => Promise<BudgetSnapshot>}) {
   const loader = useRef(load)
@@ -258,6 +263,10 @@ export function GitHubBudget({load}: {load: (signal: AbortSignal) => Promise<Bud
   const local = (value: number | null) => value ? new Date(value * 1000).toLocaleString() : '未知'
   return <Space direction="vertical" style={{width:'100%'}}>
     {unavailable && <Alert type="warning" message={state ? '额度状态暂不可用，显示最近记录' : '共享额度状态暂不可用'}/>}
+    {!unavailable && state?.runtime === 'disabled' && <Alert type="warning" message="当前 Web 进程未启用共享额度"/>}
+    {!unavailable && state?.runtime === 'unbound' && <Alert type="warning" message={`当前 Web 调用缺少额度绑定（${state.missing?.join('、')}），相关 GitHub 请求会延后`}/>}
+    {!unavailable && state?.runtime === 'unavailable' && <Alert type="warning" message="当前 Web 进程无法核验额度配置，相关 GitHub 请求会延后"/>}
+    {!unavailable && state?.runtime === 'enabled' && <Typography.Text type="success">当前 Web 进程已启用共享额度</Typography.Text>}
     {!state?.windows.length && !unavailable && <Typography.Text type="secondary">当前实例暂无已登记的 GitHub 额度</Typography.Text>}
     {!!state?.windows.length && <Table<BudgetWindow> size="small" pagination={false} dataSource={state.windows}
       rowKey={row => [row.project,row.environment,row.consumer,row.bucket].join('/')} columns={[

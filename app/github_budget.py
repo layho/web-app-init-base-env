@@ -110,8 +110,6 @@ def core_retry_at():
 
 def gh_json(path, fields, *, connection):
     command = ["gh", "api", "--hostname", "github.com"]
-    if os.getenv("BASE_GITHUB_BUDGET_ENABLED") != "true":
-        return json.loads(subprocess.check_output([*command, path, *fields], text=True, timeout=60))
     if "--method" in fields:
         method = fields[fields.index("--method") + 1]
     else:
@@ -228,7 +226,7 @@ def cached_json(outbound, opener, directory, identity, consumer, connection):
                 request(path, "/v1/github/budget/cache-hit", token=token,
                         data={"consumer": consumer, "bucket": bucket_for(urlsplit(outbound.full_url).path)})
             except (RequestError, ServiceUnavailable):
-                pass
+                raise BudgetDeferred("GitHub host budget unavailable") from None
             return json.loads(row[2])
         if row and row[0]:
             outbound.add_header("If-None-Match", row[0])

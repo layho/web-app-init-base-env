@@ -36,9 +36,17 @@ def request(path, route, *, token=None, data=None):
             headers["Content-Type"] = "application/json"
             connection.request("POST", route, json.dumps(data, ensure_ascii=True), headers=headers)
         reply = connection.getresponse()
-        result = json.loads(reply.read(4 * 1024 * 1024))
+        raw = reply.read(4 * 1024 * 1024)
         if reply.status != 200:
-            raise RequestError(reply.status, result["error"])
+            try:
+                problem = json.loads(raw)
+            except (ValueError, UnicodeError):
+                problem = None
+            message = problem.get("error") if isinstance(problem, dict) else None
+            raise RequestError(reply.status, message if isinstance(message, str) else "Agent Service rejected request")
+        result = json.loads(raw)
+        if not isinstance(result, dict):
+            raise ValueError("invalid Agent Service response")
         return result
     except (OSError, http.client.HTTPException, ValueError) as error:
         raise ServiceUnavailable("local Agent Service unavailable") from error

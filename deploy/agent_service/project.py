@@ -2,16 +2,21 @@
 
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import os
+import sqlite3
 from pathlib import Path
 import subprocess
+import sys
 import time
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from urllib.error import HTTPError, URLError
 
-from .client import ServiceUnavailable, request
+from .client import RequestError, ServiceUnavailable, request
 from .macci import SHA
 from .store import identifier, repository
+from .github import read_token
 
 
 class ProjectError(RuntimeError):
@@ -239,9 +244,84 @@ class Project:
 
 
 
+
+def watch_problem(error):
+    from app.github_budget import BudgetDeferred, classify
+
+    if isinstance(error, BudgetDeferred):
+        return ("rate_limited", error.retry_at) if error.retry_at else ("budget_unavailable", None)
+    if isinstance(error, (RequestError, HTTPError)):
+        status = error.status if isinstance(error, RequestError) else error.code
+        rate = classify(status, error.headers, now=int(time.time())) if isinstance(error, HTTPError) else {}
+        if status == 429 or rate.get("throttle"):
+            return "rate_limited", rate.get("retry_at")
+        if status == 409:
+            return "conflict", None
+        if status in (401, 403):
+            return "permission_denied", None
+        if status >= 500:
+            return "service_unavailable", None
+        return "request_rejected", None
+    if isinstance(error, ServiceUnavailable):
+        if isinstance(error.__cause__, PermissionError):
+            return "permission_denied", None
+        return "service_unavailable", None
+    if isinstance(error, PermissionError):
+        return "permission_denied", None
+    if isinstance(error, BlockingIOError):
+        return "conflict", None
+    if isinstance(error, (URLError, OSError, subprocess.TimeoutExpired)):
+        return "network_or_io", None
+    if isinstance(error, subprocess.CalledProcessError):
+        return "operation_failed", None
+    return "project_blocked", None
+
+
+def watch_project(cycle, diagnostics, *, sleep=time.sleep):
+    previous = None
+    failures = 0
+    problem = last_written = None
+    while True:
+        delay = 5
+        try:
+            result = cycle()
+        except (RequestError, ProjectError, ServiceUnavailable, OSError, sqlite3.OperationalError, subprocess.SubprocessError) as error:
+            category, retry_at = watch_problem(error)
+            failures = failures + 1 if category == problem else 1
+            problem = category
+            alert = category in {"permission_denied", "request_rejected", "project_blocked"}
+            delay = min(300, (60 if alert else 5) * 2 ** min(failures - 1, 6))
+            if category == "rate_limited":
+                delay = max(60, delay, min(86400, (retry_at or 0) - time.time()))
+            record = {"state": "blocked" if alert else "retrying", "category": category,
+                      "attempts": failures, "retry_at": int(time.time() + delay)}
+            if failures == 1:
+                print(json.dumps(record), file=sys.stderr, flush=True)
+        else:
+            if result != previous:
+                print(json.dumps(result), flush=True)
+            previous = result
+            failures, problem = 0, None
+            record = {"state": "running"}
+        try:
+            if record != last_written:
+                diagnostics.parent.mkdir(parents=True, exist_ok=True)
+                with NamedTemporaryFile(mode="w", dir=diagnostics.parent, delete=False) as stream:
+                    staging = Path(stream.name)
+                    try:
+                        json.dump(record, stream)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                        os.replace(staging, diagnostics)
+                        last_written = record
+                    finally:
+                        staging.unlink(missing_ok=True)
+        except OSError:
+            print("project watcher diagnostics could not be persisted", file=sys.stderr, flush=True)
+        sleep(delay)
+
 def main():
     import argparse
-    from .github import read_token
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--socket", type=Path, required=True)
@@ -257,8 +337,8 @@ def main():
         parser.error("delivery requires a state path and a deployment adapter")
     if args.accept_sha and (args.watch or not valid_sha(args.accept_sha)):
         parser.error("acceptance requires one exact SHA and a single invocation")
-    project = Project(args.socket, read_token(args.token_file), args.repository, args.workspaces)
-    release = None
+    repo = repository(args.repository)
+    project = release = None
     if args.release_state:
         from .release import IsolatedRelease
 
@@ -276,26 +356,29 @@ def main():
             except (OSError, subprocess.SubprocessError, ValueError):
                 return None
 
-        release = IsolatedRelease(project, args.release_state, deploy, observe)
 
-    previous = None
-    while True:
+    def cycle():
+        nonlocal project, release
         try:
-            delivery = release.tick(accept_sha=args.accept_sha) if release else None
-            candidate = None
-            if not args.accept_sha:
-                candidate = project.tick(admit_only=delivery is not None and delivery["state"] != "complete")
-            result = {"candidate": candidate, "delivery": delivery}
-            if result != previous or not args.watch:
-                print(json.dumps(result), flush=True)
-            previous = result
-        except (ProjectError, ServiceUnavailable, OSError, subprocess.SubprocessError) as error:
-            if not args.watch:
-                raise
-            print(f"project delivery deferred: {type(error).__name__}", flush=True)
-        if not args.watch:
-            break
-        time.sleep(5)
+            token = read_token(args.token_file)
+        except (OSError, RuntimeError, UnicodeError) as error:
+            raise PermissionError("project credential unavailable") from error
+        if project is None or project.token != token:
+            project = Project(args.socket, token, repo, args.workspaces)
+            release = None
+        if args.release_state and release is None:
+            release = IsolatedRelease(project, args.release_state, deploy, observe)
+        delivery = release.tick(accept_sha=args.accept_sha) if release else None
+        candidate = None
+        if not args.accept_sha:
+            candidate = project.tick(admit_only=delivery is not None and delivery["state"] != "complete")
+        return {"candidate": candidate, "delivery": delivery}
+
+    if args.watch:
+        key = hashlib.sha256(repo.encode()).hexdigest()
+        watch_project(cycle, args.workspaces / f".watch-{key}.json")
+    else:
+        print(json.dumps(cycle()), flush=True)
 
 
 if __name__ == "__main__":

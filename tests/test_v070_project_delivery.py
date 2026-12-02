@@ -1,4 +1,6 @@
 from contextlib import nullcontext
+import json
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -7,7 +9,17 @@ from deploy.agent_service.project import ProjectError, git
 from deploy.agent_service.release import IsolatedRelease
 
 
-def test_isolated_release_recovers_after_push_and_accepts_exact_sha(tmp_path):
+def test_isolated_release_recovers_after_push_and_accepts_exact_sha(tmp_path, monkeypatch):
+    from deploy.agent_service import release as release_module
+    from deploy.agent_service import macci
+    import sqlite3
+
+    now = [1000]
+    monkeypatch.setattr(release_module.time, "time", lambda: now[0])
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.executescript(macci.SCHEMA)
+    binding = SimpleNamespace(project="fixture", environment="preview")
     repo = "fixture/w03"
     origin, work = tmp_path / "origin", tmp_path / "work"
     origin.mkdir()
@@ -34,7 +46,9 @@ def test_isolated_release_recovers_after_push_and_accepts_exact_sha(tmp_path):
                   head=head, base=base, merge=merge, tree=tree, run_id="1" * 32, sequence=1,
                   current=True, state="success")
     receipts = [result]
-    projection = {}
+    db.execute("INSERT INTO macci_candidates VALUES (1, 'fixture', 'preview', 'task', 1, ?, ?, ?, ?, 1)",
+               (head, base, merge, tree))
+    db.execute("INSERT INTO macci_results VALUES (1, ?, 1, ?, 0)", (result["run_id"], json.dumps(result)))
 
     def api(path):
         if "/branches/" in path:
@@ -44,15 +58,11 @@ def test_isolated_release_recovers_after_push_and_accepts_exact_sha(tmp_path):
 
     def call(endpoint, data=None):
         if endpoint == "delivery/status":
-            return {"delivery": projection or None}
+            return macci.delivery_status(db, binding)
         if endpoint == "delivery/report":
-            if projection.get("merge") != data["merge"] or data["state"] == "complete":
-                projection.update(data)
-            return {"delivery": projection}
+            return macci.report_delivery(db, binding, **data)
         if endpoint == "delivery/accept":
-            assert data["merge"] == projection["merge"]
-            projection["state"] = "accepted"
-            return {"delivery": projection}
+            return macci.accept_delivery(db, binding, **data)
         if endpoint == "macci/results":
             return {"results": list(receipts)}
         if endpoint == "macci/published":
@@ -74,24 +84,43 @@ def test_isolated_release_recovers_after_push_and_accepts_exact_sha(tmp_path):
     def deploy(branch, sha):
         attempts.append((branch, sha))
         if len(attempts) == 1:
-            raise RuntimeError("fixture deployment interrupted")
+            raise subprocess.TimeoutExpired("fixture deployment interrupted", 1)
         observed[branch] = {"healthy": True, "sha": sha}
 
     def delivery():
         return IsolatedRelease(project, tmp_path / "delivery.sqlite", deploy, observed.get)
 
-    with pytest.raises(RuntimeError, match="interrupted"):
-        delivery().tick()
+    assert delivery().tick() == {"state": "recovering", "sha": merge}
+    assert delivery().tick() == {"state": "recovering", "sha": merge}
+    assert attempts == [("preview", merge)]
+    now[0] += 10
     assert git(origin, "rev-parse", "refs/heads/preview") == merge
     assert receipts == []
     assert delivery().tick() == {"state": "preview", "sha": merge}
     with pytest.raises(ProjectError, match="does not match"):
         delivery().tick(accept_sha=base)
     assert git(origin, "rev-parse", "refs/heads/main") == base
+    db.execute("UPDATE delivery_observations SET observed_at=unixepoch()-121")
+    assert call("delivery/status")["delivery"]["state"] == "recovering"
+    from deploy.agent_service.store import ServiceError
+    with pytest.raises(ServiceError, match="does not match"):
+        call("delivery/accept", {"merge": merge})
+    assert delivery().tick() == {"state": "preview", "sha": merge}
+    observed["preview"] = {"healthy": False, "sha": base}
+    assert call("delivery/accept", {"merge": merge})["delivery"]["state"] == "accepted"
+    git(origin, "update-ref", "refs/heads/preview", base)
+    assert delivery().tick() == {"state": "changed", "sha": merge}
+    assert git(origin, "rev-parse", "refs/heads/main") == base
+    with pytest.raises(ProjectError, match="not verified"):
+        delivery().tick(accept_sha=merge)
+    assert attempts == [("preview", merge), ("preview", merge)]
+    git(origin, "update-ref", "refs/heads/preview", merge)
+    assert delivery().tick() == {"state": "preview", "sha": merge}
+    assert git(origin, "rev-parse", "refs/heads/main") == base
     assert delivery().tick(accept_sha=merge) == {"state": "complete", "sha": merge}
     assert delivery().tick(accept_sha=merge) == {"state": "complete", "sha": merge}
     assert git(origin, "rev-parse", "refs/heads/main") == merge
-    assert attempts == [("preview", merge), ("preview", merge), ("main", merge)]
+    assert attempts == [("preview", merge), ("preview", merge), ("preview", merge), ("main", merge)]
 
 
 def test_published_repair_waits_for_pr_projection_without_repush(tmp_path, monkeypatch):
@@ -180,3 +209,57 @@ def test_exact_preview_integration_exposes_real_conflict_or_joint_regression(tmp
     merged = check_and_commit(checkout, "task", regression, tmp_path, Event())
     assert git(checkout, "show", "-s", "--format=%P", merged).split() == [head, base]
     assert ancestor(checkout, base, merged)
+
+
+def test_watch_continues_after_real_ipc_responses(tmp_path):
+    import socketserver
+    import threading
+    from tempfile import TemporaryDirectory
+    from urllib.error import URLError
+
+    from deploy.agent_service import project
+
+    replies = iter([(409, "{}"), (429, "{}"), (503, "<offline>"), (403, "{}"), (200, '{"ok":true}')])
+
+    class Server(socketserver.StreamRequestHandler):
+        def handle(self):
+            if not self.rfile.readline():
+                return
+            while self.rfile.readline().strip():
+                pass
+            status, body = next(replies)
+            self.wfile.write(f"HTTP/1.1 {status} Test\r\nContent-Length: {len(body)}\r\n\r\n{body}".encode())
+
+    diagnostics = tmp_path / "watch.json"
+    history = []
+    cycles = 0
+
+    def cycle():
+        nonlocal cycles
+        cycles += 1
+        if cycles == 5:
+            raise URLError("fixture DNS failure")
+        return project.request(path, "/v1/identity")
+
+    def sleep(delay):
+        history.append((json.loads(diagnostics.read_text()), delay))
+        if len(history) == 6:
+            raise KeyboardInterrupt
+
+    with TemporaryDirectory(dir="/tmp", prefix="agent-watch-") as short:
+        path = short + "/ipc"
+        with socketserver.UnixStreamServer(path, Server) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                with pytest.raises(KeyboardInterrupt):
+                    project.watch_project(cycle, diagnostics, sleep=sleep)
+            finally:
+                server.shutdown()
+                thread.join()
+    assert [(entry.get("category"), delay) for entry, delay in history] == [
+        ("conflict", 5), ("rate_limited", 60), ("service_unavailable", 5),
+        ("permission_denied", 60), ("network_or_io", 5), (None, 5),
+    ]
+    assert history[3][0]["state"] == "blocked"
+    assert history[-1][0] == {"state": "running"}

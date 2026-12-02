@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 import subprocess
+import time
 from tempfile import TemporaryDirectory
 
 from .project import ProjectError, git, task_branch, valid_sha
@@ -69,10 +70,51 @@ class IsolatedRelease:
     def verify_runtime(self, branch, sha):
         current = self.observe(branch)
         if current != {"healthy": True, "sha": sha}:
+            if self.head(branch) != sha:
+                raise ProjectError(f"{branch} ref no longer matches the tested SHA")
             self.deploy(branch, sha)
             current = self.observe(branch)
         if current != {"healthy": True, "sha": sha} or self.head(branch) != sha:
             raise ProjectError(f"{branch} runtime does not match the tested SHA")
+
+    def report(self, sha, state):
+        return self.project.call("delivery/report", {"merge": sha, "state": state})["delivery"]
+
+    def reconcile_preview(self, db, sha):
+        # Record each attempt before calling the adapter. After a restart the
+        # observed deployment wins, even if the original response was lost.
+        if self.observe("preview") == {"healthy": True, "sha": sha}:
+            db.execute("DELETE FROM preview_retries WHERE sha=?", (sha,))
+            db.commit()
+            return self.report(sha, "preview")["state"]
+        state = self.report(sha, "recovering")["state"]
+        now = int(time.time())
+        retry = db.execute("SELECT attempts, retry_at FROM preview_retries WHERE sha=?", (sha,)).fetchone()
+        if retry and retry["retry_at"] > now:
+            return state
+        if self.head("preview") != sha:
+            return self.preview_changed(db, sha)
+        attempts = min(6, retry["attempts"] + 1) if retry else 1
+        db.execute("INSERT OR REPLACE INTO preview_retries VALUES (?, ?, ?)",
+                   (sha, attempts, now + min(300, 10 * 2 ** (attempts - 1))))
+        db.commit()
+        try:
+            self.deploy("preview", sha)
+        except (OSError, subprocess.SubprocessError):
+            # A timeout or an interrupted response can follow a successful switch.
+            pass
+        if self.head("preview") != sha:
+            return self.preview_changed(db, sha)
+        if self.observe("preview") != {"healthy": True, "sha": sha}:
+            return state
+        db.execute("DELETE FROM preview_retries WHERE sha=?", (sha,))
+        db.commit()
+        return self.report(sha, "preview")["state"]
+
+    def preview_changed(self, db, sha):
+        db.execute("UPDATE deliveries SET state='preview' WHERE sha=?", (sha,))
+        db.commit()
+        return self.report(sha, "changed")["state"]
 
     def tick(self, *, accept_sha=None):
         with self.project.tick_lock(), closing(sqlite3.connect(self.state)) as db:
@@ -83,32 +125,22 @@ class IsolatedRelease:
             current = db.execute("SELECT * FROM deliveries WHERE state != 'complete'").fetchone()
             last = db.execute("SELECT sha FROM deliveries WHERE state='complete' ORDER BY rowid DESC LIMIT 1").fetchone()
             remote = self.project.call("delivery/status")["delivery"]
-            if last and remote and remote["merge"] == last["sha"] and remote["state"] == "accepted":
+            if last and remote and remote["merge"] == last["sha"] and remote["state"] in ("accepted", "recovering_accepted"):
                 self.project.call("delivery/report", {"merge": last["sha"], "state": "complete"})
             if last:
                 # Repeat the idempotent release acknowledgement after a crash
                 # between persisting the observed deployment and contacting IPC.
                 self.project.call("macci/published", {"merge": last["sha"]})
-            if not accept_sha and remote and remote["state"] == "accepted":
-                accept_sha = remote["merge"]
-            if accept_sha:
-                if not valid_sha(accept_sha) or current is None or current["sha"] != accept_sha:
-                    completed = db.execute(
-                        "SELECT 1 FROM deliveries WHERE sha=? AND state='complete'", (accept_sha,),
-                    ).fetchone()
-                    if completed:
-                        return {"state": "complete", "sha": accept_sha}
-                    raise ProjectError("acceptance does not match the running Preview")
-                if current["state"] == "preview":
-                    if self.observe("preview") != {"healthy": True, "sha": accept_sha}:
-                        raise ProjectError("Preview is unhealthy or changed before acceptance")
-                    self.project.call("delivery/report", {"merge": accept_sha, "state": "preview"})
-                    self.project.call("delivery/accept", {"merge": accept_sha})
-                    db.execute("UPDATE deliveries SET state='accepted' WHERE sha=?", (accept_sha,))
-                    db.commit()
-                elif current["state"] != "accepted":
-                    raise ProjectError("Preview deployment is not verified")
-                current = db.execute("SELECT * FROM deliveries WHERE sha=?", (accept_sha,)).fetchone()
+            db.execute("""CREATE TABLE IF NOT EXISTS preview_retries (
+                sha TEXT PRIMARY KEY, attempts INTEGER NOT NULL, retry_at INTEGER NOT NULL
+            )""")
+            if accept_sha and (not valid_sha(accept_sha) or current is None or current["sha"] != accept_sha):
+                completed = db.execute(
+                    "SELECT 1 FROM deliveries WHERE sha=? AND state='complete'", (accept_sha,),
+                ).fetchone()
+                if completed:
+                    return {"state": "complete", "sha": accept_sha}
+                raise ProjectError("acceptance does not match the running Preview")
             for result in self.project.call("macci/results")["results"]:
                 if (result["project"], result["environment"], result["repository"]) != (
                     self.project.identity["project"], "preview", self.project.repo,
@@ -128,21 +160,42 @@ class IsolatedRelease:
             if current is None:
                 return {"state": "complete", "sha": last["sha"]} if last else None
             row = json.loads(current["receipt"])
-            if current["state"] == "pending":
-                self.advance(row, "preview")
-                self.verify_runtime("preview", row["merge"])
-                db.execute("UPDATE deliveries SET state='preview' WHERE sha=?", (row["merge"],))
+            sha = row["merge"]
+            try:
+                actual = self.head("preview")
+            except (OSError, ProjectError, subprocess.SubprocessError):
+                self.report(sha, "recovering")
+                raise
+            if current["state"] == "pending" and actual == row["base"] and not accept_sha:
+                try:
+                    self.advance(row, "preview")
+                    actual = self.head("preview")
+                except (OSError, ProjectError, subprocess.SubprocessError):
+                    self.report(sha, "recovering")
+                    raise
+            if actual != sha:
+                state = self.preview_changed(db, sha)
+            else:
+                state = self.reconcile_preview(db, sha)
+            if state == "preview":
+                db.execute("UPDATE deliveries SET state='preview' WHERE sha=?", (sha,))
                 db.commit()
-                self.project.call("delivery/report", {"merge": row["merge"], "state": "preview"})
-                return {"state": "preview", "sha": row["merge"]}
-            if current["state"] == "accepted":
-                self.advance(row, "main")
-                self.verify_runtime("main", row["merge"])
-                db.execute("UPDATE deliveries SET state='complete' WHERE sha=?", (row["merge"],))
-                db.commit()
-                self.project.call("delivery/report", {"merge": row["merge"], "state": "complete"})
-                self.project.call("macci/published", {"merge": row["merge"]})
-                return {"state": "complete", "sha": row["merge"]}
-            if self.observe("preview") == {"healthy": True, "sha": row["merge"]}:
-                self.project.call("delivery/report", {"merge": row["merge"], "state": "preview"})
-            return {"state": "preview", "sha": row["merge"]}
+                if accept_sha:
+                    state = self.project.call("delivery/accept", {"merge": sha})["delivery"]["state"]
+            if state != "accepted":
+                if accept_sha and state != "preview":
+                    raise ProjectError("Preview deployment is not verified")
+                return {"state": state, "sha": sha}
+            db.execute("UPDATE deliveries SET state='accepted' WHERE sha=?", (sha,))
+            db.commit()
+            if self.head("preview") != sha:
+                return {"state": self.preview_changed(db, sha), "sha": sha}
+            if self.observe("preview") != {"healthy": True, "sha": sha}:
+                return {"state": self.report(sha, "recovering")["state"], "sha": sha}
+            self.advance(row, "main")
+            self.verify_runtime("main", sha)
+            db.execute("UPDATE deliveries SET state='complete' WHERE sha=?", (sha,))
+            db.commit()
+            self.report(sha, "complete")
+            self.project.call("macci/published", {"merge": sha})
+            return {"state": "complete", "sha": sha}

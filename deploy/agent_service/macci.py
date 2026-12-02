@@ -36,6 +36,11 @@ CREATE TABLE IF NOT EXISTS delivery_projection (
     state TEXT NOT NULL, PRIMARY KEY (project, environment),
     FOREIGN KEY (project, environment) REFERENCES applications(project, environment)
 );
+CREATE TABLE IF NOT EXISTS delivery_observations (
+    project TEXT NOT NULL, environment TEXT NOT NULL, observed_at INTEGER NOT NULL,
+    PRIMARY KEY (project, environment),
+    FOREIGN KEY (project, environment) REFERENCES applications(project, environment)
+);
 CREATE TABLE IF NOT EXISTS macci_results (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL UNIQUE, candidate INTEGER NOT NULL REFERENCES macci_candidates(sequence),
@@ -237,10 +242,18 @@ def confirm_published(db, principal, merge):
     ).rowcount
     return {"released": bool(changed)}
 
-def delivery_status(db, principal):
-    row = db.execute("SELECT merge, state FROM delivery_projection WHERE project=? AND environment=?",
-                     (principal.project, principal.environment)).fetchone()
-    return {"delivery": dict(row) if row else None}
+def delivery_status(db, principal, *, fresh=True):
+    row = db.execute(
+        """SELECT d.merge, d.state, coalesce(o.observed_at >= unixepoch() - 120, 0) AS fresh
+           FROM delivery_projection d LEFT JOIN delivery_observations o USING (project, environment)
+           WHERE d.project=? AND d.environment=?""", (principal.project, principal.environment),
+    ).fetchone()
+    if row is None:
+        return {"delivery": None}
+    state = row["state"]
+    if fresh and not row["fresh"]:
+        state = {"preview": "recovering", "accepted": "recovering_accepted"}.get(state, state)
+    return {"delivery": {"merge": row["merge"], "state": state}}
 
 
 def accept_delivery(db, principal, merge):
@@ -255,7 +268,7 @@ def accept_delivery(db, principal, merge):
 
 def report_delivery(db, principal, merge, state):
     if (principal.environment != "preview" or not isinstance(merge, str) or SHA.fullmatch(merge) is None
-            or state not in ("preview", "complete")):
+            or state not in ("preview", "recovering", "changed", "complete")):
         raise ServiceError(400, "invalid delivery projection")
     scope = principal.project, principal.environment
     tested = db.execute(
@@ -265,16 +278,27 @@ def report_delivery(db, principal, merge, state):
     ).fetchone()
     if not tested:
         raise ServiceError(409, "delivery does not match a verified MacCI result")
-    current = delivery_status(db, principal)["delivery"]
+    current = delivery_status(db, principal, fresh=False)["delivery"]
     if state == "complete" and (
         not current or current["merge"] != merge or current["state"] not in ("accepted", "complete")
     ):
         raise ServiceError(409, "Main deployment requires exact acceptance")
-    if state == "preview" and current:
-        if current["merge"] == merge:
+    if current and current["merge"] != merge and current["state"] != "complete":
+        raise ServiceError(409, "another Preview owns the delivery slot")
+    if state == "preview":
+        db.execute("""INSERT INTO delivery_observations VALUES (?, ?, unixepoch())
+                   ON CONFLICT(project, environment) DO UPDATE SET observed_at=excluded.observed_at""", scope)
+    if current and current["merge"] == merge:
+        previous = current["state"]
+        if previous == "complete":
             return delivery_status(db, principal)
-        if current["state"] != "complete":
-            raise ServiceError(409, "another Preview is awaiting acceptance")
+        if state == "preview" and previous in ("accepted", "recovering_accepted"):
+            state = "accepted"
+        elif state == "recovering":
+            if previous in ("accepted", "recovering_accepted"):
+                state = "recovering_accepted"
+            elif previous == "changed":
+                state = "changed"
     db.execute(
         """INSERT INTO delivery_projection VALUES (?, ?, ?, ?)
            ON CONFLICT(project, environment) DO UPDATE SET merge=excluded.merge, state=excluded.state""",

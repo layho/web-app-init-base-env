@@ -94,9 +94,22 @@ def capabilities(request: Request, response: Response, db: Session = Depends(get
 @router.get("/github-budget")
 def github_budget(request: Request, response: Response, db: Session = Depends(get_db)):
     verify(request, response, db)
-    if scope_available("controller"):
-        return call("controller", "github/budget/host")
-    return call("application", "github/budget/status")
+    controller = scope_available("controller")
+    application = scope_available("application")
+    if not controller and not application:
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    snapshot = call("controller", "github/budget/host") if controller else call("application", "github/budget/status")
+    if os.getenv("BASE_GITHUB_BUDGET_ENABLED") != "true":
+        return {**snapshot, "runtime": "disabled"}
+    if not application:
+        return {**snapshot, "runtime": "unavailable"}
+    try:
+        local = call("application", "github/budget/status") if controller else snapshot
+    except HTTPException:
+        return {**snapshot, "runtime": "unavailable"}
+    bound = {window["consumer"] for window in local["windows"]}
+    missing = sorted({"core", "feedback"} - bound)
+    return {**snapshot, "runtime": "unbound" if missing else "enabled", "missing": missing}
 
 
 def call(scope, endpoint, data=None):
