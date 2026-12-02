@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from deploy.agent_service.install import LEGACY_FILES, activate, artifact, select, stage
+from deploy.agent_service.install import LEGACY_FILES, PRE_BUDGET_FILES, activate, artifact, select, stage
 
 
 def test_pinned_install_rolls_back_a_failed_health_check(tmp_path):
@@ -35,9 +35,10 @@ def test_pinned_install_rolls_back_a_failed_health_check(tmp_path):
     assert current.readlink() == Path(before)
 
 
-def test_new_installer_keeps_a_verified_pre_grok_rollback_target(tmp_path):
+@pytest.mark.parametrize("inventory", [LEGACY_FILES, PRE_BUDGET_FILES])
+def test_new_installer_keeps_verified_older_rollback_targets(tmp_path, inventory):
     source = Path(__file__).resolve().parents[1]
-    old, old_files = artifact(source, LEGACY_FILES)
+    old, old_files = artifact(source, inventory)
     for name, body in old_files.items():
         destination = tmp_path / old / name
         destination.parent.mkdir(parents=True, exist_ok=True)

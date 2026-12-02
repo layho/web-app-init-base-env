@@ -12,6 +12,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from . import upgrade_status
+from .github_budget import open_github
 
 REPOSITORY = "layho/web-app-init-base-env"
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,7 +47,9 @@ def get_json(url):
     request = Request(url, headers={"Accept": "application/vnd.github+json",
                                    "User-Agent": "web-app-foundation-version",
                                    "Cache-Control": "no-cache"})
-    with urlopen(request, timeout=5) as response:
+    opener = lambda outbound: urlopen(outbound, timeout=5)
+    pending = open_github(request, opener, consumer="upgrade") if url.startswith(API + "/") else opener(request)
+    with pending as response:
         raw = response.read(1024 * 1024 + 1)
         if len(raw) > 1024 * 1024:
             raise ValueError("Oversized release metadata")

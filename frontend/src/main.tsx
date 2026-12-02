@@ -14,7 +14,7 @@ import type { ProjectInfo } from './ProjectInfoPage'
 import { WorkbenchPage } from './v2/workbench/WorkbenchPage'
 import { overviewEvidence } from './v2/workbench/facts'
 import { HostOpsPage } from './HostOpsPage'
-import { AgentPool } from './AgentPool'
+import { AgentPool, GitHubBudget } from './AgentPool'
 import { WorkspaceShell } from './WorkspaceShell'
 import { LoginPage } from './LoginPage'
 import { FeedbackDelivery } from './FeedbackDelivery'
@@ -110,7 +110,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [session, setSession] = useState<Session | null>(null)
   const [branding, setBranding] = useState<AppBranding>({ workspace_name: appName, reference_name: appName })
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsTab, setSettingsTab] = useState<'branding' | 'password' | 'foundation' | 'appearance' | 'agent'>('branding')
+  const [settingsTab, setSettingsTab] = useState<'branding' | 'password' | 'foundation' | 'appearance' | 'agent' | 'github'>('branding')
   const [capabilities, setCapabilities] = useState<AgentCapabilities | null>(null)
   const [settingsSaving, setSettingsSaving] = useState(false)
   const [brandingForm] = Form.useForm<AppBranding>()
@@ -339,16 +339,11 @@ function App({preference,onThemeChange}:AppearanceProps) {
     if (!signedIn) {setTaskReadError(false);return}
     let active = true
     let pending = false
-    let lastActiveRequest = 0
     async function readTasks() {
       if (pending) return
       pending = true
       const sequence=++taskReadSequence.current
       try {
-        if(session && page==='tasks' && Date.now()-lastActiveRequest>=30000){
-          lastActiveRequest=Date.now()
-          await api('/api/v1/development-tasks/active-refresh',{method:'POST'},session.csrf_token).catch(()=>undefined)
-        }
         const result = await api<TaskSnapshot>('/api/v1/development-tasks')
         if (active && sequence>taskAppliedSequence.current) {
           taskAppliedSequence.current=sequence
@@ -392,7 +387,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
       if (key === 'releases') setReleaseHistory(await api<ReleaseHistory>('/api/release-notes'))
       else if (key === 'logs') setSystemLogs(await api<SystemLogs>('/api/v1/system-logs'))
       else if (key === 'tasks') {
-        if (refresh && session) {
+        if (refresh && session && !(developmentTasks?.github_retry_at && developmentTasks.github_retry_at * 1000 > Date.now())) {
           await api('/api/v1/development-tasks/active-refresh',{method:'POST'},session.csrf_token)
           await api('/api/v1/development-tasks/refresh', {method:'POST'}, session.csrf_token)
         }
@@ -468,13 +463,14 @@ function App({preference,onThemeChange}:AppearanceProps) {
       {taskReadError&&<Alert type="error" showIcon message="开发任务数据读取失败 · 已保留上次记录" description="系统将自动重试；当前记录可能不是最新。" style={{marginBottom:12}}/>}
       {page!=='tasks'&&developmentTasks?.active_refresh_status?.state==='failed'&&<Alert type="error" showIcon message="活跃任务同步失败" description={developmentTasks.active_refresh_status.reason??'原因未记录'} action={<Button size="small" onClick={()=>navigate('tasks')}>查看任务诊断</Button>} style={{marginBottom:12}}/>}
       {page!=='tasks'&&['failed','interrupted'].includes(developmentTasks?.refresh_status?.state??'')&&<Alert type="error" showIcon message="历史任务同步失败" description={developmentTasks?.refresh_status?.reason??'同步中断'} action={<Button size="small" onClick={()=>navigate('tasks')}>查看任务诊断</Button>} style={{marginBottom:12}}/>}
-      <Modal title="系统设置" width={settingsTab === 'foundation' || settingsTab === 'agent' ? 760 : 520} open={settingsOpen} footer={null} onCancel={() => setSettingsOpen(false)} destroyOnHidden>
+      <Modal title="系统设置" width={['foundation', 'agent', 'github'].includes(settingsTab) ? 760 : 520} open={settingsOpen} footer={null} onCancel={() => setSettingsOpen(false)} destroyOnHidden>
         <Space wrap style={{marginBottom:16}}>
           <Button type={settingsTab === 'branding' ? 'primary' : 'default'} onClick={() => setSettingsTab('branding')}>名称设置</Button>
           <Button type={settingsTab === 'appearance' ? 'primary' : 'default'} onClick={()=>setSettingsTab('appearance')}>外观设置</Button>
           <Button type={settingsTab === 'password' ? 'primary' : 'default'} onClick={() => setSettingsTab('password')}>修改密码</Button>
           <Button type={settingsTab === 'foundation' ? 'primary' : 'default'} onClick={() => {setSettingsTab('foundation');void loadOperations('project')}}>基座升级</Button>
           {capabilities?.application_agent === true && <Button type={settingsTab === 'agent' ? 'primary' : 'default'} onClick={() => setSettingsTab('agent')}>Agent 设置</Button>}
+          {(capabilities?.application_agent || capabilities?.host_management) && <Button type={settingsTab === 'github' ? 'primary' : 'default'} onClick={() => setSettingsTab('github')}>GitHub API</Button>}
         </Space>
         {settingsTab === 'appearance' ? <Space direction="vertical" size="middle" style={{width:'100%'}}><Typography.Text strong>界面主题</Typography.Text><ThemeSelect preference={preference} onThemeChange={onThemeChange}/><Typography.Text type="secondary">主题切换立即生效，偏好保存在当前浏览器。跟随系统时自动响应系统外观变化。</Typography.Text></Space> : settingsTab === 'branding' ? <Form form={brandingForm} layout="vertical" onFinish={saveBranding}>
           <Form.Item name="workspace_name" label="工作台名称" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
@@ -483,7 +479,9 @@ function App({preference,onThemeChange}:AppearanceProps) {
         </Form> : settingsTab === 'foundation' ? <FoundationVersionPanel info={projectInfo?.foundation_version} loading={loadingOperations === 'project'} onRefresh={() => void loadOperations('project', true)} /> : settingsTab === 'agent' ? capabilities?.application_agent === true && <AgentPool api={{
           project: signal => api('/api/hostops/v1/agent-pool/project', {signal}),
           act: change => api('/api/hostops/v1/agent-pool/project', {method:'POST', body:JSON.stringify(change)}, session.csrf_token),
-        }} /> : <Form form={passwordForm} layout="vertical" onFinish={changePassword}>
+        }} /> : settingsTab === 'github' ? (capabilities?.application_agent || capabilities?.host_management) && <GitHubBudget
+          key={capabilities.host_management ? 'controller' : 'application'}
+          load={signal => api('/api/hostops/v1/agent-pool/github-budget', {signal})}/> : <Form form={passwordForm} layout="vertical" onFinish={changePassword}>
           <Form.Item name="current_password" label="当前密码" rules={[{required:true}]}><Input.Password autoComplete="current-password"/></Form.Item>
           <Form.Item name="new_password" label="新密码（至少12位）" rules={[{required:true,min:12,max:256}]}><Input.Password autoComplete="new-password"/></Form.Item>
           <Form.Item name="confirm_password" label="确认新密码" dependencies={['new_password']}
@@ -497,7 +495,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
       {page === 'workspace' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
           <WorkbenchPage embedded {...overviewEvidence(developmentTasks,deployStatus,systemLogs?.events ?? null)} metrics={workbenchMetrics(developmentTasks)} snapshotAt={developmentTasks?.synced_at} snapshotStale={developmentTasks?.stale ?? true} project={projectInfo} running={versionUnavailable ? null : runningVersion} versions={{running: versionUnavailable ? null : runningVersion?.version}} />
-          <Space wrap><Button onClick={() => void loadOperations('tasks', true)} loading={loadingOperations === 'tasks'}>刷新任务数据</Button><Button type="primary" onClick={() => navigate('tasks')}>开发任务</Button><Button onClick={() => {navigate('feedback');openFeedbackDraft()}}>提交需求</Button><Button onClick={() => navigate('releases')}>更新记录</Button><Button onClick={() => navigate('logs')}>运行诊断</Button></Space>
+          <Space wrap><Button onClick={() => void loadOperations('tasks', true)} loading={loadingOperations === 'tasks'} disabled={Boolean(developmentTasks?.github_retry_at && developmentTasks.github_retry_at * 1000 > Date.now())}>刷新任务数据</Button><Button type="primary" onClick={() => navigate('tasks')}>开发任务</Button><Button onClick={() => {navigate('feedback');openFeedbackDraft()}}>提交需求</Button><Button onClick={() => navigate('releases')}>更新记录</Button><Button onClick={() => navigate('logs')}>运行诊断</Button></Space>
         </Space>
       ) : page === 'tasks' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>

@@ -4,6 +4,7 @@ from datetime import timedelta, timezone
 from sqlalchemy import select
 from app.db import SessionLocal
 from app import feedback_progress, feedback_attachments
+from app.github_budget import BudgetDeferred, json_read
 from app.models import UserFeedback, utcnow
 
 REPO = "layho/web-app-init-base-env" if os.getenv("APP_PREVIEW_FEEDBACK") == "1" else "example/web-app"
@@ -15,14 +16,20 @@ def feedback_token():
             or os.getenv("APP_GITHUB_PR_TOKEN", "").strip()
             or os.getenv("APP_GITHUB_FEEDBACK_TOKEN", "").strip()
             or TOKEN.strip())
-def github(method, path, data=None):
+def github(method, path, data=None, *, diagnostic=False):
     body=json.dumps(data).encode() if data is not None else None
     req=urllib.request.Request(API+path, data=body, method=method,
         headers={"Authorization":"Bearer "+feedback_token(),"Accept":"application/vnd.github+json",
                  "X-GitHub-Api-Version":"2022-11-28","User-Agent":"web-app-feedback",
                  "Content-Type":"application/json"})
-    with urllib.request.urlopen(req,timeout=20) as resp:
-        return json.load(resp)
+    return json_read(req, lambda outbound: urllib.request.urlopen(outbound, timeout=20),
+                     consumer="feedback", critical=not diagnostic)
+
+
+def read_progress(path):
+    if os.getenv("BASE_GITHUB_BUDGET_ENABLED") == "true":
+        return github("GET", path, diagnostic=True)
+    return github("GET", path)
 def feedback_source():
     return "base.layho.com" if os.getenv("APP_PREVIEW_FEEDBACK") == "1" else "app.example.com"
 
@@ -128,14 +135,14 @@ def refresh_progress():
     failed = False
     for feedback_id, issue_number, category in sorted(due, key=checked_at)[:15]:
         try:
-            issue = github("GET", f"/repos/{REPO}/issues/{issue_number}")
+            issue = read_progress(f"/repos/{REPO}/issues/{issue_number}")
             if not matches_issue(issue, feedback_id, category) or issue["number"] != issue_number:
                 cache.pop(str(issue_number), None)
                 raise ValueError("Unverified feedback issue link")
             comments = []
             page = 1
             while True:
-                batch = github("GET", f"/repos/{REPO}/issues/{issue_number}/comments?per_page=100&page={page}")
+                batch = read_progress(f"/repos/{REPO}/issues/{issue_number}/comments?per_page=100&page={page}")
                 if not isinstance(batch, list):
                     raise ValueError("Unexpected GitHub comments response")
                 comments.extend(batch)
@@ -149,6 +156,10 @@ def refresh_progress():
                 "checked_at": utcnow().isoformat(),
                 **feedback_progress.progress_from_comments(comments),
             }
+        except BudgetDeferred:
+            # Keep all prior projections and leave remaining entries due.
+            failed = True
+            break
         except (urllib.error.URLError, ValueError, KeyError) as exc:
             failed = True
             print(f"Feedback progress refresh failed for issue {issue_number}: {type(exc).__name__}", flush=True)

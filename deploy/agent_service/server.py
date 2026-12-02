@@ -13,7 +13,7 @@ import socketserver
 import stat
 import sys
 
-from . import execution, macci
+from . import budget, execution, macci
 from .polling import load_sources, start_polling
 from .store import PROTOCOL, ServiceError, Store
 
@@ -69,6 +69,12 @@ HOST_ROUTES = {
     ("POST", "/v1/delivery/report"): ("application", macci.report_delivery, ("merge", "state")),
     ("POST", "/v1/macci/published"): ("application", macci.confirm_published, ("merge",)),
     ("POST", "/v1/macci/results/ack"): ("application", macci.acknowledge, ("sequence",)),
+    ("POST", "/v1/github/budget/bind"): ("controller", budget.bind, ("project", "environment", "consumer", "subject", "reserve")),
+    ("POST", "/v1/github/budget/reserve"): ("budget-client", budget.reserve, ("consumer", "bucket", "operation", "critical")),
+    ("POST", "/v1/github/budget/finish"): ("budget-client", budget.finish, ("lease", "observation")),
+    ("POST", "/v1/github/budget/cache-hit"): ("budget-client", budget.cache_hit, ("consumer", "bucket")),
+    ("GET", "/v1/github/budget/status"): ("application", budget.status, ()),
+    ("GET", "/v1/github/budget/host"): ("controller", budget.status, ()),
 }
 
 
@@ -89,7 +95,7 @@ def dispatch(store, method, path, token, data, *, guard_root=None):
             actual_role = "macci"
         else:
             actual_role = "executor" if principal.agent else "application"
-        if actual_role != role:
+        if actual_role != role and not (role == "budget-client" and actual_role in ("application", "macci")):
             raise ServiceError(403, "credential is out of scope")
         if actual_role == "application" and not principal.enrolled and operation != "enroll":
             raise ServiceError(403, "application must enroll with its installation identity")
@@ -226,7 +232,7 @@ def serve(socket_path, state, host, token_path=None, source_config=None, guard_r
                         or token_stat.st_mode & 0o077 or token_stat.st_size > 80):
                     raise RuntimeError("unsafe controller credential file")
                 token = token_path.read_text(encoding="ascii").strip()
-            store.initialize(host, token, extensions=macci.SCHEMA + execution.SCHEMA)
+            store.initialize(host, token, extensions=macci.SCHEMA + execution.SCHEMA + budget.SCHEMA)
             try:
                 socket_stat = socket_path.lstat()
             except FileNotFoundError:

@@ -148,8 +148,19 @@ def api(token, path):
     request = Request("https://api.github.com/repos/" + REPO + path,
                       headers={"Authorization": "Bearer " + token,
                                "Accept": "application/vnd.github+json", "User-Agent": "macci-preview-merge"})
-    with build_opener(NoRedirect()).open(request, timeout=20) as response:
+    opener = build_opener(NoRedirect())
+    with github_open(request, lambda outbound: opener.open(outbound, timeout=20)) as response:
         return json.load(response)
+
+
+def github_open(outbound, opener):
+    if os.getenv("BASE_GITHUB_BUDGET_ENABLED") != "true":
+        return opener(outbound)
+    if __package__:
+        from .runner import github_open as budget_open
+    else:
+        from runner import github_open as budget_open
+    return budget_open(outbound, opener)
 
 
 def eligible(pr):

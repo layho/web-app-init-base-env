@@ -3,9 +3,11 @@ import argparse
 import base64
 from contextlib import closing, contextmanager
 import fcntl
+from functools import lru_cache
 from getpass import getpass
 import http.client
 import io
+import importlib
 import json
 import os
 from pathlib import Path
@@ -59,8 +61,52 @@ def api(token, path, data=None):
                   data=json.dumps(data).encode() if data is not None else None,
                   headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json',
                            'Content-Type': 'application/json', 'User-Agent': 'macmini-pr-tests'})
-    with build_opener(NoRedirect()).open(req, timeout=30) as response:
+    opener = build_opener(NoRedirect())
+    with github_open(req, lambda outbound: opener.open(outbound, timeout=30)) as response:
         return json.load(response)
+
+
+@lru_cache(maxsize=1)
+def budget_opener():
+    if ISOLATED:
+        checkout = str(Path(__file__).resolve().parents[2])
+        sys.path.insert(0, checkout)
+        try:
+            return importlib.import_module("app.github_budget").open_github
+        finally:
+            sys.path.remove(checkout)
+    # The standalone MacCI runtime can only import the optional client from
+    # the operator-installed, protected Agent Service generation.
+    root = Path("/usr/local/libexec/base-agent")
+    release = (root / "current").resolve(strict=True)
+    if release.parent != root or not re.fullmatch(r"[0-9a-f]{64}", release.name):
+        raise OSError("invalid trusted Agent Service generation")
+    for item in (release / "app" / "__init__.py", release / "app" / "github_budget.py",
+                 release / "app" / "agent_service_client.py", release / "app", release, *release.parents):
+        info = item.lstat()
+        if info.st_uid != 0 or info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode):
+            raise OSError("unsafe trusted Agent Service budget module")
+    active = sys.modules.get("app")
+    if active and str(getattr(active, "__file__", "")) != str(release / "app" / "__init__.py"):
+        raise OSError("untrusted Agent Service module is already loaded")
+    sys.path.insert(0, str(release))
+    try:
+        return importlib.import_module("app.github_budget").open_github
+    finally:
+        sys.path.remove(str(release))
+
+
+def github_open(outbound, opener):
+    if os.getenv("BASE_GITHUB_BUDGET_ENABLED") != "true":
+        return opener(outbound)
+    matched = re.match(r"https://api\.github\.com/repos/([^/]+/[^/?]+)(?:[/\?]|$)", outbound.full_url)
+    routes = ManagedReceipts().routes
+    if not matched or matched[1] not in routes:
+        raise OSError("GitHub budget has no scoped MacCI route")
+    route = routes[matched[1]]
+    credential = private_receipt_file(Path(route["token_file"]), 128).decode("ascii").strip()
+    return budget_opener()(outbound, opener, consumer="macci", critical=True,
+                           connection=(route["socket"], credential))
 
 
 def eligible(repo, pr):

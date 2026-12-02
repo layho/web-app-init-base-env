@@ -20,12 +20,13 @@ ROUTES = {
     "application": "register",
     "source": "source",
     "authorization": "execution/grant",
+    "github_budget": "github/budget/bind",
 }
 
 
 class Change(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    action: Literal["resources", "application", "source", "authorization"]
+    action: Literal["resources", "application", "source", "authorization", "github_budget"]
     values: dict
 
 
@@ -88,6 +89,14 @@ def require_controller(request, db):
 def capabilities(request: Request, response: Response, db: Session = Depends(get_db)):
     verify(request, response, db)
     return {"host_management": scope_available("controller"), "application_agent": scope_available("application")}
+
+
+@router.get("/github-budget")
+def github_budget(request: Request, response: Response, db: Session = Depends(get_db)):
+    verify(request, response, db)
+    if scope_available("controller"):
+        return call("controller", "github/budget/host")
+    return call("application", "github/budget/status")
 
 
 def call(scope, endpoint, data=None):

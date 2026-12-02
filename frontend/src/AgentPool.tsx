@@ -14,7 +14,7 @@ type Project = { project: string; repository: string; environment: Environment; 
   delivery: {merge: string; state: string} | null;
   logs: {sequence: number; execution: number; stage: string; timestamp: number}[] }
 type ProjectAction = {action: 'accept' | 'run' | 'instruction' | 'control'; values: Record<string, unknown>}
-type Change = { action: 'resources' | 'application' | 'authorization' | 'source'; values: Record<string, unknown> }
+type Change = { action: 'resources' | 'application' | 'authorization' | 'source' | 'github_budget'; values: Record<string, unknown> }
 export type AgentPoolApi = {
   pool: (signal: AbortSignal) => Promise<Pool>
   save: (change: Change) => Promise<Pool>
@@ -27,6 +27,7 @@ const environments = ['preview', 'main', 'standalone'].map(value => ({value}))
 const commandLabels: Record<string, string> = {
   capacity: '宿主并发', account: '账户额度', agent: '执行实例',
   application: '登记应用', authorization: '应用授权', source: '任务来源',
+  github_budget: 'GitHub 额度绑定',
 }
 const states: Record<string, string> = {
   pending: '待领取', leased: '执行中', completed: '已完成执行', failed: '执行失败', stopped: '已停止',
@@ -81,7 +82,7 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
     } else if (command === 'capacity' || command === 'account') {
       change = {action: 'resources', values}
     } else {
-      change = {action: command === 'source' ? 'source' : 'application', values}
+      change = {action: command === 'source' || command === 'github_budget' ? command : 'application', values}
     }
     setError('')
     setSaving(true)
@@ -154,7 +155,12 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
           <Form.Item name="model" label="模型"><Input placeholder="默认" /></Form.Item>
           <Form.Item name="effort" label="推理强度"><Select allowClear options={['low','medium','high','xhigh'].map(value => ({value}))} /></Form.Item>
         </>}
-        {(command === 'source' || command === 'authorization' || command === 'application') && scope}
+        {['source', 'authorization', 'application', 'github_budget'].includes(command) && scope}
+        {command === 'github_budget' && <>
+          <Form.Item name="consumer" label="调用方" rules={[{required:true}]}><Select options={['source','feedback','core','delivery','upgrade','macci'].map(value => ({value}))}/></Form.Item>
+          {field('subject', 'GitHub 额度主体')}
+          <Form.Item name="reserve" label="为交付预留的请求" rules={[{required:true}]}><InputNumber min={0} max={1000}/></Form.Item>
+        </>}
         {command === 'application' && field('repository', 'GitHub 仓库')}
         {command === 'authorization' && <Form.Item name="agent" label="实例" rules={[{required: true}]}>
           <Select options={pool.agents.map(agent => ({value: agent.id}))} />
@@ -215,5 +221,62 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
         {title: '执行', dataIndex: 'execution'}, {title: '事件', dataIndex: 'stage', render: value => reasons[value] || value},
       ]} />
     </Card>}
+  </Space>
+}
+
+type BudgetWindow = {
+  project?: string; environment?: string; subject?: string; consumer: string; bucket: string | null
+  limit: number | null; remaining: number | null; used: number | null; reset: number | null; retry_at: number
+}
+type BudgetMetric = {
+  project: string; environment: string; consumer: string; bucket: string; operation: string; repository: string; subject?: string
+  admitted: number; requests: number; errors: number; denied: number; cache_hits: number
+}
+type BudgetSnapshot = { windows: BudgetWindow[]; metrics: BudgetMetric[] }
+
+export function GitHubBudget({load}: {load: (signal: AbortSignal) => Promise<BudgetSnapshot>}) {
+  const loader = useRef(load)
+  loader.current = load
+  const [state, setState] = useState<BudgetSnapshot | null>(null)
+  const [unavailable, setUnavailable] = useState(false)
+  const [now, setNow] = useState(Date.now() / 1000)
+  useEffect(() => {
+    const pending = new AbortController()
+    const refresh = async () => {
+      try {
+        const data = await loader.current(pending.signal)
+        if (!pending.signal.aborted) { setState(data); setUnavailable(false) }
+      } catch {
+        if (!pending.signal.aborted) setUnavailable(true)
+      }
+    }
+    void refresh()
+    const poll = window.setInterval(refresh, 15000)
+    const clock = window.setInterval(() => setNow(Date.now() / 1000), 1000)
+    return () => { pending.abort(); window.clearInterval(poll); window.clearInterval(clock) }
+  }, [])
+  const local = (value: number | null) => value ? new Date(value * 1000).toLocaleString() : '未知'
+  return <Space direction="vertical" style={{width:'100%'}}>
+    {unavailable && <Alert type="warning" message={state ? '额度状态暂不可用，显示最近记录' : '共享额度状态暂不可用'}/>}
+    {!state?.windows.length && !unavailable && <Typography.Text type="secondary">当前实例暂无已登记的 GitHub 额度</Typography.Text>}
+    {!!state?.windows.length && <Table<BudgetWindow> size="small" pagination={false} dataSource={state.windows}
+      rowKey={row => [row.project,row.environment,row.consumer,row.bucket].join('/')} columns={[
+        {title:'调用方', render: (_, row) => [row.project,row.consumer].filter(Boolean).join(' · ')},
+        {title:'资源桶', dataIndex:'bucket', render: value => value ?? '未知'},
+        {title:'剩余 / 上限', render: (_, row) => (row.remaining ?? '未知') + ' / ' + (row.limit ?? '未知')},
+        {title:'已用', dataIndex:'used', render: value => value ?? '未知'},
+        {title:'重置时间', dataIndex:'reset', render: local},
+        {title:'冷却', render: (_, row) => row.retry_at > now
+          ? local(row.retry_at) + '（' + Math.ceil(row.retry_at - now) + ' 秒后自动重试）'
+          : row.limit === null ? '未知' : '可用'},
+      ]}/>}
+    {!!state?.metrics.length && <Table<BudgetMetric> size="small" pagination={false} dataSource={state.metrics}
+      rowKey={row => [row.project,row.environment,row.consumer,row.bucket,row.operation,row.subject].join('/')} columns={[
+        {title:'仓库与调用方', render: (_, row) => [row.repository,row.consumer,row.subject].filter(Boolean).join(' · ')},
+        {title:'资源桶', dataIndex:'bucket'}, {title:'操作', dataIndex:'operation'}, {title:'请求尝试', dataIndex:'requests'},
+        {title:'缓存命中', dataIndex:'cache_hits'}, {title:'错误', dataIndex:'errors'},
+        {title:'延后', dataIndex:'denied'},
+        {title:'未确认', render: (_, row) => row.admitted - row.requests},
+      ]}/>}
   </Space>
 }

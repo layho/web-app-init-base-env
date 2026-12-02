@@ -77,3 +77,11 @@ W04 项目级队列保持独立。不同应用可共享执行额度，普通待�
 应用自己的任务来源、会话与日志位于「系统设置 → Agent 设置」。宿主控制页面和各个管理接口都需要单独的 controller 凭据。服务离线时，已配置可信 HostOps 身份的 controller 仍可查看宿主诊断。
 
 宿主操作员可用 `deploy/agent_service/install.py` 计算部署包摘要。首次可信安装时，将已核验的独立安装器置于宿主受保护路径。通过既有 HostOps 授权配置服务账户、系统服务目录和控制凭据后，由获准操作员执行 `/usr/bin/python3 -I /usr/local/sbin/base-agent-install <候选源码目录> --digest <固定摘要> --host <已登记宿主>`。安装器会分离版本与数据，以已实际通过健康校验的版本作为回滚目标。Linux 使用随包的 systemd 服务，macOS 使用随包的系统 LaunchDaemon。旧调度先排空，按上文的项目/环境所有权接口交接；仅安装公共服务不会切走现有调度。
+
+## GitHub API 共享额度
+
+先在已安装的公共服务中登记各调用方的额度主体。在「宿主机管理 → Agent 资源池」选择「GitHub 额度绑定」，按应用、环境和调用方配置。实际属于同一 GitHub 用户的多个 PAT 绑定同一个用户 ID。GitHub App 安装身份及匿名来源各自登记。只写主体别名，服务账本不存 GitHub 凭据。
+
+完成登记后，才在该调用方的可信运行环境设定 `BASE_GITHUB_BUDGET_ENABLED=true`。应用侧仍使用本应用的 `BASE_AGENT_SOCKET` 和 `BASE_AGENT_APP_TOKEN_FILE`。公共来源轮询用相应应用的登记身份。MacCI 与发布协调器建立既有 `agent-service.json` 的仓库级路由，用各仓库专用 MacCI 凭据取得预算，Standalone MacCI 从已核验的公共服务代际加载客户端。升级协调器使用授权应用的 `upgrade` 绑定。交付及补发回执有预留额度，主额度清零和次级限流均按真实响应冷却。缺少绑定或公共服务时，已开启协调的调用方延后。
+
+可为每个应用配置独占的 `0700` `BASE_GITHUB_READ_CACHE_DIR`。只给任务和反馈的显示类 GET 使用短时去重和 ETag。候选验收、合并、发布、写前核对和反馈出站对账读取实际远端。Web 任务列表只读取本地投影，定期对账由宿主任务推进。系统设置中的 GitHub API 面板读取本地汇总，普通应用只看到本应用统计，主站 controller 可查看所有登记调用方。Git 传输、手工 GitHub CLI、未接线的首次安装及外部自动化不计入应用请求数，差额保留为未知。

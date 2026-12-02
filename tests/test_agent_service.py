@@ -840,3 +840,162 @@ def test_quota_stalls_do_not_consume_the_interruption_retry_budget(service):
                     reason="executor_interrupted") == {"state": expected}
         if expected == "pending":
             active = ipc(socket, "/v1/execution/claim", token=tokens["first"], data={})["assignment"]
+
+
+def test_shared_github_budget_recovers_and_keeps_scope(service):
+    call, provision, process, start, _, _ = service
+    tokens = {name: provision(name, "preview", "example/" + name) for name in ("a", "b", "c")}
+    for name, subject, consumer in (
+        ("a", "github-user-1", "source"), ("b", "github-user-1", "core"),
+        ("b", "github-user-1", "delivery"), ("c", "github-installation-1", "core"),
+    ):
+        call("github/budget/bind", project=name, environment="preview", consumer=consumer,
+             subject=subject, reserve=2)
+
+    def acquire(project, consumer, bucket="core", critical=False):
+        return call("github/budget/reserve", token=tokens[project], consumer=consumer, bucket=bucket,
+                    operation="read", critical=critical)
+
+    def complete(project, lease, **observation):
+        return call("github/budget/finish", token=tokens[project], lease=lease, observation=observation)
+
+    probe = acquire("a", "source")["lease"]
+    now = int(time.time())
+    with pytest.raises(RequestError, match="out of scope"):
+        complete("b", probe, status=200)
+    complete("a", probe, status=200, limit=5000, remaining=2, used=4998,
+             reset=now + 500, expires=now + 500)
+    assert acquire("b", "core", critical=True)["reason"] == "reserved"
+    critical = acquire("b", "delivery", critical=True)["lease"]
+    complete("b", critical, status=403, limit=5000, remaining=0, used=5000,
+             reset=now + 500, expires=now + 500, retry_at=now + 505)
+    assert acquire("b", "delivery", critical=True)["reason"] == "cooldown"
+    independent = acquire("c", "core")
+    assert independent["admitted"]
+    complete("c", independent["lease"], status=200)
+    graphql = acquire("b", "core", "graphql")
+    assert graphql["admitted"]
+    complete("b", graphql["lease"], status=403)
+    next_graphql = acquire("b", "core", "graphql")["lease"]
+    complete("b", next_graphql, status=429, throttle=2, retry_at=now + 60)
+    assert acquire("a", "source", "search")["retry_at"] == now + 60
+    with pytest.raises(RequestError, match="out of scope"):
+        call("github/budget/host", token=tokens["a"])
+    status = call("github/budget/status", token=tokens["a"])
+    assert {row["project"] for row in status["metrics"]} == {"a"}
+    assert all("subject" not in row for row in status["windows"])
+    assert any(row["remaining"] == 0 and row["retry_at"] == now + 505 for row in status["windows"])
+    process.terminate()
+    process.wait(timeout=5)
+    start()
+    assert acquire("b", "delivery", critical=True)["retry_at"] == now + 505
+    assert acquire("c", "core")["admitted"]
+
+
+def test_github_cache_reuses_identical_get_and_preserves_authorization(service, tmp_path, monkeypatch):
+    from email.message import Message
+    from io import BytesIO
+    import sqlite3
+    from urllib.error import HTTPError
+    from urllib.request import Request
+
+    from app.github_budget import classify, json_read
+
+    call, provision, _, _, socket, _ = service
+    token = provision("repo", "preview", "example/repo")
+    call("github/budget/bind", project="repo", environment="preview", consumer="core",
+         subject="test-user", reserve=0)
+    keyfile = tmp_path / "app-token"
+    keyfile.write_text(token)
+    keyfile.chmod(0o600)
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    monkeypatch.setenv("BASE_AGENT_SOCKET", str(socket))
+    monkeypatch.setenv("BASE_AGENT_APP_TOKEN_FILE", str(keyfile))
+    monkeypatch.setenv("BASE_GITHUB_BUDGET_ENABLED", "true")
+    monkeypatch.setenv("BASE_GITHUB_READ_CACHE_DIR", str(cache))
+    requests = []
+    url = "https://api.github.com/repos/example/repo/issues"
+
+    def opener(outbound):
+        requests.append(outbound)
+        headers = Message()
+        headers["ETag"] = '"exact"'
+        if outbound.get_header("If-none-match"):
+            raise HTTPError(url, 304, "not modified", headers, BytesIO(b""))
+        response = BytesIO(b'[{"number":1}]')
+        response.status, response.headers = 200, headers
+        return response
+
+    def read(auth):
+        return json_read(Request(url, headers={"Authorization": "Bearer " + auth}), opener, consumer="core")
+
+    assert read("first") == read("first") == [{"number": 1}]
+    assert len(requests) == 1
+    assert read("second") == [{"number": 1}]
+    assert len(requests) == 2
+    with sqlite3.connect(cache / "reads.sqlite3") as db:
+        db.execute("UPDATE reads SET checked=0")
+    assert read("first") == [{"number": 1}]
+    assert requests[-1].get_header("If-none-match") == '"exact"'
+    metrics = call("github/budget/status", token=token)["metrics"]
+    assert metrics[0]["requests"] == 3 and metrics[0]["cache_hits"] == 2
+    assert "retry_at" not in classify(403, {}, now=100)
+    assert 108 <= classify(429, {"Retry-After": "8"}, now=100)["retry_at"] <= 111
+    observed = classify(403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "960",
+                              "Date": "Thu, 01 Jan 1970 00:15:00 GMT"}, now=100)
+    assert observed["retry_at"] == 165 and observed["reset"] == 960
+
+
+def test_budget_reserves_concurrency_for_mac_ci_under_three_app_load(service, tmp_path, monkeypatch):
+    from email.message import Message
+    from io import BytesIO
+    from urllib.request import Request
+
+    from deploy.macci import runner
+
+    call, provision, _, _, socket, _ = service
+    apps = {name: provision(name, "preview", "example/" + name) for name in ("a", "b", "c")}
+    for project in apps:
+        call("github/budget/bind", project=project, environment="preview", consumer="core",
+             subject="same-user", reserve=5)
+
+    def request_read(project):
+        return call("github/budget/reserve", token=apps[project], consumer="core", bucket="core",
+                    operation="read", critical=False)
+
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        admissions = list(workers.map(request_read, apps))
+    assert all(row["admitted"] for row in admissions)
+    assert request_read("a")["reason"] == "concurrency"
+
+    macci = call("macci/credential", project="a", environment="preview", enabled=True)["token"]
+    call("github/budget/bind", project="a", environment="preview", consumer="macci",
+         subject="same-user", reserve=5)
+    token_file = tmp_path / "macci-token"
+    token_file.touch(mode=0o600)
+    token_file.write_text(macci)
+    routes = tmp_path / "agent-service.json"
+    routes.touch(mode=0o600)
+    import json
+    routes.write_text(json.dumps({"example/a": {"socket": str(socket), "token_file": str(token_file)}}))
+    monkeypatch.setenv("BASE_GITHUB_BUDGET_ENABLED", "true")
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.setattr(runner, "ISOLATED", True)
+    monkeypatch.setattr(runner, "REPOS", {"example/a": {"preview"}})
+    opened = []
+
+    def fetch(outbound):
+        opened.append(outbound.full_url)
+        response = BytesIO(b'{"state":"success"}')
+        response.status, response.headers = 200, Message()
+        return response
+
+    request = Request("https://api.github.com/repos/example/a/statuses/" + "a" * 40,
+                      data=b"{}")
+    with runner.github_open(request, fetch) as response:
+        assert json.load(response) == {"state": "success"}
+    assert opened == [request.full_url]
+    host = call("github/budget/host")
+    metric = next(row for row in host["metrics"] if row["consumer"] == "macci")
+    assert metric["operation"] == "write" and metric["subject"] == "same-user" and metric["requests"] == 1

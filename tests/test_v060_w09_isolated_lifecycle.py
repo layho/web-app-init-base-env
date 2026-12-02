@@ -66,14 +66,14 @@ RESERVED_SHA256 = {
     "deploy/app-init/bootstrap.sh": "328c620d64fa79ff1ea04d03ca59caacd59ce008923dd8b50956f9ff714f7d20",
     # Reviewed W07/W11 host preflight, isolated adapter, and generated helper files.
     # Host service console and its regression tests are included in generated apps.
-    "deploy/app-init/app_init.py": "d30a555c09a6de1212a5851906c8c0d1e01a829162b9e88007a0f9b3a1f41770",
+    "deploy/app-init/app_init.py": "73f9483a785f5800e577c47ad9754646d69754a35fd1afb4f530085ad38f1c32",
     "deploy/app-init/upgrade_plan.py": "6f228711c2e0e317ded455ec51ae487f1d2ff45a2dd7f3a29111b23d09fa6765",
-    "deploy/app-init/upgrade_pr.py": "b7a288af67c05f735c42879c9d2d9ea3e2f413d705af7edb68c11346c9c82642",
+    "deploy/app-init/upgrade_pr.py": "ec4655d299a90a42cd1abd3b13d7d069e2d0655cfad13f603e7c96d16519c3a7",
     "deploy/app-init/upgrade_scheduler.py": "a08e620d272815792d870eb9b2a10bc653bd39eece960f94e3b38329eedd5052",
-    "deploy/app-init/upgrade_auto_merge.py": "2b42e2759ff8afe5905d9f9f295b06c5509aa727af98afe543ed58365c5be5c8",
-    "deploy/app-init/upgrade_runtime_auto.py": "ec9bccdbfa473ff4f710236896754c58a972ce68466fd453a056d640cf39064d",
+    "deploy/app-init/upgrade_auto_merge.py": "d3926d4d27c1b5c84d0cd9a45e0b942ec7213f65e45b1fcd61f2b8cb5a3beb45",
+    "deploy/app-init/upgrade_runtime_auto.py": "6b8ffde3602c12f593f7429b591a9866cfaec356f6589bbed734e8549b76c528",
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
-    "app/foundation_version.py": "01ef135f6562e126e6e8615642b2cebd3321732ceb6da07456c13b2f1366ec76",
+    "app/foundation_version.py": "d32ba7f7a609ad7f8a046b7fee4aa646c943f3f4d04930fb8a389aa1d807c0a5",
     "app/auth.py": "4ebd6b43e360bdbf7c8c2ea4aecd8c4ec3050b388acd8bcd88ea9ffe82075d9e",
     # #236 adds an allowlisted TypeScript diagnostic event; W09 isolation assertions still apply.
     "app/operations.py": "274590b6cbaf02553d414d25de897a76247bc85575bb71543d149a0b780881b6",

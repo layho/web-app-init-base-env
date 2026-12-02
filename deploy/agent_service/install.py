@@ -17,16 +17,18 @@ from tempfile import TemporaryDirectory
 import time
 
 FILES = (
-    "app/__init__.py", "app/agent_service_client.py",
+    "app/__init__.py", "app/agent_service_client.py", "app/github_budget.py",
     *("deploy/agent_service/" + name for name in (
-        "__init__.py", "client.py", "codex.py", "enrollment.py", "execution.py", "executor.py",
+        "__init__.py", "budget.py", "client.py", "codex.py", "enrollment.py", "execution.py", "executor.py",
         "github.py", "grok.py", "macci.py", "polling.py", "project.py", "release.py", "server.py", "store.py",
         "service/base-agent.service", "service/com.layho.base-agent.plist",
     )),
 )
 ROOT = Path("/usr/local/libexec/base-agent")
 GROK_MODULE = "deploy/agent_service/grok.py"
-LEGACY_FILES = tuple(name for name in FILES if name != GROK_MODULE)
+BUDGET_MODULE = "deploy/agent_service/budget.py"
+PRE_BUDGET_FILES = tuple(name for name in FILES if name not in {BUDGET_MODULE, "app/github_budget.py"})
+LEGACY_FILES = tuple(name for name in PRE_BUDGET_FILES if name != GROK_MODULE)
 
 
 def artifact(source, inventory=FILES):
@@ -101,13 +103,10 @@ def activate(root, version, restart, verify):
             if not re.fullmatch(r"[0-9a-f]{64}", str(target)):
                 raise ValueError("existing runtime selection cannot be verified")
             directory = root / target
-            try:
-                observed = artifact(directory)[0]
-            except FileNotFoundError as error:
-                if error.filename != str(directory / GROK_MODULE):
-                    raise
-                # Apply the old inventory only to a previously installed generation.
-                observed = artifact(directory, LEGACY_FILES)[0]
+            inventory = FILES
+            if not os.path.lexists(directory / BUDGET_MODULE):
+                inventory = PRE_BUDGET_FILES if os.path.lexists(directory / GROK_MODULE) else LEGACY_FILES
+            observed = artifact(directory, inventory)[0]
             if observed != str(target):
                 raise ValueError("existing runtime selection cannot be verified")
             return target

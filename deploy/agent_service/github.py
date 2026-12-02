@@ -12,6 +12,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .client import request
+from app.github_budget import open_github
 
 PAGE_SIZE = 100
 MAX_PAGES = 50
@@ -27,13 +28,15 @@ def utc_stamp(value):
     return value.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def github_page(repo, parameters, token):
+def github_page(repo, parameters, token, *, budget_connection=None):
     repo_path = "/".join(quote(part, safe="") for part in repo.split("/"))
     url = f"https://api.github.com/repos/{repo_path}/issues?{urlencode(parameters)}"
     headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    with build_opener(NoRedirect()).open(Request(url, headers=headers), timeout=20) as reply:
+    opener = build_opener(NoRedirect())
+    with open_github(Request(url, headers=headers), lambda outbound: opener.open(outbound, timeout=20),
+                     consumer="source", connection=budget_connection) as reply:
         data = reply.read(MAX_PAGE_BYTES + 1)
         has_next = 'rel="next"' in reply.headers.get("Link", "")
     if len(data) > MAX_PAGE_BYTES:
@@ -88,7 +91,12 @@ def poll(socket, application_token, github_token=None, *, fetch=github_page, clo
             query["since"] = utc_stamp(cursor - timedelta(minutes=2))
         count = 0
         for page in range(1, MAX_PAGES + 1):
-            issues, has_next = fetch(source["location"], {**query, "page": page}, github_token)
+            parameters = {**query, "page": page}
+            if fetch is github_page:
+                issues, has_next = fetch(source["location"], parameters, github_token,
+                                         budget_connection=(socket, application_token))
+            else:
+                issues, has_next = fetch(source["location"], parameters, github_token)
             for issue in issues:
                 event = event_from_issue(source["location"], source, issue)
                 if event is not None:

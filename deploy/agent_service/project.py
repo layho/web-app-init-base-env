@@ -48,16 +48,15 @@ def ancestor(checkout, older, newer):
 class Forge:
     """Operate on the single repository bound to the project configuration."""
 
-    def __init__(self, repo):
+    def __init__(self, repo, *, budget_connection=None):
         self.repo = repository(repo)
         self.owner = self.repo.split("/", 1)[0]
         self.remote = f"https://github.com/{self.repo}.git"
+        self.budget_connection = budget_connection
 
     def api(self, path, *fields):
-        result = subprocess.check_output(
-            ["gh", "api", "--hostname", "github.com", path, *fields], text=True, timeout=60,
-        )
-        return json.loads(result)
+        from app.github_budget import gh_json
+        return gh_json(path, fields, connection=self.budget_connection)
 
     def pull(self, number):
         return self.api(f"repos/{self.repo}/pulls/{number}")
@@ -123,7 +122,7 @@ class Project:
         self.socket, self.token = socket, token
         self.repo = repository(repo)
         self.workspaces = Path(workspaces).resolve()
-        self.forge = forge or Forge(self.repo)
+        self.forge = forge or Forge(self.repo, budget_connection=(socket, token))
         self.identity = self.call("identity")
         if self.identity["repository"] != self.repo or self.identity["environment"] != "preview":
             raise ProjectError("project token does not match the configured Preview")

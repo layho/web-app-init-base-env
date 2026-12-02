@@ -241,8 +241,14 @@ def token_health(repository, request):
         result[label]["elapsed_seconds"] = round(time.monotonic() - started, 2)
         result[label]["checked_at"] = datetime.now(timezone.utc).isoformat()
     check("identity", lambda: request("GET", "/user"), lambda o: {"login": o["login"]})
-    check("rate_limit", lambda: request("GET", "/rate_limit"),
-          lambda o: {"remaining": o["resources"]["core"]["remaining"], "limit": o["resources"]["core"]["limit"]})
+    if os.getenv("BASE_GITHUB_BUDGET_ENABLED") == "true":
+        from app.github_budget import local_core_window
+        window = local_core_window()
+        result["rate_limit"] = ({"state": "ok", "remaining": window["remaining"], "limit": window["limit"]}
+                                if window and window["remaining"] is not None else {"state": "unknown"})
+    else:
+        check("rate_limit", lambda: request("GET", "/rate_limit"),
+              lambda o: {"remaining": o["resources"]["core"]["remaining"], "limit": o["resources"]["core"]["limit"]})
     check("repository", lambda: request("GET", "/repos/" + repository),
           lambda o: {"permissions": {k: v for k, v in o.get("permissions", {}).items()
                                      if k in {"admin", "maintain", "push", "triage", "pull"} and type(v) is bool}})
@@ -330,7 +336,7 @@ def run_refresh(force=False, immediate=False):
             state["requests"] += 1
             write_status({**state, "elapsed_seconds": round(time.monotonic() - start, 1)})
             try:
-                return release_acceptance.github(path)
+                return release_acceptance.github(path, consumer="core")
             except release_acceptance.AcceptanceError as exc:
                 if not isinstance(exc, LocalCooldown):
                     cooldown(str(exc))
@@ -511,7 +517,7 @@ def refresh_active(lock_fd=None):
             if held:
                 raise LocalCooldown(held["reason"])
             try:
-                return release_acceptance.github(path)
+                return release_acceptance.github(path, consumer="core")
             except release_acceptance.AcceptanceError as exc:
                 if not isinstance(exc, LocalCooldown):
                     cooldown(str(exc))
