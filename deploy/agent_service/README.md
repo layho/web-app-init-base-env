@@ -59,3 +59,5 @@ Core 的 V0.7 调度模式在首次创建隔离账本时绑定。完成开发自
 独立工作进程已有 `runner.py --isolated-root … --repo … --pr …` 路由。私有目录中放置同仓库的 `agent-service.json`，`--isolated-token-fd` 可从受控父进程继承 GitHub 凭据。隔离路径只扫描登记仓库的 Preview。Docker 构建和断网测试采用现有 Runner，完成后同步独立账本及 GitHub。
 
 加上 `--release-state … --deployment-adapter …` 后，项目侧消费精确成功回执，只以快进推进已登记的隔离 Preview，并核对运行 SHA 和功能健康。部署适配器是宿主配置的绝对可执行文件，支持 `deploy <environment> <sha>` 和 `observe <environment>`。健康返回 `{"healthy":true,"sha":"…"}`。隔离验收使用同配置一次调用 `--accept-sha <实际 Preview SHA>`，发布意图持久化后推进隔离 Main。该入口用于独立测试应用，正式应用的 Web 验收及 HostOps 交接尚待接线。
+
+调度权切换由宿主管理授权调用 `POST /v1/execution/handoff`，绑定项目、环境和预期当前所有者。切换前排空正在执行的任务及尚未交接的已测提交。启用明确所有者后，来源直入队和项目消费端只允许其中一条写入路径。所有者随公共服务重启恢复。已有 HostOps 调度范围应先按既有可信流程停用并交接。

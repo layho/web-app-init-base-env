@@ -67,11 +67,11 @@ class Forge:
                 raise
             return existing
 
-    def check_pull(self, pr, branch, head):
+    def check_pull(self, pr, branch, head=None):
         if (pr.get("state") != "open" or type(pr.get("draft")) is not bool
                 or (pr.get("base") or {}).get("ref") != "preview"
                 or (pr.get("head") or {}).get("ref") != branch
-                or (pr.get("head") or {}).get("sha") != head
+                or (head is not None and (pr.get("head") or {}).get("sha") != head)
                 or any(((pr.get(key) or {}).get("repo") or {}).get("full_name", "").lower() != self.repo
                        for key in ("head", "base"))):
             raise ProjectError("PR is outside the checked task branch")
@@ -161,19 +161,28 @@ class Project:
         head = job["checked_head"]
         if not valid_sha(head) or checkout.resolve() != checkout:
             raise ProjectError("missing exact local check")
-        # Import the immutable commit into a clean repo. GitHub credentials are
-        # available only to the new repository and its private configuration.
-        with TemporaryDirectory(prefix="agent-push-") as root:
-            git(root, "init", "--bare")
-            git(root, "fetch", "--no-tags", "--", str(checkout), f"refs/heads/{branch}")
-            if git(root, "rev-parse", "FETCH_HEAD") != head:
-                raise ProjectError("task HEAD changed after local checks")
-            git(root, "-c", "credential.helper=!gh auth git-credential", "push", "--",
-                self.forge.remote, f"{head}:refs/heads/{branch}")
         pr = self.forge.find(branch)
-        if pr is None:
-            pr = self.forge.create(branch, "Development task " + task)
-        pr = self.forge.check_pull(pr, branch, head)
+        if pr is not None:
+            self.forge.check_pull(pr, branch)
+        if pr is None or pr["head"]["sha"] != head:
+            # Import the immutable commit into a clean repo. GitHub credentials
+            # are available only to the new repository.
+            with TemporaryDirectory(prefix="agent-push-") as root:
+                git(root, "init", "--bare")
+                ref = f"refs/heads/{branch}"
+                remote = git(root, "-c", "credential.helper=!gh auth git-credential", "ls-remote",
+                             "--heads", "--", self.forge.remote, ref).split()
+                if remote != [head, ref]:
+                    git(root, "fetch", "--no-tags", "--", str(checkout), ref)
+                    if git(root, "rev-parse", "FETCH_HEAD") != head:
+                        raise ProjectError("task HEAD changed after local checks")
+                    git(root, "-c", "credential.helper=!gh auth git-credential", "push", "--",
+                        self.forge.remote, f"{head}:{ref}")
+            pr = self.forge.create(branch, "Development task " + task) if pr is None else self.forge.pull(pr["number"])
+        self.forge.check_pull(pr, branch)
+        if pr["head"]["sha"] != head:
+            # GitHub can serve the old PR head immediately after the branch push.
+            return None
         pr = self.forge.ready(pr, branch, head)
         return self.forge.candidate(pr)
 

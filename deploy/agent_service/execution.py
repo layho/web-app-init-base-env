@@ -31,6 +31,11 @@ CREATE TABLE IF NOT EXISTS executions (
     UNIQUE(project, environment, task, trigger),
     FOREIGN KEY (project, task) REFERENCES tasks(project, id)
 );
+CREATE TABLE IF NOT EXISTS execution_owners (
+    project TEXT NOT NULL, environment TEXT NOT NULL, owner TEXT NOT NULL,
+    PRIMARY KEY (project, environment),
+    FOREIGN KEY (project, environment) REFERENCES applications(project, environment)
+);
 CREATE TABLE IF NOT EXISTS execution_checks (
     execution INTEGER PRIMARY KEY REFERENCES executions(id),
     head TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0
@@ -90,7 +95,42 @@ def automatic(db, project, env, enabled):
     return {"enabled": enabled}
 
 
+def owner_of(db, project, env):
+    row = db.execute("SELECT owner FROM execution_owners WHERE project=? AND environment=?",
+                     (project, env)).fetchone()
+    return row["owner"] if row else None
+
+
+def handoff(db, project, env, expected, owner):
+    project, env = identifier(project), environment(env)
+    if expected not in (None, "source", "project") or owner not in ("source", "project"):
+        raise ServiceError(400, "invalid development owner")
+    scope = project, env
+    enrolled = db.execute("SELECT enrolled FROM applications WHERE project=? AND environment=?", scope).fetchone()
+    if not enrolled or not enrolled["enrolled"]:
+        raise ServiceError(409, "application is not enrolled")
+    actual = owner_of(db, *scope)
+    if actual == owner:
+        return {"owner": owner}
+    if actual != expected:
+        raise ServiceError(409, "development owner changed")
+    busy = db.execute(
+        """SELECT 1 FROM executions e LEFT JOIN execution_checks c ON c.execution=e.id
+           WHERE e.project=? AND e.environment=? AND (e.state IN ('pending','leased') OR c.delivered=0)
+           LIMIT 1""", scope,
+    ).fetchone()
+    if busy:
+        raise ServiceError(409, "drain executions and checked commits before handoff")
+    db.execute(
+        """INSERT INTO execution_owners VALUES (?, ?, ?)
+           ON CONFLICT(project, environment) DO UPDATE SET owner=excluded.owner""", (*scope, owner),
+    )
+    return {"owner": owner}
+
+
 def from_source(db, principal, source, sequence):
+    if owner_of(db, principal.project, principal.environment) == "project":
+        return {}
     enabled = db.execute(
         """SELECT 1 FROM executor_autodevelop a JOIN sources s
            ON a.project=s.project AND a.environment=s.environment
@@ -98,11 +138,17 @@ def from_source(db, principal, source, sequence):
         (principal.project, principal.environment, source),
     ).fetchone()
     if enabled:
-        return request_development(db, principal, sequence)
+        return admit_development(db, principal, sequence)
     return {}
 
 
 def request_development(db, principal, source_sequence):
+    if owner_of(db, principal.project, principal.environment) == "source":
+        raise ServiceError(409, "project consumer does not own development admission")
+    return admit_development(db, principal, source_sequence)
+
+
+def admit_development(db, principal, source_sequence):
     sequence = bounded_integer(source_sequence, 2**63 - 1)
     event = db.execute(
         "SELECT task FROM events WHERE sequence=? AND project=? AND environment=?",

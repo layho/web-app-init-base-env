@@ -468,3 +468,32 @@ def test_checked_worker_scopes_mac_ci_handoff_to_actual_committed_head(service, 
     accepted = call("execution/delivered", token=app, id=outcome["execution"], candidate=exact)
     assert call("execution/delivered", token=app, id=outcome["execution"], candidate=exact) == accepted
     assert call("execution/checked", token=app)["jobs"] == []
+
+
+def test_development_owner_handoff_is_persistent_and_requires_drain(service):
+    call, provision, process, start, socket, _ = service
+    binding = dict(project="scope", environment="preview")
+    app = provision("scope", "preview", "example/repo")
+    call("source", **binding, source="issues", kind="github", location="example/repo", scope="ready")
+    call("execution/automatic", **binding, enabled=True)
+    assert call("execution/handoff", **binding, expected=None, owner="source") == {"owner": "source"}
+    item = call("events", token=app, source="issues", external_id="1", event_id="first", payload={})
+    with pytest.raises(RequestError, match="does not own"):
+        call("execution/request", token=app, sequence=item["sequence"])
+    with pytest.raises(RequestError, match="drain"):
+        call("execution/handoff", **binding, expected="source", owner="project")
+    call("resources", account="shared", concurrency=1)
+    call("resources", agent="codex", vendor="codex", account="shared", model=None, effort=None, enabled=True)
+    worker = call("execution/credential", agent="codex", enabled=True)["token"]
+    call("execution/grant", **binding, agent="codex", enabled=True)
+    job = request(socket, "/v1/execution/claim", token=worker, data={})["assignment"]
+    fence = {key: job[key] for key in ("id", "generation", "lease")}
+    call("execution/finish", token=worker, **fence, outcome="completed")
+    assert call("execution/handoff", **binding, expected="source", owner="project") == {"owner": "project"}
+    process.terminate()
+    process.wait(timeout=5)
+    start()
+    item = call("events", token=app, source="issues", external_id="2", event_id="second", payload={})
+    assert request(socket, "/v1/execution/claim", token=worker, data={})["assignment"] is None
+    call("execution/request", token=app, sequence=item["sequence"])
+    assert request(socket, "/v1/execution/claim", token=worker, data={})["assignment"]["task"] == item["task"]

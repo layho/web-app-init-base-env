@@ -36,6 +36,7 @@ ROUTES = {
 
 
 HOST_ROUTES = {
+    ("POST", "/v1/execution/handoff"): ("controller", execution.handoff, ("project", "environment", "expected", "owner")),
     ("POST", "/v1/execution/automatic"): ("controller", execution.automatic, ("project", "environment", "enabled")),
     ("POST", "/v1/execution/credential"): ("controller", execution.provision, ("agent", "enabled")),
     ("POST", "/v1/execution/grant"): ("controller", execution.allow, ("agent", "project", "environment", "enabled")),

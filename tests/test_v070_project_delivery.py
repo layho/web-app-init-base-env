@@ -78,3 +78,34 @@ def test_isolated_release_recovers_after_push_and_accepts_exact_sha(tmp_path):
     assert delivery().tick(accept_sha=merge) == {"state": "complete", "sha": merge}
     assert git(origin, "rev-parse", "refs/heads/main") == merge
     assert attempts == [("preview", merge), ("preview", merge), ("main", merge)]
+
+
+def test_published_repair_waits_for_pr_projection_without_repush(tmp_path, monkeypatch):
+    from deploy.agent_service import project as module
+
+    head, old = "1" * 40, "2" * 40
+    branch = "agent/task"
+    stale = {"number": 1, "head": {"sha": old}}
+    fresh = {"number": 1, "head": {"sha": head}}
+    observed = iter((stale, fresh))
+    expected = {"head": head}
+    forge = SimpleNamespace(
+        remote="https://github.com/example/fixture.git", find=lambda _branch: stale,
+        pull=lambda _number: next(observed), check_pull=lambda pr, *_args: pr,
+        ready=lambda pr, *_args: pr, candidate=lambda _: expected,
+    )
+    bridge = object.__new__(module.Project)
+    bridge.root = tmp_path
+    bridge.forge = forge
+
+    def exact_remote(_path, *args):
+        if args[:2] == ("init", "--bare"):
+            return ""
+        if "ls-remote" in args:
+            return f"{head}\trefs/heads/{branch}"
+        pytest.fail("already published head must not be pushed again")
+
+    monkeypatch.setattr(module, "git", exact_remote)
+    job = {"task": "task", "checked_head": head}
+    assert bridge.publish(job) is None
+    assert bridge.publish(job) == expected
