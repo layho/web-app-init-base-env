@@ -186,9 +186,11 @@ class Project:
         pr = self.forge.ready(pr, branch, head)
         return self.forge.candidate(pr)
 
-    def tick(self):
+    def tick(self, *, admit_only=False):
         with self.tick_lock():
             self.consume_sources()
+            if admit_only:
+                return None
             jobs = self.call("execution/checked")["jobs"]
             if not jobs:
                 return None
@@ -245,8 +247,8 @@ def main():
         try:
             delivery = release.tick(accept_sha=args.accept_sha) if release else None
             candidate = None
-            if not args.accept_sha and (delivery is None or delivery["state"] == "complete"):
-                candidate = project.tick()
+            if not args.accept_sha:
+                candidate = project.tick(admit_only=delivery is not None and delivery["state"] != "complete")
             result = {"candidate": candidate, "delivery": delivery}
             if result != previous or not args.watch:
                 print(json.dumps(result), flush=True)

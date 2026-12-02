@@ -112,3 +112,15 @@ def test_published_repair_waits_for_pr_projection_without_repush(tmp_path, monke
     job = {"task": "task", "checked_head": head}
     assert bridge.publish(job) is None
     assert bridge.publish(job) == expected
+
+
+def test_waiting_acceptance_still_admits_development_without_publishing():
+    from deploy.agent_service.project import Project
+
+    bridge = object.__new__(Project)
+    calls = []
+    bridge.tick_lock = nullcontext
+    bridge.consume_sources = lambda: calls.append("new sources admitted")
+    bridge.call = lambda *_args: pytest.fail("held project must not publish another delivery")
+    assert bridge.tick(admit_only=True) is None
+    assert calls == ["new sources admitted"]

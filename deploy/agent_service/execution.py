@@ -342,8 +342,12 @@ def pending_checks(db, principal):
     rows = db.execute(
         """SELECT e.id, e.task, c.head AS checked_head FROM execution_checks c
            JOIN executions e ON e.id=c.execution
-           LEFT JOIN macci_delivery_slots d ON d.project=e.project AND d.environment=e.environment
-           WHERE e.project=? AND e.environment=? AND c.delivered=0 AND (d.task IS NULL OR d.task=e.task)
+           JOIN projects p ON p.id=e.project
+           WHERE e.project=? AND e.environment=? AND c.delivered=0 AND NOT EXISTS (
+               SELECT 1 FROM macci_delivery_slots d JOIN projects owner ON owner.id=d.project
+               WHERE owner.repository=p.repository AND d.environment=e.environment
+                 AND (d.project!=e.project OR d.task!=e.task)
+           )
            ORDER BY e.id LIMIT 50""", (principal.project, principal.environment),
     ).fetchall()
     return {"jobs": [dict(row) for row in rows]}

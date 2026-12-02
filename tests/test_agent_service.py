@@ -502,7 +502,7 @@ def test_development_owner_handoff_is_persistent_and_requires_drain(service):
 def test_w04_per_project_slot_blocks_competing_candidates_and_allows_replay(service):
     call, provision, _, _, socket, _ = service
     app = provision("queue", "preview", "example/queue")
-    other = provision("other", "preview", "example/other")
+    other = provision("other", "preview", "example/queue")
     binding = dict(project="queue", environment="preview")
     call("source", **binding, source="issues", kind="github", location="example/queue", scope="ready")
     call("resources", account="shared", concurrency=1)

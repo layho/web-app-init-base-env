@@ -199,8 +199,12 @@ def submit_checked_candidate(db, principal, job, data):
         if existing:
             return {"candidate": existing["sequence"]}
         raise ServiceError(409, "local check was already delivered for a different candidate")
-    slot = db.execute("SELECT task FROM macci_delivery_slots WHERE project=? AND environment=?", scope).fetchone()
-    if slot and slot["task"] != row["task"]:
+    slot = db.execute(
+        """SELECT d.project, d.task FROM macci_delivery_slots d JOIN projects p ON p.id=d.project
+           WHERE p.repository=? AND d.environment=?""",
+        (row["repository"], principal.environment),
+    ).fetchone()
+    if slot and (slot["project"], slot["task"]) != (principal.project, row["task"]):
         raise ServiceError(409, "another task owns the project delivery slot")
     result = register_candidate(db, {
         **data, "task": row["task"], "repository": row["repository"],
