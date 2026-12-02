@@ -232,3 +232,11 @@ def test_manage_only_shared_preview_journal_not_host_execution_scripts():
     assert not p.managed("deploy/macci/runner.py")
     assert not p.managed("deploy/macci/merge_preview.py")
     assert p.plan({}, {path: b"journal"}, {})[0].action == "add"
+
+
+def test_esm_type_declaration_is_managed_with_its_runtime_module():
+    path = "frontend/src/hostops-view.d.mts"
+    assert p.managed(path)
+    assert not p.managed("frontend/src/app-modules/custom.d.mts")
+    assert not p.managed("frontend/node_modules/custom.d.mts")
+    assert p.plan({}, {path: b"export function f(): void"}, {})[0].action == "add"

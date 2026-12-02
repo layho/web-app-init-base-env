@@ -34,7 +34,7 @@ def managed(path):
             or any(x in {"__pycache__", "node_modules", "dist", "logs", "data", "secrets"} for x in p.parts)
             or p.suffix.lower() in {".db", ".sqlite", ".sqlite3", ".pem", ".key", ".p12"}):
         return False
-    if p.suffix == ".mjs":
+    if p.suffix in {".mjs", ".mts"}:
         return path.startswith(("frontend/src/", "frontend/tests/"))
     return path in ROOT_FILES or (path.startswith(PREFIXES) and p.suffix in {".py", ".ts", ".tsx", ".css", ".json", ".sql", ".sh", ".html", ".md"})
 
