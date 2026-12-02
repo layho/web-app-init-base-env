@@ -3,6 +3,7 @@
 import argparse
 from contextlib import nullcontext
 from tempfile import TemporaryFile
+import errno
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,17 @@ from .github import read_token
 from .grok import invoke as invoke_grok
 from .project import ancestor, integration_ref, task_branch
 from .store import identifier
+
+
+def ipc_failure_label(error):
+    """Return a stable errno name. Exception text can contain local paths."""
+    cause = error.__cause__ if getattr(error, "__cause__", None) is not None else error
+    code = getattr(cause, "errno", None)
+    if isinstance(code, int):
+        return errno.errorcode.get(code, "unavailable")
+    if type(cause).__name__ in {"HTTPException", "TimeoutError", "ValueError"}:
+        return type(cause).__name__
+    return "unavailable"
 
 
 def task_checkout(root, assignment):
@@ -278,10 +290,14 @@ def main():
                     codex_home=args.codex_home, grok_home=args.grok_home,
                     provider_proxy=args.provider_proxy, check_command=args.check_command, guard_root=args.execution_guards,
                 )
-            except ServiceUnavailable:
+            except ServiceUnavailable as error:
                 if not args.watch:
                     raise
-                print(f"agent executor: local IPC unavailable; retry in {wait}s", flush=True)
+                print(
+                    "agent executor: local IPC unavailable; "
+                    f"errno={ipc_failure_label(error)}; retry in {wait}s",
+                    flush=True,
+                )
                 time.sleep(wait)
                 wait = min(wait * 2, 60)
                 continue

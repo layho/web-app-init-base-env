@@ -20,6 +20,8 @@
     <string>__HOST_ID__</string>
     <string>--controller-token-file</string>
     <string>/private/var/db/base-agent/config/controller-token</string>
+    <string>--socket-writer</string>
+    <string>_basecodex</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
