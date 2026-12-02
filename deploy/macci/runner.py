@@ -22,6 +22,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 import uuid
 
 ROOT = Path.home() / '.local/share/macmini-pr-tests'
+ISOLATED = False
 LOCK_HANDOFF_PROTOCOL = 1  # Supported by trusted web-side manual PR runner
 CONTEXT = 'macmini/isolated-tests-v1'
 REPOS = {
@@ -146,6 +147,9 @@ def fetch_merge_ref(gitdir, repo, number, log, env):
     """Retry only the exact GitHub merge ref; never substitute another SHA."""
     command = ['git', '-C', str(gitdir), 'fetch', '--no-tags', '--depth=2',
                f'git@github.com:{repo}.git', f'refs/pull/{number}/merge']
+    if ISOLATED:
+        command[1:1] = ["-c", "credential.helper=!gh auth git-credential"]
+        command[-2] = f"https://github.com/{repo}.git"
     for attempt in range(3):
         try:
             run(command, log, timeout=120, env=env)
@@ -1172,7 +1176,8 @@ def deliver_pending_reports(token):
     try:
         with receipt_lock():
             delivered = True
-            for deliver in (flush_managed_receipts, report_base_deployments, flush_reports):
+            destinations = (flush_managed_receipts, flush_reports) if ISOLATED else (flush_managed_receipts, report_base_deployments, flush_reports)
+            for deliver in destinations:
                 try:
                     if deliver(token) is not True:
                         delivered = False
@@ -1187,16 +1192,43 @@ def deliver_pending_reports(token):
     return False
 
 
+def configure_isolated_route(path, repo):
+    global ROOT, REPOS, ISOLATED
+    if (not repo or not re.fullmatch(r"[a-z0-9_-]+/[a-z0-9_.-]+", repo)
+            or repo in REPOS or path.resolve() != path or path == ROOT):
+        raise ValueError("isolated MacCI requires a separate registered repository and root")
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("isolated MacCI root must be private")
+    routes = json.loads(private_receipt_file(path / "agent-service.json", 65536))
+    if not isinstance(routes, dict) or set(routes) != {repo}:
+        raise ValueError("isolated MacCI accepts exactly one managed repository")
+    ROOT, REPOS, ISOLATED = path, {repo: {"preview"}}, True
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--configure', action='store_true')
     parser.add_argument('--receipts-only', action='store_true', help='Attempt pending receipt delivery without Docker or candidate tests')
-    parser.add_argument('--repo', choices=REPOS)
+    parser.add_argument('--repo')
+    parser.add_argument('--isolated-root', type=Path)
+    parser.add_argument('--isolated-token-fd', type=int)
     parser.add_argument('--pr', type=int)
     parser.add_argument('--force', action='store_true')
     parser.add_argument('--lock-fd', type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument('--candidate', nargs=3, metavar=('HEAD', 'BASE', 'MERGE'))
     args = parser.parse_args()
+    if args.isolated_root is not None:
+        if args.configure or args.force or args.lock_fd is not None:
+            parser.error("isolated mode requires managed dispatch")
+        try:
+            configure_isolated_route(args.isolated_root, args.repo)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+    if args.isolated_token_fd is not None and (not ISOLATED or args.isolated_token_fd < 3):
+        parser.error("credential descriptor requires isolated MacCI")
+    if args.repo is not None and args.repo not in REPOS:
+        parser.error("repository is not registered for MacCI")
     if args.candidate is not None and (
         not args.repo or args.pr is None or not args.force or args.configure
         or not all(SHA.fullmatch(sha) for sha in args.candidate)
@@ -1205,7 +1237,7 @@ def main():
     if (args.repo == 'layho/web-app-init-base-env' and args.pr is not None
             and args.lock_fd is None and args.candidate is None):
         parser.error('Preview targeted tests require a verified lock handoff or exact --candidate HEAD BASE MERGE')
-    if args.receipts_only and (args.configure or args.repo or args.pr is not None or args.force or args.lock_fd is not None):
+    if args.receipts_only and (args.configure or (args.repo and not ISOLATED) or args.pr is not None or args.force or args.lock_fd is not None):
         parser.error('--receipts-only cannot be combined with test or configuration options')
     os.umask(0o077)
     ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1223,13 +1255,12 @@ def main():
         parser.error('--pr requires --repo and a positive PR number')
     if args.lock_fd is not None and (args.configure or args.pr is None or not args.force):
         parser.error('--lock-fd requires an explicit forced PR test')
-    path = token_file()
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "r", encoding="ascii") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 512:
-            raise SystemExit("Unsafe token file permissions")
-        token = stream.read().strip()
+    if args.isolated_token_fd is not None:
+        with os.fdopen(args.isolated_token_fd, "rb") as stream:
+            token = stream.read(513).decode("ascii").strip()
+    else:
+        path = ROOT / "github-token" if ISOLATED else token_file()
+        token = private_receipt_file(path, 512).decode("ascii").strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{20,300}", token):
         raise SystemExit("Invalid credential format")
     # Receipt-only invocations never acquire the test worker lock.
@@ -1245,7 +1276,7 @@ def main():
                 print('Docker unavailable; tests deferred, receipt delivery attempted', flush=True)
                 return 1
             managed = ManagedReceipts()
-            manual_requests = pending_preview_manual_requests() if args.pr is None else {}
+            manual_requests = pending_preview_manual_requests() if args.pr is None and not ISOLATED else {}
             for repo in ([args.repo] if args.repo else REPOS):
                 if args.pr:
                     prs = [api(token, f'/repos/{repo}/pulls/{args.pr}')]

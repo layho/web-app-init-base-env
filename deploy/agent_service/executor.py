@@ -4,13 +4,15 @@ import argparse
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from threading import Event, Thread
 import time
 
 from .client import RequestError, ServiceUnavailable, request
-from .codex import TurnError, invoke
+from .codex import ENV_PATH, TurnError, invoke
 from .github import read_token
+from .project import task_branch
 from .store import identifier
 
 
@@ -38,8 +40,30 @@ def task_prompt(assignment):
     return instruction + body
 
 
+def check_and_commit(checkout, task, command, home, cancelled):
+    env = {"PATH": ENV_PATH, "HOME": str(home), "GIT_TERMINAL_PROMPT": "0"}
+
+    def git(*args):
+        return subprocess.check_output(
+            ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+            env=env, cwd=checkout, text=True, timeout=30,
+        ).strip()
+
+    if git("branch", "--show-current") != task_branch(task):
+        raise TurnError("local checks require the assigned branch")
+    git("add", "--all")
+    if git("status", "--porcelain"):
+        git("-c", "user.name=Agent Service", "-c", "user.email=agent@localhost",
+            "-c", "commit.gpgsign=false", "commit", "-m", "Implement development task " + task)
+    head = git("rev-parse", "HEAD")
+    subprocess.run(command, check=True, timeout=600, cwd=checkout, env=env)
+    if cancelled.is_set() or git("rev-parse", "HEAD") != head or git("status", "--porcelain"):
+        raise TurnError("local test evidence no longer matches the checked branch")
+    return head
+
+
 def run_once(socket, token, *, workspace_root, binary, home, codex_home, provider_proxy=None,
-             run_turn=invoke):
+             run_turn=invoke, check_command=None):
     def call(operation, data):
         return request(socket, "/v1/execution/" + operation, token=token, data=data)
 
@@ -51,6 +75,7 @@ def run_once(socket, token, *, workspace_root, binary, home, codex_home, provide
     stopped = Event()
     lost = Event()
     completed = False
+    checked_head = None
     current_expiry = job["expires"]
 
     def renew(session=None):
@@ -91,8 +116,10 @@ def run_once(socket, token, *, workspace_root, binary, home, codex_home, provide
                         provider_proxy=provider_proxy, cancelled=lost, on_session=renew_now)
         if lost.is_set():
             raise TurnError("completed turn could not be fenced", turn.session)
+        if check_command:
+            checked_head = check_and_commit(checkout, job["task"], check_command, home, lost)
         completed = True
-    except (TurnError, OSError) as error:
+    except (TurnError, OSError, subprocess.SubprocessError) as error:
         print(f"agent executor: {error if isinstance(error, TurnError) else type(error).__name__}", flush=True)
     finally:
         stopped.set()
@@ -102,7 +129,10 @@ def run_once(socket, token, *, workspace_root, binary, home, codex_home, provide
     if not lost.is_set():
         for attempt in range(2):
             try:
-                call("finish", {**fence, "outcome": outcome})
+                if checked_head:
+                    call("checked", {**fence, "head": checked_head})
+                else:
+                    call("finish", {**fence, "outcome": outcome})
                 break
             except ServiceUnavailable:
                 if attempt:
@@ -130,6 +160,7 @@ def main():
     parser.add_argument("--home", type=Path, required=True)
     parser.add_argument("--codex-home", type=Path, required=True)
     parser.add_argument("--provider-proxy")
+    parser.add_argument("--check-command", nargs=argparse.REMAINDER)
     parser.add_argument("--watch", action="store_true")
     args = parser.parse_args()
     try:
@@ -146,7 +177,7 @@ def main():
                 result = run_once(
                     args.socket, token, workspace_root=args.workspace_root,
                     binary=args.binary, home=args.home, codex_home=args.codex_home,
-                    provider_proxy=args.provider_proxy,
+                    provider_proxy=args.provider_proxy, check_command=args.check_command,
                 )
             except ServiceUnavailable:
                 if not args.watch:

@@ -51,3 +51,11 @@ Core 的 V0.7 调度模式在首次创建隔离账本时绑定。完成开发自
 `python3 -m deploy.agent_service.executor --watch …` 从宿主领取执行租约，在预置的 `<workspace-root>/<project>/<environment>/<task>` Git 工作区运行。宿主、实例、账户上限在同一事务检查，测试及用户验收不占执行槽。编译、前端或 pytest 失败的当前精确 MacCI 回执会在一个事务内唤醒原 Agent 会话，重复回执及过期候选不会产生新的执行。执行器必须使用独立非生产 UID 和宿主可信启动器，正式路径通过 `--token-fd` 获取凭据。实际 MacCI 通过、自动部署以及发布仍由 Core/HostOps 处理。
 
 已验证的阶段包括真实 GitHub 只读采集与重投去重、真实 Codex 临时仓库修改及同一会话恢复、隔离服务自动领取与实际 Codex 执行。正式 W03 闭环、运行时交接和宿主部署未完成。进程失联后未确认旧执行停止时保留租约围栏，自动对账、跨 Agent 接管和宿主重启恢复留待后续联调。
+
+## W03 隔离交付
+
+项目侧运行 `python3 -m deploy.agent_service.project --watch --socket … --token-file … --repository … --workspaces …`。来源事件先准备任务分支，再幂等入队并确认。执行器配置 `--check-command`（必须置于命令末尾），在提交后独立运行项目本地测试，随后登记精确的已检查 HEAD。项目侧使用单独的 GitHub 认证推送任务分支、创建 PR、解除 Draft，并在 GitHub 生成精确合并候选后登记 MacCI。
+
+独立工作进程已有 `runner.py --isolated-root … --repo … --pr …` 路由。私有目录中放置同仓库的 `agent-service.json`，`--isolated-token-fd` 可从受控父进程继承 GitHub 凭据。隔离路径只扫描登记仓库的 Preview。Docker 构建和断网测试采用现有 Runner，完成后同步独立账本及 GitHub。
+
+加上 `--release-state … --deployment-adapter …` 后，项目侧消费精确成功回执，只以快进推进已登记的隔离 Preview，并核对运行 SHA 和功能健康。部署适配器是宿主配置的绝对可执行文件，支持 `deploy <environment> <sha>` 和 `observe <environment>`。健康返回 `{"healthy":true,"sha":"…"}`。隔离验收使用同配置一次调用 `--accept-sha <实际 Preview SHA>`，发布意图持久化后推进隔离 Main。该入口用于独立测试应用，正式应用的 Web 验收及 HostOps 交接尚待接线。

@@ -31,6 +31,10 @@ CREATE TABLE IF NOT EXISTS executions (
     UNIQUE(project, environment, task, trigger),
     FOREIGN KEY (project, task) REFERENCES tasks(project, id)
 );
+CREATE TABLE IF NOT EXISTS execution_checks (
+    execution INTEGER PRIMARY KEY REFERENCES executions(id),
+    head TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0
+);
 CREATE UNIQUE INDEX IF NOT EXISTS executor_per_task
     ON executions(project, task) WHERE state = 'leased';
 CREATE UNIQUE INDEX IF NOT EXISTS executor_per_agent
@@ -263,3 +267,21 @@ def stop(db, principal, job, generation, token):
     if updated.rowcount != 1:
         raise ServiceError(409, "execution lease has been superseded")
     return {"state": "stopped"}
+
+def checked(db, principal, job, generation, token, head):
+    if not isinstance(head, str) or re.fullmatch(r"[0-9a-f]{40}", head) is None:
+        raise ServiceError(400, "invalid checked Git HEAD")
+    finish(db, principal, job, generation, token, "completed")
+    db.execute("INSERT OR IGNORE INTO execution_checks (execution, head) VALUES (?, ?)", (job, head))
+    if db.execute("SELECT head FROM execution_checks WHERE execution=?", (job,)).fetchone()["head"] != head:
+        raise ServiceError(409, "execution already checked a different Git HEAD")
+    return {"head": head}
+
+
+def pending_checks(db, principal):
+    rows = db.execute(
+        """SELECT e.id, e.task, c.head AS checked_head FROM execution_checks c
+           JOIN executions e ON e.id=c.execution WHERE e.project=? AND e.environment=? AND c.delivered=0
+           ORDER BY e.id LIMIT 50""", (principal.project, principal.environment),
+    ).fetchall()
+    return {"jobs": [dict(row) for row in rows]}

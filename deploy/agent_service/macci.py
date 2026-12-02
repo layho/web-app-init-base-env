@@ -170,3 +170,21 @@ def acknowledge(db, principal, sequence):
     if changed.rowcount != 1:
         raise ServiceError(404, "MacCI receipt missing")
     return {"sequence": sequence}
+
+
+def submit_checked_candidate(db, principal, job, data):
+    job = bounded_integer(job, 2**63 - 1)
+    row = db.execute(
+        """SELECT c.head, e.task, p.repository FROM execution_checks c
+           JOIN executions e ON e.id=c.execution JOIN projects p ON p.id=e.project
+           WHERE e.project=? AND e.environment=? AND e.id=?""",
+        (principal.project, principal.environment, job),
+    ).fetchone()
+    if row is None or not isinstance(data, dict) or set(data) != set(EXACT) or row["head"] != data["head"]:
+        raise ServiceError(409, "candidate does not match a scoped local check")
+    result = register_candidate(db, {
+        **data, "task": row["task"], "repository": row["repository"],
+        "project": principal.project, "environment": principal.environment,
+    })
+    db.execute("UPDATE execution_checks SET delivered=1 WHERE execution=?", (job,))
+    return result

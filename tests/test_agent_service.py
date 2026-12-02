@@ -417,3 +417,54 @@ def test_execution_routes_current_macci_failure_to_original_session(service, tmp
     call("macci/candidate", **newer)
     call("macci/results", token=runner, **{**failure, "run_id": "2" * 32})
     assert request(socket, "/v1/execution/claim", token=worker, data={})["reason"] == "empty"
+
+
+def test_checked_worker_scopes_mac_ci_handoff_to_actual_committed_head(service, tmp_path):
+    import subprocess
+
+    from deploy.agent_service.codex import Turn
+    from deploy.agent_service.executor import run_once
+    from deploy.agent_service.project import git, task_branch
+
+    call, provision, _, _, socket, _ = service
+    app = provision("checked", "preview", "example/checked")
+    other = provision("other", "preview", "example/other")
+    call("resources", account="shared", concurrency=1)
+    call("resources", agent="codex", vendor="codex", account="shared", model=None, effort=None, enabled=True)
+    worker = call("execution/credential", agent="codex", enabled=True)["token"]
+    call("execution/grant", project="checked", environment="preview", agent="codex", enabled=True)
+    call("source", project="checked", source="issues", kind="github", location="example/checked",
+         scope="ready", environment="preview")
+    source = call("events", token=app, source="issues", external_id="7", event_id="opened", payload={})
+    call("execution/request", token=app, sequence=source["sequence"])
+    branch = task_branch(source["task"])
+    checkout = tmp_path / "checked" / "preview" / source["task"]
+    checkout.mkdir(parents=True)
+    git(checkout, "init", "-b", branch)
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "-c", "user.name=Test",
+                    "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
+                    "commit", "--allow-empty", "-m", "seed"], check=True)
+    session = "11111111-1111-1111-1111-111111111111"
+
+    def make_change(_binary, worktree, *_args, **options):
+        (worktree / "feature.txt").write_text("tested")
+        options["on_session"](session)
+        return Turn(session, "changed", {})
+
+    outcome = run_once(
+        socket, worker, workspace_root=tmp_path, home=tmp_path, binary=tmp_path, codex_home=tmp_path,
+        run_turn=make_change, check_command=[sys.executable, "-c",
+            "from pathlib import Path; assert Path('feature.txt').read_text() == 'tested'"],
+    )
+    head = git(checkout, "rev-parse", "HEAD")
+    assert call("execution/checked", token=app)["jobs"] == [
+        {"id": outcome["execution"], "task": source["task"], "checked_head": head}
+    ]
+    exact = dict(pr=7, head=head, base="b" * 40, merge="c" * 40, tree="d" * 40)
+    with pytest.raises(RequestError, match="scoped local check"):
+        call("execution/delivered", token=other, id=outcome["execution"], candidate=exact)
+    with pytest.raises(RequestError, match="scoped local check"):
+        call("execution/delivered", token=app, id=outcome["execution"], candidate={**exact, "head": "f" * 40})
+    accepted = call("execution/delivered", token=app, id=outcome["execution"], candidate=exact)
+    assert call("execution/delivered", token=app, id=outcome["execution"], candidate=exact) == accepted
+    assert call("execution/checked", token=app)["jobs"] == []
