@@ -1,6 +1,6 @@
 # 公共 Agent Service
 
-Agent Service 独立于应用 Web，保存宿主资源配置、应用登记和来源投递状态。Core 仍负责项目业务任务及交付状态，MacCI 提供正式测试证据，HostOps 执行获准的宿主操作。当前可运行范围为本地注册、来源登记、GitHub Issue 增量读取及可靠投递。
+Agent Service 独立于应用 Web，保存宿主资源配置、应用登记、来源投递和执行租约。Core 仍负责项目业务任务及交付状态，MacCI 提供正式测试证据，HostOps 执行获准的宿主操作。
 
 ## 身份及应用接入
 
@@ -30,7 +30,7 @@ python3 -m deploy.agent_service.github --socket /private/tmp/base-agent-demo/ser
 
 `service/` 提供独立 macOS launchd 与 Linux systemd 服务定义。安装前先走现有 HostOps 可信维护流程，准备专用非管理员账户及服务组，核对批准版本、独立状态目录和 Socket 访问权限。应用仅需受控的 Socket 访问权限及自己的凭据，状态目录与控制凭据都不对应用开放。macOS 需将 plist 中的 `__HOST_ID__` 替换成可信宿主身份，Linux 在配置文件中注入 `BASE_AGENT_HOST_ID`。首次安装和更换运行代需要管理员授权。
 
-当前服务定义可用于隔离环境验证。正式安装器、受控升级及回滚和任务所有权迁移仍待接入。仅启动公共服务不会启用正式开发调度。
+随包安装器可固定版本、验证服务健康并恢复上一个已验证的版本。启用某个应用的自动调度前需为其交接任务所有权。
 
 ## MacCI 正式回执直连契约
 
@@ -38,7 +38,7 @@ python3 -m deploy.agent_service.github --socket /private/tmp/base-agent-demo/ser
 
 隔离验证时，可在 MacCI 私有目录建立 `0600` 的 `agent-service.json`，结构为 `{"owner/repo":{"socket":"/absolute/agent.sock","token_file":"/absolute/macci-token"}}`。配置涉及既有 Runner 仓库规则，启用项目必须先完成调度权交接。已配置项目仅测试 Agent Service 中排队的精确候选。其他项目继续按旧处理。测试结束先写 MacCI 本地持久结果，再同步公共服务及 GitHub。网络未知会保留原测试结果，续投时核对候选，无需重测；两个目的地各自确认。配置和部署新 Runner 走现有可信升级流程。
 
-当前已在隔离进程验证上报、镜像失败重试和跨项目拒绝。正式宿主尚未启用此路由，Core 消费以及通过回执自动修复、部署仍待接线。
+隔离项目的消费端会用当前回执驱动修复和交付。正式宿主启用路由前需核对项目配置与已交接的调度权。
 
 ## Codex 执行及 Ready 契约
 
@@ -50,7 +50,7 @@ Core 的 V0.7 调度模式在首次创建隔离账本时绑定。完成开发自
 
 `python3 -m deploy.agent_service.executor --watch …` 从宿主领取执行租约，在预置的 `<workspace-root>/<project>/<environment>/<task>` Git 工作区运行。宿主、实例、账户上限在同一事务检查，测试及用户验收不占执行槽。编译、前端或 pytest 失败的当前精确 MacCI 回执会在一个事务内唤醒原 Agent 会话，重复回执及过期候选不会产生新的执行。执行器必须使用独立非生产 UID 和宿主可信启动器，正式路径通过 `--token-fd` 获取凭据。实际 MacCI 通过、自动部署以及发布仍由 Core/HostOps 处理。
 
-已验证的阶段包括真实 GitHub 只读采集与重投去重、真实 Codex 临时仓库修改及同一会话恢复、隔离服务自动领取与实际 Codex 执行。正式 W03 闭环、运行时交接和宿主部署未完成。进程失联后未确认旧执行停止时保留租约围栏，自动对账、跨 Agent 接管和宿主重启恢复留待后续联调。
+已在隔离应用验证 GitHub 任务领取、Codex 本地检查、MacCI 失败后的会话恢复和精确版本交付。跨 Agent 接管要求旧工作区锁已释放。Linux 常驻服务可从宿主重启前的持久记录恢复队列及调度权。
 
 ## W03 隔离交付
 
@@ -58,7 +58,7 @@ Core 的 V0.7 调度模式在首次创建隔离账本时绑定。完成开发自
 
 独立工作进程已有 `runner.py --isolated-root … --repo … --pr …` 路由。私有目录中放置同仓库的 `agent-service.json`，`--isolated-token-fd` 可从受控父进程继承 GitHub 凭据。隔离路径只扫描登记仓库的 Preview。Docker 构建和断网测试采用现有 Runner，完成后同步独立账本及 GitHub。
 
-加上 `--release-state … --deployment-adapter …` 后，项目侧消费精确成功回执，只以快进推进已登记的隔离 Preview，并核对运行 SHA 和功能健康。部署适配器是宿主配置的绝对可执行文件，支持 `deploy <environment> <sha>` 和 `observe <environment>`。健康返回 `{"healthy":true,"sha":"…"}`。隔离验收使用同配置一次调用 `--accept-sha <实际 Preview SHA>`，发布意图持久化后推进隔离 Main。该入口用于独立测试应用，正式应用的 Web 验收及 HostOps 交接尚待接线。
+加上 `--release-state … --deployment-adapter …` 后，项目侧消费精确成功回执，只以快进推进已登记的隔离 Preview，并核对运行 SHA 和功能健康。部署适配器是宿主配置的绝对可执行文件，支持 `deploy <environment> <sha>` 和 `observe <environment>`。健康返回 `{"healthy":true,"sha":"…"}`。隔离应用可在 Web 执行精确验收，项目桥读取持久化记录后推进隔离 Main。正式使用前需接入该应用获准的 HostOps 部署目标。
 
 调度权切换由宿主管理授权调用 `POST /v1/execution/handoff`，绑定项目、环境和预期当前所有者。切换前排空正在执行的任务及尚未交接的已测提交。启用明确所有者后，来源直入队和项目消费端只允许其中一条写入路径。所有者随公共服务重启恢复。已有 HostOps 调度范围应先按既有可信流程停用并交接。
 

@@ -100,6 +100,7 @@ def copy_foundation(source, target, repository, title, domain, port, label):
         "scripts/apply_migrations.py", "scripts/hash_admin_password.py", "scripts/sync_feedback.py",
         "scripts/sync_development_tasks.py", "deploy/macmini/manage.sh", "deploy/macmini/acceptance.py",
         "deploy/macmini/acceptance.sh", "deploy/macmini/release.py", "app/control_routes_w11.py", "tests/test_auth.py",
+        "deploy/macci/preview_journal.py",
         "tests/test_deploy_script.py", "tests/test_development_tasks.py", "tests/test_feedback.py",
         "tests/test_feedback_issue_body.py", "tests/test_foundation_version.py", "tests/test_upgrade_status.py", "tests/test_feedback_progress.py", "tests/test_release_acceptance.py",
         "tests/test_uvicorn_shutdown.py", "tests/test_request_limits.py", "tests/test_hostops_gateway.py", "tests/test_host_service_console.py", "tests/test_hostops_tasks.py", "tests/test_module_sdk.py", "tests/test_integration_queue.py", "tests/test_integration_diagnostics.py",
@@ -107,6 +108,8 @@ def copy_foundation(source, target, repository, title, domain, port, label):
     for package in (
         "app/control_joint", "app/control_authz", "app/control_board",
         "app/control_diagnostics", "app/control_scheduler", "app/control_delivery",
+        "app/control_events", "app/control_deploy", "app/control_identity",
+        "app/control_lifecycle", "app/control_upgrade",
     ):
         paths += [
             path.relative_to(source).as_posix()
@@ -170,6 +173,9 @@ def copy_foundation(source, target, repository, title, domain, port, label):
         "title": title, "foundation": foundation,
     }, indent=2) + "\n", encoding="utf-8")
     (target / "README.md").write_text(f"# {title}\n\n应用基座。开发需求通过意见反馈登记。\n", encoding="utf-8")
+    # Upgrade planning also renders this template, without calling seed().
+    # Validate the new template before either initialization or upgrade proceeds.
+    validate_generated_application(target)
 
 
 def sync_rollback_test_fix(root):
@@ -212,11 +218,19 @@ def validate_generated_application(target):
                 tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(relative))
             except (SyntaxError, UnicodeError) as exc:
                 raise RuntimeError(f"生成应用 Python 语法错误：{relative}: {exc}") from None
-            if folder != "app":
-                continue
-            # Resolve local relative imports used by the generated runtime.
+            # Resolve absolute project-local imports in runtime, scripts and tests.
             for node in ast.walk(tree):
-                if not isinstance(node, ast.ImportFrom) or node.level == 0:
+                names = []
+                if isinstance(node, ast.Import):
+                    names = [entry.name for entry in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                    names = [node.module] if node.module else []
+                for name in names:
+                    if name.startswith(("app.", "app_modules.", "scripts.", "deploy.macci.", "deploy.macmini.")):
+                        module = target.joinpath(*name.split("."))
+                        need(module.with_suffix(".py").is_file() or (module / "__init__.py").is_file(),
+                             f"生成应用缺少本地模块：{relative} -> {name}")
+                if folder != "app" or not isinstance(node, ast.ImportFrom) or node.level == 0:
                     continue
                 package = path.parent
                 for _ in range(node.level - 1):
@@ -230,7 +244,7 @@ def validate_generated_application(target):
                         module = package / item.name
                         need(module.with_suffix(".py").is_file() or (module / "__init__.py").is_file(),
                              f"生成应用缺少本地模块：{relative} -> {item.name}")
-    print("生成应用静态检查通过：必要文件、Python 语法与相对导入", flush=True)
+    print("生成应用静态检查通过：必要文件、Python 语法与本地导入", flush=True)
 
 
 def seed(source, remote, target, repository, title, domain, port, label, *, github_login=False):

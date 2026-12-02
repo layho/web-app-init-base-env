@@ -111,10 +111,19 @@ def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch)
         if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module is None:
             for entry in node.names:
                 assert (repo / "app" / f"{entry.name}.py").is_file(), entry.name
+    # The W11 route graph uses absolute imports across all eleven control packages.
+    for name in ("control_events", "control_deploy", "control_identity",
+                 "control_lifecycle", "control_upgrade"):
+        files = sorted((SOURCE / "app" / name).rglob("*.py"))
+        assert files, name
+        for source_file in files:
+            assert (repo / source_file.relative_to(SOURCE)).is_file(), source_file
+    assert (repo / "deploy/macci/preview_journal.py").is_file()
     assert (repo / "tests/test_hostops_gateway.py").is_file()
     assert (repo / "app/host_service_console.py").is_file()
     assert (repo / "tests/test_host_service_console.py").is_file()
     assert (repo / "frontend/src/HostServiceConsole.tsx").is_file()
+    assert (repo / "frontend/src/hostops-view.d.mts").is_file()
     # Every explicit Node test entry must be included in a generated application.
     frontend_package = json.loads((repo / "frontend/package.json").read_text(encoding="utf-8"))
     test_entries = [entry for entry in frontend_package["scripts"]["test"].split()
@@ -383,3 +392,31 @@ def test_seed_rejects_missing_generated_dependency_before_remote_push(tmp_path, 
     result = subprocess.run(["git", "--git-dir", str(remote), "show-ref"],
                             capture_output=True, text=True)
     assert result.returncode == 1, "Template integrity failure must never push an initial commit"
+
+
+@pytest.mark.parametrize("statement", [
+    "from app.control_events.trusted_read import query_applied",
+    "import app.control_events.trusted_read",
+])
+def test_generated_application_validates_absolute_control_dependency(tmp_path, statement):
+    root = _generated_fixture(tmp_path)
+    (root / "app/main.py").write_text(statement + "\n")
+    with pytest.raises(RuntimeError, match="app.control_events.trusted_read"):
+        app_init.validate_generated_application(root)
+    package = root / "app/control_events"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "trusted_read.py").write_text("def query_applied(): pass\n")
+    app_init.validate_generated_application(root)
+
+
+def test_generated_application_validates_test_journal_dependency(tmp_path):
+    root = _generated_fixture(tmp_path)
+    (root / "tests/test_demo.py").write_text(
+        "def test_journal():\n    from deploy.macci.preview_journal import PreviewJournal\n")
+    with pytest.raises(RuntimeError, match="deploy.macci.preview_journal"):
+        app_init.validate_generated_application(root)
+    path = root / "deploy/macci/preview_journal.py"
+    path.parent.mkdir(parents=True)
+    path.write_text("class PreviewJournal: pass\n")
+    app_init.validate_generated_application(root)
