@@ -280,3 +280,28 @@ def test_repaired_frontend_test_never_adopts_unproven_local_content(path, local,
     decisions = u.planner.plan(before, {path: b"// new"}, {path: local})
     assert len(decisions) == 1 and decisions[0].action == "conflict"
     assert decisions[0].result is None
+
+
+@pytest.mark.parametrize("path", [
+    "app/control_events/trusted_read.py",
+    "app/control_deploy/engine.py",
+    "app/control_identity/lease.py",
+    "app/control_lifecycle/service.py",
+    "app/control_upgrade/service.py",
+    "deploy/macci/preview_journal.py",
+])
+def test_repaired_control_packages_adopt_only_verified_old_source(path):
+    params = dict(repository="example/app", domain="app.example.com",
+                  label="com.test.app", port=18123, title="Example")
+    old = b"# official old\n"
+    new = b"# official new\n"
+    with patch.object(u, "blob", return_value=old):
+        before = u.adopt_verified_template_baselines("source", A, params, {},
+                                                      {path: new}, {path: old})
+        assert before == {path: old}
+        assert u.planner.plan(before, {path: new}, {path: old})[0].action == "replace"
+        local = b"# custom\n"
+        before = u.adopt_verified_template_baselines("source", A, params, {},
+                                                      {path: new}, {path: local})
+        assert before == {}
+        assert u.planner.plan(before, {path: new}, {path: local})[0].action == "conflict"

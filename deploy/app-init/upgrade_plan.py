@@ -16,6 +16,7 @@ from tempfile import TemporaryDirectory
 MAX_FILE = 8 * 1024 * 1024
 PROTECTED = {".app-init.json", "README.md", "app/project_info.json", "app/release_notes.json"}
 ROOT_FILES = {".gitignore", "requirements.txt", "frontend/index.html", "frontend/package.json",
+              "deploy/macci/preview_journal.py",
               "frontend/package-lock.json", "frontend/tsconfig.json", "frontend/vite.config.ts"}
 APP_OWNED_PREFIXES = ("app_modules/", "frontend/src/app-modules/", "migrations/modules/")
 MODULE_SEEDS = {"app_modules/__init__.py", "app_modules/registry.py"}
@@ -33,7 +34,7 @@ def managed(path):
             or any(x in {"__pycache__", "node_modules", "dist", "logs", "data", "secrets"} for x in p.parts)
             or p.suffix.lower() in {".db", ".sqlite", ".sqlite3", ".pem", ".key", ".p12"}):
         return False
-    if p.suffix == ".mjs":
+    if p.suffix in {".mjs", ".mts"}:
         return path.startswith(("frontend/src/", "frontend/tests/"))
     return path in ROOT_FILES or (path.startswith(PREFIXES) and p.suffix in {".py", ".ts", ".tsx", ".css", ".json", ".sql", ".sh", ".html", ".md"})
 
