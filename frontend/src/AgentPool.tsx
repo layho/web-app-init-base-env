@@ -17,8 +17,10 @@ type ProjectAction = {action: 'accept' | 'run' | 'instruction' | 'control'; valu
 type Change = { action: 'resources' | 'application' | 'authorization' | 'source'; values: Record<string, unknown> }
 export type AgentPoolApi = {
   pool: (signal: AbortSignal) => Promise<Pool>
-  project: (signal: AbortSignal) => Promise<Project>
   save: (change: Change) => Promise<Pool>
+}
+export type ApplicationAgentApi = {
+  project: (signal: AbortSignal) => Promise<Project>
   act: (change: ProjectAction) => Promise<unknown>
 }
 const environments = ['preview', 'main', 'standalone'].map(value => ({value}))
@@ -36,7 +38,7 @@ const reasons: Record<string, string> = {
   provider_quota: '账户额度耗尽', executor_interrupted: '执行进程中断', local_regression: '联合回归未通过',
 }
 
-export function AgentPool({api}: {api: AgentPoolApi}) {
+export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
   const latest = useRef(api)
   latest.current = api
   const [pool, setPool] = useState<Pool | null>(null)
@@ -53,16 +55,23 @@ export function AgentPool({api}: {api: AgentPoolApi}) {
   const [form] = Form.useForm<Record<string, unknown>>()
   useEffect(() => {
     const stop = new AbortController()
-    void latest.current.pool(stop.signal).then(setPool).catch(() => undefined).finally(() => {
-      if (!stop.signal.aborted) setLoaded(true)
-    })
-    const refresh = () => void latest.current.project(stop.signal).then(setProject).catch(() => undefined)
+    const refresh = () => {
+      const current = latest.current
+      const pending = 'pool' in current
+        ? current.pool(stop.signal).then(data => { if (!stop.signal.aborted) setPool(data) })
+        : current.project(stop.signal).then(data => { if (!stop.signal.aborted) setProject(data) })
+      void pending.catch(() => {
+        if (!stop.signal.aborted) { setPool(null); setProject(null) }
+      }).finally(() => { if (!stop.signal.aborted) setLoaded(true) })
+    }
     refresh()
     const interval = window.setInterval(refresh, 5000)
     return () => { stop.abort(); window.clearInterval(interval) }
   }, [])
 
   async function save(values: Record<string, unknown>) {
+    const current = latest.current
+    if (!('save' in current)) return
     let change: Change
     if (command === 'agent') {
       change = {action: 'resources', values: {...values, model: values.model || null, effort: values.effort || null,
@@ -77,7 +86,7 @@ export function AgentPool({api}: {api: AgentPoolApi}) {
     setError('')
     setSaving(true)
     try {
-      setPool(await latest.current.save(change))
+      setPool(await current.save(change))
     } catch {
       setError('Agent 配置未保存。请核对登记信息、权限和服务连接。')
     } finally {
@@ -86,11 +95,13 @@ export function AgentPool({api}: {api: AgentPoolApi}) {
   }
 
   async function act(change: ProjectAction) {
+    const current = latest.current
+    if (!('act' in current)) return
     setActing(true)
     setProjectMessage('')
     try {
-      await latest.current.act(change)
-      setProject(await latest.current.project(new AbortController().signal))
+      await current.act(change)
+      setProject(await current.project(new AbortController().signal))
       setProjectMessage(change.action === 'accept' ? '验收已记录，正在发布。' :
         change.action === 'run' ? '已优先排队，等待可用实例。' :
         change.action === 'control' ? '操作已记录，请查看执行状态。' : '指令已排队，当前会话将在可用时继续。')

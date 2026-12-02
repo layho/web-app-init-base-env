@@ -555,6 +555,8 @@ mount_modules(app, MODULES)
 # HTML is never reusable across deployments; hashed assets keep normal caching.
 class FoundationStaticFiles(StaticFiles):
     async def get_response(self, path, scope):
+        if path.rstrip("/") == "hostops":
+            path = "index.html"
         response = await super().get_response(path, scope)
         if path in {"", ".", "index.html"} or response.headers.get("content-type","").startswith("text/html"):
             response.headers["Cache-Control"] = "no-store, max-age=0"

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from app import auth, host_service_console as console
+from app import agent_pool, auth, host_service_console as console
 from app.main import app
 
 
@@ -81,6 +81,7 @@ def test_local_api_requires_session_and_rejects_unknown_operations(monkeypatch):
     assert client.get(url+"/publish/logs").status_code == 401
     assert client.post(url+"/publish/action", json={"action":"run"}).status_code == 401
     monkeypatch.setattr(auth, "authorize_session", lambda *args: "admin")
+    monkeypatch.setattr(agent_pool, "scope_available", lambda scope: scope == "controller")
     monkeypatch.setattr(console, "enabled", lambda: True)
     assert client.get(url+"/unknown/logs").status_code == 404
     assert client.post(url+"/unknown/action", json={"action":"run"}).status_code == 404

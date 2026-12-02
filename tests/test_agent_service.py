@@ -703,10 +703,23 @@ def test_web_pool_actions_and_exact_acceptance_use_scoped_service_tokens(service
     web_route = "/api/hostops/v1/agent-pool"
     client = TestClient(web)
     assert client.get(web_route + "/project").status_code == 401
+    assert client.get(web_route + "/capabilities").status_code == 401
     monkeypatch.setattr(auth, "authorize_session", lambda *_: "admin")
+    capability = web_route + "/capabilities"
+    assert client.get(capability).json() == {"host_management": False, "application_agent": True}
+    for path in ("hosts", "policy", "modules", "local-services", "local-services/macci/logs", "tasks", "audit", "integration-audit"):
+        assert client.get("/api/hostops/v1/" + path).status_code == 403
+    assert client.post("/api/hostops/v1/local-services/macci/action", json={"action": "run"}).status_code == 403
     assert client.get(web_route).status_code == 503
     assert client.get(web_route + "/project").json()["project"] == "web"
+    monkeypatch.setenv("BASE_AGENT_CONTROLLER_TOKEN_FILE", str(scoped))
+    assert client.get(capability).json() == {"host_management": False, "application_agent": True}
     monkeypatch.setenv("BASE_AGENT_CONTROLLER_TOKEN_FILE", str(root / "controller"))
+    monkeypatch.setenv("HOSTOPS_ENABLED", "true")
+    monkeypatch.setenv("HOSTOPS_HOST_ID", "test-host")
+    monkeypatch.setenv("HOSTOPS_AGENT_TOKEN", "a" * 40)
+    assert client.get(capability).json() == {"host_management": True, "application_agent": True}
+    assert client.get("/api/hostops/v1/hosts").json()["hosts"][0]["state"] == "never_seen"
     pool = client.get(web_route)
     assert pool.status_code == 200 and pool.headers["cache-control"] == "no-store"
     assert {row["project"] for row in pool.json()["applications"]} == {"web", "other"}
@@ -735,6 +748,15 @@ def test_web_pool_actions_and_exact_acceptance_use_scoped_service_tokens(service
     assert client.post(url, json=action).json()["delivery"]["state"] == "accepted"
     call("delivery/report", token=web_token, merge=exact["merge"], state="complete")
     assert client.get(url).json()["delivery"]["state"] == "complete"
+    call("credential", **binding, enabled=False)
+    assert client.get(capability).json() == {"host_management": True, "application_agent": False}
+    assert client.get(url).status_code == 503
+    monkeypatch.setenv("BASE_AGENT_SOCKET", str(root / "offline.sock"))
+    assert client.get(capability).json()["host_management"] is True
+    assert client.get("/api/hostops/v1/hosts").status_code == 200
+    monkeypatch.delenv("BASE_AGENT_CONTROLLER_TOKEN_FILE")
+    assert client.get(capability).json()["host_management"] is False
+    assert client.get("/api/hostops/v1/hosts").status_code == 403
 
 
 def test_pending_followup_uses_backup_when_original_agent_is_unavailable(service):

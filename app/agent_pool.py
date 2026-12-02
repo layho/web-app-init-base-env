@@ -50,6 +50,46 @@ def connection(scope):
     return path, token
 
 
+def configured_host_identity():
+    host = os.getenv("HOSTOPS_HOST_ID", "")
+    secret = os.getenv("HOSTOPS_AGENT_TOKEN", "")
+    if (os.getenv("HOSTOPS_ENABLED") == "true"
+            and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}", host)
+            and re.fullmatch(r"[A-Za-z0-9_-]{32,256}", secret)):
+        return host, secret
+    return None
+
+
+def scope_available(scope):
+    try:
+        path, token = connection(scope)
+        agent_request(path, "/v1/pool" if scope == "controller" else "/v1/identity", token=token)
+    except (HTTPException, RequestError):
+        return False
+    except ServiceUnavailable as error:
+        # The locally provisioned grant remains usable for diagnostics while
+        # the service is offline. Permission errors and invalid replies fail closed.
+        if not isinstance(error.__cause__, (FileNotFoundError, ConnectionRefusedError, TimeoutError)):
+            return False
+        if scope == "application":
+            return True
+        return configured_host_identity() is not None
+    return True
+
+
+def require_controller(request, db):
+    actor = auth.authorize_session(request, db)
+    if not scope_available("controller"):
+        raise HTTPException(403, "当前实例没有宿主管理权限")
+    return actor
+
+
+@router.get("/capabilities")
+def capabilities(request: Request, response: Response, db: Session = Depends(get_db)):
+    verify(request, response, db)
+    return {"host_management": scope_available("controller"), "application_agent": scope_available("application")}
+
+
 def call(scope, endpoint, data=None):
     path, token = connection(scope)
     try:

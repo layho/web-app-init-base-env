@@ -10,8 +10,8 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from . import auth, host_service_console
-from .agent_pool import router as agent_pool_router
+from . import host_service_console
+from .agent_pool import configured_host_identity, require_controller, router as agent_pool_router
 import logging
 import subprocess
 from .db import get_db
@@ -81,23 +81,22 @@ def dispatch_ready():
 
 
 def settings():
-    host = os.getenv("HOSTOPS_HOST_ID", "")
-    secret = os.getenv("HOSTOPS_AGENT_TOKEN", "")
-    if os.getenv("HOSTOPS_ENABLED") != "true" or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}", host) or not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", secret):
+    identity = configured_host_identity()
+    if identity is None:
         raise HTTPException(503, "HostOps not configured")
-    return host, secret
+    return identity
 
 
 @router.get("/local-services")
 def local_services(request: Request, response: Response, db: Session = Depends(get_db)):
-    auth.authorize_session(request, db)
+    require_controller(request, db)
     response.headers["Cache-Control"] = "no-store"
     return host_service_console.inventory()
 
 
 @router.get("/local-services/{service_id}/logs")
 def local_service_logs(service_id: str, request: Request, response: Response, db: Session = Depends(get_db)):
-    auth.authorize_session(request, db)
+    require_controller(request, db)
     response.headers["Cache-Control"] = "no-store"
     if not host_service_console.enabled():
         raise HTTPException(503, "本机服务诊断未启用")
@@ -120,7 +119,7 @@ def _restart_after_response(service_id, action, actor):
 @router.post("/local-services/{service_id}/action", status_code=202)
 def local_service_action(service_id: str, payload: ServiceAction, request: Request,
                          response: Response, background: BackgroundTasks, db: Session = Depends(get_db)):
-    actor = auth.authorize_session(request, db)
+    actor = require_controller(request, db)
     response.headers["Cache-Control"] = "no-store"
     if not host_service_console.enabled():
         raise HTTPException(503, "本机服务控制未启用")
@@ -196,7 +195,7 @@ def host_evidence(host):
 
 @router.get("/hosts")
 def hosts(request: Request, response: Response, db: Session = Depends(get_db)):
-    auth.authorize_session(request, db)
+    require_controller(request, db)
     response.headers["Cache-Control"] = "no-store"
     host, _ = settings()
     age,data=host_evidence(host)
@@ -225,7 +224,7 @@ def task_store():
 
 @router.post("/tasks")
 def create_task(payload: TaskRequest, request: Request, response: Response, db: Session = Depends(get_db)):
-    actor = auth.authorize_session(request, db)
+    actor = require_controller(request, db)
     host, _ = settings()
     if payload.host_id != host:
         raise HTTPException(403, "Host identity mismatch")
@@ -247,7 +246,7 @@ def create_task(payload: TaskRequest, request: Request, response: Response, db: 
 
 @router.get("/tasks")
 def list_tasks(request: Request, response: Response, db: Session = Depends(get_db)):
-    auth.authorize_session(request, db)
+    require_controller(request, db)
     host, _ = settings()
     response.headers["Cache-Control"] = "no-store"
     try:
@@ -342,7 +341,7 @@ def report_task(payload: ReportRequest, request: Request, response: Response):
 
 @router.get("/tasks/{task_id}")
 def task_detail(task_id: str, request: Request, response: Response, db: Session=Depends(get_db)):
-    auth.authorize_session(request,db)
+    require_controller(request, db)
     host,_=settings()
     response.headers["Cache-Control"]="no-store"
     try:
@@ -356,7 +355,7 @@ def task_detail(task_id: str, request: Request, response: Response, db: Session=
 
 @router.post("/tasks/{task_id}/cancel")
 def cancel_task(task_id: str, request: Request, response: Response, db: Session=Depends(get_db)):
-    actor=auth.authorize_session(request,db)
+    actor=require_controller(request, db)
     host,_=settings()
     response.headers["Cache-Control"]="no-store"
     try:
@@ -372,7 +371,7 @@ def cancel_task(task_id: str, request: Request, response: Response, db: Session=
 
 @router.get("/audit")
 def audit(request: Request, response: Response, after: int=0, db: Session=Depends(get_db)):
-    auth.authorize_session(request,db)
+    require_controller(request, db)
     host,_=settings()
     if after<0 or after>9223372036854775807:
         raise HTTPException(422,"Invalid cursor")
@@ -386,7 +385,7 @@ def audit(request: Request, response: Response, after: int=0, db: Session=Depend
 
 @router.get("/policy")
 def policy(request: Request, response: Response, db: Session=Depends(get_db)):
-    auth.authorize_session(request,db)
+    require_controller(request, db)
     host,_=settings()
     response.headers["Cache-Control"]="no-store"
     age,snapshot=host_evidence(host)
@@ -399,7 +398,7 @@ def policy(request: Request, response: Response, db: Session=Depends(get_db)):
 
 @router.get("/modules")
 def modules(request: Request, response: Response, db: Session=Depends(get_db)):
-    auth.authorize_session(request,db)
+    require_controller(request, db)
     host,_=settings()
     response.headers["Cache-Control"]="no-store"
     target=os.getenv("HOSTOPS_EXPECTED_RUNTIME_DIGEST","")
@@ -506,7 +505,7 @@ def mcp_rpc(payload: RpcRequest, request: Request, response: Response):
 
 @router.get("/integration-audit")
 def integration_audit(request: Request,response: Response,after: int=0,db: Session=Depends(get_db)):
-    auth.authorize_session(request,db)
+    require_controller(request, db)
     host,_=settings()
     if after<0 or after>9223372036854775807:
         raise HTTPException(422,"Invalid cursor")

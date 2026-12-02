@@ -2,11 +2,12 @@ from fastapi.testclient import TestClient
 import pytest
 
 from app.main import app
-from app import hostops, auth
+from app import agent_pool, hostops, auth
 
 
 @pytest.fixture
 def client(monkeypatch):
+    monkeypatch.setattr(agent_pool, "scope_available", lambda scope: scope == "controller")
     monkeypatch.setenv("HOSTOPS_ENABLED", "true")
     monkeypatch.setenv("HOSTOPS_HOST_ID", "macmini-01")
     monkeypatch.setenv("HOSTOPS_AGENT_TOKEN", "a" * 40)

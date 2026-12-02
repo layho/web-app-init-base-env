@@ -14,6 +14,7 @@ import type { ProjectInfo } from './ProjectInfoPage'
 import { WorkbenchPage } from './v2/workbench/WorkbenchPage'
 import { overviewEvidence } from './v2/workbench/facts'
 import { HostOpsPage } from './HostOpsPage'
+import { AgentPool } from './AgentPool'
 import { WorkspaceShell } from './WorkspaceShell'
 import { LoginPage } from './LoginPage'
 import { FeedbackDelivery } from './FeedbackDelivery'
@@ -36,6 +37,7 @@ const deployLabels: Record<string, string> = { request_waiting: "已登记请求
 type AppBranding = { workspace_name: string; reference_name: string }
 type RunningVersion = { version: string; running_sha: string; manual_update_available: boolean }
 type Session = { username: string; csrf_token: string }
+type AgentCapabilities = { host_management: boolean; application_agent: boolean }
 type FeedbackInput = { category: string; message: string }
 type Feedback = FeedbackInput & {
   id: number; status: string; github_issue_number: number | null
@@ -108,7 +110,8 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [session, setSession] = useState<Session | null>(null)
   const [branding, setBranding] = useState<AppBranding>({ workspace_name: appName, reference_name: appName })
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsTab, setSettingsTab] = useState<'branding' | 'password' | 'foundation' | 'appearance'>('branding')
+  const [settingsTab, setSettingsTab] = useState<'branding' | 'password' | 'foundation' | 'appearance' | 'agent'>('branding')
+  const [capabilities, setCapabilities] = useState<AgentCapabilities | null>(null)
   const [settingsSaving, setSettingsSaving] = useState(false)
   const [brandingForm] = Form.useForm<AppBranding>()
   const [passwordForm] = Form.useForm<{current_password: string; new_password: string; confirm_password: string}>()
@@ -117,7 +120,9 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [runningVersion, setRunningVersion] = useState<RunningVersion | null>(null)
   const [versionUnavailable, setVersionUnavailable] = useState(false)
   const [deployStatus, setDeployStatus] = useState<DeployStatus | null>(null)
-  const [page, setPage] = useState<Page>('workspace')
+  const [requestedPage, setPage] = useState<Page>(() =>
+    window.location.hash === '#hostops' || /^\/hostops\/?$/.test(window.location.pathname) ? 'hostops' : 'workspace')
+  const page = requestedPage === 'hostops' && capabilities?.host_management !== true ? 'workspace' : requestedPage
   const [records, setRecords] = useState<Feedback[]>([])
   const [feedbackOpen, setFeedbackOpen] = useState(false)
   const [draftId,setDraftId]=useState<number|null>(null)
@@ -149,6 +154,32 @@ function App({preference,onThemeChange}:AppearanceProps) {
   }, [])
 
   const signedIn = session !== null
+  useEffect(() => {
+    if (!session) { setCapabilities(null); return }
+    let active = true
+    let pending: AbortController | undefined
+    const refresh = () => {
+      pending?.abort()
+      const controller = new AbortController()
+      pending = controller
+      void api<AgentCapabilities>('/api/hostops/v1/agent-pool/capabilities', {signal: controller.signal})
+        .then(data => { if (active && !controller.signal.aborted) setCapabilities(data) })
+        .catch(() => { if (active && !controller.signal.aborted) setCapabilities(null) })
+    }
+    refresh()
+    const timer = window.setInterval(refresh, 10000)
+    window.addEventListener('focus', refresh)
+    return () => { active = false; pending?.abort(); window.clearInterval(timer); window.removeEventListener('focus', refresh) }
+  }, [session])
+  useEffect(() => {
+    if (capabilities?.host_management === false && requestedPage === 'hostops') {
+      setPage('workspace')
+      if (window.location.hash === '#hostops' || /^\/hostops\/?$/.test(window.location.pathname)) {
+        window.history.replaceState(null, '', '/' + window.location.search)
+      }
+    }
+    if (capabilities?.application_agent !== true && settingsTab === 'agent') setSettingsTab('branding')
+  }, [capabilities, requestedPage, settingsTab])
   useEffect(() => {
     let active = true
     api<AppBranding>('/api/branding').then(data => { if(active) setBranding(data) }).catch(() => {})
@@ -379,6 +410,10 @@ function App({preference,onThemeChange}:AppearanceProps) {
   }
 
   function navigate(key: Page) {
+    if (key === 'hostops' && capabilities?.host_management !== true) key = 'workspace'
+    if (key !== 'hostops' && (window.location.hash === '#hostops' || /^\/hostops\/?$/.test(window.location.pathname))) {
+      window.history.replaceState(null, '', '/' + window.location.search)
+    }
     setPage(key)
     setFeedbackOpen(false)
     setSelectedFeedbackId(null)
@@ -397,7 +432,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
       brandMark="应用"
       username={session.username}
       activePage={page}
-      navigation={navigation}
+      navigation={navigation.filter(item => item.key !== 'hostops' || capabilities?.host_management === true)}
       onNavigate={navigate}
       onLogout={logout}
       logoutDisabled={busy}
@@ -433,18 +468,22 @@ function App({preference,onThemeChange}:AppearanceProps) {
       {taskReadError&&<Alert type="error" showIcon message="开发任务数据读取失败 · 已保留上次记录" description="系统将自动重试；当前记录可能不是最新。" style={{marginBottom:12}}/>}
       {page!=='tasks'&&developmentTasks?.active_refresh_status?.state==='failed'&&<Alert type="error" showIcon message="活跃任务同步失败" description={developmentTasks.active_refresh_status.reason??'原因未记录'} action={<Button size="small" onClick={()=>navigate('tasks')}>查看任务诊断</Button>} style={{marginBottom:12}}/>}
       {page!=='tasks'&&['failed','interrupted'].includes(developmentTasks?.refresh_status?.state??'')&&<Alert type="error" showIcon message="历史任务同步失败" description={developmentTasks?.refresh_status?.reason??'同步中断'} action={<Button size="small" onClick={()=>navigate('tasks')}>查看任务诊断</Button>} style={{marginBottom:12}}/>}
-      <Modal title="系统设置" width={settingsTab === 'foundation' ? 760 : 520} open={settingsOpen} footer={null} onCancel={() => setSettingsOpen(false)} destroyOnHidden>
+      <Modal title="系统设置" width={settingsTab === 'foundation' || settingsTab === 'agent' ? 760 : 520} open={settingsOpen} footer={null} onCancel={() => setSettingsOpen(false)} destroyOnHidden>
         <Space wrap style={{marginBottom:16}}>
           <Button type={settingsTab === 'branding' ? 'primary' : 'default'} onClick={() => setSettingsTab('branding')}>名称设置</Button>
           <Button type={settingsTab === 'appearance' ? 'primary' : 'default'} onClick={()=>setSettingsTab('appearance')}>外观设置</Button>
           <Button type={settingsTab === 'password' ? 'primary' : 'default'} onClick={() => setSettingsTab('password')}>修改密码</Button>
           <Button type={settingsTab === 'foundation' ? 'primary' : 'default'} onClick={() => {setSettingsTab('foundation');void loadOperations('project')}}>基座升级</Button>
+          {capabilities?.application_agent === true && <Button type={settingsTab === 'agent' ? 'primary' : 'default'} onClick={() => setSettingsTab('agent')}>Agent 设置</Button>}
         </Space>
         {settingsTab === 'appearance' ? <Space direction="vertical" size="middle" style={{width:'100%'}}><Typography.Text strong>界面主题</Typography.Text><ThemeSelect preference={preference} onThemeChange={onThemeChange}/><Typography.Text type="secondary">主题切换立即生效，偏好保存在当前浏览器。跟随系统时自动响应系统外观变化。</Typography.Text></Space> : settingsTab === 'branding' ? <Form form={brandingForm} layout="vertical" onFinish={saveBranding}>
           <Form.Item name="workspace_name" label="工作台名称" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Form.Item name="reference_name" label="引用名称（浏览器 Title）" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Button type="primary" htmlType="submit" loading={settingsSaving}>保存</Button>
-        </Form> : settingsTab === 'foundation' ? <FoundationVersionPanel info={projectInfo?.foundation_version} loading={loadingOperations === 'project'} onRefresh={() => void loadOperations('project', true)} /> : <Form form={passwordForm} layout="vertical" onFinish={changePassword}>
+        </Form> : settingsTab === 'foundation' ? <FoundationVersionPanel info={projectInfo?.foundation_version} loading={loadingOperations === 'project'} onRefresh={() => void loadOperations('project', true)} /> : settingsTab === 'agent' ? capabilities?.application_agent === true && <AgentPool api={{
+          project: signal => api('/api/hostops/v1/agent-pool/project', {signal}),
+          act: change => api('/api/hostops/v1/agent-pool/project', {method:'POST', body:JSON.stringify(change)}, session.csrf_token),
+        }} /> : <Form form={passwordForm} layout="vertical" onFinish={changePassword}>
           <Form.Item name="current_password" label="当前密码" rules={[{required:true}]}><Input.Password autoComplete="current-password"/></Form.Item>
           <Form.Item name="new_password" label="新密码（至少12位）" rules={[{required:true,min:12,max:256}]}><Input.Password autoComplete="new-password"/></Form.Item>
           <Form.Item name="confirm_password" label="确认新密码" dependencies={['new_password']}
@@ -494,9 +533,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
       ) : page === 'hostops' ? (
         <HostOpsPage load={signal => api('/api/hostops/v1/hosts', {signal})} agentApi={{
           pool: signal => api('/api/hostops/v1/agent-pool', {signal}),
-          project: signal => api('/api/hostops/v1/agent-pool/project', {signal}),
           save: change => api('/api/hostops/v1/agent-pool',{method:'POST',body:JSON.stringify(change)},session.csrf_token),
-          act: change => api('/api/hostops/v1/agent-pool/project',{method:'POST',body:JSON.stringify(change)},session.csrf_token),
         }} serviceApi={{
           list: signal=>api('/api/hostops/v1/local-services',{signal}),
           logs: (id,signal)=>api('/api/hostops/v1/local-services/'+encodeURIComponent(id)+'/logs',{signal}),
