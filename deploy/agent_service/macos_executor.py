@@ -3,11 +3,14 @@
 Run this file only from a root-owned, unwritable copy, with system Python -I.
 The root process stays on the system interpreter. Homebrew Python starts only
 after the process has dropped to the non-production executor account.
-The launcher is pinned to DIGEST and stops when that public release moves.
-Socket inode ACL replay is not enabled.
+The launcher is pinned to the service artifact DIGEST and stops when that
+public release moves. Install it only after the fixed installer has migrated
+the approved plist and both current and known-good name that digest.
+The executor does not grant socket write and does not edit the service plist.
 """
 
 import errno
+import hashlib
 import json
 import os
 import plistlib
@@ -28,10 +31,14 @@ BASE = Path("/private/var/db/base-agent")
 ROOT = Path("/private/var/db/base-agent-executor")
 SOCK = BASE / "socket/service.sock"
 RUNTIME = Path("/usr/local/libexec/base-agent")
-DIGEST = "0dd0f1b1ef68cfc700943500b468ccf3180cab60c4493b4ad810daef3fbe448c"
+DIGEST = "d14159f9861150a0e8a9d16200336fbc345ce554671a4b656e12bf744a63e985"
+INSTALLER_DIGEST = "34894c578aff680f136dc451a94cce32595364457be6dbb55283e60db33bf8b3"
 RELEASE = RUNTIME / DIGEST
 LABEL = "com.layho.base-agent.executor.codex"
 UNIT = Path("/Library/LaunchDaemons") / (LABEL + ".plist")
+SERVICE_UNIT = Path("/Library/LaunchDaemons/com.layho.base-agent.plist")
+SERVICE_DEFINITION = "deploy/agent_service/service/com.layho.base-agent.plist"
+INSTALLER = Path("/usr/local/sbin/base-agent-install")
 DOMAIN = "system/" + LABEL
 AGENT = "codex-main"
 EXECUTOR_NAME = "_basecodex"
@@ -47,11 +54,11 @@ SECRET_PATHS = {
 }
 SERVICE_PREFIXES = ("/private/var/db/base-agent", "/usr/local/libexec/base-agent", "/Library/LaunchDaemons")
 UPDATE_ORDER = (
-    "Review this installer digest before running it as root.",
-    "Confirm runtime current and known-good still match the pinned release.",
-    "Install the executor only while the pin matches. The launcher stops when the public release moves.",
-    "After a reviewed public upgrade, review a new installer pin before installing it.",
-    "Leave this pull request in draft. Ready publishes and restarts the live Agent Service.",
+    "Review the service artifact digest and the fixed installer digest before running either as root.",
+    "Replace /usr/local/sbin/base-agent-install only from that reviewed installer digest, and keep the previous installer for rollback.",
+    "Run that fixed installer. It migrates the previous approved plist, restarts, and restores the previous release and definition if health fails.",
+    "Install the executor only after current, known-good, and the migrated plist all match the pinned release.",
+    "The launcher stops when the public release moves. Leave this pull request in draft until the publish gate.",
 )
 
 LAUNCHER = r'''import os, pwd, stat, re
@@ -133,11 +140,20 @@ def plan(model, steps, probe, executor_uid, service_gid):
         return ("stop", str(probe["error"]))
     if probe.get("uid") != executor_uid:
         return ("stop", "identity")
-    if model == "acl" and service_gid in (probe.get("groups") or []):
+    groups = probe.get("groups") or []
+    if model == "acl" and service_gid in groups:
         return ("stop", "identity")
-    # setgroups can return success while Darwin restores the account's real groups.
-    if model == "group" and service_gid not in (probe.get("groups") or []):
-        return ("stop", "group-membership")
+    # setuid restores Directory Services groups. Absence of the service gid is the measured ACL path.
+    if service_gid not in groups:
+        if not secrets_denied(probe):
+            return ("stop", "isolation")
+        if probe.get("connect") is True:
+            return ("use", "acl")
+        if probe.get("errno") != "EACCES":
+            return ("stop", probe.get("errno") or "unavailable")
+        if "search" not in steps:
+            return ("add-user-search",)
+        return ("stop", "EACCES")
     if probe.get("connect") is True and secrets_denied(probe):
         return ("use", model)
     if not secrets_denied(probe):
@@ -615,10 +631,42 @@ def probe(model):
         return {"model": model, "error": "probe"}
 
 
-def add_search(service_gid, added, changed):
-    group_search(SOCK.parent, service_gid, changed)
+def add_user_search(added):
     add_ace(BASE, "user:_basecodex allow search", added)
     add_ace(SOCK.parent, "user:_basecodex allow search", added)
+
+
+def add_search(service_gid, added, changed):
+    group_search(SOCK.parent, service_gid, changed)
+    add_user_search(added)
+
+
+def require_pinned_installer(path, expected):
+    info = path.lstat()
+    require(
+        stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode) and info.st_nlink == 1
+        and info.st_uid == 0 and not info.st_mode & 0o022,
+        "unexpected installer",
+    )
+    require(hashlib.sha256(path.read_bytes()).hexdigest() == expected, "unexpected installer")
+
+
+def require_migrated_definition(release, unit_bytes):
+    template = (release / SERVICE_DEFINITION).read_bytes()
+    try:
+        live = plistlib.loads(unit_bytes)
+        args = live["ProgramArguments"]
+        host = args[args.index("--host") + 1]
+        writer = args[args.index("--socket-writer") + 1]
+    except (plistlib.InvalidFileException, ValueError, KeyError, TypeError, IndexError):
+        raise RuntimeError("service definition was not migrated by the installer") from None
+    require(
+        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}", str(host)) and writer == EXECUTOR_NAME,
+        "service definition was not migrated by the installer",
+    )
+    approved = template.replace(b"__HOST_ID__", host.encode())
+    require(unit_bytes == approved and b"file_inherit" not in unit_bytes,
+            "service definition was not migrated by the installer")
 
 
 def install():
@@ -633,6 +681,8 @@ def install():
     require(executor.pw_uid != service.pw_uid, "unexpected identity")
     require((RUNTIME / "current").resolve() == RELEASE and (RUNTIME / "known-good").resolve() == RELEASE,
             "unexpected release")
+    require_pinned_installer(INSTALLER, INSTALLER_DIGEST)
+    require_migrated_definition(RELEASE, SERVICE_UNIT.read_bytes())
     require(not UNIT.exists() and not loaded(), "existing executor service; review first")
     for directory in (Path("/private/var/db"), Path("/Library/LaunchDaemons"), RUNTIME, RELEASE):
         info = directory.lstat()
@@ -685,9 +735,12 @@ def install():
             )})
             action = plan(model, steps, observed, executor.pw_uid, service.pw_gid)
             if action[0] == "use":
-                chosen = model
+                chosen = action[1]
                 break
-            if action[0] == "add-search":
+            if action[0] == "add-user-search":
+                add_user_search(added)
+                steps.add("search")
+            elif action[0] == "add-search":
                 add_search(service.pw_gid, added, changed)
                 steps.add("search")
             elif action[0] == "switch-acl":

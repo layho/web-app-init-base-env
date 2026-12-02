@@ -1,4 +1,5 @@
 import errno
+import hashlib
 import inspect
 import json
 import os
@@ -13,12 +14,13 @@ import pytest
 
 from deploy.agent_service.executor import ServiceUnavailable, ipc_failure_label
 from deploy.agent_service.install import (
-    classify_service_definition, service_definition, write_service_definition,
+    artifact, classify_service_definition, service_definition, write_service_definition,
 )
 from deploy.agent_service import macos_executor
 from deploy.agent_service.macos_executor import (
-    access_report, entries_added, launcher_settings, launcher_source, measure_directory_model,
-    drop_privileges, measure_for_install, plan, require_operator,
+    DIGEST, INSTALLER_DIGEST, access_report, entries_added, launcher_settings, launcher_source,
+    measure_directory_model, drop_privileges, measure_for_install, plan, require_migrated_definition,
+    require_operator,
 )
 
 
@@ -46,10 +48,16 @@ def test_ipc_failure_label_reports_errno_without_local_path():
 
 def test_permission_plan_uses_group_before_adding_access():
     assert plan("group", set(), probe(connect=True, errno=None), 498, 499) == ("use", "group")
-    assert plan("group", set(), probe(groups=[12, 61, 100, 498, 701]), 498, 499) == ("stop", "group-membership")
+    assert plan("group", set(), probe(groups=[12, 61, 100, 498, 701]), 498, 499) == ("add-user-search",)
     assert plan(
         "group", set(), probe(connect=True, errno=None, groups=[12, 61, 100, 498, 701]), 498, 499,
-    ) == ("stop", "group-membership")
+    ) == ("use", "acl")
+    assert plan(
+        "group", {"search"}, probe(groups=[12, 61, 100, 498, 701]), 498, 499,
+    ) == ("stop", "EACCES")
+    assert plan(
+        "group", set(), probe(connect=True, state=True, groups=[12, 61, 100, 498, 701]), 498, 499,
+    ) == ("stop", "isolation")
     assert plan("group", set(), probe(), 498, 499) == ("add-search",)
     assert plan("group", {"search"}, probe(), 498, 499) == ("switch-acl",)
     assert plan("acl", {"search"}, probe(model="acl", groups=[]), 498, 499) == ("stop", "EACCES")
@@ -75,8 +83,16 @@ def test_launcher_pins_release_and_does_not_replay_socket_acl():
     assert "/bin/chmod" not in source
     assert "/bin/ls" not in source
     assert "use_group = False" in source
-    assert "0dd0f1b1ef68cfc700943500b468ccf3180cab60c4493b4ad810daef3fbe448c" in source
+    assert DIGEST in source
     assert "runtime changed; operator review required" in source
+    root = Path(__file__).resolve().parents[1]
+    assert artifact(root)[0] == DIGEST
+    installer = hashlib.sha256((root / "deploy/agent_service/install.py").read_bytes()).hexdigest()
+    assert installer == INSTALLER_DIGEST
+    user_search = inspect.getsource(macos_executor.add_user_search)
+    assert "allow search" in user_search
+    assert "allow write" not in user_search
+    assert "group_search" not in user_search
     with pytest.raises(RuntimeError, match="socket inode"):
         launcher_settings("acl", {"socket-write"})
     module = inspect.getsource(macos_executor)
@@ -169,6 +185,26 @@ def test_acl_rollback_records_only_new_entries():
                                                             "user:_basecodex allow search"]) == [
         "user:_basecodex allow search",
     ]
+
+
+def test_migrated_definition_accepts_only_the_rendered_socket_writer(tmp_path):
+    import plistlib
+    root = Path(__file__).resolve().parents[1]
+    relative = "deploy/agent_service/service/com.layho.base-agent.plist"
+    template = (root / relative).read_bytes()
+    release = tmp_path / ("b" * 64)
+    destination = release / relative
+    destination.parent.mkdir(parents=True)
+    destination.write_bytes(template)
+    rendered = template.replace(b"__HOST_ID__", b"macmini-office")
+    require_migrated_definition(release, rendered)
+    args = plistlib.loads(rendered)["ProgramArguments"]
+    assert args[args.index("--socket-writer") + 1] == "_basecodex"
+    assert "file_inherit" not in rendered.decode()
+    with pytest.raises(RuntimeError, match="migrated"):
+        require_migrated_definition(release, rendered.replace(b"_basecodex", b"_baseagent"))
+    with pytest.raises(RuntimeError, match="migrated"):
+        require_migrated_definition(release, rendered + b"\n")
 
 
 def test_service_definition_migration_accepts_only_the_previous_approved_unit(tmp_path):

@@ -193,6 +193,15 @@ def classify_service_definition(current, approved, previous):
     raise ValueError("existing service definition differs from the approved release")
 
 
+def sync_service_definition(root, unit, relative, host):
+    """Write the selected release's definition. Rollback selects the previous release first."""
+    selected = (root / "current").readlink()
+    payload = service_definition(root, selected, relative, host)
+    if unit.is_symlink() or not unit.is_file() or unit.read_bytes() != payload:
+        write_service_definition(unit, payload)
+    return payload
+
+
 def write_service_definition(path, payload):
     if path.is_symlink():
         raise ValueError("refusing to replace a symlinked service definition")
@@ -260,10 +269,7 @@ def install(source, expected, host):
             unit.chmod(0o644)
 
         def restart():
-            selected = (ROOT / "current").readlink()
-            payload = service_definition(ROOT, selected, relative, host)
-            if unit.read_bytes() != payload:
-                write_service_definition(unit, payload)
+            sync_service_definition(ROOT, unit, relative, host)
             if sys.platform == "darwin":
                 loaded = subprocess.run(["/bin/launchctl", "print", domain], capture_output=True, timeout=10)
                 if loaded.returncode == 0:
