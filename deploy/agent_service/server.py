@@ -47,6 +47,7 @@ HOST_ROUTES = {
     ("POST", "/v1/execution/integrate"): ("application", execution.request_integration, ("id", "base")),
     ("POST", "/v1/execution/defer"): ("executor", execution.defer, ("id", "generation", "lease", "reason")),
     ("POST", "/v1/execution/stop"): ("executor", execution.stop, ("id", "generation", "lease")),
+    ("POST", "/v1/execution/control"): ("application", execution.control, ("id", "action")),
     ("POST", "/v1/execution/prioritize"): ("application", execution.prioritize, ("id",)),
     ("POST", "/v1/execution/instruction"): ("application", execution.instruct, ("id", "instruction_id", "text")),
     ("GET", "/v1/execution/activity"): ("application", execution.activity, ()),

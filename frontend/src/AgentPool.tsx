@@ -13,7 +13,7 @@ type Execution = { id: number; task: string; state: string; agent: string | null
 type Project = { project: string; repository: string; environment: Environment; sources: Source[]; executions: Execution[];
   delivery: {merge: string; state: string} | null;
   logs: {sequence: number; execution: number; stage: string; timestamp: number}[] }
-type ProjectAction = {action: 'accept' | 'run' | 'instruction'; values: Record<string, unknown>}
+type ProjectAction = {action: 'accept' | 'run' | 'instruction' | 'control'; values: Record<string, unknown>}
 type Change = { action: 'resources' | 'application' | 'authorization' | 'source'; values: Record<string, unknown> }
 export type AgentPoolApi = {
   pool: (signal: AbortSignal) => Promise<Pool>
@@ -32,6 +32,7 @@ const states: Record<string, string> = {
 const reasons: Record<string, string> = {
   claimed: '执行已领取', session_opened: '会话已开启', local_checks_passed: '本地检查通过',
   completed: '执行结束', failed: '执行失败', instruction_queued: '网页指令已排队',
+  operator_paused: '已请求暂停', operator_cancelled: '已请求取消', resumed: '已恢复排队', stopped: '已停止',
   provider_quota: '账户额度耗尽', executor_interrupted: '执行进程中断', local_regression: '联合回归未通过',
 }
 
@@ -91,7 +92,8 @@ export function AgentPool({api}: {api: AgentPoolApi}) {
       await latest.current.act(change)
       setProject(await latest.current.project(new AbortController().signal))
       setProjectMessage(change.action === 'accept' ? '验收已记录，正在发布。' :
-        change.action === 'run' ? '已优先排队，等待可用实例。' : '指令已排队，当前会话将在可用时继续。')
+        change.action === 'run' ? '已优先排队，等待可用实例。' :
+        change.action === 'control' ? '操作已记录，请查看执行状态。' : '指令已排队，当前会话将在可用时继续。')
       if (change.action === 'instruction') {setInstruction(''); setInstructionJob(null)}
     } catch {
       setProjectMessage('操作未完成。请刷新后核对任务状态和权限。')
@@ -177,6 +179,12 @@ export function AgentPool({api}: {api: AgentPoolApi}) {
         {title: '操作', render: (_, row) => <Space>
           {row.state === 'pending' && <Button disabled={acting} size="small"
             onClick={() => void act({action: 'run', values: {id: row.id}})}>立即执行</Button>}
+          {(row.state === 'pending' || (row.state === 'leased' && !row.reason?.startsWith('operator_'))) &&
+            <Button size="small" disabled={acting} onClick={() => void act({action: 'control', values: {id: row.id, action: 'pause'}})}>暂停</Button>}
+          {row.state === 'stopped' && row.reason === 'operator_paused' &&
+            <Button size="small" disabled={acting} onClick={() => void act({action: 'control', values: {id: row.id, action: 'resume'}})}>继续</Button>}
+          {row.state === 'pending' && <Button size="small" disabled={acting}
+            onClick={() => void act({action: 'control', values: {id: row.id, action: 'cancel'}})}>取消执行</Button>}
           <Button size="small" onClick={() => {setInstructionJob(row); setInstruction(''); setInstructionId(crypto.randomUUID())}}>发指令</Button>
         </Space>},
       ]} />

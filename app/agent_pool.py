@@ -88,12 +88,13 @@ def project(request: Request, response: Response, db: Session = Depends(get_db))
 
 class ProjectAction(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    action: Literal["accept", "run", "instruction"]
+    action: Literal["accept", "run", "instruction", "control"]
     values: dict = Field(max_length=3)
 
 
 @router.post("/project")
 def project_action(change: ProjectAction, request: Request, response: Response, db: Session = Depends(get_db)):
     verify(request, response, db)
-    routes = {"accept": "delivery/accept", "run": "execution/prioritize", "instruction": "execution/instruction"}
+    routes = {"accept": "delivery/accept", "run": "execution/prioritize",
+              "instruction": "execution/instruction", "control": "execution/control"}
     return call("application", routes[change.action], change.values)

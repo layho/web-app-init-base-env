@@ -699,3 +699,27 @@ def test_pending_followup_uses_backup_when_original_agent_is_unavailable(service
     assert assigned["id"] == instruction["execution"]
     assert assigned["recovered_from"] == "preferred_agent_unavailable"
     assert assigned["session"] is None
+
+
+def test_web_pause_holds_lease_until_worker_stops_then_resumes_with_new_fence(service):
+    call, tokens, original = provision_recovery(service)
+    socket = service[4]
+    app = call("credential", project="recovery", environment="preview", enabled=True)["token"]
+    call("enroll", token=app, repository="example/recovery", environment="preview")
+    job = original["id"]
+    fence = {key: original[key] for key in ("id", "generation", "lease")}
+    call("execution/heartbeat", token=tokens["first"], **fence, session="11111111-1111-1111-1111-111111111111")
+    assert call("execution/control", token=app, id=job, action="pause")["state"] == "leased"
+    with pytest.raises(RequestError, match="fully stopped"):
+        call("execution/control", token=app, id=job, action="resume")
+    with pytest.raises(RequestError, match="expired"):
+        call("execution/heartbeat", token=tokens["first"], **fence, session=None)
+    assert ipc(socket, "/v1/execution/claim", token=tokens["backup"], data={})["assignment"] is None
+    assert call("execution/stop", token=tokens["first"], **fence) == {"state": "stopped"}
+    assert call("execution/control", token=app, id=job, action="resume")["state"] == "pending"
+    resumed = ipc(socket, "/v1/execution/claim", token=tokens["first"], data={})["assignment"]
+    assert resumed["generation"] == fence["generation"] + 1
+    assert resumed["id"] == job
+    assert resumed["session"] == "11111111-1111-1111-1111-111111111111"
+    with pytest.raises(RequestError, match="superseded"):
+        call("execution/stop", token=tokens["first"], **fence)

@@ -77,6 +77,7 @@ LEASE_SECONDS = 60
 MAX_GENERATIONS = 3
 QUOTA_BACKOFF_SECONDS = 900
 PREFERRED_AGENT_GRACE = 60
+OPERATOR_STOPS = {"operator_paused", "operator_cancelled"}
 REPAIRABLE = {"pytest-failed", "compile-failed", "frontend-failed"}
 
 
@@ -333,7 +334,11 @@ def recover_expired(db, root, now):
             continue
         try:
             with hold_guard(path, row["inode"]):
-                requeue(db, row, "executor_interrupted")
+                if row["reason"] in OPERATOR_STOPS:
+                    db.execute("UPDATE executions SET state='stopped', expires=NULL WHERE id=?", (row["id"],))
+                    record(db, row["id"], "stopped")
+                else:
+                    requeue(db, row, "executor_interrupted")
         except OSError:
             # A live worker may still have the file description, or the
             # configured guard may be unavailable. Both require fail-closed.
@@ -477,6 +482,7 @@ def active(db, principal, job, generation, token):
         (job, principal.agent, generation),
     ).fetchone()
     if (not row or row["expires"] <= int(time.time()) or not row["authorized"] or not row["enabled"]
+            or row["reason"] in OPERATOR_STOPS
             or not secrets.compare_digest(row["lease"], digest(token))):
         raise ServiceError(409, "execution lease is expired, revoked or superseded")
     return row
@@ -621,3 +627,29 @@ def instruct(db, principal, job, instruction_id, text):
     )
     record(db, created.lastrowid, "instruction_queued")
     return {"execution": created.lastrowid}
+
+
+def control(db, principal, job, action):
+    row = scoped_job(db, principal, job)
+    if action not in ("pause", "cancel", "resume"):
+        raise ServiceError(400, "invalid execution control")
+    if action == "resume":
+        if row["state"] != "stopped" or row["reason"] != "operator_paused":
+            raise ServiceError(409, "only a fully stopped paused execution can resume")
+        db.execute(
+            """UPDATE executions SET state='pending', lease=NULL, reason=NULL, preferred_agent=agent
+               WHERE id=?""", (job,),
+        )
+        record(db, job, "resumed")
+        return {"execution": job, "state": "pending"}
+    reason = "operator_paused" if action == "pause" else "operator_cancelled"
+    if row["reason"] == reason:
+        return {"execution": job, "state": row["state"]}
+    if row["reason"] == "operator_cancelled":
+        raise ServiceError(409, "cancelled execution cannot be paused")
+    if row["state"] not in ("pending", "leased"):
+        raise ServiceError(409, "execution can no longer be stopped")
+    state = "stopped" if row["state"] == "pending" else "leased"
+    db.execute("UPDATE executions SET state=?, reason=? WHERE id=?", (state, reason, job))
+    record(db, job, reason)
+    return {"execution": job, "state": state}
