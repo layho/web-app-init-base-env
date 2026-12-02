@@ -1,8 +1,9 @@
 """Measure Darwin IPC credentials against an isomorphic socket.
 
 This process does not install a service, edit launchd, read credentials, or
-change /private/var/db/base-agent. It only stats the live socket, then creates
-a private directory owned by the real service uid.
+change /private/var/db/base-agent. It stats the live socket, then measures
+inside a root-owned private directory. The service identity receives search
+on that directory and owns only the inner measurement directory.
 """
 
 import errno
@@ -38,7 +39,7 @@ def directory_groups(name):
 
 
 def aces(path):
-    completed = subprocess.run(["/bin/ls", "-le", str(path)], check=False, capture_output=True, text=True, timeout=10)
+    completed = subprocess.run(["/bin/ls", "-led", str(path)], check=False, capture_output=True, text=True, timeout=10)
     entries = []
     for line in completed.stdout.splitlines():
         text = line.strip()
@@ -101,6 +102,7 @@ def connect_as_executor(executor, service, path):
     if pid == 0:
         try:
             os.close(read_fd)
+            close_inherited({write_fd})
             os.setgroups([service.pw_gid])
             os.setgid(executor.pw_gid)
             os.setuid(executor.pw_uid)
@@ -152,11 +154,38 @@ def read_message(read_fd):
 def listener_status(path, lock):
     info = path.lstat()
     return {
-        "uid": os.geteuid(), "inode": info.st_ino,
+        "uid": os.geteuid(), "gid": os.getegid(),
+        "groups": sorted(set(os.getgroups())), "inode": info.st_ino,
         "mode": oct(stat.S_IMODE(info.st_mode)),
         "socket_uid": info.st_uid, "socket_gid": info.st_gid,
         "socket_aces": aces(path), "lock_aces": aces(lock),
     }
+
+
+def close_inherited(keep):
+    for fd in range(3, 256):
+        if fd in keep:
+            continue
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def drop_service(service):
+    os.setgroups([])
+    os.setgid(service.pw_gid)
+    os.setuid(service.pw_uid)
+    groups = set(os.getgroups())
+    if (os.getuid() != service.pw_uid or os.geteuid() != service.pw_uid
+            or os.getgid() != service.pw_gid or os.getegid() != service.pw_gid
+            or os.geteuid() == 0 or 0 in groups):
+        os._exit(2)
+
+
+def service_identity(status, service):
+    require(status["uid"] == service.pw_uid and status["gid"] == service.pw_gid
+            and 0 not in status["groups"], "service identity")
 
 
 def spawn_listener(service, path, grant_fd, grant_now):
@@ -165,10 +194,11 @@ def spawn_listener(service, path, grant_fd, grant_now):
     if pid == 0:
         try:
             os.close(read_fd)
-            os.setgid(service.pw_gid)
-            os.setuid(service.pw_uid)
-            if os.geteuid() != service.pw_uid:
-                os._exit(2)
+            keep = {write_fd}
+            if not grant_now:
+                keep.add(grant_fd)
+            close_inherited(keep)
+            drop_service(service)
             if os.path.lexists(path):
                 os.unlink(path)
             listener = socket.socket(socket.AF_UNIX)
@@ -210,10 +240,14 @@ def spawn_listener(service, path, grant_fd, grant_now):
     try:
         ready = read_message(read_fd)
     except BaseException:
-        os.kill(pid, 15)
-        os.waitpid(pid, 0)
         os.close(read_fd)
-        raise
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+        _pid, status = os.waitpid(pid, 0)
+        code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else "signal"
+        raise RuntimeError("service listener exited %s" % code)
     return pid, read_fd, ready
 
 
@@ -225,64 +259,183 @@ def stop_listener(pid):
     os.waitpid(pid, 0)
 
 
+def safe_user(name):
+    if not name or len(name) > 32 or not (name[0].isalpha() or name[0] == "_"):
+        return False
+    return all(ch.isalnum() or ch == "_" for ch in name)
+
+
+def same_directory(path, dir_fd):
+    current = os.lstat(path)
+    held = os.fstat(dir_fd)
+    require(not stat.S_ISLNK(current.st_mode) and stat.S_ISDIR(current.st_mode)
+            and stat.S_ISDIR(held.st_mode) and current.st_dev == held.st_dev
+            and current.st_ino == held.st_ino and current.st_uid == held.st_uid,
+            "measurement directory changed")
+    return held
+
+
+def grant_search(path, dir_fd, user):
+    require(safe_user(user), "search grant refused")
+    same_directory(path, dir_fd)
+    result = subprocess.run(
+        ["/bin/chmod", "+a", "user:" + user + " allow search", str(path)],
+        check=False, capture_output=True, text=True, timeout=10,
+    )
+    require(result.returncode == 0, "private directory search grant failed")
+    expect = "user:" + user + " allow search"
+    entries = aces(path)
+    require(expect in entries and all(
+        "inherit" not in entry and "write" not in entry and "delete" not in entry for entry in entries
+    ), "search grant widened")
+
+
+def clear_acl(path, dir_fd):
+    same_directory(path, dir_fd)
+    result = subprocess.run(["/bin/chmod", "-N", str(path)], check=False, capture_output=True, text=True, timeout=10)
+    require(result.returncode == 0, "private directory acl reset failed")
+
+
+def purge(dir_fd):
+    for name in os.listdir(dir_fd):
+        if name in (".", "..") or "/" in name:
+            continue
+        info = os.lstat(name, dir_fd=dir_fd)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            os.unlink(name, dir_fd=dir_fd)
+            continue
+        child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        try:
+            purge(child)
+        finally:
+            os.close(child)
+        os.rmdir(name, dir_fd=dir_fd)
+
+
+def remove_outer(outer, outer_fd):
+    if outer is None or outer_fd is None or outer.parent != Path("/private/tmp") or "/" in outer.name:
+        return
+    if not outer.name.startswith("ba-ipc."):
+        return
+    try:
+        held = os.fstat(outer_fd)
+        if not stat.S_ISDIR(held.st_mode) or held.st_uid != 0:
+            return
+        purge(outer_fd)
+        parent = os.open("/private/tmp", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            probe = os.open(outer.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            try:
+                current = os.fstat(probe)
+            finally:
+                os.close(probe)
+            if (stat.S_ISDIR(current.st_mode) and current.st_uid == 0
+                    and current.st_dev == held.st_dev and current.st_ino == held.st_ino):
+                os.rmdir(outer.name, dir_fd=parent)
+        finally:
+            os.close(parent)
+    except OSError:
+        return
+
+
 def isomorphic(executor, service):
-    work = Path(tempfile.mkdtemp(prefix="ba-ipc.", dir="/tmp"))
-    os.chmod(work, 0o700)
-    listener_pid = None
+    outer = None
+    outer_fd = None
+    first_pid = None
+    second_pid = None
     report_fd = None
     try:
-        require(not service_path(work), "measurement refused on a service path")
-        os.chown(work, service.pw_uid, service.pw_gid)
-        os.chmod(work, 0o700)
-        search = subprocess.run(
-            ["/bin/chmod", "+a", "user:_basecodex allow search", str(work)],
-            check=False, capture_output=True, text=True, timeout=10,
-        )
-        require(search.returncode == 0, "private directory search grant failed")
-        path = work / "service.sock"
+        outer = Path(tempfile.mkdtemp(prefix="ba-ipc.", dir="/private/tmp"))
+        require(outer.parent == Path("/private/tmp") and outer.name.startswith("ba-ipc.")
+                and not service_path(outer), "measurement refused on a service path")
+        outer_fd = os.open(outer, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        info = os.fstat(outer_fd)
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0
+                and (stat.S_IMODE(info.st_mode) & 0o022) == 0, "measurement directory is writable")
+        os.fchmod(outer_fd, 0o700)
+        clear_acl(outer, outer_fd)
+        grant_search(outer, outer_fd, service.pw_name)
+        grant_search(outer, outer_fd, executor.pw_name)
+        held_outer = os.fstat(outer_fd)
+        require(held_outer.st_uid == 0 and stat.S_IMODE(held_outer.st_mode) == 0o700,
+                "measurement directory is writable")
+        inner = outer / "m"
+        os.mkdir(inner, 0o700)
+        inner_fd = os.open(inner, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchown(inner_fd, service.pw_uid, service.pw_gid)
+            os.fchmod(inner_fd, 0o700)
+            inner_info = os.fstat(inner_fd)
+            require(stat.S_ISDIR(inner_info.st_mode) and inner_info.st_uid == service.pw_uid
+                    and inner_info.st_gid == service.pw_gid and stat.S_IMODE(inner_info.st_mode) == 0o700,
+                    "measurement directory changed")
+            clear_acl(inner, inner_fd)
+            grant_search(inner, inner_fd, executor.pw_name)
+        finally:
+            os.close(inner_fd)
+        path = inner / "service.sock"
+        require(len(str(path)) < 104, "socket path too long")
         grant_read, grant_write = os.pipe()
-        listener_pid, report_fd, ready = spawn_listener(service, path, grant_read, False)
-        os.close(grant_read)
-        denied = connect_as_executor(executor, service, path)
-        os.write(grant_write, b"g")
-        os.close(grant_write)
-        granted_status = read_message(report_fd)
-        os.close(report_fd)
-        report_fd = None
-        granted = connect_as_executor(executor, service, path)
-        stop_listener(listener_pid)
-        listener_pid = None
-        listener_pid, report_fd, recreated = spawn_listener(service, path, grant_write, True)
-        os.close(report_fd)
-        report_fd = None
-        reconnected = connect_as_executor(executor, service, path)
-        return {
-            "listener_uid": ready["uid"],
-            "socket_mode": ready["mode"],
-            "socket_uid": ready["socket_uid"],
-            "socket_gid": ready["socket_gid"],
-            "before_grant": denied,
-            "owner_grant": granted_status,
-            "same_inode_after_owner_grant": granted,
-            "same_inode": granted_status["inode"] == ready["inode"],
-            "recreated_inode": recreated["inode"],
-            "inode_changed": recreated["inode"] != ready["inode"],
-            "after_recreation": reconnected,
-            "lock_has_writer": (
-                WRITER_ACE in granted_status["lock_aces"] or WRITER_ACE in recreated["lock_aces"]
-            ),
-        }
+        report = None
+        try:
+            first_pid, report_fd, ready = spawn_listener(service, path, grant_read, False)
+            os.close(grant_read)
+            grant_read = None
+            service_identity(ready, service)
+            denied = connect_as_executor(executor, service, path)
+            os.write(grant_write, b"g")
+            os.close(grant_write)
+            grant_write = None
+            granted_status = read_message(report_fd)
+            os.close(report_fd)
+            report_fd = None
+            service_identity(granted_status, service)
+            granted = connect_as_executor(executor, service, path)
+            held = inner / "held.sock"
+            os.rename(path, held)
+            held_info = held.lstat()
+            require(stat.S_ISSOCK(held_info.st_mode) and held_info.st_ino == ready["inode"], "held socket changed")
+            second_pid, report_fd, recreated = spawn_listener(service, path, None, True)
+            os.close(report_fd)
+            report_fd = None
+            service_identity(recreated, service)
+            reconnected = connect_as_executor(executor, service, path)
+            still_held = held.lstat()
+            report = {
+                "listener_uid": ready["uid"],
+                "listener_gid": ready["gid"],
+                "listener_groups": ready["groups"],
+                "socket_mode": ready["mode"],
+                "socket_uid": ready["socket_uid"],
+                "socket_gid": ready["socket_gid"],
+                "before_grant": denied,
+                "owner_grant": granted_status,
+                "same_inode_after_owner_grant": granted,
+                "same_inode": granted_status["inode"] == ready["inode"],
+                "held_inode": still_held.st_ino,
+                "recreated_inode": recreated["inode"],
+                "inode_changed": stat.S_ISSOCK(still_held.st_mode) and recreated["inode"] != still_held.st_ino,
+                "after_recreation": reconnected,
+                "lock_has_writer": (
+                    WRITER_ACE in granted_status["lock_aces"] or WRITER_ACE in recreated["lock_aces"]
+                ),
+            }
+        finally:
+            if grant_read is not None:
+                os.close(grant_read)
+            if grant_write is not None:
+                os.close(grant_write)
+        return report
     finally:
-        if listener_pid is not None:
-            stop_listener(listener_pid)
+        if second_pid is not None:
+            stop_listener(second_pid)
+        if first_pid is not None:
+            stop_listener(first_pid)
         if report_fd is not None:
             os.close(report_fd)
-        try:
-            os.chown(work, 0, 0)
-            os.chmod(work, 0o700)
-        except OSError:
-            pass
-        subprocess.run(["/bin/rm", "-rf", str(work)], check=False, timeout=10)
+        remove_outer(outer, outer_fd)
+        if outer_fd is not None:
+            os.close(outer_fd)
 
 
 def main():
