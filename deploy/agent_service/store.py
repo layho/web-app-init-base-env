@@ -281,6 +281,25 @@ class Store:
             "agents": [dict(row) for row in db.execute("SELECT * FROM agents ORDER BY id")],
         }
 
+    def pool(self, db):
+        resources = self.resources(db)
+        resources["applications"] = [dict(row) for row in db.execute(
+            """SELECT a.project, a.environment, a.enrolled, p.repository
+               FROM applications a JOIN projects p ON p.id=a.project ORDER BY a.project, a.environment""",
+        )]
+        resources["grants"] = [dict(row) for row in db.execute(
+            "SELECT project, environment, agent FROM executor_grants ORDER BY project, environment, agent",
+        )]
+        resources["sources"] = [dict(row) for row in db.execute(
+            "SELECT project, environment, id, kind, location, scope FROM sources ORDER BY project, environment, id",
+        )]
+        resources["cooldowns"] = [dict(row) for row in db.execute(
+            "SELECT account, until_epoch FROM executor_account_cooldowns WHERE until_epoch>? ORDER BY account",
+            (int(datetime.now(timezone.utc).timestamp()),),
+        )]
+        return resources
+
+
     def app_sources(self, db, principal):
         rows = db.execute(
             """SELECT s.id, s.kind, s.location, s.scope, c.since FROM sources s

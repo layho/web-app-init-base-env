@@ -492,7 +492,12 @@ function App({preference,onThemeChange}:AppearanceProps) {
             await loadOperations('releases')
           }} />
       ) : page === 'hostops' ? (
-        <HostOpsPage load={signal => api('/api/hostops/v1/hosts', {signal})} serviceApi={{
+        <HostOpsPage load={signal => api('/api/hostops/v1/hosts', {signal})} agentApi={{
+          pool: signal => api('/api/hostops/v1/agent-pool', {signal}),
+          project: signal => api('/api/hostops/v1/agent-pool/project', {signal}),
+          save: change => api('/api/hostops/v1/agent-pool',{method:'POST',body:JSON.stringify(change)},session.csrf_token),
+          act: change => api('/api/hostops/v1/agent-pool/project',{method:'POST',body:JSON.stringify(change)},session.csrf_token),
+        }} serviceApi={{
           list: signal=>api('/api/hostops/v1/local-services',{signal}),
           logs: (id,signal)=>api('/api/hostops/v1/local-services/'+encodeURIComponent(id)+'/logs',{signal}),
           action: (id,action)=>api('/api/hostops/v1/local-services/'+encodeURIComponent(id)+'/action',{method:'POST',body:JSON.stringify({action})},session.csrf_token),

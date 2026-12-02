@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from . import auth, host_service_console
+from .agent_pool import router as agent_pool_router
 import logging
 import subprocess
 from .db import get_db
@@ -18,6 +19,7 @@ from .hostops_tasks import TaskStore, TaskConflict, TaskCapacity
 import sqlite3
 
 router = APIRouter(prefix="/api/hostops/v1")
+router.include_router(agent_pool_router)
 _lock = threading.Lock()
 _latest = None
 _clock = time.monotonic

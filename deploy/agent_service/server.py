@@ -24,6 +24,7 @@ ROUTES = {
     ("POST", "/v1/source"): ("controller", "source", ("project", "source", "kind", "location", "scope", "environment")),
     ("POST", "/v1/source/link"): ("controller", "link_source", ("project", "source", "external_id", "task")),
     ("POST", "/v1/resources"): ("controller", "resource", None),
+    ("GET", "/v1/pool"): ("controller", "pool", ()),
     ("GET", "/v1/resources"): ("controller", "resources", ()),
     ("GET", "/v1/sources"): ("application", "app_sources", ()),
     ("POST", "/v1/sources/cursor"): ("application", "record_cursor", ("source", "since")),
@@ -43,7 +44,12 @@ HOST_ROUTES = {
     ("POST", "/v1/execution/request"): ("application", execution.request_development, ("sequence",)),
     ("POST", "/v1/execution/claim"): ("executor", execution.claim, ()),
     ("POST", "/v1/execution/heartbeat"): ("executor", execution.heartbeat, ("id", "generation", "lease", "session")),
+    ("POST", "/v1/execution/integrate"): ("application", execution.request_integration, ("id", "base")),
+    ("POST", "/v1/execution/defer"): ("executor", execution.defer, ("id", "generation", "lease", "reason")),
     ("POST", "/v1/execution/stop"): ("executor", execution.stop, ("id", "generation", "lease")),
+    ("POST", "/v1/execution/prioritize"): ("application", execution.prioritize, ("id",)),
+    ("POST", "/v1/execution/instruction"): ("application", execution.instruct, ("id", "instruction_id", "text")),
+    ("GET", "/v1/execution/activity"): ("application", execution.activity, ()),
     ("GET", "/v1/execution/checked"): ("application", execution.pending_checks, ()),
     ("POST", "/v1/execution/checked"): ("executor", execution.checked, ("id", "generation", "lease", "head")),
     ("POST", "/v1/execution/delivered"): ("application", macci.submit_checked_candidate, ("id", "candidate")),
@@ -53,12 +59,15 @@ HOST_ROUTES = {
     ("POST", "/v1/macci/resolve"): ("macci", macci.runner_candidate, None),
     ("POST", "/v1/macci/results"): ("macci", macci.result, None),
     ("GET", "/v1/macci/results"): ("application", macci.pending, ()),
+    ("GET", "/v1/delivery/status"): ("application", macci.delivery_status, ()),
+    ("POST", "/v1/delivery/accept"): ("application", macci.accept_delivery, ("merge",)),
+    ("POST", "/v1/delivery/report"): ("application", macci.report_delivery, ("merge", "state")),
     ("POST", "/v1/macci/published"): ("application", macci.confirm_published, ("merge",)),
     ("POST", "/v1/macci/results/ack"): ("application", macci.acknowledge, ("sequence",)),
 }
 
 
-def dispatch(store, method, path, token, data):
+def dispatch(store, method, path, token, data, *, guard_root=None):
     if (method, path) == ("GET", "/v1/health"):
         return {"protocol": PROTOCOL}
     route = ROUTES.get((method, path)) or HOST_ROUTES.get((method, path))
@@ -88,6 +97,8 @@ def dispatch(store, method, path, token, data):
             operation = getattr(store, operation)
         if actual_role == "controller":
             return operation(db, *arguments)
+        if operation is execution.claim:
+            return operation(db, principal, guard_root)
         return operation(db, principal, *arguments)
 
 
@@ -116,7 +127,8 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads(self.rfile.read(size), parse_constant=self.invalid_constant)
             authorization = self.headers.get("Authorization", "")
             token = authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else None
-            result = dispatch(self.server.store, self.command, self.path, token, body)
+            result = dispatch(self.server.store, self.command, self.path, token, body,
+                              guard_root=self.server.guard_root)
             status = 200
         except ServiceError as error:
             status, result = error.status, {"error": str(error)}
@@ -147,8 +159,9 @@ class Handler(BaseHTTPRequestHandler):
 class Server(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
 
-    def __init__(self, path, store):
+    def __init__(self, path, store, guard_root=None):
         self.store = store
+        self.guard_root = guard_root
         self.slots = BoundedSemaphore(MAX_CLIENTS)
         super().__init__(str(path), Handler)
 
@@ -189,11 +202,13 @@ def instance_lock(path):
         os.close(descriptor)
 
 
-def serve(socket_path, state, host, token_path=None, source_config=None):
+def serve(socket_path, state, host, token_path=None, source_config=None, guard_root=None):
     os.umask(0o077)
     # Create the service directories during installation, using the service account.
     checked_directory(state, 0o077)
     checked_directory(socket_path.parent, 0o022)
+    if guard_root is not None:
+        checked_directory(guard_root, 0o027)
     sources = load_sources(source_config) if source_config else []
     # The socket directory is fixed by the installer; lock it independently of the DB.
     with instance_lock(socket_path.with_name(socket_path.name + ".lock")):
@@ -215,7 +230,7 @@ def serve(socket_path, state, host, token_path=None, source_config=None):
                 if not stat.S_ISSOCK(socket_stat.st_mode) or socket_stat.st_uid != os.getuid():
                     raise RuntimeError("socket path is occupied")
                 socket_path.unlink()
-            with Server(socket_path, store) as server:
+            with Server(socket_path, store, guard_root) as server:
                 stop = Event()
                 try:
                     socket_path.chmod(0o660)
@@ -235,9 +250,11 @@ def main():
     parser.add_argument("--host", required=True)
     parser.add_argument("--controller-token-file", type=Path)
     parser.add_argument("--github-sources-file", type=Path)
+    parser.add_argument("--execution-guards", type=Path)
     args = parser.parse_args()
     try:
-        serve(args.socket, args.state, args.host, args.controller_token_file, args.github_sources_file)
+        serve(args.socket, args.state, args.host, args.controller_token_file,
+              args.github_sources_file, args.execution_guards)
     except (OSError, RuntimeError, ValueError) as error:
         parser.exit(1, f"agent-service: {error}\n")
 

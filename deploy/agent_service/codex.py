@@ -22,9 +22,10 @@ EFFORT = {"none", "minimal", "low", "medium", "high", "xhigh"}
 
 
 class TurnError(RuntimeError):
-    def __init__(self, reason, session=None):
+    def __init__(self, reason, session=None, *, category=None):
         super().__init__(reason)
         self.session = session
+        self.category = category
 
 
 @dataclass(frozen=True)
@@ -115,8 +116,22 @@ def stop_group(process):
     process.wait(timeout=3)
 
 
+def is_provider_quota(event):
+    error = event.get("error")
+    if not isinstance(error, dict):
+        error = event
+    code = error.get("code")
+    if code in ("usage_limit_reached", "rate_limit_exceeded", "insufficient_quota", "quota_exceeded"):
+        return True
+    message = error.get("message")
+    return isinstance(message, str) and (
+        message.lower().startswith(("you've hit your usage limit", "usage limit reached"))
+        or "insufficient_quota" in message.lower()
+    )
+
+
 def invoke(binary, worktree, home, codex_home, prompt, *, model=None, effort=None,
-           session=None, timeout=1200, provider_proxy=None, cancelled=None, on_session=lambda _session: None):
+           session=None, timeout=1200, provider_proxy=None, cancelled=None, on_session=lambda _session: None, guard_fd=None):
     """Return provider evidence. Callers must independently run local tests."""
     binary, worktree, home, codex_home = map(Path, (binary, worktree, home, codex_home))
     if (not binary.is_absolute() or not binary.is_file()
@@ -145,12 +160,13 @@ def invoke(binary, worktree, home, codex_home, prompt, *, model=None, effort=Non
     current_session = session_id(session) if session else None
     reply = usage = None
     done = False
+    quota = False
     with TemporaryFile(dir=home) as stdin:
         stdin.write(prompt)
         stdin.seek(0)
         with subprocess.Popen(args, cwd=worktree, env=env, stdin=stdin,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              start_new_session=True) as process:
+                              start_new_session=True, pass_fds=(guard_fd,) if guard_fd is not None else ()) as process:
             deadline = time.monotonic() + timeout
             try:
                 for event in events(process, deadline, cancelled):
@@ -169,17 +185,25 @@ def invoke(binary, worktree, home, codex_home, prompt, *, model=None, effort=Non
                     elif kind == "turn.completed":
                         done = True
                         usage = event.get("usage") if isinstance(event.get("usage"), dict) else None
-                    elif kind == "turn.failed":
-                        raise TurnError("Codex reported a failed turn")
+                    elif kind in ("turn.failed", "error"):
+                        quota = quota or is_provider_quota(event)
+                        if kind == "turn.failed":
+                            raise TurnError(
+                                "Codex provider quota exhausted" if quota else "Codex reported a failed turn",
+                                category="provider_quota" if quota else "executor_interrupted",
+                            )
                 status = process.wait(timeout=max(0, deadline - time.monotonic()))
                 if status != 0 or not done or not current_session:
-                    raise TurnError(f"Codex exited without a completed turn (exit {status})")
+                    raise TurnError(
+                        "Codex provider quota exhausted" if quota else f"Codex exited without a completed turn (exit {status})",
+                        category="provider_quota" if quota else "executor_interrupted",
+                    )
             except (TimeoutError, subprocess.TimeoutExpired) as error:
                 stop_group(process)
-                raise TurnError("Codex turn timed out", current_session) from error
+                raise TurnError("Codex turn timed out", current_session, category="executor_interrupted") from error
             except TurnError as error:
                 stop_group(process)
-                raise TurnError(str(error), current_session) from error
+                raise TurnError(str(error), current_session, category=error.category) from error
             except BaseException:
                 stop_group(process)
                 raise

@@ -31,6 +31,11 @@ CREATE TABLE IF NOT EXISTS macci_delivery_slots (
     FOREIGN KEY (project, task) REFERENCES tasks(project, id),
     FOREIGN KEY (project, environment) REFERENCES applications(project, environment)
 );
+CREATE TABLE IF NOT EXISTS delivery_projection (
+    project TEXT NOT NULL, environment TEXT NOT NULL, merge TEXT NOT NULL,
+    state TEXT NOT NULL, PRIMARY KEY (project, environment),
+    FOREIGN KEY (project, environment) REFERENCES applications(project, environment)
+);
 CREATE TABLE IF NOT EXISTS macci_results (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL UNIQUE, candidate INTEGER NOT NULL REFERENCES macci_candidates(sequence),
@@ -229,3 +234,48 @@ def confirm_published(db, principal, merge):
            )""", (principal.project, principal.environment, merge),
     ).rowcount
     return {"released": bool(changed)}
+
+def delivery_status(db, principal):
+    row = db.execute("SELECT merge, state FROM delivery_projection WHERE project=? AND environment=?",
+                     (principal.project, principal.environment)).fetchone()
+    return {"delivery": dict(row) if row else None}
+
+
+def accept_delivery(db, principal, merge):
+    current = delivery_status(db, principal)["delivery"]
+    if current is None or current["merge"] != merge or current["state"] not in ("preview", "accepted", "complete"):
+        raise ServiceError(409, "acceptance does not match the verified Preview deployment")
+    if current["state"] == "preview":
+        db.execute("UPDATE delivery_projection SET state='accepted' WHERE project=? AND environment=?",
+                   (principal.project, principal.environment))
+    return delivery_status(db, principal)
+
+
+def report_delivery(db, principal, merge, state):
+    if (principal.environment != "preview" or not isinstance(merge, str) or SHA.fullmatch(merge) is None
+            or state not in ("preview", "complete")):
+        raise ServiceError(400, "invalid delivery projection")
+    scope = principal.project, principal.environment
+    tested = db.execute(
+        """SELECT 1 FROM macci_candidates c JOIN macci_results r ON r.candidate=c.sequence
+           WHERE c.project=? AND c.environment=? AND c.merge=? AND c.current=1
+             AND json_extract(r.document, '$.state')='success' LIMIT 1""", (*scope, merge),
+    ).fetchone()
+    if not tested:
+        raise ServiceError(409, "delivery does not match a verified MacCI result")
+    current = delivery_status(db, principal)["delivery"]
+    if state == "complete" and (
+        not current or current["merge"] != merge or current["state"] not in ("accepted", "complete")
+    ):
+        raise ServiceError(409, "Main deployment requires exact acceptance")
+    if state == "preview" and current:
+        if current["merge"] == merge:
+            return delivery_status(db, principal)
+        if current["state"] != "complete":
+            raise ServiceError(409, "another Preview is awaiting acceptance")
+    db.execute(
+        """INSERT INTO delivery_projection VALUES (?, ?, ?, ?)
+           ON CONFLICT(project, environment) DO UPDATE SET merge=excluded.merge, state=excluded.state""",
+        (*scope, merge, state),
+    )
+    return delivery_status(db, principal)

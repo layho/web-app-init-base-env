@@ -34,6 +34,7 @@ def test_isolated_release_recovers_after_push_and_accepts_exact_sha(tmp_path):
                   head=head, base=base, merge=merge, tree=tree, run_id="1" * 32, sequence=1,
                   current=True, state="success")
     receipts = [result]
+    projection = {}
 
     def api(path):
         if "/branches/" in path:
@@ -42,6 +43,16 @@ def test_isolated_release_recovers_after_push_and_accepts_exact_sha(tmp_path):
         return {"private": True, "full_name": repo}
 
     def call(endpoint, data=None):
+        if endpoint == "delivery/status":
+            return {"delivery": projection or None}
+        if endpoint == "delivery/report":
+            if projection.get("merge") != data["merge"] or data["state"] == "complete":
+                projection.update(data)
+            return {"delivery": projection}
+        if endpoint == "delivery/accept":
+            assert data["merge"] == projection["merge"]
+            projection["state"] = "accepted"
+            return {"delivery": projection}
         if endpoint == "macci/results":
             return {"results": list(receipts)}
         if endpoint == "macci/published":
@@ -91,11 +102,11 @@ def test_published_repair_waits_for_pr_projection_without_repush(tmp_path, monke
     stale = {"number": 1, "head": {"sha": old}}
     fresh = {"number": 1, "head": {"sha": head}}
     observed = iter((stale, fresh))
-    expected = {"head": head}
+    expected = {"head": head, "base": "b" * 40}
     forge = SimpleNamespace(
         remote="https://github.com/example/fixture.git", find=lambda _branch: stale,
         pull=lambda _number: next(observed), check_pull=lambda pr, *_args: pr,
-        ready=lambda pr, *_args: pr, candidate=lambda _: expected,
+        ready=lambda pr, *_args: pr, candidate=lambda _: expected, preview_head=lambda: expected["base"],
     )
     bridge = object.__new__(module.Project)
     bridge.root = tmp_path
@@ -109,6 +120,7 @@ def test_published_repair_waits_for_pr_projection_without_repush(tmp_path, monke
         pytest.fail("already published head must not be pushed again")
 
     monkeypatch.setattr(module, "git", exact_remote)
+    monkeypatch.setattr(module, "ancestor", lambda *_args: True)
     job = {"task": "task", "checked_head": head}
     assert bridge.publish(job) is None
     assert bridge.publish(job) == expected
@@ -124,3 +136,47 @@ def test_waiting_acceptance_still_admits_development_without_publishing():
     bridge.call = lambda *_args: pytest.fail("held project must not publish another delivery")
     assert bridge.tick(admit_only=True) is None
     assert calls == ["new sources admitted"]
+
+
+@pytest.mark.parametrize("kind", ["text", "semantic"])
+def test_exact_preview_integration_exposes_real_conflict_or_joint_regression(tmp_path, kind):
+    import sys
+    from threading import Event
+
+    from deploy.agent_service.executor import check_and_commit, integration_context
+    from deploy.agent_service.project import ancestor, integration_ref
+
+    checkout = tmp_path / "work"
+    checkout.mkdir()
+    git(checkout, "init", "-b", "preview")
+    for key, value in {"user.name": "Fixture", "user.email": "fixture@localhost", "commit.gpgsign": "false"}.items():
+        git(checkout, "config", key, value)
+    policy = checkout / "policy.txt"
+    policy.write_text("original\n")
+    git(checkout, "add", ".")
+    git(checkout, "commit", "-m", "initial Preview")
+    git(checkout, "switch", "-c", "agent/task")
+    if kind == "text":
+        policy.write_text("task\n")
+    else:
+        (checkout / "copied.txt").write_text("original\n")
+    git(checkout, "add", ".")
+    git(checkout, "commit", "-m", "task B")
+    head = git(checkout, "rev-parse", "HEAD")
+    git(checkout, "switch", "preview")
+    policy.write_text("accepted\n")
+    git(checkout, "commit", "-am", "accepted task A")
+    base = git(checkout, "rev-parse", "HEAD")
+    git(checkout, "update-ref", integration_ref(base), base)
+    git(checkout, "switch", "agent/task")
+    file = "policy.txt" if kind == "text" else "copied.txt"
+    target = "accepted\ntask\n" if kind == "text" else "accepted\n"
+    regression = [sys.executable, "-c", f"from pathlib import Path; assert Path({file!r}).read_text()=={target!r}, 'joint behavior changed'"]
+    observed = integration_context(checkout, {"base": base, "head": head}, regression, tmp_path, None)
+    assert observed["conflicts"] == (["policy.txt"] if kind == "text" else [])
+    if kind == "semantic":
+        assert "joint behavior changed" in observed["regression"]
+    (checkout / file).write_text(target)
+    merged = check_and_commit(checkout, "task", regression, tmp_path, Event())
+    assert git(checkout, "show", "-s", "--format=%P", merged).split() == [head, base]
+    assert ancestor(checkout, base, merged)

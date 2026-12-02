@@ -9,14 +9,14 @@ import time
 
 import pytest
 
-from deploy.agent_service.client import RequestError, ServiceUnavailable, request
+from deploy.agent_service.client import RequestError, ServiceUnavailable, request as ipc
 from deploy.agent_service.enrollment import discover
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
-def service():
+def service(request):
     # macOS limits Unix-domain paths to 103 bytes.
     with TemporaryDirectory(dir="/private/tmp" if sys.platform == "darwin" else "/tmp") as temp:
         root = Path(temp)
@@ -29,6 +29,10 @@ def service():
         credential.write_text(controller)
         command = [sys.executable, "-m", "deploy.agent_service.server", "--state", str(state),
                    "--socket", str(socket), "--host", "test-host"]
+        if getattr(request, "param", False):
+            guards = root / "guards"
+            guards.mkdir(mode=0o750)
+            command += ["--execution-guards", str(guards)]
         processes = []
 
         def start(bootstrap=False):
@@ -39,14 +43,14 @@ def service():
                 if proc.poll() is not None:
                     pytest.fail(proc.stderr.read().decode())
                 try:
-                    if request(socket, "/v1/health") == {"protocol": 1}:
+                    if ipc(socket, "/v1/health") == {"protocol": 1}:
                         return proc
                 except ServiceUnavailable:
                     time.sleep(0.02)
             pytest.fail("local service did not start")
 
         def call(route, *, token=controller, **data):
-            return request(socket, "/v1/" + route, token=token, data=data or None)
+            return ipc(socket, "/v1/" + route, token=token, data=data or None)
 
         def provision(project, env, repo):
             binding = dict(project=project, environment=env)
@@ -387,7 +391,7 @@ def test_execution_routes_current_macci_failure_to_original_session(service, tmp
     def worker_turn(_binary, worktree, _home, _codex_home, prompt, **options):
         assert worktree == task_dir
         assert "Add feature" in prompt
-        assert request(socket, "/v1/execution/claim", token=second, data={})["assignment"] is None
+        assert ipc(socket, "/v1/execution/claim", token=second, data={})["assignment"] is None
         options["on_session"](session)
         observed.append((prompt, options["session"]))
         return Turn(session, "changed", {})
@@ -407,7 +411,7 @@ def test_execution_routes_current_macci_failure_to_original_session(service, tmp
                    started_at=1, finished_at=2, failures=[{"test": "test_triggered"}])
     call("macci/results", token=runner, **failure)
     call("macci/results", token=runner, **failure)
-    assert request(socket, "/v1/execution/claim", token=second, data={})["reason"] == "empty"
+    assert ipc(socket, "/v1/execution/claim", token=second, data={})["reason"] == "empty"
     repair = run_once(socket, worker, **kwargs)
     assert repair["execution"] != job["execution"]
     assert repair["outcome"] == "completed"
@@ -416,7 +420,7 @@ def test_execution_routes_current_macci_failure_to_original_session(service, tmp
     newer = {**candidate, "head": "f" * 40, "merge": "1" * 40}
     call("macci/candidate", **newer)
     call("macci/results", token=runner, **{**failure, "run_id": "2" * 32})
-    assert request(socket, "/v1/execution/claim", token=worker, data={})["reason"] == "empty"
+    assert ipc(socket, "/v1/execution/claim", token=worker, data={})["reason"] == "empty"
 
 
 def test_checked_worker_scopes_mac_ci_handoff_to_actual_committed_head(service, tmp_path):
@@ -486,7 +490,7 @@ def test_development_owner_handoff_is_persistent_and_requires_drain(service):
     call("resources", agent="codex", vendor="codex", account="shared", model=None, effort=None, enabled=True)
     worker = call("execution/credential", agent="codex", enabled=True)["token"]
     call("execution/grant", **binding, agent="codex", enabled=True)
-    job = request(socket, "/v1/execution/claim", token=worker, data={})["assignment"]
+    job = ipc(socket, "/v1/execution/claim", token=worker, data={})["assignment"]
     fence = {key: job[key] for key in ("id", "generation", "lease")}
     call("execution/finish", token=worker, **fence, outcome="completed")
     assert call("execution/handoff", **binding, expected="source", owner="project") == {"owner": "project"}
@@ -494,9 +498,9 @@ def test_development_owner_handoff_is_persistent_and_requires_drain(service):
     process.wait(timeout=5)
     start()
     item = call("events", token=app, source="issues", external_id="2", event_id="second", payload={})
-    assert request(socket, "/v1/execution/claim", token=worker, data={})["assignment"] is None
+    assert ipc(socket, "/v1/execution/claim", token=worker, data={})["assignment"] is None
     call("execution/request", token=app, sequence=item["sequence"])
-    assert request(socket, "/v1/execution/claim", token=worker, data={})["assignment"]["task"] == item["task"]
+    assert ipc(socket, "/v1/execution/claim", token=worker, data={})["assignment"]["task"] == item["task"]
 
 
 def test_w04_per_project_slot_blocks_competing_candidates_and_allows_replay(service):
@@ -514,7 +518,7 @@ def test_w04_per_project_slot_blocks_competing_candidates_and_allows_replay(serv
         event = call("events", token=app, source="issues", external_id=str(number),
                      event_id=f"event-{number}", payload={})
         call("execution/request", token=app, sequence=event["sequence"])
-        job = request(socket, "/v1/execution/claim", token=worker, data={})["assignment"]
+        job = ipc(socket, "/v1/execution/claim", token=worker, data={})["assignment"]
         fence = {key: job[key] for key in ("id", "generation", "lease")}
         candidate = dict(pr=number, head=str(number) * 40, base="b" * 40,
                          merge=("c" if number == 1 else "d") * 40, tree="e" * 40)
@@ -554,8 +558,144 @@ def test_w04_worker_shares_capacity_fairly_across_project_backlogs(service):
             call("execution/request", token=app, sequence=event["sequence"])
     claimed = []
     for _ in range(3):
-        job = request(socket, "/v1/execution/claim", token=worker, data={})["assignment"]
+        job = ipc(socket, "/v1/execution/claim", token=worker, data={})["assignment"]
         claimed.append(job["project"])
         fence = {key: job[key] for key in ("id", "generation", "lease")}
         call("execution/finish", token=worker, **fence, outcome="completed")
     assert claimed == ["first", "second", "first"]
+
+
+def provision_recovery(service):
+    call, provision, _, _, socket, _ = service
+    binding = {"project": "recovery", "environment": "preview"}
+    app = provision("recovery", "preview", "example/recovery")
+    call("source", **binding, source="issues", kind="github", location="example/recovery", scope="ready")
+    call("resources", concurrency=3)
+    tokens = {}
+    for account in ("shared", "backup"):
+        call("resources", account=account, concurrency=2)
+    for name, account in (("first", "shared"), ("sibling", "shared"), ("backup", "backup")):
+        call("resources", agent=name, vendor="codex", account=account, model=None, effort=None, enabled=True)
+        tokens[name] = call("execution/credential", agent=name, enabled=True)["token"]
+        call("execution/grant", **binding, agent=name, enabled=True)
+    event = call("events", token=app, source="issues", external_id="1", event_id="open", payload={})
+    call("execution/request", token=app, sequence=event["sequence"])
+    original = ipc(socket, "/v1/execution/claim", token=tokens["first"], data={})["assignment"]
+    return call, tokens, original
+
+
+def test_quota_backoff_applies_to_whole_account_and_other_account_claims(service):
+    call, tokens, original = provision_recovery(service)
+    socket = service[4]
+    fence = {key: original[key] for key in ("id", "generation", "lease")}
+    call("execution/heartbeat", token=tokens["first"], **fence, session="11111111-1111-1111-1111-111111111111")
+    assert call("execution/defer", token=tokens["first"], **fence, reason="provider_quota") == {"state": "pending"}
+    sibling = ipc(socket, "/v1/execution/claim", token=tokens["sibling"], data={})
+    assert sibling == {"assignment": None, "reason": "account_cooldown"}
+    replacement = ipc(socket, "/v1/execution/claim", token=tokens["backup"], data={})["assignment"]
+    assert replacement["id"] == original["id"]
+    assert replacement["recovered_from"] == "provider_quota"
+    assert replacement["generation"] == original["generation"] + 1
+    assert replacement["session"] is None
+    with pytest.raises(RequestError, match="expired"):
+        call("execution/finish", token=tokens["first"], **fence, outcome="completed")
+
+
+@pytest.mark.parametrize("service", [True], indirect=True)
+def test_expired_worker_is_reclaimed_only_after_inherited_guard_released(service):
+    import sqlite3
+
+    from deploy.agent_service.execution import hold_guard
+
+    call, tokens, original = provision_recovery(service)
+    socket = service[4]
+    guard = original["guard"]
+    path = socket.parent / "guards" / guard["path"]
+    with hold_guard(path, guard["inode"]) as descriptor:
+        # This child inherits the workspace guard, as the provider CLI does.
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                 pass_fds=(descriptor,))
+    try:
+        with sqlite3.connect(socket.parent / "state/state.sqlite3") as db:
+            db.execute("UPDATE executions SET expires=1 WHERE id=?", (original["id"],))
+        assert ipc(socket, "/v1/execution/claim", token=tokens["backup"], data={})["assignment"] is None
+    finally:
+        child.terminate()
+        child.wait(timeout=3)
+    replacement = ipc(socket, "/v1/execution/claim", token=tokens["backup"], data={})["assignment"]
+    assert replacement["guard"] == guard
+    assert replacement["recovered_from"] == "executor_interrupted"
+    assert replacement["generation"] == original["generation"] + 1
+    fence = {key: original[key] for key in ("id", "generation", "lease")}
+    with pytest.raises(RequestError, match="expired"):
+        call("execution/finish", token=tokens["first"], **fence, outcome="completed")
+
+
+def test_web_pool_actions_and_exact_acceptance_use_scoped_service_tokens(service, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app import auth
+    from app.main import app as web
+
+    call, provision, _, _, socket, _ = service
+    web_token = provision("web", "preview", "example/web")
+    other_token = provision("other", "preview", "example/other")
+    root = socket.parent
+    scoped = root / "web-token"
+    scoped.touch(mode=0o600)
+    scoped.write_text(web_token)
+    monkeypatch.setenv("BASE_AGENT_SOCKET", str(socket))
+    monkeypatch.setenv("BASE_AGENT_APP_TOKEN_FILE", str(scoped))
+    monkeypatch.delenv("BASE_AGENT_CONTROLLER_TOKEN_FILE", raising=False)
+    web_route = "/api/hostops/v1/agent-pool"
+    client = TestClient(web)
+    assert client.get(web_route + "/project").status_code == 401
+    monkeypatch.setattr(auth, "authorize_session", lambda *_: "admin")
+    assert client.get(web_route).status_code == 503
+    assert client.get(web_route + "/project").json()["project"] == "web"
+    monkeypatch.setenv("BASE_AGENT_CONTROLLER_TOKEN_FILE", str(root / "controller"))
+    pool = client.get(web_route)
+    assert pool.status_code == 200 and pool.headers["cache-control"] == "no-store"
+    assert {row["project"] for row in pool.json()["applications"]} == {"web", "other"}
+    assert "credential" not in pool.text
+    assert client.post(web_route, json={"action": "resources", "values": {"concurrency": 2}}).json()["concurrency"] == 2
+    binding = dict(project="web", environment="preview")
+    call("source", **binding, source="issues", kind="github", location="example/web", scope="ready")
+    event = call("events", token=web_token, source="issues", external_id="1", event_id="open", payload={})
+    job = call("execution/request", token=web_token, sequence=event["sequence"])["execution"]
+    url = web_route + "/project"
+    assert client.post(url, json={"action": "run", "values": {"id": job}}).json()["state"] == "pending"
+    instruction = {"action": "instruction", "values": {"id": job, "instruction_id": "web-1", "text": "Keep tests."}}
+    assert client.post(url, json=instruction).json() == client.post(url, json=instruction).json()
+    assert client.get(url).json()["logs"][0]["stage"] == "instruction_queued"
+    with pytest.raises(RequestError, match="outside this project"):
+        call("execution/instruction", token=other_token, **instruction["values"])
+    exact = dict(pr=1, head="a" * 40, base="b" * 40, merge="c" * 40, tree="d" * 40)
+    action = {"action": "accept", "values": {"merge": exact["merge"]}}
+    assert client.post(url, json=action).status_code == 409
+    runner = call("macci/credential", **binding, enabled=True)["token"]
+    call("macci/candidate", **binding, **exact, repository="example/web", task=event["task"])
+    call("macci/results", token=runner, **binding, **exact, repository="example/web", task=event["task"],
+         run_id="e" * 32, state="success", phase="passed", started_at=1, finished_at=2, failures=[])
+    call("delivery/report", token=web_token, merge=exact["merge"], state="preview")
+    assert client.post(url, json=action).json()["delivery"]["state"] == "accepted"
+    assert client.post(url, json=action).json()["delivery"]["state"] == "accepted"
+    call("delivery/report", token=web_token, merge=exact["merge"], state="complete")
+    assert client.get(url).json()["delivery"]["state"] == "complete"
+
+
+def test_pending_followup_uses_backup_when_original_agent_is_unavailable(service):
+    call, tokens, original = provision_recovery(service)
+    socket = service[4]
+    app = call("credential", project="recovery", environment="preview", enabled=True)["token"]
+    call("enroll", token=app, repository="example/recovery", environment="preview")
+    fence = {key: original[key] for key in ("id", "generation", "lease")}
+    call("execution/finish", token=tokens["first"], **fence, outcome="completed")
+    instruction = call("execution/instruction", token=app, id=original["id"],
+                       instruction_id="follow-1", text="Keep the original changes.")
+    assert ipc(socket, "/v1/execution/claim", token=tokens["backup"], data={})["assignment"] is None
+    call("resources", agent="first", vendor="codex", account="shared", model=None, effort=None, enabled=False)
+    assigned = ipc(socket, "/v1/execution/claim", token=tokens["backup"], data={})["assignment"]
+    assert assigned["id"] == instruction["execution"]
+    assert assigned["recovered_from"] == "preferred_agent_unavailable"
+    assert assigned["session"] is None

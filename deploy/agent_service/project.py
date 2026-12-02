@@ -33,6 +33,18 @@ def git(path, *args):
     ).strip()
 
 
+def integration_ref(base):
+    if not valid_sha(base):
+        raise ProjectError("invalid integration base")
+    return f"refs/agent/integration/{base}"
+
+
+def ancestor(checkout, older, newer):
+    result = subprocess.run(["/usr/bin/git", "-C", str(checkout), "merge-base", "--is-ancestor", older, newer],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    return result.returncode == 0
+
+
 class Forge:
     """Operate on the single repository bound to the project configuration."""
 
@@ -91,8 +103,11 @@ class Forge:
                 raise ProjectError("GitHub has not confirmed Ready")
         return current
 
+    def preview_head(self):
+        return self.api(f"repos/{self.repo}/branches/preview")["commit"]["sha"]
+
     def candidate(self, pr):
-        base = self.api(f"repos/{self.repo}/branches/preview")["commit"]["sha"]
+        base = self.preview_head()
         head, merge = pr["head"]["sha"], pr.get("merge_commit_sha")
         if not all(map(valid_sha, (head, base, merge))):
             return None
@@ -154,6 +169,19 @@ class Project:
             processed += 1
         return processed
 
+    def queue_integration(self, checkout, job, base):
+        # Fetch into a clean repository with the trusted credential. The task
+        # checkout receives only a local Git object and an immutable ref.
+        ref = integration_ref(base)
+        with TemporaryDirectory(prefix="agent-base-") as staging:
+            git(staging, "init", "--bare")
+            git(staging, "-c", "credential.helper=!gh auth git-credential", "fetch", "--no-tags", "--",
+                self.forge.remote, "refs/heads/preview:" + ref)
+            if git(staging, "rev-parse", ref) != base:
+                return
+            git(checkout, "fetch", "--no-tags", "--", staging, ref + ":" + ref)
+        self.call("execution/integrate", {"id": job["id"], "base": base})
+
     def publish(self, job):
         task = identifier(job["task"])
         branch = task_branch(task)
@@ -183,8 +211,17 @@ class Project:
         if pr["head"]["sha"] != head:
             # GitHub can serve the old PR head immediately after the branch push.
             return None
+        base = self.forge.preview_head()
+        if not valid_sha(base):
+            raise ProjectError("current Preview SHA is invalid")
+        if not ancestor(checkout, base, head):
+            self.queue_integration(checkout, job, base)
+            return None
         pr = self.forge.ready(pr, branch, head)
-        return self.forge.candidate(pr)
+        candidate = self.forge.candidate(pr)
+        if candidate is not None and candidate["base"] != base:
+            return None
+        return candidate
 
     def tick(self, *, admit_only=False):
         with self.tick_lock():

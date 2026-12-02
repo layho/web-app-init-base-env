@@ -82,10 +82,15 @@ class IsolatedRelease:
             )""")
             current = db.execute("SELECT * FROM deliveries WHERE state != 'complete'").fetchone()
             last = db.execute("SELECT sha FROM deliveries WHERE state='complete' ORDER BY rowid DESC LIMIT 1").fetchone()
+            remote = self.project.call("delivery/status")["delivery"]
+            if last and remote and remote["merge"] == last["sha"] and remote["state"] == "accepted":
+                self.project.call("delivery/report", {"merge": last["sha"], "state": "complete"})
             if last:
                 # Repeat the idempotent release acknowledgement after a crash
                 # between persisting the observed deployment and contacting IPC.
                 self.project.call("macci/published", {"merge": last["sha"]})
+            if not accept_sha and remote and remote["state"] == "accepted":
+                accept_sha = remote["merge"]
             if accept_sha:
                 if not valid_sha(accept_sha) or current is None or current["sha"] != accept_sha:
                     completed = db.execute(
@@ -97,6 +102,8 @@ class IsolatedRelease:
                 if current["state"] == "preview":
                     if self.observe("preview") != {"healthy": True, "sha": accept_sha}:
                         raise ProjectError("Preview is unhealthy or changed before acceptance")
+                    self.project.call("delivery/report", {"merge": accept_sha, "state": "preview"})
+                    self.project.call("delivery/accept", {"merge": accept_sha})
                     db.execute("UPDATE deliveries SET state='accepted' WHERE sha=?", (accept_sha,))
                     db.commit()
                 elif current["state"] != "accepted":
@@ -126,12 +133,16 @@ class IsolatedRelease:
                 self.verify_runtime("preview", row["merge"])
                 db.execute("UPDATE deliveries SET state='preview' WHERE sha=?", (row["merge"],))
                 db.commit()
+                self.project.call("delivery/report", {"merge": row["merge"], "state": "preview"})
                 return {"state": "preview", "sha": row["merge"]}
             if current["state"] == "accepted":
                 self.advance(row, "main")
                 self.verify_runtime("main", row["merge"])
                 db.execute("UPDATE deliveries SET state='complete' WHERE sha=?", (row["merge"],))
                 db.commit()
+                self.project.call("delivery/report", {"merge": row["merge"], "state": "complete"})
                 self.project.call("macci/published", {"merge": row["merge"]})
                 return {"state": "complete", "sha": row["merge"]}
+            if self.observe("preview") == {"healthy": True, "sha": row["merge"]}:
+                self.project.call("delivery/report", {"merge": row["merge"], "state": "preview"})
             return {"state": "preview", "sha": row["merge"]}

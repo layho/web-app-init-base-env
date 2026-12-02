@@ -67,3 +67,11 @@ time.sleep(100)
             time.sleep(0.01)
         else:
             pytest.fail(f"Codex child {pid} still exists")
+
+
+def test_provider_quota_classification_comes_from_error_events():
+    from deploy.agent_service.codex import is_provider_quota
+
+    assert is_provider_quota({"type": "turn.failed", "error": {"code": "insufficient_quota"}})
+    assert is_provider_quota({"type": "error", "message": "You've hit your usage limit. Try later."})
+    assert not is_provider_quota({"type": "turn.failed", "error": {"message": "working tree rejected"}})
