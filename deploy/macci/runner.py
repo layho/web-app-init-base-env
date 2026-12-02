@@ -1,5 +1,6 @@
 """Local trusted-repository PR test worker. No GitHub Actions or automatic merge."""
 import argparse
+import base64
 from contextlib import closing, contextmanager
 import fcntl
 from getpass import getpass
@@ -143,12 +144,21 @@ def run(args, log, timeout=300, **kwargs):
     return subprocess.run(args, check=True, timeout=timeout, stdout=log, stderr=log, **kwargs)
 
 
-def fetch_merge_ref(gitdir, repo, number, log, env):
+def fetch_merge_ref(gitdir, repo, number, log, env, *, token=None):
     """Retry only the exact GitHub merge ref; never substitute another SHA."""
     command = ['git', '-C', str(gitdir), 'fetch', '--no-tags', '--depth=2',
                f'git@github.com:{repo}.git', f'refs/pull/{number}/merge']
     if ISOLATED:
-        command[1:1] = ["-c", "credential.helper=!gh auth git-credential"]
+        if not token:
+            raise ValueError('Isolated Git fetch requires the scoped GitHub credential')
+        auth = base64.b64encode(f'x-access-token:{token}'.encode('ascii')).decode('ascii')
+        env = {key: value for key, value in env.items()
+               if not key.startswith(('GIT_CONFIG', 'GIT_TRACE')) and key != 'GIT_CURL_VERBOSE'}
+        env.update(GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_CONFIG_COUNT='3', GIT_CONFIG_KEY_0='credential.helper', GIT_CONFIG_VALUE_0='',
+                   GIT_CONFIG_KEY_1='http.https://github.com/.extraHeader',
+                   GIT_CONFIG_VALUE_1='Authorization: Basic ' + auth,
+                   GIT_CONFIG_KEY_2='http.followRedirects', GIT_CONFIG_VALUE_2='false')
         command[-2] = f"https://github.com/{repo}.git"
     for attempt in range(3):
         try:
@@ -191,7 +201,7 @@ def docker_command():
     return endpoint
 
 
-def test_candidate(repo, pr, log, progress=lambda phase: None):
+def test_candidate(repo, pr, log, progress=lambda phase: None, *, token=None):
     head, base = identity(pr)
     job = 'macci-' + uuid.uuid4().hex
     image = job + ':test'
@@ -210,7 +220,7 @@ def test_candidate(repo, pr, log, progress=lambda phase: None):
                 progress(phase)
                 run(['git', 'init', '--bare', str(gitdir)], log)
                 env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0', 'GIT_SSH_COMMAND': 'ssh -o BatchMode=yes'}
-                fetch_merge_ref(gitdir, repo, pr["number"], log, env)
+                fetch_merge_ref(gitdir, repo, pr["number"], log, env, token=token)
                 parents = subprocess.check_output(['git', '-C', str(gitdir), 'show', '-s', '--format=%H %P', 'FETCH_HEAD'], text=True, timeout=30)
                 merge = verify_parents(parents, head, base)
                 if merge != pr['merge_commit_sha']:
@@ -1012,6 +1022,13 @@ class ManagedReceipts:
                     PRIMARY KEY (repository, pr, head, base, merge, tree)
                 )
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS fetch_attempts (
+                    repository TEXT NOT NULL, pr INTEGER NOT NULL,
+                    head TEXT NOT NULL, base TEXT NOT NULL, merge TEXT NOT NULL, tree TEXT NOT NULL,
+                    run_id TEXT PRIMARY KEY, local TEXT NOT NULL, verified TEXT NOT NULL
+                )
+            """)
             yield db
 
     def request(self, repo, operation, data):
@@ -1045,11 +1062,21 @@ class ManagedReceipts:
             raise ValueError("Exact merge tree is unavailable")
         data = dict(repository=repo, pr=pr, head=head, base=base, merge=merge, tree=tree)
         with self.database() as db:
-            if db.execute(
-                "SELECT 1 FROM terminal WHERE repository=? AND pr=? AND head=? AND base=? AND merge=? AND tree=?",
-                self.key(data),
-            ).fetchone():
-                return None
+            key = self.key(data)
+            match = "repository=? AND pr=? AND head=? AND base=? AND merge=? AND tree=?"
+            row = db.execute(f"SELECT * FROM terminal WHERE {match}", key).fetchone()
+            if row:
+                if not (row["direct"] and row["github"] and row["verified"]
+                        and json.loads(row["verified"])["phase"] == "fetch-failed"):
+                    return None
+                attempts = db.execute(f"SELECT COUNT(*) FROM fetch_attempts WHERE {match}", key).fetchone()[0]
+                if attempts >= 2:
+                    return None
+                # Preserve the acknowledged attempt before allowing another exact fetch.
+                # The worker lock serializes dispatch, and the receipt sender never archives rows.
+                db.execute("INSERT INTO fetch_attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (*key, row["run_id"], row["local"], row["verified"]))
+                db.execute("DELETE FROM terminal WHERE run_id=?", (row["run_id"],))
         result = self.request(repo, "resolve", data)
         if result is None:
             return None
@@ -1360,7 +1387,8 @@ def main():
                     with logfile.open('a', encoding='utf-8') as log:
                         offset=log.tell()
                         with Progress(token,repo,head,base,expected_merge) as progress:
-                            state, merge, detail = test_candidate(repo, pr, log, progress.update)
+                            state, merge, detail = test_candidate(repo, pr, log, progress.update,
+                                                                  token=token if ISOLATED else None)
                     # Restrict extraction to this attempt and a bounded tail.
                     try:
                         with logfile.open("rb") as stream:

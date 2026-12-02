@@ -362,6 +362,59 @@ def test_installed_runner_contract_delivers_without_retesting_on_mirror_failure(
     assert call("macci/results", token=app)["results"] == first
 
 
+def test_managed_fetch_retries_only_acknowledged_exact_transport_failures(tmp_path, monkeypatch):
+    from deploy.macci import runner
+
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.setattr(runner, "api", lambda *_: {"tree": {"sha": "4" * 40}})
+    repo = "example/a"
+    candidate = tuple(char * 40 for char in "123")
+    identity = dict(repository=repo, pr=1, head=candidate[0], base=candidate[1],
+                    merge=candidate[2], tree="4" * 40, project="a", environment="preview", task="7")
+    monkeypatch.setattr(runner.ManagedReceipts, "request", lambda *_: identity)
+    worker = runner.ManagedReceipts()
+    for index in range(3):
+        assert worker.resolve(repo, 1, candidate, "token") == identity
+        report = {**identity, "run_id": str(index) * 32, "phase": "fetch-failed"}
+        worker.persist(report)
+        assert worker.resolve(repo, 1, candidate, "token") is None
+        with worker.database() as db:
+            import json
+            db.execute("UPDATE terminal SET verified=?, direct=1 WHERE run_id=?",
+                       (json.dumps(report), report["run_id"]))
+        assert worker.resolve(repo, 1, candidate, "token") is None
+        with worker.database() as db:
+            db.execute("UPDATE terminal SET github=1 WHERE run_id=?", (report["run_id"],))
+        worker = runner.ManagedReceipts()
+    assert worker.resolve(repo, 1, candidate, "token") is None
+    with worker.database() as db:
+        assert db.execute("SELECT COUNT(*) FROM fetch_attempts").fetchone()[0] == 2
+        assert db.execute("SELECT run_id FROM terminal").fetchone()[0] == "2" * 32
+
+
+def test_isolated_fetch_uses_scoped_child_credentials_without_argv_or_traces(tmp_path, monkeypatch):
+    import base64
+    import io
+    from deploy.macci import runner
+
+    monkeypatch.setattr(runner, "ISOLATED", True)
+    calls = []
+    monkeypatch.setattr(runner, "run", lambda command, _log, **kw: calls.append((command, kw["env"])))
+    token = "scoped-test-credential"
+    runner.fetch_merge_ref(tmp_path, "example/a", 1, io.StringIO(), {
+        "GIT_CURL_VERBOSE": "1", "GIT_TRACE_CURL": "1", "GIT_CONFIG_PARAMETERS": "inherited",
+        "HTTPS_PROXY": "http://localhost:7897",
+    }, token=token)
+    [(args, env)] = calls
+    assert args[-2:] == ["https://github.com/example/a.git", "refs/pull/1/merge"]
+    assert token not in " ".join(args)
+    assert env["GIT_CONFIG_VALUE_1"] == "Authorization: Basic " + base64.b64encode(
+        ("x-access-token:" + token).encode()).decode()
+    assert env["GIT_CONFIG_VALUE_2"] == "false"
+    assert set(env).isdisjoint({"GIT_CURL_VERBOSE", "GIT_TRACE_CURL", "GIT_CONFIG_PARAMETERS"})
+    assert env["HTTPS_PROXY"] == "http://localhost:7897"
+
+
 def test_execution_routes_current_macci_failure_to_original_session(service, tmp_path):
     from deploy.agent_service.codex import Turn
     from deploy.agent_service.executor import run_once
