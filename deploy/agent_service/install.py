@@ -13,6 +13,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 from tempfile import TemporaryDirectory
 import time
 
@@ -171,6 +172,46 @@ def verify_health(path, version):
     return False
 
 
+def service_definition(root, release, relative, host):
+    if not re.fullmatch(r"[0-9a-f]{64}", str(release)):
+        raise ValueError("existing runtime selection cannot be verified")
+    path = root / str(release) / relative
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("existing runtime selection cannot be verified")
+    data = path.read_bytes()
+    if b"__HOST_ID__" in data:
+        data = data.replace(b"__HOST_ID__", host.encode())
+    return data
+
+
+def classify_service_definition(current, approved, previous):
+    """Allow the previous approved unit to move forward. Any other edit stays blocked."""
+    if current == approved:
+        return "current"
+    if previous is not None and current == previous and previous != approved:
+        return "migrate"
+    raise ValueError("existing service definition differs from the approved release")
+
+
+def write_service_definition(path, payload):
+    if path.is_symlink():
+        raise ValueError("refusing to replace a symlinked service definition")
+    fd, temporary = tempfile.mkstemp(prefix=".service-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, path)
+    except Exception:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+
+
 def install(source, expected, host):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}", host):
         raise ValueError("invalid host identity")
@@ -183,6 +224,7 @@ def install(source, expected, host):
         definition = files["deploy/agent_service/service/com.layho.base-agent.plist"].replace(
             b"__HOST_ID__", host.encode(),
         )
+        relative = "deploy/agent_service/service/com.layho.base-agent.plist"
         domain = "system/com.layho.base-agent"
     elif sys.platform.startswith("linux"):
         unit = Path("/etc/systemd/system/base-agent.service")
@@ -191,6 +233,7 @@ def install(source, expected, host):
         if config.read_text() != f"BASE_AGENT_HOST_ID={host}\n":
             raise ValueError("HostOps configuration does not match the supplied host")
         definition = files["deploy/agent_service/service/base-agent.service"]
+        relative = "deploy/agent_service/service/base-agent.service"
     else:
         raise ValueError("unsupported host")
     safe_directory(ROOT.parent)
@@ -199,16 +242,28 @@ def install(source, expected, host):
         created = not unit.exists() and not unit.is_symlink()
         if not created:
             meta = unit.lstat()
-            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o022 or unit.read_bytes() != definition:
+            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o022:
                 raise ValueError("existing service definition differs from the approved release")
             if not (ROOT / "current").is_symlink():
                 raise ValueError("existing service has no managed runtime selection")
+            previous_definition = None
+            known = ROOT / "known-good"
+            if known.is_symlink():
+                try:
+                    previous_definition = service_definition(ROOT, known.readlink(), relative, host)
+                except ValueError:
+                    previous_definition = None
+            classify_service_definition(unit.read_bytes(), definition, previous_definition)
         if created:
             with unit.open("xb") as stream:
                 stream.write(definition)
             unit.chmod(0o644)
 
         def restart():
+            selected = (ROOT / "current").readlink()
+            payload = service_definition(ROOT, selected, relative, host)
+            if unit.read_bytes() != payload:
+                write_service_definition(unit, payload)
             if sys.platform == "darwin":
                 loaded = subprocess.run(["/bin/launchctl", "print", domain], capture_output=True, timeout=10)
                 if loaded.returncode == 0:

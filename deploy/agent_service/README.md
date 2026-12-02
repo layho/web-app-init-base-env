@@ -48,7 +48,9 @@ Core 的 V0.7 调度模式在首次创建隔离账本时绑定。完成开发自
 
 宿主控制实例通过 `/v1/execution/credential` 发放执行实例专用凭据，通过 `/v1/execution/grant` 绑定该实例可访问的项目与环境。隔离应用可以通过 `/v1/execution/automatic` 开启登记 GitHub 来源自动入队，也可以由 Core 明确请求处理某个已收录来源事件。未授权或未配置 Agent 时，新路径不占用执行资源。
 
-`python3 -m deploy.agent_service.executor --watch …` 从宿主领取执行租约，在预置的 `<workspace-root>/<project>/<environment>/<task>` Git 工作区运行。宿主、实例、账户上限在同一事务检查，测试及用户验收不占执行槽。编译、前端或 pytest 失败的当前精确 MacCI 回执会在一个事务内唤醒原 Agent 会话，重复回执及过期候选不会产生新的执行。执行器必须使用独立非生产 UID 和宿主可信启动器，正式路径通过 `--token-fd` 获取凭据。实际 MacCI 通过、自动部署以及发布仍由 Core/HostOps 处理。
+`python3 -m deploy.agent_service.executor --watch …` 从宿主领取执行租约，在预置的 `<workspace-root>/<project>/<environment>/<task>` Git 工作区运行。宿主、实例、账户上限在同一事务检查，测试及用户验收不占执行槽。编译、前端或 pytest 失败的当前精确 MacCI 回执会在一个事务内唤醒原 Agent 会话，重复回执及过期候选不会产生新的执行。执行器必须使用独立非生产 UID 和宿主可信启动器，正式路径通过 `--token-fd` 获取凭据。IPC 失败只记录 errno 名称。实际 MacCI 通过、自动部署以及发布仍由 Core/HostOps 处理。
+
+macOS 空闲执行器使用 `deploy/agent_service/macos_executor.py`。先把该文件复制为 root 拥有且不可被其他用户写入的副本，核对摘要后用 `/usr/bin/python3 -I` 执行。安装器只接受已核验的公共服务代际，用降权后的连接结果决定搜索权限或 socket 写权限，控制凭据、状态库和生产环境文件仍须不可读。需要给 socket 本身补写权限时，root 启动器在每次执行前重放该权限，因为服务重建 socket 后旧 inode ACL 会消失。目录继承 ACL 会同时写到锁文件，因此不使用。安装失败会撤销本次授权、注销新服务并保留既有日志。此安装不登记项目、不切换调度权，也不改公共服务的 plist。
 
 已在隔离应用验证 GitHub 任务领取、Codex 本地检查、MacCI 失败后的会话恢复和精确版本交付。跨 Agent 接管要求旧工作区锁已释放。Linux 常驻服务可从宿主重启前的持久记录恢复队列及调度权。
 
