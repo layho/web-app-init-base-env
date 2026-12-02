@@ -497,3 +497,65 @@ def test_development_owner_handoff_is_persistent_and_requires_drain(service):
     assert request(socket, "/v1/execution/claim", token=worker, data={})["assignment"] is None
     call("execution/request", token=app, sequence=item["sequence"])
     assert request(socket, "/v1/execution/claim", token=worker, data={})["assignment"]["task"] == item["task"]
+
+
+def test_w04_per_project_slot_blocks_competing_candidates_and_allows_replay(service):
+    call, provision, _, _, socket, _ = service
+    app = provision("queue", "preview", "example/queue")
+    other = provision("other", "preview", "example/other")
+    binding = dict(project="queue", environment="preview")
+    call("source", **binding, source="issues", kind="github", location="example/queue", scope="ready")
+    call("resources", account="shared", concurrency=1)
+    call("resources", agent="codex", vendor="codex", account="shared", model=None, effort=None, enabled=True)
+    worker = call("execution/credential", agent="codex", enabled=True)["token"]
+    call("execution/grant", **binding, agent="codex", enabled=True)
+    checked = []
+    for number in (1, 2):
+        event = call("events", token=app, source="issues", external_id=str(number),
+                     event_id=f"event-{number}", payload={})
+        call("execution/request", token=app, sequence=event["sequence"])
+        job = request(socket, "/v1/execution/claim", token=worker, data={})["assignment"]
+        fence = {key: job[key] for key in ("id", "generation", "lease")}
+        candidate = dict(pr=number, head=str(number) * 40, base="b" * 40,
+                         merge=("c" if number == 1 else "d") * 40, tree="e" * 40)
+        call("execution/checked", token=worker, head=candidate["head"], **fence)
+        checked.append((job, candidate))
+    first, second = checked
+    initial = call("execution/delivered", token=app, id=first[0]["id"], candidate=first[1])
+    assert call("execution/checked", token=app)["jobs"] == []
+    with pytest.raises(RequestError, match="owns the project delivery slot"):
+        call("execution/delivered", token=app, id=second[0]["id"], candidate=second[1])
+    assert call("macci/published", token=app, merge=first[1]["merge"]) == {"released": False}
+    runner = call("macci/credential", **binding, enabled=True)["token"]
+    call("macci/results", token=runner, **binding, **first[1], repository="example/queue",
+         task=first[0]["task"], run_id="a" * 32, state="success", phase="passed",
+         started_at=1, finished_at=2, failures=[])
+    assert call("macci/published", token=other, merge=first[1]["merge"]) == {"released": False}
+    assert call("macci/published", token=app, merge=first[1]["merge"]) == {"released": True}
+    assert call("execution/delivered", token=app, id=first[0]["id"], candidate=first[1]) == initial
+    assert call("execution/checked", token=app)["jobs"][0]["id"] == second[0]["id"]
+    assert "candidate" in call("execution/delivered", token=app, id=second[0]["id"], candidate=second[1])
+
+
+def test_w04_worker_shares_capacity_fairly_across_project_backlogs(service):
+    call, provision, _, _, socket, _ = service
+    call("resources", account="shared", concurrency=1)
+    call("resources", agent="codex", vendor="codex", account="shared", model=None, effort=None, enabled=True)
+    worker = call("execution/credential", agent="codex", enabled=True)["token"]
+    for name, count in (("first", 2), ("second", 1)):
+        repo = f"example/{name}"
+        app = provision(name, "preview", repo)
+        binding = dict(project=name, environment="preview")
+        call("execution/grant", **binding, agent="codex", enabled=True)
+        call("source", **binding, source="issues", kind="github", location=repo, scope="ready")
+        for index in range(count):
+            event = call("events", token=app, source="issues", event_id=f"event-{index}",
+                         external_id=str(index), payload={})
+            call("execution/request", token=app, sequence=event["sequence"])
+    claimed = []
+    for _ in range(3):
+        job = request(socket, "/v1/execution/claim", token=worker, data={})["assignment"]
+        claimed.append(job["project"])
+        fence = {key: job[key] for key in ("id", "generation", "lease")}
+        call("execution/finish", token=worker, **fence, outcome="completed")
+    assert claimed == ["first", "second", "first"]

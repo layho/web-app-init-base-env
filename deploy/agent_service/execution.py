@@ -31,6 +31,11 @@ CREATE TABLE IF NOT EXISTS executions (
     UNIQUE(project, environment, task, trigger),
     FOREIGN KEY (project, task) REFERENCES tasks(project, id)
 );
+CREATE TABLE IF NOT EXISTS executor_project_turns (
+    project TEXT NOT NULL, environment TEXT NOT NULL, turn INTEGER NOT NULL,
+    PRIMARY KEY (project, environment),
+    FOREIGN KEY (project, environment) REFERENCES applications(project, environment)
+);
 CREATE TABLE IF NOT EXISTS execution_owners (
     project TEXT NOT NULL, environment TEXT NOT NULL, owner TEXT NOT NULL,
     PRIMARY KEY (project, environment),
@@ -119,7 +124,9 @@ def handoff(db, project, env, expected, owner):
            WHERE e.project=? AND e.environment=? AND (e.state IN ('pending','leased') OR c.delivered=0)
            LIMIT 1""", scope,
     ).fetchone()
-    if busy:
+    if busy or db.execute(
+        "SELECT 1 FROM macci_delivery_slots WHERE project=? AND environment=?", scope,
+    ).fetchone():
         raise ServiceError(409, "drain executions and checked commits before handoff")
     db.execute(
         """INSERT INTO execution_owners VALUES (?, ?, ?)
@@ -223,10 +230,11 @@ def claim(db, principal):
         """SELECT e.*, p.repository, event.document FROM executions e
            JOIN executor_grants g ON g.agent=? AND g.project=e.project AND g.environment=e.environment
            JOIN projects p ON p.id=e.project JOIN events event ON event.sequence=e.source_sequence
+           LEFT JOIN executor_project_turns t ON t.project=e.project AND t.environment=e.environment
            WHERE e.state='pending' AND (e.preferred_agent IS NULL OR e.preferred_agent=?)
              AND (e.candidate IS NULL OR EXISTS (SELECT 1 FROM macci_candidates c WHERE c.sequence=e.candidate AND c.current=1))
              AND NOT EXISTS (SELECT 1 FROM executions a WHERE a.project=e.project AND a.task=e.task AND a.state='leased')
-           ORDER BY (e.repair IS NULL), e.id LIMIT 1""", (agent, agent),
+           ORDER BY (e.repair IS NULL), COALESCE(t.turn, 0), e.id LIMIT 1""", (agent, agent),
     ).fetchone()
     if row is None:
         return {"assignment": None, "reason": "empty"}
@@ -242,6 +250,12 @@ def claim(db, principal):
     db.execute(
         """UPDATE executions SET agent=?, lease=?, expires=?, generation=?, session=?, state='leased' WHERE id=?""",
         (agent, digest(token), expires, generation, session, row["id"]),
+    )
+    db.execute(
+        """INSERT INTO executor_project_turns (project, environment, turn)
+           VALUES (?, ?, (SELECT COALESCE(MAX(turn), 0) + 1 FROM executor_project_turns))
+           ON CONFLICT(project, environment) DO UPDATE SET turn=excluded.turn""",
+        (row["project"], row["environment"]),
     )
     assignment = {name: row[name] for name in ("id", "project", "environment", "task", "repository")}
     assignment.update(event=json.loads(row["document"]), repair=json.loads(row["repair"]) if row["repair"] else None,
@@ -327,7 +341,9 @@ def checked(db, principal, job, generation, token, head):
 def pending_checks(db, principal):
     rows = db.execute(
         """SELECT e.id, e.task, c.head AS checked_head FROM execution_checks c
-           JOIN executions e ON e.id=c.execution WHERE e.project=? AND e.environment=? AND c.delivered=0
+           JOIN executions e ON e.id=c.execution
+           LEFT JOIN macci_delivery_slots d ON d.project=e.project AND d.environment=e.environment
+           WHERE e.project=? AND e.environment=? AND c.delivered=0 AND (d.task IS NULL OR d.task=e.task)
            ORDER BY e.id LIMIT 50""", (principal.project, principal.environment),
     ).fetchall()
     return {"jobs": [dict(row) for row in rows]}

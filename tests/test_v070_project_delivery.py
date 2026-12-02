@@ -44,6 +44,9 @@ def test_isolated_release_recovers_after_push_and_accepts_exact_sha(tmp_path):
     def call(endpoint, data=None):
         if endpoint == "macci/results":
             return {"results": list(receipts)}
+        if endpoint == "macci/published":
+            assert data == {"merge": merge}
+            return {"released": True}
         assert data == {"sequence": 1}
         receipts.clear()
 

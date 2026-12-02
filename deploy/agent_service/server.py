@@ -53,6 +53,7 @@ HOST_ROUTES = {
     ("POST", "/v1/macci/resolve"): ("macci", macci.runner_candidate, None),
     ("POST", "/v1/macci/results"): ("macci", macci.result, None),
     ("GET", "/v1/macci/results"): ("application", macci.pending, ()),
+    ("POST", "/v1/macci/published"): ("application", macci.confirm_published, ("merge",)),
     ("POST", "/v1/macci/results/ack"): ("application", macci.acknowledge, ("sequence",)),
 }
 

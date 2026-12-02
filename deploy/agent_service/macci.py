@@ -24,6 +24,13 @@ CREATE TABLE IF NOT EXISTS macci_candidates (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS macci_current_task
     ON macci_candidates(project, environment, task) WHERE current = 1;
+CREATE TABLE IF NOT EXISTS macci_delivery_slots (
+    project TEXT NOT NULL, environment TEXT NOT NULL, task TEXT NOT NULL,
+    candidate INTEGER NOT NULL REFERENCES macci_candidates(sequence),
+    PRIMARY KEY (project, environment),
+    FOREIGN KEY (project, task) REFERENCES tasks(project, id),
+    FOREIGN KEY (project, environment) REFERENCES applications(project, environment)
+);
 CREATE TABLE IF NOT EXISTS macci_results (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL UNIQUE, candidate INTEGER NOT NULL REFERENCES macci_candidates(sequence),
@@ -175,16 +182,46 @@ def acknowledge(db, principal, sequence):
 def submit_checked_candidate(db, principal, job, data):
     job = bounded_integer(job, 2**63 - 1)
     row = db.execute(
-        """SELECT c.head, e.task, p.repository FROM execution_checks c
+        """SELECT c.head, c.delivered, e.task, p.repository FROM execution_checks c
            JOIN executions e ON e.id=c.execution JOIN projects p ON p.id=e.project
            WHERE e.project=? AND e.environment=? AND e.id=?""",
         (principal.project, principal.environment, job),
     ).fetchone()
     if row is None or not isinstance(data, dict) or set(data) != set(EXACT) or row["head"] != data["head"]:
         raise ServiceError(409, "candidate does not match a scoped local check")
+    scope = principal.project, principal.environment
+    if row["delivered"]:
+        existing = db.execute(
+            """SELECT sequence FROM macci_candidates
+               WHERE project=? AND environment=? AND task=? AND pr=? AND head=? AND base=? AND merge=? AND tree=?""",
+            (*scope, row["task"], *exact(data)),
+        ).fetchone()
+        if existing:
+            return {"candidate": existing["sequence"]}
+        raise ServiceError(409, "local check was already delivered for a different candidate")
+    slot = db.execute("SELECT task FROM macci_delivery_slots WHERE project=? AND environment=?", scope).fetchone()
+    if slot and slot["task"] != row["task"]:
+        raise ServiceError(409, "another task owns the project delivery slot")
     result = register_candidate(db, {
         **data, "task": row["task"], "repository": row["repository"],
         "project": principal.project, "environment": principal.environment,
     })
+    db.execute(
+        """INSERT INTO macci_delivery_slots VALUES (?, ?, ?, ?)
+           ON CONFLICT(project, environment) DO UPDATE SET candidate=excluded.candidate""",
+        (*scope, row["task"], result["candidate"]),
+    )
     db.execute("UPDATE execution_checks SET delivered=1 WHERE execution=?", (job,))
     return result
+
+
+def confirm_published(db, principal, merge):
+    if not isinstance(merge, str) or SHA.fullmatch(merge) is None:
+        raise ServiceError(400, "invalid published merge SHA")
+    changed = db.execute(
+        """DELETE FROM macci_delivery_slots WHERE project=? AND environment=? AND candidate IN (
+               SELECT c.sequence FROM macci_candidates c JOIN macci_results r ON r.candidate=c.sequence
+               WHERE c.merge=? AND c.current=1 AND json_extract(r.document, '$.state')='success'
+           )""", (principal.project, principal.environment, merge),
+    ).rowcount
+    return {"released": bool(changed)}

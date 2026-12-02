@@ -81,6 +81,11 @@ class IsolatedRelease:
                 sha TEXT PRIMARY KEY, receipt TEXT NOT NULL, state TEXT NOT NULL
             )""")
             current = db.execute("SELECT * FROM deliveries WHERE state != 'complete'").fetchone()
+            last = db.execute("SELECT sha FROM deliveries WHERE state='complete' ORDER BY rowid DESC LIMIT 1").fetchone()
+            if last:
+                # Repeat the idempotent release acknowledgement after a crash
+                # between persisting the observed deployment and contacting IPC.
+                self.project.call("macci/published", {"merge": last["sha"]})
             if accept_sha:
                 if not valid_sha(accept_sha) or current is None or current["sha"] != accept_sha:
                     completed = db.execute(
@@ -114,7 +119,6 @@ class IsolatedRelease:
                 self.project.call("macci/results/ack", {"sequence": result["sequence"]})
                 current = db.execute("SELECT * FROM deliveries WHERE state != 'complete'").fetchone()
             if current is None:
-                last = db.execute("SELECT sha FROM deliveries WHERE state='complete' ORDER BY rowid DESC LIMIT 1").fetchone()
                 return {"state": "complete", "sha": last["sha"]} if last else None
             row = json.loads(current["receipt"])
             if current["state"] == "pending":
@@ -128,5 +132,6 @@ class IsolatedRelease:
                 self.verify_runtime("main", row["merge"])
                 db.execute("UPDATE deliveries SET state='complete' WHERE sha=?", (row["merge"],))
                 db.commit()
+                self.project.call("macci/published", {"merge": row["merge"]})
                 return {"state": "complete", "sha": row["merge"]}
             return {"state": "preview", "sha": row["merge"]}
