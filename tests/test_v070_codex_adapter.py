@@ -75,3 +75,14 @@ def test_provider_quota_classification_comes_from_error_events():
     assert is_provider_quota({"type": "turn.failed", "error": {"code": "insufficient_quota"}})
     assert is_provider_quota({"type": "error", "message": "You've hit your usage limit. Try later."})
     assert not is_provider_quota({"type": "turn.failed", "error": {"message": "working tree rejected"}})
+
+
+@pytest.mark.parametrize("event", [
+    {"type": "turn.failed", "error": {"message": "You’ve hit your usage limit. Try later."}},
+    {"type": "turn.failed", "error": {"codex_error_info": "usage_limit_exceeded"}},
+    {"type": "turn.failed", "error": "You’ve hit your usage limit. Try later."},
+])
+def test_actual_provider_usage_limit_shapes_are_classified(event):
+    from deploy.agent_service.codex import is_provider_quota
+
+    assert is_provider_quota(event)

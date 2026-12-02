@@ -117,17 +117,22 @@ def stop_group(process):
 
 
 def is_provider_quota(event):
+    codes = {"usage_limit_exceeded", "usage_limit_reached", "rate_limit_exceeded",
+             "insufficient_quota", "quota_exceeded"}
     error = event.get("error")
-    if not isinstance(error, dict):
-        error = event
-    code = error.get("code")
-    if code in ("usage_limit_reached", "rate_limit_exceeded", "insufficient_quota", "quota_exceeded"):
+    if isinstance(error, dict):
+        fields = error
+    else:
+        fields = event
+    if any(isinstance(fields.get(key), str) and fields[key] in codes
+           for key in ("code", "codex_error_info")):
         return True
-    message = error.get("message")
-    return isinstance(message, str) and (
-        message.lower().startswith(("you've hit your usage limit", "usage limit reached"))
-        or "insufficient_quota" in message.lower()
-    )
+    message = fields.get("message")
+    if not isinstance(message, str):
+        message = error if isinstance(error, str) else ""
+    normalized = message.lower().replace("’", "'").replace("‘", "'").strip()
+    return (normalized.startswith(("you've hit your usage limit", "usage limit reached"))
+            or "insufficient_quota" in normalized)
 
 
 def invoke(binary, worktree, home, codex_home, prompt, *, model=None, effort=None,

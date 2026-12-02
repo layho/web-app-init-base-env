@@ -744,3 +744,24 @@ def test_followup_check_replaces_stale_local_head_before_delivery(service):
         call("execution/delivered", token=app, id=original["id"], candidate=exact)
     assert "candidate" in call("execution/delivered", token=app, id=newer["id"],
                                candidate={**exact, "head": "b" * 40})
+
+
+def test_quota_stalls_do_not_consume_the_interruption_retry_budget(service):
+    import sqlite3
+
+    call, tokens, active = provision_recovery(service)
+    socket = service[4]
+    for _ in range(4):
+        fence = {key: active[key] for key in ("id", "generation", "lease")}
+        assert call("execution/defer", token=tokens["first"], **fence,
+                    reason="provider_quota") == {"state": "pending"}
+        with sqlite3.connect(socket.parent / "state/state.sqlite3") as db:
+            db.execute("UPDATE executor_account_cooldowns SET until_epoch=1")
+        active = ipc(socket, "/v1/execution/claim", token=tokens["first"], data={})["assignment"]
+        assert active["generation"] == fence["generation"] + 1
+    for expected in ("pending", "pending", "failed"):
+        fence = {key: active[key] for key in ("id", "generation", "lease")}
+        assert call("execution/defer", token=tokens["first"], **fence,
+                    reason="executor_interrupted") == {"state": expected}
+        if expected == "pending":
+            active = ipc(socket, "/v1/execution/claim", token=tokens["first"], data={})["assignment"]

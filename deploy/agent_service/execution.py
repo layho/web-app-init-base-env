@@ -51,6 +51,9 @@ CREATE TABLE IF NOT EXISTS execution_guards (
     execution INTEGER PRIMARY KEY REFERENCES executions(id),
     generation INTEGER NOT NULL, path TEXT NOT NULL, inode INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS execution_retry_counts (
+    execution INTEGER PRIMARY KEY REFERENCES executions(id), count INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS executor_presence (
     agent TEXT PRIMARY KEY REFERENCES agents(id), seen INTEGER NOT NULL
 );
@@ -74,7 +77,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS executor_per_agent
     ON executions(agent) WHERE state = 'leased';
 """
 LEASE_SECONDS = 60
-MAX_GENERATIONS = 3
+MAX_INTERRUPTION_ATTEMPTS = 3
 QUOTA_BACKOFF_SECONDS = 900
 PREFERRED_AGENT_GRACE = 60
 OPERATOR_STOPS = {"operator_paused", "operator_cancelled"}
@@ -351,7 +354,16 @@ def recover_expired(db, root, now):
 
 
 def requeue(db, row, reason):
-    state = "pending" if row["generation"] < MAX_GENERATIONS else "failed"
+    state = "pending"
+    if reason != "provider_quota":
+        db.execute(
+            """INSERT INTO execution_retry_counts VALUES (?, 1)
+               ON CONFLICT(execution) DO UPDATE SET count=count+1""", (row["id"],),
+        )
+        count = db.execute("SELECT count FROM execution_retry_counts WHERE execution=?",
+                           (row["id"],)).fetchone()["count"]
+        if count >= MAX_INTERRUPTION_ATTEMPTS:
+            state = "failed"
     db.execute(
         """UPDATE executions SET state=?, lease=NULL, expires=NULL, preferred_agent=NULL, reason=?
            WHERE id=?""", (state, reason, row["id"]),
