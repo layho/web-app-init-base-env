@@ -11,6 +11,7 @@ from pathlib import Path
 from threading import BoundedSemaphore, Event
 import socketserver
 import stat
+import subprocess
 import sys
 
 from . import budget, execution, macci
@@ -213,7 +214,26 @@ def instance_lock(path):
         os.close(descriptor)
 
 
-def serve(socket_path, state, host, token_path=None, source_config=None, guard_root=None):
+def grant_socket_writer(socket_path, writer):
+    """Grant one executor write on this socket inode. Caller must own the socket.
+
+    The ACE is not inherited, so the sibling lock file does not receive it.
+    """
+    if not isinstance(writer, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,31}", writer):
+        raise RuntimeError("unsafe socket writer")
+    info = socket_path.lstat()
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid() or stat.S_ISLNK(info.st_mode):
+        raise RuntimeError("socket writer grant requires the owning socket")
+    result = subprocess.run(
+        ["/bin/chmod", "+a", f"user:{writer} allow write", str(socket_path)],
+        check=False, capture_output=True, text=True, timeout=10,
+    )
+    if result.returncode:
+        raise RuntimeError("socket writer grant failed")
+
+
+def serve(socket_path, state, host, token_path=None, source_config=None, guard_root=None,
+          socket_writer=None):
     os.umask(0o077)
     # Create the service directories during installation, using the service account.
     checked_directory(state, 0o077)
@@ -245,6 +265,8 @@ def serve(socket_path, state, host, token_path=None, source_config=None, guard_r
                 stop = Event()
                 try:
                     socket_path.chmod(0o660)
+                    if socket_writer:
+                        grant_socket_writer(socket_path, socket_writer)
                     print(f"agent-service: ready (protocol {PROTOCOL})", flush=True)
                     if sources:
                         start_polling(socket_path, sources, stop)
@@ -262,10 +284,11 @@ def main():
     parser.add_argument("--controller-token-file", type=Path)
     parser.add_argument("--github-sources-file", type=Path)
     parser.add_argument("--execution-guards", type=Path)
+    parser.add_argument("--socket-writer", default=None)
     args = parser.parse_args()
     try:
         serve(args.socket, args.state, args.host, args.controller_token_file,
-              args.github_sources_file, args.execution_guards)
+              args.github_sources_file, args.execution_guards, args.socket_writer)
     except (OSError, RuntimeError, ValueError) as error:
         parser.exit(1, f"agent-service: {error}\n")
 

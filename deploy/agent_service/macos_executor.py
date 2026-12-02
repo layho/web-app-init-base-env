@@ -135,6 +135,9 @@ def plan(model, steps, probe, executor_uid, service_gid):
         return ("stop", "identity")
     if model == "acl" and service_gid in (probe.get("groups") or []):
         return ("stop", "identity")
+    # setgroups can return success while Darwin restores the account's real groups.
+    if model == "group" and service_gid not in (probe.get("groups") or []):
+        return ("stop", "group-membership")
     if probe.get("connect") is True and secrets_denied(probe):
         return ("use", model)
     if not secrets_denied(probe):
@@ -573,11 +576,15 @@ def run_probe(model, executor, service):
         os.setgroups([service.pw_gid])
     else:
         os.setgroups([])
+    after_setgroups = sorted(set(os.getgroups()))
     os.setgid(executor.pw_gid)
+    after_setgid = sorted(set(os.getgroups()))
     os.setuid(executor.pw_uid)
     report = {
         "model": model, "uid": os.geteuid(), "gid": os.getegid(),
         "groups": sorted(set(os.getgroups())),
+        "groups_after_setgroups": after_setgroups,
+        "groups_after_setgid": after_setgid,
         "socket_mode": oct(stat.S_IMODE(info.st_mode)),
         "socket_uid": info.st_uid, "socket_gid": info.st_gid,
         "connect": False, "errno": None,

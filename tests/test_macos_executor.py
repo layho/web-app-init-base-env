@@ -46,6 +46,10 @@ def test_ipc_failure_label_reports_errno_without_local_path():
 
 def test_permission_plan_uses_group_before_adding_access():
     assert plan("group", set(), probe(connect=True, errno=None), 498, 499) == ("use", "group")
+    assert plan("group", set(), probe(groups=[12, 61, 100, 498, 701]), 498, 499) == ("stop", "group-membership")
+    assert plan(
+        "group", set(), probe(connect=True, errno=None, groups=[12, 61, 100, 498, 701]), 498, 499,
+    ) == ("stop", "group-membership")
     assert plan("group", set(), probe(), 498, 499) == ("add-search",)
     assert plan("group", {"search"}, probe(), 498, 499) == ("switch-acl",)
     assert plan("acl", {"search"}, probe(model="acl", groups=[]), 498, 499) == ("stop", "EACCES")
