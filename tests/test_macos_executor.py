@@ -1,7 +1,11 @@
 import errno
 import inspect
+import json
+import os
+import pwd
 import shutil
 import stat
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -13,7 +17,8 @@ from deploy.agent_service.install import (
 )
 from deploy.agent_service import macos_executor
 from deploy.agent_service.macos_executor import (
-    access_report, entries_added, launcher_settings, launcher_source, measure_directory_model, plan,
+    access_report, entries_added, launcher_settings, launcher_source, measure_directory_model,
+    drop_privileges, measure_for_install, plan, require_operator,
 )
 
 
@@ -84,7 +89,12 @@ def test_directory_model_measures_recreation_denial_replacement_and_exit():
         short.chmod(0o700)
         shutil.rmtree(short)
     report = access_report(measured)
-    assert measured == {
+    assert measured["uid"] == os.geteuid()
+    assert measured["gid"] == os.getegid()
+    assert measured["uid"] > 0
+    assert {key: measured[key] for key in (
+        "recreated", "permission_denied", "replaced_object_refused", "recovered_after_exit",
+    )} == {
         "recreated": True,
         "permission_denied": True,
         "replaced_object_refused": True,
@@ -92,10 +102,62 @@ def test_directory_model_measures_recreation_denial_replacement_and_exit():
     }
     assert report["directory_model"] == "measured"
     assert report["production_service"] == "not-measured"
+    assert report["uid"] == os.geteuid()
     assert access_report({"recreated": True})["directory_model"] == "failed"
-    assert access_report({"recreated": True})["production_service"] == "not-measured"
+    assert access_report({
+        "recreated": True, "permission_denied": True, "replaced_object_refused": True,
+        "recovered_after_exit": True, "uid": 0, "gid": 0,
+    })["directory_model"] == "failed"
     with pytest.raises(RuntimeError, match="service path"):
         measure_directory_model(Path("/private/var/db/base-agent/socket/not-measured"))
+
+
+def test_root_measurement_stops_before_creating_a_directory(monkeypatch):
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+    def forbid(*_args, **_kwargs):
+        raise AssertionError("root measurement created a directory")
+
+    monkeypatch.setattr(tempfile, "mkdtemp", forbid)
+    with pytest.raises(RuntimeError, match="root"):
+        measure_directory_model(Path("/tmp/ba-root-check/unused"))
+    with pytest.raises(RuntimeError, match="identity"):
+        require_operator(pwd.getpwuid(0))
+    assert "measure_directory_model(" not in inspect.getsource(macos_executor.install)
+    assert "measure_for_install(operator)" in inspect.getsource(macos_executor.install)
+
+
+def test_root_drop_clears_groups_and_rejects_a_process_that_stays_root(monkeypatch):
+    seen = []
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "getegid", lambda: 0)
+    monkeypatch.setattr(os, "setgroups", lambda groups: seen.append(("setgroups", tuple(groups))))
+    monkeypatch.setattr(os, "setgid", lambda gid: seen.append(("setgid", gid)))
+    monkeypatch.setattr(os, "setuid", lambda uid: seen.append(("setuid", uid)))
+    user = pwd.getpwnam("layho")
+    with pytest.raises(RuntimeError, match="identity"):
+        drop_privileges(user)
+    assert seen[:3] == [("setgroups", ()), ("setgid", user.pw_gid), ("setuid", user.pw_uid)]
+
+
+def test_install_measurement_runs_in_a_dropped_child():
+    completed = subprocess.run(
+        ["/usr/bin/python3", "-I", "-c",
+         "import json, os, pwd, sys\n"
+         "sys.path.insert(0, sys.argv[1])\n"
+         "from deploy.agent_service.macos_executor import measure_for_install\n"
+         "print(json.dumps(measure_for_install(pwd.getpwuid(os.geteuid()))))\n",
+         str(Path(__file__).resolve().parents[1])],
+        check=False, capture_output=True, text=True, timeout=30,
+    )
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads(completed.stdout)
+    assert report["directory_model"] == "measured"
+    assert report["production_service"] == "not-measured"
+    assert report["uid"] == os.geteuid()
+    assert report["gid"] == os.getegid()
+    assert report["uid"] > 0
+    assert report["permission_denied"] is True
 
 
 def test_acl_rollback_records_only_new_entries():

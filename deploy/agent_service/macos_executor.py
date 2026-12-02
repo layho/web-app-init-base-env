@@ -296,25 +296,40 @@ def connect_and_exit(path):
     return completed.returncode == 0
 
 
+def measurement_directory_ok(root):
+    parent = Path(os.path.realpath(str(root.parent)))
+    socket_name = str(root / "service.sock")
+    if service_path(root) or service_path(parent) or root.is_symlink() or len(socket_name) > 100:
+        return False
+    if not root.exists():
+        return True
+    info = root.lstat()
+    return (
+        stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+        and stat.S_IMODE(info.st_mode) == 0o700
+    )
+
+
 def measure_directory_model(root=None):
-    """Measure a private directory socket. This never touches the service socket."""
+    """Measure a private directory socket. Root bypasses this denial, so callers drop first."""
+    if os.geteuid() == 0:
+        raise RuntimeError("measurement refused for root")
     created = None
     if root is None:
         created = Path(tempfile.mkdtemp(prefix="ba-m.", dir="/tmp"))
         os.chmod(created, 0o700)
         root = created
-    parent = Path(os.path.realpath(str(root.parent)))
-    socket_name = str(root / "service.sock")
-    if (created is not None and service_path(created)) or service_path(root) or service_path(parent) or root.is_symlink() or len(socket_name) > 100:
+    if not measurement_directory_ok(root):
         raise RuntimeError("measurement refused on a service path")
-    if created is None:
-        if root.exists():
-            raise RuntimeError("measurement refused on a service path")
+    if not root.exists():
         root.mkdir(mode=0o700)
         os.chmod(root, 0o700)
+        if not measurement_directory_ok(root):
+            raise RuntimeError("measurement identity")
     opened = []
     listener = None
     result = {
+        "uid": os.geteuid(), "gid": os.getegid(),
         "recreated": False, "permission_denied": False,
         "replaced_object_refused": False, "recovered_after_exit": False,
     }
@@ -383,15 +398,107 @@ def measure_directory_model(root=None):
 
 def access_report(measurement):
     keys = ("recreated", "permission_denied", "replaced_object_refused", "recovered_after_exit")
-    passed = all(measurement.get(key) is True for key in keys)
+    uid = measurement.get("uid")
+    gid = measurement.get("gid")
+    identity_ok = isinstance(uid, int) and isinstance(gid, int) and uid > 0 and gid > 0
+    passed = identity_ok and all(measurement.get(key) is True for key in keys)
     return {
         "production_service": "not-measured",
         "directory_model": "measured" if passed else "failed",
+        "uid": uid if isinstance(uid, int) else None,
+        "gid": gid if isinstance(gid, int) else None,
         "recreated": bool(measurement.get("recreated")),
         "permission_denied": bool(measurement.get("permission_denied")),
         "replaced_object_refused": bool(measurement.get("replaced_object_refused")),
         "recovered_after_exit": bool(measurement.get("recovered_after_exit")),
     }
+
+
+def require_operator(user):
+    service = pwd.getpwnam(SERVICE_NAME)
+    executor = pwd.getpwnam(EXECUTOR_NAME)
+    require(
+        user.pw_name == "layho" and user.pw_uid > 0 and user.pw_gid > 0
+        and user.pw_uid not in (service.pw_uid, executor.pw_uid),
+        "measurement identity",
+    )
+
+
+def drop_privileges(user):
+    """Drop to the operator. Root can connect through a mode-000 socket, so it cannot measure."""
+    require_operator(user)
+    if os.geteuid() == 0:
+        os.setgroups([])
+    elif os.geteuid() != user.pw_uid:
+        raise RuntimeError("measurement identity")
+    os.setgid(user.pw_gid)
+    os.setuid(user.pw_uid)
+    if os.geteuid() != user.pw_uid or os.getegid() != user.pw_gid or os.geteuid() == 0 or os.getegid() == 0:
+        raise RuntimeError("measurement identity")
+    os.umask(0o077)
+    os.environ.clear()
+    os.environ["PATH"] = "/usr/bin:/bin"
+    os.environ["LANG"] = "en_US.UTF-8"
+
+
+def dropped_measurement(user, work):
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(read_fd)
+            drop_privileges(user)
+            encoded = json.dumps(measure_directory_model(work)).encode()
+            if len(encoded) > 4096:
+                os._exit(1)
+            os.write(write_fd, encoded)
+            os.close(write_fd)
+            os._exit(0)
+        except BaseException:
+            os._exit(1)
+    os.close(write_fd)
+    chunks = []
+    try:
+        while sum(len(item) for item in chunks) <= 4096:
+            piece = os.read(read_fd, 4096)
+            if not piece:
+                break
+            chunks.append(piece)
+    finally:
+        os.close(read_fd)
+    _pid, status = os.waitpid(pid, 0)
+    require(os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, "measurement identity")
+    payload = b"".join(chunks)
+    require(0 < len(payload) <= 4096, "measurement identity")
+    try:
+        report = json.loads(payload.decode())
+    except ValueError:
+        raise RuntimeError("measurement identity") from None
+    require(isinstance(report, dict), "measurement identity")
+    require(report.get("uid") == user.pw_uid and report.get("gid") == user.pw_gid, "measurement identity")
+    return report
+
+
+def measure_for_install(user):
+    require_operator(user)
+    if os.geteuid() not in (0, user.pw_uid):
+        raise RuntimeError("measurement identity")
+    work = Path(tempfile.mkdtemp(prefix="ba-m.", dir="/tmp"))
+    try:
+        info = work.lstat()
+        if info.st_uid != user.pw_uid or info.st_gid != user.pw_gid:
+            os.chown(work, user.pw_uid, user.pw_gid)
+        os.chmod(work, 0o700)
+        if service_path(work) or len(str(work / "service.sock")) > 100:
+            raise RuntimeError("measurement refused on a service path")
+        return access_report(dropped_measurement(user, work))
+    finally:
+        try:
+            os.chmod(work, 0o700)
+        except OSError:
+            pass
+        if not service_path(work):
+            shutil.rmtree(work, ignore_errors=True)
 
 
 def loaded():
@@ -511,6 +618,8 @@ def install():
     protected_script()
     require(os.geteuid() == 0 and os.uname().sysname == "Darwin", "authorized Mac operator required")
     require(os.environ.get("SUDO_USER") == "layho", "authorized Mac operator required")
+    operator = pwd.getpwnam(os.environ["SUDO_USER"])
+    require_operator(operator)
     executor = pwd.getpwnam(EXECUTOR_NAME)
     service = pwd.getpwnam(SERVICE_NAME)
     require(400 <= executor.pw_uid <= 499 and executor.pw_dir == "/Users/_basecodex", "unexpected identity")
@@ -535,6 +644,14 @@ def install():
         require(stat.S_ISDIR(root_info.st_mode) and not ROOT.is_symlink() and root_info.st_uid == 0
                 and stat.S_IMODE(root_info.st_mode) == 0o700, "unexpected executor directory")
         require(not (ROOT / "executor-token").exists(), "existing executor credential file; review first")
+    survival = measure_for_install(operator)
+    if survival["directory_model"] != "measured":
+        print(json.dumps({
+            "release": DIGEST, "result": "FAIL", "restart_survival": survival,
+            "upgrade_behavior": "launcher stops when the public release digest changes",
+            "update_order": list(UPDATE_ORDER),
+        }, sort_keys=True), flush=True)
+        raise RuntimeError("directory access model was not measured")
     controller = (BASE / "config/controller-token").read_text(encoding="ascii").strip()
     pool = api(controller, "pool")
     require(not pool["applications"] and not pool["grants"] and not pool["sources"],
@@ -548,15 +665,6 @@ def install():
                 "existing executions")
     config = {key: agent[key] for key in ("vendor", "account", "model", "effort")}
     config["agent"] = AGENT
-
-    survival = access_report(measure_directory_model())
-    if survival["directory_model"] != "measured":
-        print(json.dumps({
-            "release": DIGEST, "result": "FAIL", "restart_survival": survival,
-            "upgrade_behavior": "launcher stops when the public release digest changes",
-            "update_order": list(UPDATE_ORDER),
-        }, sort_keys=True), flush=True)
-        raise RuntimeError("directory access model was not measured")
 
     added, changed, probes = {}, [], []
     model, steps = "group", set()

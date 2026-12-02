@@ -50,7 +50,7 @@ Core 的 V0.7 调度模式在首次创建隔离账本时绑定。完成开发自
 
 `python3 -m deploy.agent_service.executor --watch …` 从宿主领取执行租约，在预置的 `<workspace-root>/<project>/<environment>/<task>` Git 工作区运行。宿主、实例、账户上限在同一事务检查，测试及用户验收不占执行槽。编译、前端或 pytest 失败的当前精确 MacCI 回执会在一个事务内唤醒原 Agent 会话，重复回执及过期候选不会产生新的执行。执行器必须使用独立非生产 UID 和宿主可信启动器，正式路径通过 `--token-fd` 获取凭据。IPC 失败只记录 errno 名称。实际 MacCI 通过、自动部署以及发布仍由 Core/HostOps 处理。
 
-macOS 空闲执行器使用 `deploy/agent_service/macos_executor.py`。root 先在独占临时目录里排他创建副本，核对摘要后用 `/usr/bin/python3 -I` 执行。安装器只接受已核验的公共服务代际。降权探测只调整目录搜索权限；仍然拒绝时停止并报告 errno，不为 socket inode 重放 ACL。启动器钉住当前公共服务摘要，摘要变化后拒绝启动。公共服务升级的顺序是：审阅新的安装器摘要，确认运行代际与钉住摘要一致，再安装执行器。该 PR 保持 Draft；标成 Ready 会发布并重启正在运行的 Agent Service。目录继承 ACL 会同时写到锁文件，因此不使用。安装失败会撤销本次授权、注销新服务并保留既有日志。报告里的 `restart_survival.production_service` 固定为 `not-measured`。本地目录模型会实测 socket 重建、权限拒绝、对象替换和进程退出后的再次连接。此安装不登记项目、不切换调度权，也不改公共服务的 plist。
+macOS 空闲执行器使用 `deploy/agent_service/macos_executor.py`。root 先在独占临时目录里排他创建副本，核对摘要后用 `/usr/bin/python3 -I` 执行。安装器只接受已核验的公共服务代际。降权探测只调整目录搜索权限；仍然拒绝时停止并报告 errno，不为 socket inode 重放 ACL。启动器钉住当前公共服务摘要，摘要变化后拒绝启动。公共服务升级的顺序是：审阅新的安装器摘要，确认运行代际与钉住摘要一致，再安装执行器。该 PR 保持 Draft；标成 Ready 会发布并重启正在运行的 Agent Service。目录继承 ACL 会同时写到锁文件，因此不使用。安装失败会撤销本次授权、注销新服务并保留既有日志。报告里的 `restart_survival.production_service` 固定为 `not-measured`。目录模型在降权后的操作者进程里实测 socket 重建、权限拒绝、对象替换和进程退出后的再次连接；root 不能直接做这项测量，因为 root 可以越过 mode 000 的拒绝。此安装不登记项目、不切换调度权，也不改公共服务的 plist。
 
 已在隔离应用验证 GitHub 任务领取、Codex 本地检查、MacCI 失败后的会话恢复和精确版本交付。跨 Agent 接管要求旧工作区锁已释放。Linux 常驻服务可从宿主重启前的持久记录恢复队列及调度权。
 
