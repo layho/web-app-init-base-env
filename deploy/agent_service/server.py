@@ -6,6 +6,7 @@ import fcntl
 from http.server import BaseHTTPRequestHandler
 import json
 import os
+import re
 from pathlib import Path
 from threading import BoundedSemaphore, Event
 import socketserver
@@ -15,6 +16,9 @@ import sys
 from . import execution, macci
 from .polling import load_sources, start_polling
 from .store import PROTOCOL, ServiceError, Store
+
+_RELEASE_DIRECTORY = Path(__file__).resolve().parents[2].name
+RELEASE = _RELEASE_DIRECTORY if re.fullmatch(r"[0-9a-f]{64}", _RELEASE_DIRECTORY) else None
 
 MAX_BODY = 64 * 1024
 MAX_CLIENTS = 8
@@ -70,7 +74,7 @@ HOST_ROUTES = {
 
 def dispatch(store, method, path, token, data, *, guard_root=None):
     if (method, path) == ("GET", "/v1/health"):
-        return {"protocol": PROTOCOL}
+        return {**({"release": RELEASE} if RELEASE else {}), "protocol": PROTOCOL}
     route = ROUTES.get((method, path)) or HOST_ROUTES.get((method, path))
     if route is None:
         raise ServiceError(404, "unknown endpoint")
