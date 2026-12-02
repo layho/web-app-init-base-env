@@ -1,0 +1,684 @@
+"""Host execution leases and session routing. Core owns business state."""
+
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import stat
+import time
+from uuid import UUID
+
+from .store import ServiceError, TOKEN, bounded_integer, digest, environment, identifier
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS executor_credentials (
+    agent TEXT PRIMARY KEY REFERENCES agents(id), credential TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS executor_grants (
+    agent TEXT NOT NULL REFERENCES agents(id), project TEXT NOT NULL, environment TEXT NOT NULL,
+    PRIMARY KEY (agent, project, environment),
+    FOREIGN KEY (project, environment) REFERENCES applications(project, environment)
+);
+CREATE TABLE IF NOT EXISTS executor_autodevelop (
+    project TEXT NOT NULL, environment TEXT NOT NULL, PRIMARY KEY (project, environment),
+    FOREIGN KEY (project, environment) REFERENCES applications(project, environment)
+);
+CREATE TABLE IF NOT EXISTS executions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, environment TEXT NOT NULL, task TEXT NOT NULL,
+    source_sequence INTEGER NOT NULL REFERENCES events(sequence), trigger TEXT NOT NULL,
+    repair TEXT, candidate INTEGER REFERENCES macci_candidates(sequence), preferred_agent TEXT REFERENCES agents(id), agent TEXT REFERENCES agents(id),
+    state TEXT NOT NULL DEFAULT 'pending', generation INTEGER NOT NULL DEFAULT 0,
+    lease TEXT, expires INTEGER, session TEXT, reason TEXT,
+    UNIQUE(project, environment, task, trigger),
+    FOREIGN KEY (project, task) REFERENCES tasks(project, id)
+);
+CREATE TABLE IF NOT EXISTS executor_project_turns (
+    project TEXT NOT NULL, environment TEXT NOT NULL, turn INTEGER NOT NULL,
+    PRIMARY KEY (project, environment),
+    FOREIGN KEY (project, environment) REFERENCES applications(project, environment)
+);
+CREATE TABLE IF NOT EXISTS execution_owners (
+    project TEXT NOT NULL, environment TEXT NOT NULL, owner TEXT NOT NULL,
+    PRIMARY KEY (project, environment),
+    FOREIGN KEY (project, environment) REFERENCES applications(project, environment)
+);
+CREATE TABLE IF NOT EXISTS execution_guards (
+    execution INTEGER PRIMARY KEY REFERENCES executions(id),
+    generation INTEGER NOT NULL, path TEXT NOT NULL, inode INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS execution_retry_counts (
+    execution INTEGER PRIMARY KEY REFERENCES executions(id), count INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS executor_presence (
+    agent TEXT PRIMARY KEY REFERENCES agents(id), seen INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS executor_account_cooldowns (
+    account TEXT PRIMARY KEY REFERENCES accounts(id), until_epoch INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS execution_activity (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT, execution INTEGER NOT NULL REFERENCES executions(id),
+    stage TEXT NOT NULL, timestamp INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS execution_priority (
+    execution INTEGER PRIMARY KEY REFERENCES executions(id), priority INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS execution_checks (
+    execution INTEGER PRIMARY KEY REFERENCES executions(id),
+    head TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS executor_per_task
+    ON executions(project, task) WHERE state = 'leased';
+CREATE UNIQUE INDEX IF NOT EXISTS executor_per_agent
+    ON executions(agent) WHERE state = 'leased';
+"""
+LEASE_SECONDS = 60
+MAX_INTERRUPTION_ATTEMPTS = 3
+QUOTA_BACKOFF_SECONDS = 900
+PREFERRED_AGENT_GRACE = 60
+OPERATOR_STOPS = {"operator_paused", "operator_cancelled"}
+REPAIRABLE = {"pytest-failed", "compile-failed", "frontend-failed"}
+
+
+def provision(db, agent, enabled):
+    agent = identifier(agent)
+    if type(enabled) is not bool:
+        raise ServiceError(400, "invalid enabled value")
+    if not enabled:
+        db.execute("DELETE FROM executor_credentials WHERE agent=?", (agent,))
+        return {"token": None}
+    token = secrets.token_urlsafe(32)
+    try:
+        db.execute(
+            """INSERT INTO executor_credentials VALUES (?, ?)
+               ON CONFLICT(agent) DO UPDATE SET credential=excluded.credential""", (agent, digest(token)),
+        )
+    except sqlite3.IntegrityError as error:
+        raise ServiceError(404, "agent registration missing") from error
+    return {"token": token}
+
+
+def allow(db, agent, project, env, enabled):
+    scope = identifier(agent), identifier(project), environment(env)
+    if type(enabled) is not bool:
+        raise ServiceError(400, "invalid enabled value")
+    if enabled:
+        try:
+            db.execute("INSERT OR IGNORE INTO executor_grants VALUES (?, ?, ?)", scope)
+        except sqlite3.IntegrityError as error:
+            raise ServiceError(404, "agent or application registration missing") from error
+    else:
+        db.execute("DELETE FROM executor_grants WHERE agent=? AND project=? AND environment=?", scope)
+    return {"enabled": enabled}
+
+
+def automatic(db, project, env, enabled):
+    project, env = identifier(project), environment(env)
+    if type(enabled) is not bool:
+        raise ServiceError(400, "invalid enabled value")
+    if enabled:
+        if not db.execute("SELECT 1 FROM applications WHERE project=? AND environment=? AND enrolled=1",
+                          (project, env)).fetchone():
+            raise ServiceError(409, "application is not enrolled")
+        db.execute("INSERT OR IGNORE INTO executor_autodevelop VALUES (?, ?)", (project, env))
+    else:
+        db.execute("DELETE FROM executor_autodevelop WHERE project=? AND environment=?", (project, env))
+    return {"enabled": enabled}
+
+
+def owner_of(db, project, env):
+    row = db.execute("SELECT owner FROM execution_owners WHERE project=? AND environment=?",
+                     (project, env)).fetchone()
+    return row["owner"] if row else None
+
+
+def handoff(db, project, env, expected, owner):
+    project, env = identifier(project), environment(env)
+    if expected not in (None, "source", "project") or owner not in ("source", "project"):
+        raise ServiceError(400, "invalid development owner")
+    scope = project, env
+    enrolled = db.execute("SELECT enrolled FROM applications WHERE project=? AND environment=?", scope).fetchone()
+    if not enrolled or not enrolled["enrolled"]:
+        raise ServiceError(409, "application is not enrolled")
+    actual = owner_of(db, *scope)
+    if actual == owner:
+        return {"owner": owner}
+    if actual != expected:
+        raise ServiceError(409, "development owner changed")
+    busy = db.execute(
+        """SELECT 1 FROM executions e LEFT JOIN execution_checks c ON c.execution=e.id
+           WHERE e.project=? AND e.environment=? AND (
+             e.state IN ('pending','leased') OR (c.delivered=0 AND NOT EXISTS (
+               SELECT 1 FROM executions newer JOIN execution_checks proof ON proof.execution=newer.id
+               WHERE newer.project=e.project AND newer.environment=e.environment AND newer.task=e.task AND newer.id>e.id
+             ))
+           )
+           LIMIT 1""", scope,
+    ).fetchone()
+    if busy or db.execute(
+        "SELECT 1 FROM macci_delivery_slots WHERE project=? AND environment=?", scope,
+    ).fetchone():
+        raise ServiceError(409, "drain executions and checked commits before handoff")
+    db.execute(
+        """INSERT INTO execution_owners VALUES (?, ?, ?)
+           ON CONFLICT(project, environment) DO UPDATE SET owner=excluded.owner""", (*scope, owner),
+    )
+    return {"owner": owner}
+
+
+def from_source(db, principal, source, sequence):
+    if owner_of(db, principal.project, principal.environment) == "project":
+        return {}
+    enabled = db.execute(
+        """SELECT 1 FROM executor_autodevelop a JOIN sources s
+           ON a.project=s.project AND a.environment=s.environment
+           WHERE a.project=? AND a.environment=? AND s.id=? AND s.kind='github'""",
+        (principal.project, principal.environment, source),
+    ).fetchone()
+    if enabled:
+        return admit_development(db, principal, sequence)
+    return {}
+
+
+def request_development(db, principal, source_sequence):
+    if owner_of(db, principal.project, principal.environment) == "source":
+        raise ServiceError(409, "project consumer does not own development admission")
+    return admit_development(db, principal, source_sequence)
+
+
+def admit_development(db, principal, source_sequence):
+    sequence = bounded_integer(source_sequence, 2**63 - 1)
+    event = db.execute(
+        "SELECT task FROM events WHERE sequence=? AND project=? AND environment=?",
+        (sequence, principal.project, principal.environment),
+    ).fetchone()
+    if event is None:
+        raise ServiceError(404, "source event is outside this application")
+    owner = db.execute(
+        "SELECT environment FROM executions WHERE project=? AND task=? AND trigger='development'",
+        (principal.project, event["task"]),
+    ).fetchone()
+    if owner and owner["environment"] != principal.environment:
+        raise ServiceError(409, "task already belongs to another scheduling environment")
+    db.execute(
+        """INSERT OR IGNORE INTO executions (project, environment, task, source_sequence, trigger)
+           VALUES (?, ?, ?, ?, 'development')""",
+        (principal.project, principal.environment, event["task"], sequence),
+    )
+    db.execute(
+        """UPDATE executions SET source_sequence=? WHERE project=? AND environment=? AND task=?
+           AND trigger='development' AND state='pending' AND source_sequence < ?""",
+        (sequence, principal.project, principal.environment, event["task"], sequence),
+    )
+    job = db.execute(
+        """SELECT id FROM executions WHERE project=? AND environment=? AND task=? AND trigger='development'""",
+        (principal.project, principal.environment, event["task"]),
+    ).fetchone()
+    return {"execution": job["id"]}
+
+
+def request_repair(db, receipt, candidate):
+    if receipt["state"] != "failure" or receipt["phase"] not in REPAIRABLE:
+        return
+    key = receipt["project"], receipt["environment"], receipt["task"]
+    previous = db.execute(
+        """SELECT source_sequence, agent FROM executions WHERE project=? AND environment=? AND task=?
+           AND state='completed' AND session IS NOT NULL ORDER BY id DESC LIMIT 1""", key,
+    ).fetchone()
+    if previous:
+        detail = json.dumps({key: receipt[key] for key in (
+            "run_id", "pr", "head", "base", "merge", "tree", "phase", "failures",
+        )})
+        db.execute(
+            """INSERT OR IGNORE INTO executions
+               (project, environment, task, source_sequence, trigger, repair, candidate, preferred_agent)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (*key, previous["source_sequence"], "repair-" + receipt["run_id"], detail, candidate, previous["agent"]),
+        )
+
+
+def request_integration(db, principal, job, base):
+    job = bounded_integer(job, 2**63 - 1)
+    if not isinstance(base, str) or re.fullmatch(r"[0-9a-f]{40}", base) is None:
+        raise ServiceError(400, "invalid integration base")
+    row = db.execute(
+        """SELECT e.*, c.head, c.delivered FROM executions e JOIN execution_checks c ON c.execution=e.id
+           WHERE e.id=? AND e.project=? AND e.environment=?""",
+        (job, principal.project, principal.environment),
+    ).fetchone()
+    if row is None:
+        raise ServiceError(404, "checked execution is outside this project")
+    trigger = "integration-" + base
+    existing = db.execute(
+        "SELECT id FROM executions WHERE project=? AND environment=? AND task=? AND trigger=?",
+        (row["project"], row["environment"], row["task"], trigger),
+    ).fetchone()
+    if existing:
+        return {"execution": existing["id"]}
+    if row["delivered"] or superseded_check(db, principal, row["task"], job):
+        raise ServiceError(409, "checked execution has already been delivered or superseded")
+    detail = json.dumps({"kind": "integration", "head": row["head"], "base": base})
+    created = db.execute(
+        """INSERT INTO executions (project, environment, task, source_sequence, trigger, repair, preferred_agent)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (row["project"], row["environment"], row["task"], row["source_sequence"], trigger, detail, row["agent"]),
+    )
+    db.execute("UPDATE execution_checks SET delivered=1 WHERE execution=?", (job,))
+    return {"execution": created.lastrowid}
+
+
+def fence_path(root, project, environment_name, task):
+    identity = "\0".join((project, environment_name, task)).encode()
+    name = hashlib.sha256(identity).hexdigest() + ".lock"
+    return Path(root) / name
+
+
+def prepare_guard(path):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o660)
+    with os.fdopen(fd, "wb") as stream:
+        os.fchmod(stream.fileno(), 0o660)
+
+
+def checked_guard(path, inode=None):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        value = os.fstat(fd)
+        if (not stat.S_ISREG(value.st_mode) or value.st_nlink != 1 or value.st_mode & 0o007
+                or (inode is not None and inode != value.st_ino)):
+            raise OSError("invalid execution guard")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def bind_guard(db, root, row, generation):
+    path = fence_path(root, row["project"], row["environment"], row["task"])
+    try:
+        prepare_guard(path)
+    except FileExistsError:
+        pass
+    previous = db.execute(
+        """SELECT g.path, g.inode FROM execution_guards g JOIN executions e ON e.id=g.execution
+           WHERE e.project=? AND e.environment=? AND e.task=? LIMIT 1""",
+        (row["project"], row["environment"], row["task"]),
+    ).fetchone()
+    if previous and str(path) != previous["path"]:
+        raise OSError("execution guard root changed")
+    with hold_guard(path, previous["inode"] if previous else None) as fd:
+        db.execute(
+            """INSERT INTO execution_guards VALUES (?, ?, ?, ?)
+               ON CONFLICT(execution) DO UPDATE SET generation=excluded.generation,
+                 path=excluded.path, inode=excluded.inode""",
+            (row["id"], generation, str(path), os.fstat(fd).st_ino),
+        )
+        return {"path": path.name, "inode": os.fstat(fd).st_ino}
+
+
+@contextmanager
+def hold_guard(path, inode):
+    fd = checked_guard(path, inode)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield fd
+    finally:
+        # Do not explicitly unlock: a child may still have this file description.
+        os.close(fd)
+
+
+def recover_expired(db, root, now):
+    rows = db.execute(
+        """SELECT e.*, g.path, g.inode FROM executions e JOIN execution_guards g
+           ON g.execution=e.id AND g.generation=e.generation
+           WHERE e.state='leased' AND e.expires<=? ORDER BY expires LIMIT 64""", (now,),
+    ).fetchall()
+    for row in rows:
+        path = fence_path(root, row["project"], row["environment"], row["task"])
+        if str(path) != row["path"]:
+            continue
+        try:
+            with hold_guard(path, row["inode"]):
+                if row["reason"] in OPERATOR_STOPS:
+                    db.execute("UPDATE executions SET state='stopped', expires=NULL WHERE id=?", (row["id"],))
+                    record(db, row["id"], "stopped")
+                else:
+                    requeue(db, row, "executor_interrupted")
+        except OSError:
+            # A live worker may still have the file description, or the
+            # configured guard may be unavailable. Both require fail-closed.
+            continue
+
+
+def requeue(db, row, reason):
+    state = "pending"
+    if reason != "provider_quota":
+        db.execute(
+            """INSERT INTO execution_retry_counts VALUES (?, 1)
+               ON CONFLICT(execution) DO UPDATE SET count=count+1""", (row["id"],),
+        )
+        count = db.execute("SELECT count FROM execution_retry_counts WHERE execution=?",
+                           (row["id"],)).fetchone()["count"]
+        if count >= MAX_INTERRUPTION_ATTEMPTS:
+            state = "failed"
+    db.execute(
+        """UPDATE executions SET state=?, lease=NULL, expires=NULL, preferred_agent=NULL, reason=?
+           WHERE id=?""", (state, reason, row["id"]),
+    )
+    record(db, row["id"], reason)
+    return state
+
+
+def defer(db, principal, job, generation, token, reason):
+    if reason not in ("provider_quota", "executor_interrupted", "local_regression"):
+        raise ServiceError(400, "invalid deferral reason")
+    row = active(db, principal, job, generation, token)
+    if reason == "provider_quota":
+        db.execute(
+            """INSERT INTO executor_account_cooldowns (account, until_epoch)
+               SELECT account, ? FROM agents WHERE id=?
+               ON CONFLICT(account) DO UPDATE SET until_epoch=MAX(until_epoch, excluded.until_epoch)""",
+            (int(time.time()) + QUOTA_BACKOFF_SECONDS, principal.agent),
+        )
+    state = requeue(db, row, reason)
+    if state == "pending" and reason == "local_regression":
+        db.execute("UPDATE executions SET preferred_agent=? WHERE id=?", (principal.agent, row["id"]))
+    return {"state": state}
+
+
+def note_presence(db, agent, now):
+    db.execute(
+        """INSERT INTO executor_presence VALUES (?, ?)
+           ON CONFLICT(agent) DO UPDATE SET seen=excluded.seen""", (agent, now),
+    )
+
+
+def claim(db, principal, guard_root=None):
+    now = int(time.time())
+    if guard_root is not None:
+        recover_expired(db, guard_root, now)
+    agent = principal.agent
+    config = db.execute(
+        """SELECT a.id, a.vendor, a.account, a.model, a.effort, accounts.concurrency
+           FROM agents a JOIN accounts ON accounts.id=a.account WHERE a.id=? AND a.enabled=1""",
+        (agent,),
+    ).fetchone()
+    if config is None:
+        raise ServiceError(403, "agent is disabled")
+    note_presence(db, agent, now)
+    if db.execute(
+        "SELECT 1 FROM executor_account_cooldowns WHERE account=? AND until_epoch>?", (config["account"], now),
+    ).fetchone():
+        return {"assignment": None, "reason": "account_cooldown"}
+    if db.execute("SELECT 1 FROM executions WHERE agent=? AND state='leased'", (agent,)).fetchone():
+        return {"assignment": None, "reason": "agent_has_active_or_unfenced_execution"}
+    if (db.execute("SELECT COUNT(*) FROM executions WHERE state='leased'").fetchone()[0]
+            >= db.execute("SELECT concurrency FROM host").fetchone()[0]):
+        return {"assignment": None, "reason": "host_capacity"}
+    active_account = db.execute(
+        """SELECT COUNT(*) FROM executions e JOIN agents a ON a.id=e.agent
+           WHERE e.state='leased' AND a.account=?""", (config["account"],),
+    ).fetchone()[0]
+    if active_account >= config["concurrency"]:
+        return {"assignment": None, "reason": "account_capacity"}
+    row = db.execute(
+        """SELECT e.*, p.repository, event.document FROM executions e
+           JOIN executor_grants g ON g.agent=? AND g.project=e.project AND g.environment=e.environment
+           JOIN projects p ON p.id=e.project JOIN events event ON event.sequence=e.source_sequence
+           LEFT JOIN executor_project_turns t ON t.project=e.project AND t.environment=e.environment
+           LEFT JOIN execution_priority priority ON priority.execution=e.id
+           WHERE e.state='pending' AND (
+             e.preferred_agent IS NULL OR e.preferred_agent=? OR NOT EXISTS (
+               SELECT 1 FROM agents preferred JOIN executor_presence presence ON presence.agent=preferred.id
+               JOIN executor_grants pg ON pg.agent=preferred.id AND pg.project=e.project AND pg.environment=e.environment
+               WHERE preferred.id=e.preferred_agent AND preferred.enabled=1 AND presence.seen>?
+                 AND NOT EXISTS (SELECT 1 FROM executor_account_cooldowns cooldown
+                                 WHERE cooldown.account=preferred.account AND cooldown.until_epoch>?)
+             )
+           )
+             AND (e.candidate IS NULL OR EXISTS (SELECT 1 FROM macci_candidates c WHERE c.sequence=e.candidate AND c.current=1))
+             AND NOT EXISTS (SELECT 1 FROM executions a WHERE a.project=e.project AND a.task=e.task AND a.state='leased')
+           ORDER BY (e.repair IS NULL), COALESCE(priority.priority, 0) DESC, COALESCE(t.turn, 0), e.id LIMIT 1""", (agent, agent, now - PREFERRED_AGENT_GRACE, now),
+    ).fetchone()
+    if row is None:
+        return {"assignment": None, "reason": "empty"}
+    token = secrets.token_urlsafe(32)
+    expires = now + LEASE_SECONDS
+    generation = row["generation"] + 1
+    try:
+        guard = bind_guard(db, guard_root, row, generation) if guard_root else None
+    except BlockingIOError:
+        return {"assignment": None, "reason": "workspace_guard_busy"}
+    except OSError as error:
+        raise ServiceError(503, "execution guard unavailable") from error
+    previous = db.execute(
+        """SELECT session FROM executions WHERE project=? AND environment=? AND task=? AND agent=?
+           AND session IS NOT NULL ORDER BY id DESC LIMIT 1""",
+        (row["project"], row["environment"], row["task"], agent),
+    ).fetchone()
+    session = previous["session"] if previous else None
+    db.execute(
+        """UPDATE executions SET agent=?, lease=?, expires=?, generation=?, session=?, state='leased' WHERE id=?""",
+        (agent, digest(token), expires, generation, session, row["id"]),
+    )
+    db.execute(
+        """INSERT INTO executor_project_turns (project, environment, turn)
+           VALUES (?, ?, (SELECT COALESCE(MAX(turn), 0) + 1 FROM executor_project_turns))
+           ON CONFLICT(project, environment) DO UPDATE SET turn=excluded.turn""",
+        (row["project"], row["environment"]),
+    )
+    assignment = {name: row[name] for name in ("id", "project", "environment", "task", "repository")}
+    assignment.update(event=json.loads(row["document"]), repair=json.loads(row["repair"]) if row["repair"] else None,
+                      session=session, lease=token, expires=expires, generation=generation,
+                      vendor=config["vendor"], model=config["model"], effort=config["effort"])
+    record(db, row["id"], "claimed")
+    db.execute("DELETE FROM execution_priority WHERE execution=?", (row["id"],))
+    if guard is not None:
+        assignment["guard"] = guard
+    if row["reason"] in ("provider_quota", "executor_interrupted", "local_regression"):
+        assignment["recovered_from"] = row["reason"]
+    elif row["preferred_agent"] and row["preferred_agent"] != agent:
+        assignment["recovered_from"] = "preferred_agent_unavailable"
+    return {"assignment": assignment}
+
+
+def active(db, principal, job, generation, token):
+    job = bounded_integer(job, 2**63 - 1)
+    generation = bounded_integer(generation, 2**63 - 1)
+    if not isinstance(token, str) or TOKEN.fullmatch(token) is None:
+        raise ServiceError(409, "invalid execution fence")
+    row = db.execute(
+        """SELECT e.*, a.enabled, g.agent AS authorized FROM executions e
+           JOIN agents a ON a.id=e.agent
+           LEFT JOIN executor_grants g ON g.agent=e.agent AND g.project=e.project AND g.environment=e.environment
+           LEFT JOIN macci_candidates c ON c.sequence=e.candidate
+           WHERE (e.candidate IS NULL OR c.current=1) AND e.id=? AND e.agent=? AND e.generation=? AND e.state='leased'""",
+        (job, principal.agent, generation),
+    ).fetchone()
+    if (not row or row["expires"] <= int(time.time()) or not row["authorized"] or not row["enabled"]
+            or row["reason"] in OPERATOR_STOPS
+            or not secrets.compare_digest(row["lease"], digest(token))):
+        raise ServiceError(409, "execution lease is expired, revoked or superseded")
+    return row
+
+
+def heartbeat(db, principal, job, generation, token, session):
+    row = active(db, principal, job, generation, token)
+    existing = row["session"]
+    if session is not None:
+        try:
+            session = str(UUID(session))
+        except (ValueError, AttributeError, TypeError):
+            raise ServiceError(400, "invalid provider session identity") from None
+        if existing is not None and existing != session:
+            raise ServiceError(409, "provider session differs from the assignment")
+    now = int(time.time())
+    expires = now + LEASE_SECONDS
+    note_presence(db, principal.agent, now)
+    db.execute("UPDATE executions SET expires=?, session=? WHERE id=?", (expires, session or existing, job))
+    if session and existing is None:
+        record(db, job, "session_opened")
+    return {"expires": expires}
+
+
+def finish(db, principal, job, generation, token, outcome):
+    job = bounded_integer(job, 2**63 - 1)
+    generation = bounded_integer(generation, 2**63 - 1)
+    if outcome not in ("completed", "failed"):
+        raise ServiceError(400, "invalid execution outcome")
+    stored = db.execute("SELECT agent, generation, lease, state FROM executions WHERE id=?", (job,)).fetchone()
+    if (stored and stored["agent"] == principal.agent and stored["generation"] == generation and stored["state"] == outcome
+            and isinstance(token, str) and TOKEN.fullmatch(token) and stored["lease"]
+            and secrets.compare_digest(stored["lease"], digest(token))):
+        return {"state": outcome}
+    active(db, principal, job, generation, token)
+    db.execute("UPDATE executions SET state=?, expires=NULL WHERE id=?", (outcome, job))
+    record(db, job, outcome)
+    return {"state": outcome}
+
+
+def stop(db, principal, job, generation, token):
+    """Retire a superseded lease after its executor has stopped the child."""
+    job = bounded_integer(job, 2**63 - 1)
+    generation = bounded_integer(generation, 2**63 - 1)
+    if not isinstance(token, str) or TOKEN.fullmatch(token) is None:
+        raise ServiceError(409, "invalid execution fence")
+    updated = db.execute(
+        """UPDATE executions SET state='stopped', expires=NULL
+           WHERE id=? AND generation=? AND agent=? AND lease=? AND state IN ('leased', 'stopped')""",
+        (job, generation, principal.agent, digest(token)),
+    )
+    if updated.rowcount != 1:
+        raise ServiceError(409, "execution lease has been superseded")
+    return {"state": "stopped"}
+
+def checked(db, principal, job, generation, token, head):
+    if not isinstance(head, str) or re.fullmatch(r"[0-9a-f]{40}", head) is None:
+        raise ServiceError(400, "invalid checked Git HEAD")
+    finish(db, principal, job, generation, token, "completed")
+    inserted = db.execute("INSERT OR IGNORE INTO execution_checks (execution, head) VALUES (?, ?)", (job, head))
+    if inserted.rowcount:
+        record(db, job, "local_checks_passed")
+    if db.execute("SELECT head FROM execution_checks WHERE execution=?", (job,)).fetchone()["head"] != head:
+        raise ServiceError(409, "execution already checked a different Git HEAD")
+    return {"head": head}
+
+
+def pending_checks(db, principal):
+    rows = db.execute(
+        """SELECT e.id, e.task, c.head AS checked_head FROM execution_checks c
+           JOIN executions e ON e.id=c.execution
+           JOIN projects p ON p.id=e.project
+           WHERE e.project=? AND e.environment=? AND c.delivered=0
+           AND NOT EXISTS (
+               SELECT 1 FROM executions newer JOIN execution_checks proof ON proof.execution=newer.id
+               WHERE newer.project=e.project AND newer.environment=e.environment AND newer.task=e.task AND newer.id>e.id
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM macci_delivery_slots d JOIN projects owner ON owner.id=d.project
+               WHERE owner.repository=p.repository AND d.environment=e.environment
+                 AND (d.project!=e.project OR d.task!=e.task)
+           )
+           ORDER BY e.id LIMIT 50""", (principal.project, principal.environment),
+    ).fetchall()
+    return {"jobs": [dict(row) for row in rows]}
+
+
+
+def activity(db, principal):
+    rows = db.execute(
+        """SELECT e.id, e.task, e.state, e.agent, e.session, e.reason,
+                  e.generation, e.expires, c.head AS checked_head, c.delivered
+           FROM executions e LEFT JOIN execution_checks c ON c.execution=e.id
+           WHERE e.project=? AND e.environment=? ORDER BY e.id DESC LIMIT 50""",
+        (principal.project, principal.environment),
+    ).fetchall()
+    logs = db.execute(
+        """SELECT a.sequence, a.execution, a.stage, a.timestamp FROM execution_activity a
+           JOIN executions e ON e.id=a.execution WHERE e.project=? AND e.environment=?
+           ORDER BY a.sequence DESC LIMIT 100""", (principal.project, principal.environment),
+    )
+    return {"executions": [dict(row) for row in rows], "logs": [dict(row) for row in logs]}
+
+def record(db, job, stage):
+    db.execute("INSERT INTO execution_activity (execution, stage, timestamp) VALUES (?, ?, ?)",
+               (job, stage, int(time.time())))
+
+
+def scoped_job(db, principal, job):
+    job = bounded_integer(job, 2**63 - 1)
+    row = db.execute(
+        "SELECT * FROM executions WHERE id=? AND project=? AND environment=?",
+        (job, principal.project, principal.environment),
+    ).fetchone()
+    if row is None:
+        raise ServiceError(404, "execution is outside this project")
+    return row
+
+
+def prioritize(db, principal, job):
+    row = scoped_job(db, principal, job)
+    if row["state"] != "pending":
+        raise ServiceError(409, "only pending execution can be prioritized")
+    db.execute("INSERT OR IGNORE INTO execution_priority VALUES (?, 1)", (row["id"],))
+    return {"execution": row["id"], "state": "pending"}
+
+
+def instruct(db, principal, job, instruction_id, text):
+    row = scoped_job(db, principal, job)
+    instruction_id = identifier(instruction_id)
+    if not isinstance(text, str) or not text.strip() or len(text) > 2000:
+        raise ServiceError(400, "invalid task instruction")
+    trigger = "instruction-" + instruction_id
+    content = json.dumps({"kind": "instruction", "instruction": text.strip()})
+    binding = row["project"], row["environment"], row["task"], trigger
+    existing = db.execute(
+        "SELECT id, repair FROM executions WHERE project=? AND environment=? AND task=? AND trigger=?", binding,
+    ).fetchone()
+    if existing:
+        if existing["repair"] != content:
+            raise ServiceError(409, "instruction identity already exists with different text")
+        return {"execution": existing["id"]}
+    created = db.execute(
+        """INSERT INTO executions (project, environment, task, trigger, source_sequence, repair, preferred_agent)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (*binding, row["source_sequence"], content, row["agent"]),
+    )
+    record(db, created.lastrowid, "instruction_queued")
+    return {"execution": created.lastrowid}
+
+
+def control(db, principal, job, action):
+    row = scoped_job(db, principal, job)
+    if action not in ("pause", "cancel", "resume"):
+        raise ServiceError(400, "invalid execution control")
+    if action == "resume":
+        if row["state"] != "stopped" or row["reason"] != "operator_paused":
+            raise ServiceError(409, "only a fully stopped paused execution can resume")
+        db.execute(
+            """UPDATE executions SET state='pending', lease=NULL, reason=NULL, preferred_agent=agent
+               WHERE id=?""", (job,),
+        )
+        record(db, job, "resumed")
+        return {"execution": job, "state": "pending"}
+    reason = "operator_paused" if action == "pause" else "operator_cancelled"
+    if row["reason"] == reason:
+        return {"execution": job, "state": row["state"]}
+    if row["reason"] == "operator_cancelled":
+        raise ServiceError(409, "cancelled execution cannot be paused")
+    if row["state"] not in ("pending", "leased"):
+        raise ServiceError(409, "execution can no longer be stopped")
+    state = "stopped" if row["state"] == "pending" else "leased"
+    db.execute("UPDATE executions SET state=?, reason=? WHERE id=?", (state, reason, job))
+    record(db, job, reason)
+    return {"execution": job, "state": state}
+
+def superseded_check(db, principal, task, job):
+    return db.execute(
+        """SELECT 1 FROM executions e JOIN execution_checks c ON c.execution=e.id
+           WHERE e.project=? AND e.environment=? AND e.task=? AND e.id>? LIMIT 1""",
+        (principal.project, principal.environment, task, job),
+    ).fetchone() is not None

@@ -1,13 +1,19 @@
 """Local trusted-repository PR test worker. No GitHub Actions or automatic merge."""
 import argparse
-from contextlib import contextmanager
+import base64
+from contextlib import closing, contextmanager
 import fcntl
+from functools import lru_cache
 from getpass import getpass
+import http.client
 import io
+import importlib
 import json
 import os
 from pathlib import Path
 import re
+import socket
+import sqlite3
 import subprocess
 import stat
 import sys
@@ -19,6 +25,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 import uuid
 
 ROOT = Path.home() / '.local/share/macmini-pr-tests'
+ISOLATED = False
 LOCK_HANDOFF_PROTOCOL = 1  # Supported by trusted web-side manual PR runner
 CONTEXT = 'macmini/isolated-tests-v1'
 REPOS = {
@@ -54,8 +61,52 @@ def api(token, path, data=None):
                   data=json.dumps(data).encode() if data is not None else None,
                   headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json',
                            'Content-Type': 'application/json', 'User-Agent': 'macmini-pr-tests'})
-    with build_opener(NoRedirect()).open(req, timeout=30) as response:
+    opener = build_opener(NoRedirect())
+    with github_open(req, lambda outbound: opener.open(outbound, timeout=30)) as response:
         return json.load(response)
+
+
+@lru_cache(maxsize=1)
+def budget_opener():
+    if ISOLATED:
+        checkout = str(Path(__file__).resolve().parents[2])
+        sys.path.insert(0, checkout)
+        try:
+            return importlib.import_module("app.github_budget").open_github
+        finally:
+            sys.path.remove(checkout)
+    # The standalone MacCI runtime can only import the optional client from
+    # the operator-installed, protected Agent Service generation.
+    root = Path("/usr/local/libexec/base-agent")
+    release = (root / "current").resolve(strict=True)
+    if release.parent != root or not re.fullmatch(r"[0-9a-f]{64}", release.name):
+        raise OSError("invalid trusted Agent Service generation")
+    for item in (release / "app" / "__init__.py", release / "app" / "github_budget.py",
+                 release / "app" / "agent_service_client.py", release / "app", release, *release.parents):
+        info = item.lstat()
+        if info.st_uid != 0 or info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode):
+            raise OSError("unsafe trusted Agent Service budget module")
+    active = sys.modules.get("app")
+    if active and str(getattr(active, "__file__", "")) != str(release / "app" / "__init__.py"):
+        raise OSError("untrusted Agent Service module is already loaded")
+    sys.path.insert(0, str(release))
+    try:
+        return importlib.import_module("app.github_budget").open_github
+    finally:
+        sys.path.remove(str(release))
+
+
+def github_open(outbound, opener):
+    if os.getenv("BASE_GITHUB_BUDGET_ENABLED") != "true":
+        return opener(outbound)
+    matched = re.match(r"https://api\.github\.com/repos/([^/]+/[^/?]+)(?:[/\?]|$)", outbound.full_url)
+    routes = ManagedReceipts().routes
+    if not matched or matched[1] not in routes:
+        raise OSError("GitHub budget has no scoped MacCI route")
+    route = routes[matched[1]]
+    credential = private_receipt_file(Path(route["token_file"]), 128).decode("ascii").strip()
+    return budget_opener()(outbound, opener, consumer="macci", critical=True,
+                           connection=(route["socket"], credential))
 
 
 def eligible(repo, pr):
@@ -139,10 +190,22 @@ def run(args, log, timeout=300, **kwargs):
     return subprocess.run(args, check=True, timeout=timeout, stdout=log, stderr=log, **kwargs)
 
 
-def fetch_merge_ref(gitdir, repo, number, log, env):
+def fetch_merge_ref(gitdir, repo, number, log, env, *, token=None):
     """Retry only the exact GitHub merge ref; never substitute another SHA."""
     command = ['git', '-C', str(gitdir), 'fetch', '--no-tags', '--depth=2',
                f'git@github.com:{repo}.git', f'refs/pull/{number}/merge']
+    if ISOLATED:
+        if not token:
+            raise ValueError('Isolated Git fetch requires the scoped GitHub credential')
+        auth = base64.b64encode(f'x-access-token:{token}'.encode('ascii')).decode('ascii')
+        env = {key: value for key, value in env.items()
+               if not key.startswith(('GIT_CONFIG', 'GIT_TRACE')) and key != 'GIT_CURL_VERBOSE'}
+        env.update(GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_CONFIG_COUNT='3', GIT_CONFIG_KEY_0='credential.helper', GIT_CONFIG_VALUE_0='',
+                   GIT_CONFIG_KEY_1='http.https://github.com/.extraHeader',
+                   GIT_CONFIG_VALUE_1='Authorization: Basic ' + auth,
+                   GIT_CONFIG_KEY_2='http.followRedirects', GIT_CONFIG_VALUE_2='false')
+        command[-2] = f"https://github.com/{repo}.git"
     for attempt in range(3):
         try:
             run(command, log, timeout=120, env=env)
@@ -184,7 +247,7 @@ def docker_command():
     return endpoint
 
 
-def test_candidate(repo, pr, log, progress=lambda phase: None):
+def test_candidate(repo, pr, log, progress=lambda phase: None, *, token=None):
     head, base = identity(pr)
     job = 'macci-' + uuid.uuid4().hex
     image = job + ':test'
@@ -203,7 +266,7 @@ def test_candidate(repo, pr, log, progress=lambda phase: None):
                 progress(phase)
                 run(['git', 'init', '--bare', str(gitdir)], log)
                 env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0', 'GIT_SSH_COMMAND': 'ssh -o BatchMode=yes'}
-                fetch_merge_ref(gitdir, repo, pr["number"], log, env)
+                fetch_merge_ref(gitdir, repo, pr["number"], log, env, token=token)
                 parents = subprocess.check_output(['git', '-C', str(gitdir), 'show', '-s', '--format=%H %P', 'FETCH_HEAD'], text=True, timeout=30)
                 merge = verify_parents(parents, head, base)
                 if merge != pr['merge_commit_sha']:
@@ -944,6 +1007,226 @@ def report_base_deployments(token):
     return delivered
 
 
+
+class DirectReceiptConnection(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=5)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
+
+
+def private_receipt_file(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("Unsafe direct receipt file")
+        payload = stream.read(limit + 1)
+        if len(payload) > limit:
+            raise ValueError("Oversize direct receipt file")
+        return payload
+
+
+class ManagedReceipts:
+    """Opt-in local terminal state with independently retried destinations."""
+
+    def __init__(self):
+        try:
+            self.routes = json.loads(private_receipt_file(ROOT / "agent-service.json", 65536))
+        except FileNotFoundError:
+            self.routes = {}
+        if not isinstance(self.routes, dict):
+            raise ValueError("Invalid direct receipt routing")
+        for repo, route in self.routes.items():
+            if (repo not in REPOS or not isinstance(route, dict) or set(route) != {"socket", "token_file"}
+                    or not all(isinstance(path, str) and Path(path).is_absolute() for path in route.values())):
+                raise ValueError("Invalid direct receipt routing")
+
+    @contextmanager
+    def database(self):
+        path = ROOT / "agent-service-receipts.sqlite3"
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ValueError("Unsafe direct receipt database")
+        finally:
+            os.close(fd)
+        with closing(sqlite3.connect(path, timeout=5)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS terminal (
+                    repository TEXT NOT NULL, pr INTEGER NOT NULL,
+                    head TEXT NOT NULL, base TEXT NOT NULL, merge TEXT NOT NULL, tree TEXT NOT NULL,
+                    run_id TEXT NOT NULL UNIQUE, local TEXT NOT NULL, verified TEXT,
+                    direct INTEGER NOT NULL DEFAULT 0, github INTEGER NOT NULL DEFAULT 0,
+                    checked INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (repository, pr, head, base, merge, tree)
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS fetch_attempts (
+                    repository TEXT NOT NULL, pr INTEGER NOT NULL,
+                    head TEXT NOT NULL, base TEXT NOT NULL, merge TEXT NOT NULL, tree TEXT NOT NULL,
+                    run_id TEXT PRIMARY KEY, local TEXT NOT NULL, verified TEXT NOT NULL
+                )
+            """)
+            yield db
+
+    def request(self, repo, operation, data):
+        route = self.routes[repo]
+        token = private_receipt_file(Path(route["token_file"]), 128).decode("ascii").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+            raise ValueError("Invalid direct receipt credential")
+        with closing(DirectReceiptConnection(route["socket"])) as connection:
+            connection.request("POST", "/v1/macci/" + operation,
+                               json.dumps(data, ensure_ascii=True),
+                               {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+            response = connection.getresponse()
+            raw = response.read(32769)
+            if response.status == 404 and operation == "resolve":
+                return None
+            if response.status != 200 or len(raw) > 32768:
+                raise ValueError("Direct receipt operation is unavailable")
+            document = json.loads(raw)
+            if not isinstance(document, dict):
+                raise ValueError("Invalid direct receipt response")
+            return document
+
+    @staticmethod
+    def key(data):
+        return tuple(data[name] for name in ("repository", "pr", "head", "base", "merge", "tree"))
+
+    def resolve(self, repo, pr, candidate, token):
+        head, base, merge = candidate
+        tree = api(token, f"/repos/{repo}/git/commits/{merge}").get("tree", {}).get("sha")
+        if not isinstance(tree, str) or SHA.fullmatch(tree) is None:
+            raise ValueError("Exact merge tree is unavailable")
+        data = dict(repository=repo, pr=pr, head=head, base=base, merge=merge, tree=tree)
+        with self.database() as db:
+            key = self.key(data)
+            match = "repository=? AND pr=? AND head=? AND base=? AND merge=? AND tree=?"
+            row = db.execute(f"SELECT * FROM terminal WHERE {match}", key).fetchone()
+            if row:
+                if not (row["direct"] and row["github"] and row["verified"]
+                        and json.loads(row["verified"])["phase"] == "fetch-failed"):
+                    return None
+                attempts = db.execute(f"SELECT COUNT(*) FROM fetch_attempts WHERE {match}", key).fetchone()[0]
+                if attempts >= 2:
+                    return None
+                # Preserve the acknowledged attempt before allowing another exact fetch.
+                # The worker lock serializes dispatch, and the receipt sender never archives rows.
+                db.execute("INSERT INTO fetch_attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (*key, row["run_id"], row["local"], row["verified"]))
+                db.execute("DELETE FROM terminal WHERE run_id=?", (row["run_id"],))
+        result = self.request(repo, "resolve", data)
+        if result is None:
+            return None
+        expected = {*data, "project", "environment", "task"}
+        if (set(result) != expected or any(result[name] != data[name] for name in data)
+                or any(not isinstance(result[name], str) or not result[name]
+                       for name in ("project", "environment", "task"))):
+            raise ValueError("Direct receipt service returned a different candidate")
+        return result
+
+    def persist(self, report):
+        document = json.dumps(report, ensure_ascii=True, separators=(",", ":"))
+        with self.database() as db:
+            db.execute("""INSERT INTO terminal (repository, pr, head, base, merge, tree, run_id, local)
+                          VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                       (*self.key(report), report["run_id"], document))
+
+    def verify(self, token, report):
+        repo, pr = report["repository"], report["pr"]
+        latest = api(token, f"/repos/{repo}/pulls/{pr}")
+        candidate = report["head"], report["base"], report["merge"]
+        if (eligible(repo, latest) and latest.get("draft") is False
+                and latest["head"]["sha"] == report["head"]):
+            observed = current_candidate(token, repo, latest)
+            if observed is None:
+                # GitHub may be recalculating the merge ref. Only definitive
+                # changes can invalidate the run, so defer delivery.
+                branch = latest["base"]["ref"]
+                base = api(token, f"/repos/{repo}/branches/{branch}")["commit"]["sha"]
+                if base == report["base"]:
+                    raise ValueError("GitHub merge identity is temporarily unavailable")
+            elif observed == candidate:
+                actual = api(token, f"/repos/{repo}/git/commits/{report['merge']}")["tree"]["sha"]
+                if actual == report["tree"]:
+                    return report
+        return {**report, "state": "error", "phase": "ref-changed", "failures": []}
+
+    def mirror(self, token, report):
+        repo, head, base, merge = (report[name] for name in ("repository", "head", "base", "merge"))
+        state, detail = report["state"], report["phase"]
+        if detail != "ref-changed":
+            # Recheck at the destination boundary. An old receipt must not
+            # supersede a newer candidate's latest GitHub status on this head.
+            if self.verify(token, report)["phase"] == "ref-changed":
+                return
+            statuses = api(token, f"/repos/{repo}/commits/{head}/statuses?per_page=100")
+            exact = description(base, merge, detail)
+            matching = next((item for item in statuses if item.get("context") == CONTEXT), None)
+            if (not matching or (matching.get("creator") or {}).get("login") != "layho"
+                    or (matching.get("state"), matching.get("description")) != (state, exact)):
+                status(token, repo, head, base, merge, state, detail)
+            if not finish_progress(token, repo, head, base, merge, state):
+                raise ValueError("Advisory terminal receipt is pending")
+        if state != "success":
+            report_keys = ("repository", "pr", "head", "base", "merge", "run_id",
+                           "state", "phase", "started_at", "finished_at", "failures")
+            save_report({"schema": 1, **{name: report[name] for name in report_keys}})
+
+    def flush(self, token):
+        if not self.routes and not (ROOT / "agent-service-receipts.sqlite3").exists():
+            return True
+        with self.database() as db:
+            pending = db.execute(
+                "SELECT * FROM terminal WHERE NOT direct OR NOT github ORDER BY checked, rowid LIMIT 20",
+            ).fetchall()
+        result = True
+        for row in pending:
+            with self.database() as db:
+                db.execute("UPDATE terminal SET checked=? WHERE run_id=?", (time.time_ns(), row["run_id"]))
+            report = json.loads(row["verified"] or row["local"])
+            try:
+                if row["verified"] is None:
+                    report = self.verify(token, report)
+                    with self.database() as db:
+                        db.execute("UPDATE terminal SET verified=? WHERE run_id=?",
+                                   (json.dumps(report), report["run_id"]))
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                result = False
+                print("Exact candidate verification pending; local MacCI result retained", flush=True)
+                continue
+            repo = report["repository"]
+            for destination in ("direct", "github"):
+                if row[destination]:
+                    continue
+                try:
+                    if destination == "direct":
+                        ack = self.request(repo, "results", report)
+                        if not ack or type(ack.get("sequence")) is not int or ack["sequence"] < 1:
+                            raise ValueError("Direct receipt was not durably acknowledged")
+                        update = "UPDATE terminal SET direct=1 WHERE run_id=?"
+                    else:
+                        self.mirror(token, report)
+                        update = "UPDATE terminal SET github=1 WHERE run_id=?"
+                    with self.database() as db:
+                        db.execute(update, (report["run_id"],))
+                except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, http.client.HTTPException):
+                    result = False
+                    print(f"MacCI {destination} receipt delivery pending; local result retained", flush=True)
+        with self.database() as db:
+            return result and db.execute(
+                "SELECT 1 FROM terminal WHERE NOT direct OR NOT github LIMIT 1",
+            ).fetchone() is None
+
+
 @contextmanager
 def receipt_lock():
     # Serialize senders, not tests. Never follow symlinks or accept shared locks.
@@ -957,16 +1240,21 @@ def receipt_lock():
         yield
 
 
+def flush_managed_receipts(token):
+    return ManagedReceipts().flush(token)
+
+
 def deliver_pending_reports(token):
     """Return true only when both channels report no outstanding delivery failure."""
     try:
         with receipt_lock():
             delivered = True
-            for deliver in (report_base_deployments, flush_reports):
+            destinations = (flush_managed_receipts, flush_reports) if ISOLATED else (flush_managed_receipts, report_base_deployments, flush_reports)
+            for deliver in destinations:
                 try:
                     if deliver(token) is not True:
                         delivered = False
-                except (OSError, ValueError, KeyError, TypeError):
+                except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
                     delivered = False
                     print('Receipt delivery deferred; retry next tick', flush=True)
             return delivered
@@ -977,16 +1265,43 @@ def deliver_pending_reports(token):
     return False
 
 
+def configure_isolated_route(path, repo):
+    global ROOT, REPOS, ISOLATED
+    if (not repo or not re.fullmatch(r"[a-z0-9_-]+/[a-z0-9_.-]+", repo)
+            or repo in REPOS or path.resolve() != path or path == ROOT):
+        raise ValueError("isolated MacCI requires a separate registered repository and root")
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("isolated MacCI root must be private")
+    routes = json.loads(private_receipt_file(path / "agent-service.json", 65536))
+    if not isinstance(routes, dict) or set(routes) != {repo}:
+        raise ValueError("isolated MacCI accepts exactly one managed repository")
+    ROOT, REPOS, ISOLATED = path, {repo: {"preview"}}, True
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--configure', action='store_true')
     parser.add_argument('--receipts-only', action='store_true', help='Attempt pending receipt delivery without Docker or candidate tests')
-    parser.add_argument('--repo', choices=REPOS)
+    parser.add_argument('--repo')
+    parser.add_argument('--isolated-root', type=Path)
+    parser.add_argument('--isolated-token-fd', type=int)
     parser.add_argument('--pr', type=int)
     parser.add_argument('--force', action='store_true')
     parser.add_argument('--lock-fd', type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument('--candidate', nargs=3, metavar=('HEAD', 'BASE', 'MERGE'))
     args = parser.parse_args()
+    if args.isolated_root is not None:
+        if args.configure or args.force or args.lock_fd is not None:
+            parser.error("isolated mode requires managed dispatch")
+        try:
+            configure_isolated_route(args.isolated_root, args.repo)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+    if args.isolated_token_fd is not None and (not ISOLATED or args.isolated_token_fd < 3):
+        parser.error("credential descriptor requires isolated MacCI")
+    if args.repo is not None and args.repo not in REPOS:
+        parser.error("repository is not registered for MacCI")
     if args.candidate is not None and (
         not args.repo or args.pr is None or not args.force or args.configure
         or not all(SHA.fullmatch(sha) for sha in args.candidate)
@@ -995,7 +1310,7 @@ def main():
     if (args.repo == 'layho/web-app-init-base-env' and args.pr is not None
             and args.lock_fd is None and args.candidate is None):
         parser.error('Preview targeted tests require a verified lock handoff or exact --candidate HEAD BASE MERGE')
-    if args.receipts_only and (args.configure or args.repo or args.pr is not None or args.force or args.lock_fd is not None):
+    if args.receipts_only and (args.configure or (args.repo and not ISOLATED) or args.pr is not None or args.force or args.lock_fd is not None):
         parser.error('--receipts-only cannot be combined with test or configuration options')
     os.umask(0o077)
     ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1013,13 +1328,12 @@ def main():
         parser.error('--pr requires --repo and a positive PR number')
     if args.lock_fd is not None and (args.configure or args.pr is None or not args.force):
         parser.error('--lock-fd requires an explicit forced PR test')
-    path = token_file()
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "r", encoding="ascii") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 512:
-            raise SystemExit("Unsafe token file permissions")
-        token = stream.read().strip()
+    if args.isolated_token_fd is not None:
+        with os.fdopen(args.isolated_token_fd, "rb") as stream:
+            token = stream.read(513).decode("ascii").strip()
+    else:
+        path = ROOT / "github-token" if ISOLATED else token_file()
+        token = private_receipt_file(path, 512).decode("ascii").strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{20,300}", token):
         raise SystemExit("Invalid credential format")
     # Receipt-only invocations never acquire the test worker lock.
@@ -1034,7 +1348,8 @@ def main():
             except (OSError, RuntimeError, subprocess.SubprocessError):
                 print('Docker unavailable; tests deferred, receipt delivery attempted', flush=True)
                 return 1
-            manual_requests = pending_preview_manual_requests() if args.pr is None else {}
+            managed = ManagedReceipts()
+            manual_requests = pending_preview_manual_requests() if args.pr is None and not ISOLATED else {}
             for repo in ([args.repo] if args.repo else REPOS):
                 if args.pr:
                     prs = [api(token, f'/repos/{repo}/pulls/{args.pr}')]
@@ -1073,7 +1388,9 @@ def main():
                         print(f'PR #{pr["number"]}: supplied candidate changed; no test dispatched', flush=True)
                         return 1
                     head, base, expected_merge = candidate
-                    request = manual_requests.get((pr.get("number"), head, base)) if repo == "layho/web-app-init-base-env" else None
+                    request = None
+                    if repo == "layho/web-app-init-base-env" and repo not in managed.routes:
+                        request = manual_requests.get((pr.get("number"), head, base))
                     request_matches = bool(request and (pr.get("user") or {}).get("login") == "layho"
                                            and request["head"] == head
                                            and request["base"] == base
@@ -1095,6 +1412,19 @@ def main():
                                             or not claim_preview_manual_request(request, candidate, statuses)):
                         print(f'PR #{pr["number"]}: manual request already claimed or local claim unavailable', flush=True)
                         continue
+                    binding = None
+                    if repo in managed.routes:
+                        # Managed candidates come from the project queue. Explicit
+                        # legacy Draft requests continue only on unmanaged profiles.
+                        if latest.get("draft") is not False:
+                            continue
+                        try:
+                            binding = managed.resolve(repo, pr["number"], candidate, token)
+                        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, http.client.HTTPException):
+                            print("Managed MacCI candidate lookup deferred", flush=True)
+                            continue
+                        if binding is None:
+                            continue
                     print(f'Testing {repo} PR #{pr["number"]}: {head} against {base}', flush=True)
                     status(token, repo, head, base, None, 'pending')
                     logfile = ROOT / f'{repo.replace("/", "--")}-{pr["number"]}-{head[:12]}-{base[:12]}.log'
@@ -1103,11 +1433,27 @@ def main():
                     with logfile.open('a', encoding='utf-8') as log:
                         offset=log.tell()
                         with Progress(token,repo,head,base,expected_merge) as progress:
-                            state, merge, detail = test_candidate(repo, pr, log, progress.update)
+                            state, merge, detail = test_candidate(repo, pr, log, progress.update,
+                                                                  token=token if ISOLATED else None)
                     # Restrict extraction to this attempt and a bounded tail.
-                    with logfile.open('rb') as stream:
-                        stream.seek(max(offset,logfile.stat().st_size-262144))
-                        diagnostic=failure_summary(stream.read(262144).decode("utf-8",errors="replace"),detail)
+                    try:
+                        with logfile.open("rb") as stream:
+                            stream.seek(max(offset, logfile.stat().st_size - 262144))
+                            diagnostic = failure_summary(stream.read(262144).decode("utf-8", errors="replace"), detail)
+                    except OSError:
+                        diagnostic = []
+                        print("MacCI failure summary unavailable; terminal result retained", flush=True)
+                    if binding is not None:
+                        if state == "success" and merge != expected_merge:
+                            state, detail = "error", "ref-changed"
+                        managed.persist({
+                            **binding, "run_id": run_id, "state": state, "phase": detail,
+                            "started_at": int(started), "finished_at": max(int(started), int(time.time())),
+                            "failures": diagnostic if detail != "ref-changed" else [],
+                        })
+                        deliver_pending_reports(token)
+                        print(f"{state}: {logfile}", flush=True)
+                        return 0 if state == "success" else 1
                     try:
                         latest = api(token, f'/repos/{repo}/pulls/{pr["number"]}')
                         unchanged = (test_requested(latest, explicit=explicit or request_matches) and current_candidate(token, repo, latest) == candidate)

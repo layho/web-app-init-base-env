@@ -6,6 +6,8 @@ import { HostOpsTasks } from './HostOpsTasks'
 import type { TaskApi } from './HostOpsTasks'
 import { HostOpsPolicy, HostOpsModules } from './HostOpsEvidence'
 import type { EvidenceApi } from './HostOpsEvidence'
+import { AgentPool } from './AgentPool'
+import type { AgentPoolApi } from './AgentPool'
 import { HostServiceConsole } from './HostServiceConsole'
 import type { LocalServiceApi } from './HostServiceConsole'
 
@@ -19,7 +21,7 @@ const serviceNames: Record<string,string> = {
   'macci.publish':'Main 发布协调器', 'macci.receipts':'回执发送器', 'panel.merge':'Panel 合并协调器',
 }
 
-export function HostOpsPage({load,taskApi,evidenceApi,serviceApi}: {load: (signal: AbortSignal) => Promise<HostResponse>; taskApi:TaskApi;evidenceApi:EvidenceApi;serviceApi:LocalServiceApi}) {
+export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,agentApi}: {load: (signal: AbortSignal) => Promise<HostResponse>; taskApi:TaskApi;evidenceApi:EvidenceApi;serviceApi:LocalServiceApi;agentApi:AgentPoolApi}) {
   const loader = useRef(load)
   loader.current = load
   const controller = useRef<AbortController | null>(null)
@@ -96,6 +98,7 @@ export function HostOpsPage({load,taskApi,evidenceApi,serviceApi}: {load: (signa
       {key:'services',label:'服务管理',children:tab==='services'?<HostServiceConsole api={serviceApi}/>:null},
       {key:'upgrade',label:'模块升级',children:tab==='upgrade'?<HostOpsModules api={evidenceApi}/>:null},
       {key:'records',label:'执行记录',children:tab==='records'?<HostOpsTasks api={taskApi} host={host?.host_id} online={host?.state==='online'} mode="records"/>:null},
+      {key:'agents',label:'Agent 资源池',children:tab==='agents'?<AgentPool api={agentApi}/>:null},
       {key:'security',label:'安全授权',children:tab==='security'?<HostOpsPolicy api={evidenceApi}/>:null},
     ]}/>
     <Typography.Text type="secondary">最近读取：{lastRead === null ? '未取得数据' : new Date(lastRead).toLocaleString('zh-CN',{hour12:false})} · 每15秒刷新一次</Typography.Text>

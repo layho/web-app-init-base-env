@@ -54,7 +54,8 @@ def candidate_accepted(sha):
                      "Accept": "application/vnd.github+json",
                      "User-Agent": "foundation-runtime-updater"},
         )
-        with build_opener(NoRedirect()).open(req, timeout=20) as response:
+        opener = build_opener(NoRedirect())
+        with upgrade.github_open(req, lambda outbound: opener.open(outbound, timeout=20)) as response:
             rows = json.load(response)
         if not isinstance(rows, list) or len(rows) > 100:
             raise ValueError("Invalid acceptance issue listing")

@@ -111,7 +111,8 @@ def write_api(token, path, method, payload):
                                "Accept": "application/vnd.github+json",
                                "Content-Type": "application/json",
                                "User-Agent": "macci-main-publish"})
-    with build_opener(m.NoRedirect()).open(request, timeout=20) as stream:
+    opener = build_opener(m.NoRedirect())
+    with m.github_open(request, lambda outbound: opener.open(outbound, timeout=20)) as stream:
         return json.load(stream)
 
 

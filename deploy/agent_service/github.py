@@ -1,0 +1,139 @@
+"""Poll eligible GitHub Issues for an enrolled project's configured sources."""
+
+import argparse
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+from urllib.error import HTTPError
+from urllib.parse import quote, urlencode
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from .client import request
+from app.github_budget import open_github
+
+PAGE_SIZE = 100
+MAX_PAGES = 50
+MAX_PAGE_BYTES = 16 * 1024 * 1024
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def utc_stamp(value):
+    return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def github_page(repo, parameters, token, *, budget_connection=None):
+    repo_path = "/".join(quote(part, safe="") for part in repo.split("/"))
+    url = f"https://api.github.com/repos/{repo_path}/issues?{urlencode(parameters)}"
+    headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    opener = build_opener(NoRedirect())
+    with open_github(Request(url, headers=headers), lambda outbound: opener.open(outbound, timeout=20),
+                     consumer="source", connection=budget_connection) as reply:
+        data = reply.read(MAX_PAGE_BYTES + 1)
+        has_next = 'rel="next"' in reply.headers.get("Link", "")
+    if len(data) > MAX_PAGE_BYTES:
+        raise RuntimeError("GitHub Issues page exceeds the configured response limit")
+    issues = json.loads(data)
+    if not isinstance(issues, list):
+        raise RuntimeError("unexpected GitHub Issues response")
+    return issues, has_next
+
+
+def event_from_issue(repo, source, issue):
+    if not isinstance(issue, dict):
+        raise RuntimeError("unexpected GitHub Issue row")
+    number = issue.get("number")
+    labels = issue.get("labels", [])
+    if issue.get("state") != "open" or "pull_request" in issue or issue.get("state_reason") == "duplicate":
+        return None
+    if type(number) is not int or number < 1 or not isinstance(labels, list):
+        raise RuntimeError("unexpected GitHub Issue identity")
+    names = {label["name"].lower() for label in labels
+             if isinstance(label, dict) and isinstance(label.get("name"), str)}
+    if source["scope"] not in names:
+        return None
+    title, body = issue.get("title"), issue.get("body") or ""
+    if not isinstance(title, str) or not isinstance(body, str):
+        raise RuntimeError("unexpected GitHub Issue content")
+    payload = {
+        "url": f"https://github.com/{repo}/issues/{number}",
+        "title": title[:256],
+        "body": body[:4200],
+    }
+    identity = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    return {"source": source["id"], "event_id": identity, "external_id": str(number), "payload": payload}
+
+
+def poll(socket, application_token, github_token=None, *, fetch=github_page, clock=None):
+    def call(path, **kwargs):
+        return request(socket, "/v1/" + path, token=application_token, **kwargs)
+
+    sources = call("sources")["sources"]
+    counts = {}
+    for source in sources:
+        if source["kind"] != "github":
+            continue
+        # Overlap for equal timestamps and GitHub visibility delays. The service
+        # returns the same durable event identity when a page is read again.
+        started = clock() if clock else datetime.now(timezone.utc)
+        query = {"state": "open", "labels": source["scope"], "sort": "updated",
+                 "direction": "asc", "per_page": PAGE_SIZE}
+        if source["since"]:
+            cursor = datetime.fromisoformat(source["since"].replace("Z", "+00:00"))
+            query["since"] = utc_stamp(cursor - timedelta(minutes=2))
+        count = 0
+        for page in range(1, MAX_PAGES + 1):
+            parameters = {**query, "page": page}
+            if fetch is github_page:
+                issues, has_next = fetch(source["location"], parameters, github_token,
+                                         budget_connection=(socket, application_token))
+            else:
+                issues, has_next = fetch(source["location"], parameters, github_token)
+            for issue in issues:
+                event = event_from_issue(source["location"], source, issue)
+                if event is not None:
+                    call("events", data=event)
+                    count += 1
+            if not has_next:
+                break
+        else:
+            raise RuntimeError("GitHub Issues scan exceeded its page limit; cursor remains unchanged")
+        call("sources/cursor", data={"source": source["id"], "since": utc_stamp(started)})
+        counts[source["id"]] = count
+    return counts
+
+
+def read_token(path):
+    details = path.lstat()
+    if (not stat.S_ISREG(details.st_mode) or details.st_uid != os.geteuid()
+            or details.st_mode & 0o077 or details.st_size > 512):
+        raise RuntimeError("unsafe credential file")
+    return path.read_text(encoding="ascii").strip()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--socket", type=Path, required=True)
+    parser.add_argument("--application-token-file", type=Path, required=True)
+    parser.add_argument("--github-token-file", type=Path)
+    args = parser.parse_args()
+    try:
+        application_token = read_token(args.application_token_file)
+        github_token = read_token(args.github_token_file) if args.github_token_file else None
+        print(json.dumps(poll(args.socket, application_token, github_token)))
+    except HTTPError as error:
+        parser.exit(1, f"GitHub Issues API returned HTTP {error.code}; cursor remains unchanged\n")
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.exit(1, f"Issue polling failed: {type(error).__name__}\n")
+
+
+if __name__ == "__main__":
+    main()

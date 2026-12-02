@@ -352,12 +352,39 @@ def github(path, *, query=None, payload=None, token=None):
                   headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
                            "User-Agent": "foundation-upgrade-scheduler", "Content-Type": "application/json"})
     try:
-        with build_opener(NoRedirect()).open(req, timeout=20) as response:
+        opener = build_opener(NoRedirect())
+        with github_open(req, lambda outbound: opener.open(outbound, timeout=20), critical=payload is not None) as response:
             return json.loads(response.read(8 * 1024 * 1024 + 1))
     except HTTPError as exc:
         raise ValueError("GitHub API returned HTTP " + str(exc.code)) from None
     except (URLError, OSError, ValueError):
         raise ValueError("GitHub API request failed") from None
+
+
+def github_open(outbound, opener, *, critical=False):
+    if os.getenv("BASE_GITHUB_BUDGET_ENABLED") != "true":
+        return opener(outbound)
+    # The installed scheduler lives outside the repository. Its optional
+    # budget client is served by the root-installed runtime generation.
+    local = Path(__file__).resolve().parents[2]
+    root = Path("/usr/local/libexec/base-agent")
+    if (local / "deploy" / "app-init").resolve() == Path(__file__).resolve().parent:
+        release = local
+    else:
+        release = (root / "current").resolve(strict=True)
+        if release.parent != root or not re.fullmatch(r"[0-9a-f]{64}", release.name):
+            raise OSError("invalid installed GitHub budget client")
+        for path in (release / "app" / "github_budget.py", release / "app" / "__init__.py",
+                     release / "app" / "agent_service_client.py", release / "app", release, *release.parents):
+            info = path.lstat()
+            if info.st_uid != 0 or info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode):
+                raise OSError("unsafe installed GitHub budget client")
+    sys.path.insert(0, str(release))
+    try:
+        from app.github_budget import open_github
+        return open_github(outbound, opener, consumer="upgrade", critical=critical)
+    finally:
+        sys.path.remove(str(release))
 
 
 def pull_rows(repository, *, state="open", branch=None, token=None):

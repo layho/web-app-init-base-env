@@ -1,5 +1,11 @@
 # 当前版本计划
 
+## V0.7.0 — #231 开发中
+- 启动基线为 Main/Preview `09fc3b6f2446a1d16e0e296367aafb9b1d7d419b`，#267 已合并。
+- [#231 最新正文](https://github.com/layho/web-app-init-base-env/issues/231) 定义 W01–W05 和实际验收。先隔离验证单 Codex 闭环，再扩展多 Agent、多应用和管理界面。
+- 责任 Agent 自查、自测、修复。精确 MacCI 测试通过自动部署 Preview，用户验收后按授权策略发布。现有宿主授权和正式运行复核继续执行。
+- 下列旧版本记录保留当时状态。
+
 ## V0.2.15 — GitHub 已正式发布，实机补验待完成
 - 正式 main/preview：6c003cf333172256e0a4272c258a08c539d59306
 - #185 已合并。GitHub Actions run 45805346630 完整回归通过。

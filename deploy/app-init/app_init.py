@@ -94,8 +94,8 @@ def copy_foundation(source, target, repository, title, domain, port, label):
         "app/development_tasks.py", "app/foundation_version.py", "app/upgrade_status.py", "app/feedback_progress.py",
         "app/admin_settings.py", "app/feedback_delivery.py", "app/manual_pr_actions.py",
         "app/preview_macci_target.py",
-        "app/pr_conflict_controls.py", "app/pr_draft_controls.py", "app/hostops.py", "app/host_service_console.py", "app/hostops_tasks.py", "app/integration_diagnostics.py", "app/integration_queue.py", "app/module_sdk.py", "app_modules/__init__.py", "app_modules/registry.py",
-        "app/pr_tracking.py", "app/request_limits.py", "app/feedback_attachments.py", "app/release_acceptance.py", "app/main.py", "app/models.py", "app/operations.py",
+        "app/pr_conflict_controls.py", "app/pr_draft_controls.py", "app/hostops.py", "app/agent_pool.py", "app/agent_service_client.py", "app/host_service_console.py", "app/hostops_tasks.py", "app/integration_diagnostics.py", "app/integration_queue.py", "app/module_sdk.py", "app_modules/__init__.py", "app_modules/registry.py",
+        "app/pr_tracking.py", "app/request_limits.py", "app/feedback_attachments.py", "app/release_acceptance.py", "app/github_budget.py", "app/main.py", "app/models.py", "app/operations.py",
         "migrations/002_admin_sessions.sql", "migrations/003_feedback.sql",
         "scripts/apply_migrations.py", "scripts/hash_admin_password.py", "scripts/sync_feedback.py",
         "scripts/sync_development_tasks.py", "deploy/macmini/manage.sh", "deploy/macmini/acceptance.py",
@@ -679,6 +679,19 @@ def enroll_foundation_scheduler(root, meta):
     return True
 
 
+def discover_agent_service(root, meta):
+    """Discover a pre-authorized host registration without requiring an Agent."""
+    sys.path.insert(0, str(SOURCE))
+    try:
+        from deploy.agent_service.enrollment import discover
+    finally:
+        sys.path.pop(0)
+    status, _identity = discover(meta, root / ".git" / "agent-service-token")
+    if status not in ("registered", "unavailable"):
+        print(f"公共 Agent Service 未接入（{status}），应用仍可手动运行。", flush=True)
+    return status
+
+
 def application_directory(home: Path, repo_name: str) -> Path:
     slug = repo_name.replace("/", "--")
     preferred = home / "Projects" / "app-init" / slug
@@ -756,6 +769,7 @@ def main():
                 with initialization_lock(apps / ".init-lock"):
                     verify_public(root, domain, git(root, "rev-parse", "HEAD"), username, password, repo_name)
                     enroll_foundation_scheduler(root, meta)
+                    discover_agent_service(root, meta)
                 return 0
         config = None
         if not args.seed_only:
@@ -792,6 +806,7 @@ def main():
                 sync_rollback_test_fix(root)
                 deploy(root, meta, password, username, token, config)
                 enroll_foundation_scheduler(root, meta)
+                discover_agent_service(root, meta)
         return 0
     except (RuntimeError, OSError, ValueError, KeyError, EOFError, subprocess.SubprocessError) as error:
         print(f"初始化中止：{error}", file=sys.stderr)

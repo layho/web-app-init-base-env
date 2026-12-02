@@ -32,7 +32,8 @@ def api(path, *, method="GET", payload=None):
                   headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
                            "Content-Type": "application/json", "User-Agent": "foundation-upgrade-auto-merge"})
     try:
-        with build_opener(upgrade.NoRedirect()).open(req, timeout=12) as response:
+        opener = build_opener(upgrade.NoRedirect())
+        with upgrade.github_open(req, lambda outbound: opener.open(outbound, timeout=12), critical=True) as response:
             result = response.read(1024 * 1024 + 1)
             if len(result) > 1024 * 1024:
                 raise ValueError("Oversized API response")
@@ -181,7 +182,8 @@ def graphql_ready(node_id):
                   headers={"Authorization": "Bearer " + upgrade.read_token(),
                            "Content-Type": "application/json", "User-Agent": "foundation-upgrade-auto-merge"})
     try:
-        with build_opener(upgrade.NoRedirect()).open(req, timeout=12) as resp:
+        opener = build_opener(upgrade.NoRedirect())
+        with upgrade.github_open(req, lambda outbound: opener.open(outbound, timeout=12), critical=True) as resp:
             outcome = json.load(resp)
         if outcome.get("errors"):
             # Only recognized error categories, never raw GraphQL messages.

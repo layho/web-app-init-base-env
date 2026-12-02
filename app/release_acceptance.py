@@ -13,6 +13,8 @@ from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
+from .github_budget import BudgetDeferred, json_read
+
 REPO = "layho/web-app-init-base-env"
 OWNER = REPO.split("/", 1)[0]
 CONTEXT = "macmini/isolated-tests-v1"
@@ -79,7 +81,7 @@ def github_http_error(exc):
     return prefix + "：GitHub 请求失败"
 
 
-def github(path, data=None):
+def github(path, data=None, *, consumer="delivery"):
     token = github_token()
     if not token:
         raise AcceptanceError("GH-TOKEN-MISSING：运行服务未配置 GitHub Token")
@@ -92,8 +94,14 @@ def github(path, data=None):
     delays = (0.5, 1.0) if data is None else ()
     for attempt in range(len(delays) + 1):
         try:
-            with build_opener(NoRedirect()).open(request, timeout=8) as response:
-                return json.load(response)
+            opener = build_opener(NoRedirect())
+            return json_read(request, lambda outbound: opener.open(outbound, timeout=8),
+                             consumer=consumer, critical=consumer == "delivery")
+        except BudgetDeferred as exc:
+            message = "GH-BUDGET：宿主 GitHub 请求延后"
+            if exc.retry_at is not None:
+                message += "；恢复时间 " + datetime.fromtimestamp(exc.retry_at, timezone.utc).isoformat()
+            raise AcceptanceError(message) from None
         except HTTPError as exc:
             reason = github_http_error(exc)
             retryable = exc.code in (500, 502, 503, 504)

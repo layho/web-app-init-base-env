@@ -244,3 +244,43 @@ def test_no_token_fails_before_any_request(monkeypatch):
     with pytest.raises(d.DraftReleaseError, match="GH-TOKEN-MISSING"):
         d.github("/branches/preview")
     assert calls == []
+
+
+def test_v070_ready_after_local_test_without_test_receipt_or_review():
+    head = "a" * 40
+    repo = "owner/isolated-app"
+    pull = dict(number=7, state="open", draft=True, user={"login": "test-author"},
+                node_id="PR_test", head={"sha": head, "repo": {"full_name": repo}},
+                base={"ref": "preview", "repo": {"full_name": repo}})
+
+    def mutate(node):
+        assert node == "PR_test"
+        pull["draft"] = False
+        raise d.DraftReleaseError("response lost")
+
+    args = dict(read_pull=lambda _number: pull, change_draft=mutate, number=7, repository=repo,
+                branch="preview", author="test-author", expected_head=head, local_check_head=head,
+                paused=False)
+    assert d.promote_development_ready(**args) == {"ready": True, "head": head, "changed": True}
+    assert d.promote_development_ready(**args) == {"ready": True, "head": head, "changed": False}
+
+
+def test_v070_ready_rejects_pause_and_head_drift():
+    head = "a" * 40
+    repo = "owner/isolated-app"
+    pull = dict(number=7, state="open", draft=True, user={"login": "test-author"},
+                node_id="PR_test", head={"sha": "b" * 40, "repo": {"full_name": repo}},
+                base={"ref": "preview", "repo": {"full_name": repo}})
+
+    def mutate(_):
+        pytest.fail("No mutation is allowed on a superseded or paused candidate")
+
+    args = dict(read_pull=lambda _number: pull, change_draft=mutate, number=7, repository=repo,
+                branch="preview", author="test-author", expected_head=head, local_check_head=head,
+                paused=False)
+    with pytest.raises(d.DraftReleaseError, match="候选已变化"):
+        d.promote_development_ready(**args)
+    with pytest.raises(d.DraftReleaseError, match="任务已暂停"):
+        d.promote_development_ready(**{**args, "paused": True})
+    with pytest.raises(d.DraftReleaseError, match="本地测试"):
+        d.promote_development_ready(**{**args, "local_check_head": "c" * 40})

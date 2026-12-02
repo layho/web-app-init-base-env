@@ -4,13 +4,14 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from fastapi.testclient import TestClient
 
-from app import auth, hostops
+from app import agent_pool, auth, hostops
 from app.main import app
 from app.hostops_tasks import TaskStore, TaskConflict
 
 
 @pytest.fixture
-def store(tmp_path):
+def store(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_pool, "scope_available", lambda scope: scope == "controller")
     tmp_path.chmod(0o700)
     return TaskStore(tmp_path)
 

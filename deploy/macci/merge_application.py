@@ -39,7 +39,8 @@ def api(token, repo, path):
                       headers={"Authorization": "Bearer " + token,
                                "Accept": "application/vnd.github+json",
                                "User-Agent": "macci-app-main-merge"})
-    with build_opener(base.NoRedirect()).open(request, timeout=20) as stream:
+    opener = build_opener(base.NoRedirect())
+    with base.github_open(request, lambda outbound: opener.open(outbound, timeout=20)) as stream:
         return json.load(stream)
 
 

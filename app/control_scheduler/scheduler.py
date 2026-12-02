@@ -97,7 +97,8 @@ class Scheduler:
     MACCI_PROOF = False
 
     def __init__(self, root, auth, events, *, clock=None, repo_id: str, producer_id: str = "w04-scheduler",
-                 stream_id: str = "w04-scheduler:task", event_authority: str = "agent"):
+                 stream_id: str = "w04-scheduler:task", event_authority: str = "agent",
+                 delivery_flow: str = "legacy"):
         self.root = Path(root)
         self.auth = auth
         self.events = events
@@ -110,6 +111,9 @@ class Scheduler:
         self.repo_id = repo_id
         self.producer_id = producer_id
         self.stream_id = stream_id
+        if delivery_flow not in {"legacy", "v070"}:
+            raise ValueError("invalid scheduler delivery flow")
+        self.delivery_flow = delivery_flow
         self.store = Store(self.root)
 
     @classmethod
@@ -417,7 +421,7 @@ class Scheduler:
             raise SchedulerError("SCHEDULER_BYPASS_DENIED", "this phase is not claimed directly", extra={"pinned_pr_ignored": pinned_pr is not None})
         if phase in TASK_PHASES:
             return self._claim_task(version=version, phase=phase, caller=caller, fault=fault)
-        if phase not in CHAIN_PHASES:
+        if phase not in CHAIN_PHASES or (self.delivery_flow == "v070" and phase == "review"):
             raise SchedulerError("SCHEMA_UNSUPPORTED", "phase is not in the contract", status=422)
         with self._write() as db:
             self._require_active(db, version)
@@ -800,6 +804,7 @@ class Scheduler:
     def _write(self):
         with self.store.transaction() as db:
             self._bind_repo_in(db)
+            self._bind_delivery_flow(db)
             yield db
 
     def _compare_fence(self, db, chain, *, operation_id, expected_revision, digest) -> None:
@@ -875,6 +880,18 @@ class Scheduler:
         bound = {row["repo_id"] for row in rows}
         if bound != {self.repo_id}:
             raise ValueError("scheduler repo binding does not match this repository")
+
+    def _bind_delivery_flow(self, db) -> None:
+        # Persist the active flow. Reopening with a changed default must not
+        # silently reinterpret in-flight legacy work.
+        stored = db.execute("SELECT value FROM meta WHERE key = 'delivery_flow'").fetchone()
+        flow = 1 if self.delivery_flow == "v070" else 0
+        if stored is None:
+            if flow and db.execute("SELECT 1 FROM versions LIMIT 1").fetchone():
+                raise ValueError("existing scheduler work requires an explicit delivery flow handoff")
+            db.execute("INSERT INTO meta VALUES ('delivery_flow', ?)", (flow,))
+        elif stored["value"] != flow:
+            raise ValueError("scheduler delivery flow differs from persisted policy")
 
     def query_board(self, *, app_id: str, task_ids: set[str], limit: int = 50, after: str | None = None) -> dict:
         """Read this repository's tasks and chains. The ledger is not migrated."""
@@ -1408,11 +1425,12 @@ class Scheduler:
     def _phase_ready(self, row, phase: str, resume: bool = False) -> bool:
         evidence = _load(row["evidence_json"])
         if resume and phase == "test" and row["state"] in {"OPEN", "TESTING"} and row["queue"] == "READY" and row["candidate_id"]:
-            return True
+            return self.delivery_flow != "v070" or "develop" in evidence
         if phase in {"develop", "review", "test"}:
             if row["state"] != "OPEN" or row["queue"] != "READY" or not row["candidate_id"]:
                 return False
-            needed = {"review": "develop", "test": "review"}.get(phase)
+            test_prerequisite = "develop" if self.delivery_flow == "v070" else "review"
+            needed = {"review": "develop", "test": test_prerequisite}.get(phase)
             if needed and needed not in evidence:
                 return False
             return phase not in evidence

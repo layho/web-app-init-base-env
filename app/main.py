@@ -11,6 +11,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from . import admin_settings, auth, development_tasks, feedback_progress, feedback_delivery, foundation_version, operations, pr_tracking, pr_conflict_controls, manual_pr_actions, release_acceptance, pr_draft_controls
+from .github_budget import core_retry_at
 from .db import get_db
 from . import feedback_attachments
 from .models import UserFeedback
@@ -343,6 +344,9 @@ def list_development_tasks(response: Response, refresh: bool = False):
     response.headers["Cache-Control"] = "no-store"
     from scripts.sync_development_tasks import refresh_status, active_refresh_status
     result = development_tasks.snapshot()
+    retry = core_retry_at()
+    if retry is not None:
+        result["github_retry_at"] = retry
     if pr_tracking.enabled():
         result["refresh_status"] = refresh_status()
         result["active_refresh_status"] = active_refresh_status()
@@ -381,6 +385,9 @@ def list_development_tasks(response: Response, refresh: bool = False):
 @app.post("/api/v1/development-tasks/active-refresh", status_code=202)
 def request_active_refresh(request: Request, db: Session = Depends(get_db)):
     auth.authorize_session(request, db)
+    retry = core_retry_at()
+    if retry is not None:
+        raise HTTPException(429, {"retry_at": retry, "reason": "github_budget"})
     if not pr_tracking.enabled():
         raise HTTPException(503, "No verified repository")
     from scripts.sync_development_tasks import enqueue_active_refresh
@@ -392,6 +399,9 @@ def request_active_refresh(request: Request, db: Session = Depends(get_db)):
 @app.post("/api/v1/development-tasks/refresh", status_code=202)
 def request_task_refresh(request: Request, db: Session = Depends(get_db), full: bool = False):
     auth.authorize_session(request, db)
+    retry = core_retry_at()
+    if retry is not None:
+        raise HTTPException(429, {"retry_at": retry, "reason": "github_budget"})
     if not pr_tracking.enabled():
         raise HTTPException(503, "No verified repository")
     from scripts.sync_development_tasks import enqueue_refresh
@@ -555,6 +565,8 @@ mount_modules(app, MODULES)
 # HTML is never reusable across deployments; hashed assets keep normal caching.
 class FoundationStaticFiles(StaticFiles):
     async def get_response(self, path, scope):
+        if path.rstrip("/") == "hostops":
+            path = "index.html"
         response = await super().get_response(path, scope)
         if path in {"", ".", "index.html"} or response.headers.get("content-type","").startswith("text/html"):
             response.headers["Cache-Control"] = "no-store, max-age=0"

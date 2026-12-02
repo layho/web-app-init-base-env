@@ -37,7 +37,7 @@ type DevelopmentTask = {
 
 type PRRecord = { head_branch?: string | null; base_branch?: string | null; number: number; title: string; url: string; head: string; base: string | null; test: {state: string; receipt_diagnostic?: ReceiptDiagnostic; started_at?: string; finished_at?: string; duration_seconds?: number | null; phase?: string; tested_merge?: string | null; progress?: {phase:string;heartbeat_at:string;heartbeat_stale:boolean;elapsed_seconds:number}|null; failure_report?: {run_id:string; failures:{file:string;category:string;test?:string;line?:number;column?:number}[]}|null}; head_status?: {state: string; at: string | null}; log?: {pytest: Record<string, number> | null; phase: string} | null; merge_state: string; merge_blocked?: boolean; mergeability?: string; conflict?: {blocked: boolean; base_sha: string; candidate_files: string[]; file_scope: string; reason: string | null}; merged_at: string | null; merge_sha: string | null; deployment: {state: string; at: string | null} }
 type PRTracking = { active_synced_at?: string; history_synced_at?: string|null; running_sha?: string | null; synced_at: string | null; stale: boolean; prs: PRRecord[]; repository?: string; branch?: string; can_release_draft?: boolean; manual_actions_available?: boolean }
-export type TaskSnapshot = { active_refresh_status?: {state:string;reason?:string;updated_at?:string;first_failed_at?:string;last_success_at?:string|null}; refresh_status?: {state: string; token_health_checked_at?: string | null; phase?: string; requests?: number; elapsed_seconds?: number; reason?: string; token_health?: Record<string, {state:string; reason?:string; login?:string; permission?:string; remaining?:number; limit?:number; permissions?:Record<string,boolean>; elapsed_seconds?:number}>}; synced_at: string | null; stale: boolean; tasks: DevelopmentTask[]; pr_tracking?: PRTracking }
+export type TaskSnapshot = { github_retry_at?: number | null; active_refresh_status?: {state:string;reason?:string;updated_at?:string;first_failed_at?:string;last_success_at?:string|null}; refresh_status?: {state: string; token_health_checked_at?: string | null; phase?: string; requests?: number; elapsed_seconds?: number; reason?: string; token_health?: Record<string, {state:string; reason?:string; login?:string; permission?:string; remaining?:number; limit?:number; permissions?:Record<string,boolean>; elapsed_seconds?:number}>}; synced_at: string | null; stale: boolean; tasks: DevelopmentTask[]; pr_tracking?: PRTracking }
 
 export function taskCategory(t: DevelopmentTask) {
     const stage=t.delivery_status ?? ''
@@ -155,7 +155,7 @@ function FailureReceiptPanel({row,stale,api,onRefresh}:{row:PRRecord;stale:boole
   </Card>
 }
 
-function PRTrackingPage({data, tasks, onRefresh, onReleaseDraft, onRequestRepair, failureApi, selectedNumber, setSelectedNumber}: {failureApi:FailureApi;data: PRTracking; tasks: DevelopmentTask[]; onRefresh: () => void; onReleaseDraft: (number: number, head: string) => Promise<void>; onRequestRepair: (number: number, head: string, base: string) => Promise<{url: string; created: boolean}>; selectedNumber:number|null; setSelectedNumber:(number:number|null)=>void}) {
+function PRTrackingPage({data, tasks, onRefresh, cooling, onReleaseDraft, onRequestRepair, failureApi, selectedNumber, setSelectedNumber}: {failureApi:FailureApi;data: PRTracking; tasks: DevelopmentTask[]; onRefresh: () => void; cooling: boolean; onReleaseDraft: (number: number, head: string) => Promise<void>; onRequestRepair: (number: number, head: string, base: string) => Promise<{url: string; created: boolean}>; selectedNumber:number|null; setSelectedNumber:(number:number|null)=>void}) {
   const [prSearch,setPrSearch]=useState('')
   const visiblePRs=[...data.prs].filter(p=>matchesSearch(prSearch,[p.number,p.title,p.head,p.base,p.merge_sha,p.head_branch,p.base_branch,ciLabels[p.test.state],phaseLabels[p.test.phase??''],mergeLabels[p.merge_state],deployLabels[p.deployment.state],...tasks.filter(t=>t.pr_numbers?.includes(p.number)).flatMap(t=>[t.number,t.title,t.owner])])).sort((a,b)=>Number(['open','draft'].includes(b.merge_state))-Number(['open','draft'].includes(a.merge_state))||b.number-a.number)
   const [repairNumber, setRepairNumber] = useState<number | null>(null)
@@ -258,7 +258,7 @@ function PRTrackingPage({data, tasks, onRefresh, onReleaseDraft, onRequestRepair
             description={<Flex vertical gap={4}>
               <Typography.Text>{detail.hint}</Typography.Text>
               <Typography.Text type="secondary">来源：{selected.test.receipt_diagnostic?.source === 'github_raw_statuses' ? 'GitHub 原始状态' : '未记录'}；时间：{formatDate(selected.test.receipt_diagnostic?.at ?? null)}。仅诊断，不触发部署。</Typography.Text>
-              <Space><Button size="small" onClick={onRefresh}>立即同步</Button><Typography.Link href={selected.url} target="_blank" rel="noreferrer">核对 PR</Typography.Link></Space>
+              <Space><Button size="small" disabled={cooling} onClick={onRefresh}>立即同步</Button><Typography.Link href={selected.url} target="_blank" rel="noreferrer">核对 PR</Typography.Link></Space>
             </Flex>} />
         })()}
         <Space wrap>
@@ -298,6 +298,8 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
   const [urgency,setUrgency]=useState('all')
   const [healthOpen,setHealthOpen]=useState(false)
   const [expanded,setExpanded]=useState<Record<string,number>>({})
+  const retryAt = data?.github_retry_at
+  const cooling = Boolean(retryAt && retryAt * 1000 > Date.now())
   const category = taskCategory
   const priority:Record<string,number>={blocked:0,review:1,testing:2,active:3,todo:4,done:5,closed:6}
   const lanes=[{key:'blocked',label:'受阻 / 失败'},{key:'todo',label:'待开发'},{key:'active',label:'开发中'},{key:'testing',label:'测试中'},{key:'review',label:'待验收 / 发布'},{key:'done',label:'已完成'},{key:'closed',label:'已关闭'}]
@@ -344,8 +346,9 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
   })
   const tasks = <Flex vertical gap={8} className="task-dashboard">
       <Space wrap size={8}><Typography.Text type="secondary">运行 SHA：{data?.pr_tracking?.running_sha?.slice(0,10)??'未核实'} · 同步：{formatDate(data?.synced_at??null)}</Typography.Text><Tag color={data?.stale?'warning':'default'}>{data?.stale?'数据过期':'最近记录'}</Tag><Button size="small" danger={healthBad} onClick={()=>setDiagnosticsOpen(true)}>同步及异常诊断</Button></Space>
-      {activeSync?.state==='failed'&&<Alert type="error" showIcon message="活跃任务同步失败 · 保留已有记录" description={activeSync.reason??'原因未记录'} action={<Button size="small" onClick={onRefresh}>重试同步</Button>}/>}
-      {(sync?.state==='failed'||sync?.state==='interrupted')&&<Alert type="error" showIcon message="历史任务同步失败 · 保留已有记录" description={sync.reason??'同步中断，原因未记录'} action={<Button size="small" onClick={onRefresh}>重试同步</Button>}/>}
+      {cooling && retryAt && <Alert type="warning" showIcon message="GitHub API 冷却中，继续显示最近记录" description={'预计 ' + new Date(retryAt * 1000).toLocaleString() + ' 自动恢复同步'}/>}
+      {activeSync?.state==='failed'&&<Alert type="error" showIcon message="活跃任务同步失败 · 保留已有记录" description={activeSync.reason??'原因未记录'} action={<Button size="small" disabled={cooling} onClick={onRefresh}>重试同步</Button>}/>}
+      {(sync?.state==='failed'||sync?.state==='interrupted')&&<Alert type="error" showIcon message="历史任务同步失败 · 保留已有记录" description={sync.reason??'同步中断，原因未记录'} action={<Button size="small" disabled={cooling} onClick={onRefresh}>重试同步</Button>}/>}
       <Drawer title="同步及异常诊断" open={diagnosticsOpen} onClose={()=>setDiagnosticsOpen(false)} width="min(600px,100vw)">
         <Flex vertical gap={8}>
       {sync && sync.state !== 'unknown' && <Alert showIcon
@@ -426,9 +429,9 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
           {title:'操作',width:92,render:(_,r)=><Button type="link" size="small" onClick={()=>r.kind!=='task'&&r.tracked?setPRDetail(r.tracked.number):setTaskSelected(taskKey(r.task))}>查看详情</Button>},
         ]}/></>}
     </Flex>
-  return <Card className="task-page" title={<div className="task-heading"><strong>开发任务</strong><small>追踪开发、测试、验收与发布的完整交付链路</small></div>} extra={<Button icon={<ReloadOutlined/>} onClick={onRefresh} loading={loading} disabled={syncing}>{syncing ? "同步中" : "立即同步"}</Button>}>
+  return <Card className="task-page" title={<div className="task-heading"><strong>开发任务</strong><small>追踪开发、测试、验收与发布的完整交付链路</small></div>} extra={<Button icon={<ReloadOutlined/>} onClick={onRefresh} loading={loading} disabled={syncing || cooling}>{cooling ? "额度冷却中" : syncing ? "同步中" : "立即同步"}</Button>}>
     {tasks}
-    {data?.pr_tracking && <div style={{marginTop:8}}><PRTrackingPage tasks={data.tasks} data={data.pr_tracking} onRefresh={onRefresh} onReleaseDraft={onReleaseDraft} onRequestRepair={onRequestRepair} failureApi={failureApi} selectedNumber={prDetail} setSelectedNumber={setPRDetail}/></div>}
+    {data?.pr_tracking && <div style={{marginTop:8}}><PRTrackingPage tasks={data.tasks} data={data.pr_tracking} onRefresh={onRefresh} cooling={cooling} onReleaseDraft={onReleaseDraft} onRequestRepair={onRequestRepair} failureApi={failureApi} selectedNumber={prDetail} setSelectedNumber={setPRDetail}/></div>}
     <Drawer title={selectedTask ? '#' + selectedTask.number + ' · 完整交付链路' : '交付链路'}
       open={taskSelected !== null} onClose={() => setTaskSelected(null)} width="min(720px, 100vw)">
       {selectedTask ? <Flex vertical gap="middle">

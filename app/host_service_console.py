@@ -26,6 +26,7 @@ SERVICES = {
     "updater": ("Preview 部署更新器", ("com.layho.basepreview.updater",), 300, "run", ("update.out.log", "update.err.log", "com.layho.basepreview.updater.out", "com.layho.basepreview.updater.err")),
     "publish": ("Main 发布协调器", ("com.layho.macci-main-publish",), 60, "run", ("main-publish.log", "main-publish.stderr.log")),
     "receipts": ("MacCI 回执发送器", ("com.layho.macci-receipt-delivery",), 60, "run", ("receipt-delivery.log", "receipt-delivery.stderr.log")),
+    "agent-service": ("公共 Agent 服务", ("com.layho.base-agent",), None, "restart", ()),
     "hostops": ("HostOps Agent", ("com.layho.hostops.agent",), None, "restart", ("agent.log", "agent.stderr.log", "hostops.log", "hostops.stderr.log")),
 }
 RUNTIME_IDS = {"macci", "preview", "publish", "receipts"}
@@ -42,7 +43,7 @@ def stamp(value):
 
 def run_launchctl(*args):
     return subprocess.run(["/bin/launchctl", *args], stdin=subprocess.DEVNULL,
-                          capture_output=True, text=True, timeout=4, check=False)
+                          capture_output=True, text=True, timeout=15 if args and args[0] == "kickstart" else 4, check=False)
 
 
 def probe(labels):

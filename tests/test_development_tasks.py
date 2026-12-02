@@ -681,7 +681,7 @@ def test_active_sync_failure_is_durable_and_keeps_existing_snapshot(tmp_path, mo
            "synced_at":(datetime.now(timezone.utc)-timedelta(minutes=1)).isoformat(),
            "prs":[{"number":265,"merge_state":"open"}]}
     path.write_text(json.dumps(saved))
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise OSError("private detail")
     monkeypatch.setattr(sync_development_tasks.release_acceptance,"github",fail)
     assert sync_development_tasks.refresh_active()==1

@@ -1,0 +1,1010 @@
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+
+import pytest
+
+from deploy.agent_service.client import RequestError, ServiceUnavailable, request as ipc
+from deploy.agent_service.enrollment import discover
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def service(request):
+    # macOS limits Unix-domain paths to 103 bytes.
+    with TemporaryDirectory(dir="/private/tmp" if sys.platform == "darwin" else "/tmp") as temp:
+        root = Path(temp)
+        socket = root / "agent.sock"
+        state = root / "state"
+        state.mkdir(mode=0o700)
+        controller = secrets.token_urlsafe(32)
+        credential = root / "controller"
+        credential.touch(mode=0o600)
+        credential.write_text(controller)
+        command = [sys.executable, "-m", "deploy.agent_service.server", "--state", str(state),
+                   "--socket", str(socket), "--host", "test-host"]
+        if getattr(request, "param", False):
+            guards = root / "guards"
+            guards.mkdir(mode=0o750)
+            command += ["--execution-guards", str(guards)]
+        processes = []
+
+        def start(bootstrap=False):
+            args = command + (["--controller-token-file", str(credential)] if bootstrap else [])
+            proc = subprocess.Popen(args, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            processes.append(proc)
+            for _ in range(150):
+                if proc.poll() is not None:
+                    pytest.fail(proc.stderr.read().decode())
+                try:
+                    if ipc(socket, "/v1/health") == {"protocol": 1}:
+                        return proc
+                except ServiceUnavailable:
+                    time.sleep(0.02)
+            pytest.fail("local service did not start")
+
+        def call(route, *, token=controller, **data):
+            return ipc(socket, "/v1/" + route, token=token, data=data or None)
+
+        def provision(project, env, repo):
+            binding = dict(project=project, environment=env)
+            call("register", **binding, repository=repo)
+            token = call("credential", **binding, enabled=True)["token"]
+            with pytest.raises(RequestError, match="must enroll"):
+                call("identity", token=token)
+            call("enroll", token=token, repository=repo, environment=env)
+            return token
+
+        process = start(bootstrap=True)
+        try:
+            yield call, provision, process, start, socket, command
+        finally:
+            for proc in processes:
+                if proc.poll() is None:
+                    proc.terminate()
+                proc.wait(timeout=5)
+                proc.stderr.close()
+
+
+def test_project_scopes_and_credential_revocation(service):
+    call, provision, _, _, _, _ = service
+    a = provision("a", "preview", "example/a")
+    main = provision("a", "main", "example/a")
+    b = provision("b", "preview", "example/b")
+    call("source", project="a", source="issues", kind="github", location="example/a",
+         scope="agent-ready", environment="preview")
+    call("source", project="b", source="issues", kind="github", location="example/b",
+         scope="agent-ready", environment="preview")
+    fields = dict(source="issues", event_id="event-1", external_id="22", payload={"title": "Task"})
+    first = call("events", token=a, **fields)
+    second = call("events", token=b, **fields)
+    assert first["task"] != second["task"]
+    with pytest.raises(RequestError, match="event missing"):
+        call("events/ack", token=b, sequence=first["sequence"])
+    with pytest.raises(RequestError, match="source is not authorized"):
+        call("events", token=main, **fields)
+    with pytest.raises(RequestError, match="out of scope"):
+        call("resources", token=a)
+    assert call("identity", token=a) == {
+        "host": "test-host", "project": "a", "environment": "preview", "repository": "example/a",
+    }
+    call("credential", project="a", environment="preview", enabled=False)
+    with pytest.raises(RequestError) as error:
+        call("identity", token=a)
+    assert error.value.status == 401
+
+
+def test_source_and_project_identity_do_not_change(service):
+    call, provision, _, _, _, _ = service
+    provision("a", "preview", "example/repo")
+    provision("b", "preview", "example/repo")
+    source = dict(source="issues", kind="github", location="Example/Repo",
+                  scope="agent-ready", environment="preview")
+    call("source", project="a", **source)
+    call("source", project="a", **source)
+    with pytest.raises(RequestError, match="source ownership"):
+        call("source", project="b", **source)
+    with pytest.raises(RequestError, match="repository differs"):
+        call("register", project="a", environment="main", repository="example/other")
+
+
+def test_concurrent_ingest_restart_and_idempotent_acknowledgment(service):
+    call, provision, process, start, _, _ = service
+    token = provision("a", "standalone", "example/repo")
+    call("source", project="a", source="feedback", kind="feedback", location="https://example.com/feedback",
+         scope="agent-ready", environment="standalone")
+    event = dict(source="feedback", event_id="event-1", external_id="22", payload={"title": "Task"})
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: call("events", token=token, **event), range(8)))
+    assert all(result == results[0] for result in results)
+    process.kill()
+    process.wait(timeout=5)
+    start()
+    assert call("events", token=token)["events"] == [{**results[0], **event}]
+    changed = {**event, "payload": {"title": "different"}}
+    with pytest.raises(RequestError, match="identity already used"):
+        call("events", token=token, **changed)
+    assert call("events", token=token, **{**changed, "event_id": "event-2"})["task"] == results[0]["task"]
+    for _ in range(2):
+        call("events/ack", token=token, sequence=results[0]["sequence"])
+    assert len(call("events", token=token)["events"]) == 1
+
+
+def test_single_daemon_resources_and_optional_app_init_discovery(service):
+    call, provision, _, _, socket, command = service
+    with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as duplicate:
+        _, stderr = duplicate.communicate(timeout=5)
+        assert duplicate.returncode != 0, stderr
+    assert call("resources") == {"concurrency": 1, "accounts": [], "agents": []}
+    call("resources", account="account1", concurrency=2)
+    for agent in ("first", "second"):
+        call("resources", agent=agent, vendor="codex", account="account1", model=None, effort=None, enabled=True)
+    assert len(call("resources")["agents"]) == 2
+    token = provision("a", "standalone", "example/a")
+    meta = {"repository": "example/a"}
+    grant = socket.parent / "app"
+    assert discover(meta, grant, socket) == ("not_configured", None)
+    grant.write_text(token)
+    os.chmod(grant, 0o600)
+    assert discover(meta, grant, socket)[0] == "registered"
+    assert discover({"repository": "example/b"}, grant, socket) == ("registration_mismatch", None)
+    assert discover(meta, grant, socket.parent / "missing") == ("unavailable", None)
+
+
+def test_github_polling_leaves_cursor_at_last_success_and_filters_ineligible_rows(service):
+    from datetime import datetime, timezone
+
+    from deploy.agent_service.github import poll
+
+    call, provision, _, _, socket, _ = service
+    app = provision("a", "preview", "example/a")
+    call("source", project="a", source="issues", kind="github", location="example/a",
+         scope="agent-ready", environment="preview")
+    row = {"number": 42, "state": "open", "title": "new feature", "body": "requirements",
+           "updated_at": "2025-12-01T00:00:00Z", "labels": [{"name": "agent-ready"}]}
+
+    def incomplete(repo, query, _token):
+        assert repo == "example/a"
+        if query["page"] == 2:
+            raise OSError("interrupted")
+        return [row], True
+
+    with pytest.raises(OSError, match="interrupted"):
+        poll(socket, app, fetch=incomplete)
+    assert call("sources", token=app)["sources"][0]["since"] is None
+    assert len(call("events", token=app)["events"]) == 1
+
+    def complete(repo, query, _token):
+        assert query["labels"] == "agent-ready"
+        return [row, {**row, "number": 13, "pull_request": {}},
+                {**row, "number": 14, "state": "closed"},
+                {**row, "number": 15, "labels": []}], False
+
+    now = datetime(2025, 12, 1, 0, 0, 10, tzinfo=timezone.utc)
+    assert poll(socket, app, fetch=complete, clock=lambda: now) == {"issues": 1}
+    assert call("sources", token=app)["sources"][0]["since"] == "2025-12-01T00:00:10Z"
+    # Updating comments changes GitHub's timestamp without creating a new request.
+    row["updated_at"] = "2025-12-01T00:00:11Z"
+    poll(socket, app, fetch=complete, clock=lambda: now)
+    events = call("events", token=app)["events"]
+    assert len(events) == 1 and events[0]["external_id"] == "42"
+
+
+def test_explicit_feedback_mirror_mapping_stays_in_project(service):
+    call, provision, _, _, _, _ = service
+    token = provision("app", "preview", "example/a")
+    provision("other", "preview", "example/b")
+    for app, version in (("app", "a"), ("other", "b")):
+        call("source", project=app, source="issues", kind="github", location=f"example/{version}",
+             scope="agent-ready", environment="preview")
+    call("source", project="app", source="feedback", kind="feedback", location="https://example.com/feedback",
+         scope="agent-ready", environment="preview")
+    opened = call("events", token=token, source="feedback", external_id="f33", event_id="open", payload={})
+    with pytest.raises(RequestError, match="missing from this project"):
+        call("source/link", project="other", source="issues", external_id="33", task=opened["task"])
+    call("source/link", project="app", source="issues", external_id="33", task=opened["task"])
+    mirror = call("events", token=token, source="issues", external_id="33", event_id="mirror-created", payload={})
+    assert mirror["task"] == opened["task"]
+
+
+def test_periodic_poll_retry_is_independent_and_resumes_after_failure(tmp_path):
+    from deploy.agent_service.polling import reconcile
+
+    tokens = (tmp_path / "token1", tmp_path / "token2")
+    for token in tokens:
+        token.touch(mode=0o600)
+        token.write_text(token.name)
+    calls = []
+
+    class Stop:
+        ticks = 0
+
+        def is_set(self):
+            return self.ticks > 120
+
+        def wait(self, _seconds):
+            self.ticks += 1
+
+    stop = Stop()
+
+    def poll_once(_socket, token, _github):
+        calls.append((stop.ticks, token))
+        if token == "token1" and stop.ticks == 0:
+            raise RuntimeError("upstream failed")
+
+    reconcile(tmp_path / "unused.sock", [(token, None) for token in tokens], stop,
+              clock=lambda: stop.ticks, poll_once=poll_once)
+    assert calls == [(0, "token1"), (0, "token2"), (60, "token1"), (60, "token2"),
+                     (120, "token1"), (120, "token2")]
+
+
+def test_mac_ci_results_require_runner_scope_and_keep_superseded_evidence(service):
+    call, provision, process, start, _, _ = service
+    app = provision("a", "preview", "example/a")
+    other = provision("b", "preview", "example/b")
+    call("source", project="a", source="issues", kind="github", location="example/a",
+         scope="agent-ready", environment="preview")
+    task = call("events", token=app, source="issues", external_id="1", event_id="opened", payload={})["task"]
+    runner = call("macci/credential", project="a", environment="preview", enabled=True)["token"]
+    other_runner = call("macci/credential", project="b", environment="preview", enabled=True)["token"]
+    candidate = dict(repository="example/a", project="a", environment="preview", task=task,
+                     pr=12, head="1" * 40, base="2" * 40, merge="3" * 40, tree="4" * 40)
+    assert call("macci/candidate", **candidate) == call("macci/candidate", **candidate)
+    exact = {k: candidate[k] for k in ("repository", "pr", "head", "base", "merge", "tree")}
+    assert call("macci/resolve", token=runner, **exact) == candidate
+    report = dict(candidate, run_id="a" * 32, state="failure", phase="pytest-failed",
+                  started_at=1, finished_at=2, failures=[])
+    with pytest.raises(RequestError, match="out of scope"):
+        call("macci/results", token=app, **report)
+    with pytest.raises(RequestError, match="out of scope"):
+        call("macci/results", token=other_runner, **report)
+    with pytest.raises(RequestError, match="does not match"):
+        call("macci/results", token=runner, **{**report, "tree": "f" * 40})
+    first = call("macci/results", token=runner, **report)
+    process.kill()
+    process.wait(timeout=5)
+    start()
+    assert call("macci/results", token=runner, **report) == first
+    assert call("macci/results", token=app)["results"] == [{**first, "current": True, **report}]
+    assert call("macci/results", token=other)["results"] == []
+    latest = dict(candidate, head="5" * 40, merge="6" * 40, tree="7" * 40)
+    call("macci/candidate", **latest)
+    with pytest.raises(RequestError, match="not queued"):
+        call("macci/resolve", token=runner, **exact)
+    assert call("macci/results", token=app)["results"][0]["current"] is False
+    with pytest.raises(RequestError, match="different result"):
+        call("macci/results", token=runner, **dict(report, state="success", phase="passed"))
+    terminal = dict(report, **latest)
+    terminal.update(run_id="b" * 32, state="success", phase="passed")
+    second = call("macci/results", token=runner, **terminal)
+    with pytest.raises(RequestError, match="missing"):
+        call("macci/results/ack", token=other, sequence=second["sequence"])
+    call("macci/results/ack", token=app, sequence=first["sequence"])
+    assert call("macci/results", token=app)["results"] == [{**second, "current": True, **terminal}]
+
+
+def test_installed_runner_contract_delivers_without_retesting_on_mirror_failure(service, tmp_path, monkeypatch):
+    from deploy.macci import runner
+
+    call, provision, process, start, socket, _ = service
+    repo = "layho/web-app-init-base-env"
+    app = provision("base", "preview", repo)
+    call("source", project="base", source="issues", kind="github", location=repo,
+         scope="agent-ready", environment="preview")
+    task = call("events", token=app, source="issues", external_id="1", event_id="opened", payload={})["task"]
+    token = call("macci/credential", project="base", environment="preview", enabled=True)["token"]
+    binding = dict(repository=repo, project="base", environment="preview", task=task, pr=12,
+                   head="1" * 40, base="2" * 40, merge="3" * 40, tree="4" * 40)
+    call("macci/candidate", **binding)
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    secret_path = tmp_path / "runner-token"
+    secret_path.touch(mode=0o600)
+    secret_path.write_text(token)
+    routes = tmp_path / "agent-service.json"
+    routes.touch(mode=0o600)
+    import json
+    routes.write_text(json.dumps({repo: {"socket": str(socket), "token_file": str(secret_path)}}))
+
+    worker = runner.ManagedReceipts()
+    candidate = binding["head"], binding["base"], binding["merge"]
+    upstream_broken = True
+
+    def upstream(_token, path, _data=None):
+        if path.endswith("/git/commits/" + candidate[2]):
+            if upstream_broken:
+                raise OSError("network interrupted")
+            return {"parents": [{"sha": candidate[1]}, {"sha": candidate[0]}],
+                    "tree": {"sha": binding["tree"]}}
+        if path.endswith("/branches/preview"):
+            return {"commit": {"sha": candidate[1]}}
+        if path.endswith("/pulls/12"):
+            return {"head": {"sha": candidate[0], "repo": {"full_name": repo}},
+                    "base": {"sha": candidate[1], "ref": "preview"}, "merge_commit_sha": candidate[2],
+                    "state": "open", "draft": False, "author_association": "OWNER", "number": 12}
+        if "/statuses" in path:
+            raise OSError("GitHub mirror unavailable")
+        pytest.fail(path)
+
+    monkeypatch.setattr(runner, "api", upstream)
+    upstream_broken = False
+    assert worker.resolve(repo, 12, candidate, "github-token") == binding
+    receipt = {**binding, "run_id": "a" * 32, "state": "success", "phase": "passed",
+               "started_at": 1, "finished_at": 2, "failures": []}
+    worker.persist(receipt)
+    upstream_broken = True
+    assert not worker.flush("github-token")
+    assert call("macci/results", token=app)["results"] == []
+    process.kill()
+    process.wait(timeout=5)
+    start()
+    upstream_broken = False
+    worker = runner.ManagedReceipts()
+    assert worker.resolve(repo, 12, candidate, "github-token") is None
+    assert not worker.flush("github-token")
+    first = call("macci/results", token=app)["results"]
+    assert len(first) == 1 and first[0]["run_id"] == receipt["run_id"]
+
+    mirrored = []
+    monkeypatch.setattr(runner.ManagedReceipts, "mirror", lambda _self, _token, row: mirrored.append(row))
+
+    def unexpected_direct(*_args):
+        pytest.fail("acknowledged direct receipt must not be resent")
+
+    monkeypatch.setattr(runner.ManagedReceipts, "request", unexpected_direct)
+    assert worker.flush("github-token")
+    assert mirrored == [receipt]
+    assert call("macci/results", token=app)["results"] == first
+
+
+def test_managed_fetch_retries_only_acknowledged_exact_transport_failures(tmp_path, monkeypatch):
+    from deploy.macci import runner
+
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.setattr(runner, "api", lambda *_: {"tree": {"sha": "4" * 40}})
+    repo = "example/a"
+    candidate = tuple(char * 40 for char in "123")
+    identity = dict(repository=repo, pr=1, head=candidate[0], base=candidate[1],
+                    merge=candidate[2], tree="4" * 40, project="a", environment="preview", task="7")
+    monkeypatch.setattr(runner.ManagedReceipts, "request", lambda *_: identity)
+    worker = runner.ManagedReceipts()
+    for index in range(3):
+        assert worker.resolve(repo, 1, candidate, "token") == identity
+        report = {**identity, "run_id": str(index) * 32, "phase": "fetch-failed"}
+        worker.persist(report)
+        assert worker.resolve(repo, 1, candidate, "token") is None
+        with worker.database() as db:
+            import json
+            db.execute("UPDATE terminal SET verified=?, direct=1 WHERE run_id=?",
+                       (json.dumps(report), report["run_id"]))
+        assert worker.resolve(repo, 1, candidate, "token") is None
+        with worker.database() as db:
+            db.execute("UPDATE terminal SET github=1 WHERE run_id=?", (report["run_id"],))
+        worker = runner.ManagedReceipts()
+    assert worker.resolve(repo, 1, candidate, "token") is None
+    with worker.database() as db:
+        assert db.execute("SELECT COUNT(*) FROM fetch_attempts").fetchone()[0] == 2
+        assert db.execute("SELECT run_id FROM terminal").fetchone()[0] == "2" * 32
+
+
+def test_isolated_fetch_uses_scoped_child_credentials_without_argv_or_traces(tmp_path, monkeypatch):
+    import base64
+    import io
+    from deploy.macci import runner
+
+    monkeypatch.setattr(runner, "ISOLATED", True)
+    calls = []
+    monkeypatch.setattr(runner, "run", lambda command, _log, **kw: calls.append((command, kw["env"])))
+    token = "scoped-test-credential"
+    runner.fetch_merge_ref(tmp_path, "example/a", 1, io.StringIO(), {
+        "GIT_CURL_VERBOSE": "1", "GIT_TRACE_CURL": "1", "GIT_CONFIG_PARAMETERS": "inherited",
+        "HTTPS_PROXY": "http://localhost:7897",
+    }, token=token)
+    [(args, env)] = calls
+    assert args[-2:] == ["https://github.com/example/a.git", "refs/pull/1/merge"]
+    assert token not in " ".join(args)
+    assert env["GIT_CONFIG_VALUE_1"] == "Authorization: Basic " + base64.b64encode(
+        ("x-access-token:" + token).encode()).decode()
+    assert env["GIT_CONFIG_VALUE_2"] == "false"
+    assert set(env).isdisjoint({"GIT_CURL_VERBOSE", "GIT_TRACE_CURL", "GIT_CONFIG_PARAMETERS"})
+    assert env["HTTPS_PROXY"] == "http://localhost:7897"
+
+
+def test_execution_routes_current_macci_failure_to_original_session(service, tmp_path):
+    from deploy.agent_service.codex import Turn
+    from deploy.agent_service.executor import run_once
+
+    call, provision, _, _, socket, _ = service
+    app = provision("a", "preview", "example/a")
+    other = provision("b", "preview", "example/b")
+    call("resources", account="account1", concurrency=1)
+    for agent in ("codex1", "codex2"):
+        call("resources", agent=agent, vendor="codex", account="account1", model=None, effort=None, enabled=True)
+    worker = call("execution/credential", agent="codex1", enabled=True)["token"]
+    second = call("execution/credential", agent="codex2", enabled=True)["token"]
+    for project, agent in (("a", "codex1"), ("a", "codex2"), ("b", "codex2")):
+        call("execution/grant", project=project, environment="preview", agent=agent, enabled=True)
+    call("source", project="a", source="issues", kind="github", location="example/a",
+         scope="ready", environment="preview")
+    call("execution/automatic", project="a", environment="preview", enabled=True)
+    origin = call("events", token=app, source="issues", external_id="4", event_id="opened",
+                  payload={"title": "Add feature"})
+    with pytest.raises(RequestError, match="outside this application"):
+        call("execution/request", token=other, sequence=origin["sequence"])
+    task_dir = tmp_path / "a" / "preview" / origin["task"]
+    (task_dir / ".git").mkdir(parents=True)
+    session = "11111111-1111-1111-1111-111111111111"
+    observed = []
+
+    def worker_turn(_binary, worktree, _home, _codex_home, prompt, **options):
+        assert worktree == task_dir
+        assert "Add feature" in prompt
+        assert ipc(socket, "/v1/execution/claim", token=second, data={})["assignment"] is None
+        options["on_session"](session)
+        observed.append((prompt, options["session"]))
+        return Turn(session, "changed", {})
+
+    kwargs = dict(workspace_root=tmp_path, binary=tmp_path, home=tmp_path,
+                  codex_home=tmp_path, run_turn=worker_turn)
+    result = run_once(socket, worker, **kwargs)
+    assert result["outcome"] == "completed"
+    job = call("execution/request", token=app, sequence=origin["sequence"])
+    assert result["execution"] == job["execution"]
+
+    candidate = dict(repository="example/a", project="a", environment="preview", task=origin["task"],
+                     pr=4, head="a" * 40, base="b" * 40, merge="c" * 40, tree="d" * 40)
+    call("macci/candidate", **candidate)
+    runner = call("macci/credential", project="a", environment="preview", enabled=True)["token"]
+    failure = dict(candidate, run_id="e" * 32, state="failure", phase="pytest-failed",
+                   started_at=1, finished_at=2, failures=[{"test": "test_triggered"}])
+    call("macci/results", token=runner, **failure)
+    call("macci/results", token=runner, **failure)
+    assert ipc(socket, "/v1/execution/claim", token=second, data={})["reason"] == "empty"
+    repair = run_once(socket, worker, **kwargs)
+    assert repair["execution"] != job["execution"]
+    assert repair["outcome"] == "completed"
+    assert [item[1] for item in observed] == [None, session]
+    assert "test_triggered" in observed[1][0]
+    newer = {**candidate, "head": "f" * 40, "merge": "1" * 40}
+    call("macci/candidate", **newer)
+    call("macci/results", token=runner, **{**failure, "run_id": "2" * 32})
+    assert ipc(socket, "/v1/execution/claim", token=worker, data={})["reason"] == "empty"
+
+
+def test_checked_worker_scopes_mac_ci_handoff_to_actual_committed_head(service, tmp_path):
+    import subprocess
+
+    from deploy.agent_service.codex import Turn
+    from deploy.agent_service.executor import run_once
+    from deploy.agent_service.project import git, task_branch
+
+    call, provision, _, _, socket, _ = service
+    app = provision("checked", "preview", "example/checked")
+    other = provision("other", "preview", "example/other")
+    call("resources", account="shared", concurrency=1)
+    call("resources", agent="codex", vendor="codex", account="shared", model=None, effort=None, enabled=True)
+    worker = call("execution/credential", agent="codex", enabled=True)["token"]
+    call("execution/grant", project="checked", environment="preview", agent="codex", enabled=True)
+    call("source", project="checked", source="issues", kind="github", location="example/checked",
+         scope="ready", environment="preview")
+    source = call("events", token=app, source="issues", external_id="7", event_id="opened", payload={})
+    call("execution/request", token=app, sequence=source["sequence"])
+    branch = task_branch(source["task"])
+    checkout = tmp_path / "checked" / "preview" / source["task"]
+    checkout.mkdir(parents=True)
+    git(checkout, "init", "-b", branch)
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "-c", "user.name=Test",
+                    "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
+                    "commit", "--allow-empty", "-m", "seed"], check=True)
+    session = "11111111-1111-1111-1111-111111111111"
+
+    def make_change(_binary, worktree, *_args, **options):
+        (worktree / "feature.txt").write_text("tested")
+        options["on_session"](session)
+        return Turn(session, "changed", {})
+
+    outcome = run_once(
+        socket, worker, workspace_root=tmp_path, home=tmp_path, binary=tmp_path, codex_home=tmp_path,
+        run_turn=make_change, check_command=[sys.executable, "-c",
+            "from pathlib import Path; assert Path('feature.txt').read_text() == 'tested'"],
+    )
+    head = git(checkout, "rev-parse", "HEAD")
+    assert call("execution/checked", token=app)["jobs"] == [
+        {"id": outcome["execution"], "task": source["task"], "checked_head": head}
+    ]
+    exact = dict(pr=7, head=head, base="b" * 40, merge="c" * 40, tree="d" * 40)
+    with pytest.raises(RequestError, match="scoped local check"):
+        call("execution/delivered", token=other, id=outcome["execution"], candidate=exact)
+    with pytest.raises(RequestError, match="scoped local check"):
+        call("execution/delivered", token=app, id=outcome["execution"], candidate={**exact, "head": "f" * 40})
+    accepted = call("execution/delivered", token=app, id=outcome["execution"], candidate=exact)
+    assert call("execution/delivered", token=app, id=outcome["execution"], candidate=exact) == accepted
+    assert call("execution/checked", token=app)["jobs"] == []
+
+
+def test_development_owner_handoff_is_persistent_and_requires_drain(service):
+    call, provision, process, start, socket, _ = service
+    binding = dict(project="scope", environment="preview")
+    app = provision("scope", "preview", "example/repo")
+    call("source", **binding, source="issues", kind="github", location="example/repo", scope="ready")
+    call("execution/automatic", **binding, enabled=True)
+    assert call("execution/handoff", **binding, expected=None, owner="source") == {"owner": "source"}
+    item = call("events", token=app, source="issues", external_id="1", event_id="first", payload={})
+    with pytest.raises(RequestError, match="does not own"):
+        call("execution/request", token=app, sequence=item["sequence"])
+    with pytest.raises(RequestError, match="drain"):
+        call("execution/handoff", **binding, expected="source", owner="project")
+    call("resources", account="shared", concurrency=1)
+    call("resources", agent="codex", vendor="codex", account="shared", model=None, effort=None, enabled=True)
+    worker = call("execution/credential", agent="codex", enabled=True)["token"]
+    call("execution/grant", **binding, agent="codex", enabled=True)
+    job = ipc(socket, "/v1/execution/claim", token=worker, data={})["assignment"]
+    fence = {key: job[key] for key in ("id", "generation", "lease")}
+    call("execution/finish", token=worker, **fence, outcome="completed")
+    assert call("execution/handoff", **binding, expected="source", owner="project") == {"owner": "project"}
+    process.terminate()
+    process.wait(timeout=5)
+    start()
+    item = call("events", token=app, source="issues", external_id="2", event_id="second", payload={})
+    assert ipc(socket, "/v1/execution/claim", token=worker, data={})["assignment"] is None
+    call("execution/request", token=app, sequence=item["sequence"])
+    assert ipc(socket, "/v1/execution/claim", token=worker, data={})["assignment"]["task"] == item["task"]
+
+
+def test_w04_per_project_slot_blocks_competing_candidates_and_allows_replay(service):
+    call, provision, _, _, socket, _ = service
+    app = provision("queue", "preview", "example/queue")
+    other = provision("other", "preview", "example/queue")
+    binding = dict(project="queue", environment="preview")
+    call("source", **binding, source="issues", kind="github", location="example/queue", scope="ready")
+    call("resources", account="shared", concurrency=1)
+    call("resources", agent="codex", vendor="codex", account="shared", model=None, effort=None, enabled=True)
+    worker = call("execution/credential", agent="codex", enabled=True)["token"]
+    call("execution/grant", **binding, agent="codex", enabled=True)
+    checked = []
+    for number in (1, 2):
+        event = call("events", token=app, source="issues", external_id=str(number),
+                     event_id=f"event-{number}", payload={})
+        call("execution/request", token=app, sequence=event["sequence"])
+        job = ipc(socket, "/v1/execution/claim", token=worker, data={})["assignment"]
+        fence = {key: job[key] for key in ("id", "generation", "lease")}
+        candidate = dict(pr=number, head=str(number) * 40, base="b" * 40,
+                         merge=("c" if number == 1 else "d") * 40, tree="e" * 40)
+        call("execution/checked", token=worker, head=candidate["head"], **fence)
+        checked.append((job, candidate))
+    first, second = checked
+    initial = call("execution/delivered", token=app, id=first[0]["id"], candidate=first[1])
+    assert call("execution/checked", token=app)["jobs"] == []
+    with pytest.raises(RequestError, match="owns the project delivery slot"):
+        call("execution/delivered", token=app, id=second[0]["id"], candidate=second[1])
+    assert call("macci/published", token=app, merge=first[1]["merge"]) == {"released": False}
+    runner = call("macci/credential", **binding, enabled=True)["token"]
+    call("macci/results", token=runner, **binding, **first[1], repository="example/queue",
+         task=first[0]["task"], run_id="a" * 32, state="success", phase="passed",
+         started_at=1, finished_at=2, failures=[])
+    assert call("macci/published", token=other, merge=first[1]["merge"]) == {"released": False}
+    assert call("macci/published", token=app, merge=first[1]["merge"]) == {"released": True}
+    assert call("execution/delivered", token=app, id=first[0]["id"], candidate=first[1]) == initial
+    assert call("execution/checked", token=app)["jobs"][0]["id"] == second[0]["id"]
+    assert "candidate" in call("execution/delivered", token=app, id=second[0]["id"], candidate=second[1])
+
+
+def test_w04_worker_shares_capacity_fairly_across_project_backlogs(service):
+    call, provision, _, _, socket, _ = service
+    call("resources", account="shared", concurrency=1)
+    call("resources", agent="codex", vendor="codex", account="shared", model=None, effort=None, enabled=True)
+    worker = call("execution/credential", agent="codex", enabled=True)["token"]
+    for name, count in (("first", 2), ("second", 1)):
+        repo = f"example/{name}"
+        app = provision(name, "preview", repo)
+        binding = dict(project=name, environment="preview")
+        call("execution/grant", **binding, agent="codex", enabled=True)
+        call("source", **binding, source="issues", kind="github", location=repo, scope="ready")
+        for index in range(count):
+            event = call("events", token=app, source="issues", event_id=f"event-{index}",
+                         external_id=str(index), payload={})
+            call("execution/request", token=app, sequence=event["sequence"])
+    claimed = []
+    for _ in range(3):
+        job = ipc(socket, "/v1/execution/claim", token=worker, data={})["assignment"]
+        claimed.append(job["project"])
+        fence = {key: job[key] for key in ("id", "generation", "lease")}
+        call("execution/finish", token=worker, **fence, outcome="completed")
+    assert claimed == ["first", "second", "first"]
+
+
+def provision_recovery(service):
+    call, provision, _, _, socket, _ = service
+    binding = {"project": "recovery", "environment": "preview"}
+    app = provision("recovery", "preview", "example/recovery")
+    call("source", **binding, source="issues", kind="github", location="example/recovery", scope="ready")
+    call("resources", concurrency=3)
+    tokens = {}
+    for account in ("shared", "backup"):
+        call("resources", account=account, concurrency=2)
+    for name, account in (("first", "shared"), ("sibling", "shared"), ("backup", "backup")):
+        call("resources", agent=name, vendor="codex", account=account, model=None, effort=None, enabled=True)
+        tokens[name] = call("execution/credential", agent=name, enabled=True)["token"]
+        call("execution/grant", **binding, agent=name, enabled=True)
+    event = call("events", token=app, source="issues", external_id="1", event_id="open", payload={})
+    call("execution/request", token=app, sequence=event["sequence"])
+    original = ipc(socket, "/v1/execution/claim", token=tokens["first"], data={})["assignment"]
+    return call, tokens, original
+
+
+def test_quota_backoff_applies_to_whole_account_and_other_account_claims(service):
+    call, tokens, original = provision_recovery(service)
+    socket = service[4]
+    fence = {key: original[key] for key in ("id", "generation", "lease")}
+    call("execution/heartbeat", token=tokens["first"], **fence, session="11111111-1111-1111-1111-111111111111")
+    assert call("execution/defer", token=tokens["first"], **fence, reason="provider_quota") == {"state": "pending"}
+    sibling = ipc(socket, "/v1/execution/claim", token=tokens["sibling"], data={})
+    assert sibling == {"assignment": None, "reason": "account_cooldown"}
+    replacement = ipc(socket, "/v1/execution/claim", token=tokens["backup"], data={})["assignment"]
+    assert replacement["id"] == original["id"]
+    assert replacement["recovered_from"] == "provider_quota"
+    assert replacement["generation"] == original["generation"] + 1
+    assert replacement["session"] is None
+    with pytest.raises(RequestError, match="expired"):
+        call("execution/finish", token=tokens["first"], **fence, outcome="completed")
+
+
+@pytest.mark.parametrize("service", [True], indirect=True)
+def test_expired_worker_is_reclaimed_only_after_inherited_guard_released(service):
+    import sqlite3
+
+    from deploy.agent_service.execution import hold_guard
+
+    call, tokens, original = provision_recovery(service)
+    socket = service[4]
+    guard = original["guard"]
+    path = socket.parent / "guards" / guard["path"]
+    with hold_guard(path, guard["inode"]) as descriptor:
+        # This child inherits the workspace guard, as the provider CLI does.
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                 pass_fds=(descriptor,))
+    try:
+        with sqlite3.connect(socket.parent / "state/state.sqlite3") as db:
+            db.execute("UPDATE executions SET expires=1 WHERE id=?", (original["id"],))
+        assert ipc(socket, "/v1/execution/claim", token=tokens["backup"], data={})["assignment"] is None
+    finally:
+        child.terminate()
+        child.wait(timeout=3)
+    replacement = ipc(socket, "/v1/execution/claim", token=tokens["backup"], data={})["assignment"]
+    assert replacement["guard"] == guard
+    assert replacement["recovered_from"] == "executor_interrupted"
+    assert replacement["generation"] == original["generation"] + 1
+    fence = {key: original[key] for key in ("id", "generation", "lease")}
+    with pytest.raises(RequestError, match="expired"):
+        call("execution/finish", token=tokens["first"], **fence, outcome="completed")
+
+
+def test_web_pool_actions_and_exact_acceptance_use_scoped_service_tokens(service, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app import auth
+    from app.main import app as web
+
+    call, provision, _, _, socket, _ = service
+    web_token = provision("web", "preview", "example/web")
+    other_token = provision("other", "preview", "example/other")
+    root = socket.parent
+    scoped = root / "web-token"
+    scoped.touch(mode=0o600)
+    scoped.write_text(web_token)
+    monkeypatch.setenv("BASE_AGENT_SOCKET", str(socket))
+    monkeypatch.setenv("BASE_AGENT_APP_TOKEN_FILE", str(scoped))
+    monkeypatch.delenv("BASE_AGENT_CONTROLLER_TOKEN_FILE", raising=False)
+    web_route = "/api/hostops/v1/agent-pool"
+    client = TestClient(web)
+    assert client.get(web_route + "/project").status_code == 401
+    assert client.get(web_route + "/capabilities").status_code == 401
+    monkeypatch.setattr(auth, "authorize_session", lambda *_: "admin")
+    capability = web_route + "/capabilities"
+    assert client.get(capability).json() == {"host_management": False, "application_agent": True}
+    for path in ("hosts", "policy", "modules", "local-services", "local-services/macci/logs", "tasks", "audit", "integration-audit"):
+        assert client.get("/api/hostops/v1/" + path).status_code == 403
+    assert client.post("/api/hostops/v1/local-services/macci/action", json={"action": "run"}).status_code == 403
+    assert client.get(web_route).status_code == 503
+    assert client.get(web_route + "/project").json()["project"] == "web"
+    monkeypatch.setenv("BASE_AGENT_CONTROLLER_TOKEN_FILE", str(scoped))
+    assert client.get(capability).json() == {"host_management": False, "application_agent": True}
+    monkeypatch.setenv("BASE_AGENT_CONTROLLER_TOKEN_FILE", str(root / "controller"))
+    monkeypatch.setenv("HOSTOPS_ENABLED", "true")
+    monkeypatch.setenv("HOSTOPS_HOST_ID", "test-host")
+    monkeypatch.setenv("HOSTOPS_AGENT_TOKEN", "a" * 40)
+    assert client.get(capability).json() == {"host_management": True, "application_agent": True}
+    assert client.get("/api/hostops/v1/hosts").json()["hosts"][0]["state"] == "never_seen"
+    pool = client.get(web_route)
+    assert pool.status_code == 200 and pool.headers["cache-control"] == "no-store"
+    assert {row["project"] for row in pool.json()["applications"]} == {"web", "other"}
+    assert "credential" not in pool.text
+    assert client.post(web_route, json={"action": "resources", "values": {"concurrency": 2}}).json()["concurrency"] == 2
+    binding = dict(project="web", environment="preview")
+    budget_url = web_route + "/github-budget"
+    monkeypatch.delenv("BASE_GITHUB_BUDGET_ENABLED", raising=False)
+    assert client.get(budget_url).json()["runtime"] == "disabled"
+    monkeypatch.setenv("BASE_GITHUB_BUDGET_ENABLED", "true")
+    assert client.get(budget_url).json()["missing"] == ["core", "feedback"]
+    call("github/budget/bind", **binding, consumer="core", subject="test-user", reserve=3)
+    assert client.get(budget_url).json()["missing"] == ["feedback"]
+    call("github/budget/bind", **binding, consumer="feedback", subject="test-user", reserve=3)
+    assert client.get(budget_url).json()["runtime"] == "enabled"
+    call("source", **binding, source="issues", kind="github", location="example/web", scope="ready")
+    event = call("events", token=web_token, source="issues", external_id="1", event_id="open", payload={})
+    job = call("execution/request", token=web_token, sequence=event["sequence"])["execution"]
+    url = web_route + "/project"
+    assert client.post(url, json={"action": "run", "values": {"id": job}}).json()["state"] == "pending"
+    instruction = {"action": "instruction", "values": {"id": job, "instruction_id": "web-1", "text": "Keep tests."}}
+    assert client.post(url, json=instruction).json() == client.post(url, json=instruction).json()
+    assert client.get(url).json()["logs"][0]["stage"] == "instruction_queued"
+    with pytest.raises(RequestError, match="outside this project"):
+        call("execution/instruction", token=other_token, **instruction["values"])
+    exact = dict(pr=1, head="a" * 40, base="b" * 40, merge="c" * 40, tree="d" * 40)
+    action = {"action": "accept", "values": {"merge": exact["merge"]}}
+    assert client.post(url, json=action).status_code == 409
+    runner = call("macci/credential", **binding, enabled=True)["token"]
+    call("macci/candidate", **binding, **exact, repository="example/web", task=event["task"])
+    call("macci/results", token=runner, **binding, **exact, repository="example/web", task=event["task"],
+         run_id="e" * 32, state="success", phase="passed", started_at=1, finished_at=2, failures=[])
+    call("delivery/report", token=web_token, merge=exact["merge"], state="preview")
+    assert client.post(url, json=action).json()["delivery"]["state"] == "accepted"
+    assert client.post(url, json=action).json()["delivery"]["state"] == "accepted"
+    call("delivery/report", token=web_token, merge=exact["merge"], state="complete")
+    assert client.get(url).json()["delivery"]["state"] == "complete"
+    call("credential", **binding, enabled=False)
+    assert client.get(capability).json() == {"host_management": True, "application_agent": False}
+    assert client.get(url).status_code == 503
+    monkeypatch.setenv("BASE_AGENT_SOCKET", str(root / "offline.sock"))
+    assert client.get(capability).json()["host_management"] is True
+    assert client.get("/api/hostops/v1/hosts").status_code == 200
+    monkeypatch.delenv("BASE_AGENT_CONTROLLER_TOKEN_FILE")
+    assert client.get(capability).json()["host_management"] is False
+    assert client.get("/api/hostops/v1/hosts").status_code == 403
+
+
+def test_pending_followup_uses_backup_when_original_agent_is_unavailable(service):
+    call, tokens, original = provision_recovery(service)
+    socket = service[4]
+    app = call("credential", project="recovery", environment="preview", enabled=True)["token"]
+    call("enroll", token=app, repository="example/recovery", environment="preview")
+    fence = {key: original[key] for key in ("id", "generation", "lease")}
+    call("execution/finish", token=tokens["first"], **fence, outcome="completed")
+    instruction = call("execution/instruction", token=app, id=original["id"],
+                       instruction_id="follow-1", text="Keep the original changes.")
+    assert ipc(socket, "/v1/execution/claim", token=tokens["backup"], data={})["assignment"] is None
+    call("resources", agent="first", vendor="codex", account="shared", model=None, effort=None, enabled=False)
+    assigned = ipc(socket, "/v1/execution/claim", token=tokens["backup"], data={})["assignment"]
+    assert assigned["id"] == instruction["execution"]
+    assert assigned["recovered_from"] == "preferred_agent_unavailable"
+    assert assigned["session"] is None
+
+
+def test_web_pause_holds_lease_until_worker_stops_then_resumes_with_new_fence(service):
+    call, tokens, original = provision_recovery(service)
+    socket = service[4]
+    app = call("credential", project="recovery", environment="preview", enabled=True)["token"]
+    call("enroll", token=app, repository="example/recovery", environment="preview")
+    job = original["id"]
+    fence = {key: original[key] for key in ("id", "generation", "lease")}
+    call("execution/heartbeat", token=tokens["first"], **fence, session="11111111-1111-1111-1111-111111111111")
+    assert call("execution/control", token=app, id=job, action="pause")["state"] == "leased"
+    with pytest.raises(RequestError, match="fully stopped"):
+        call("execution/control", token=app, id=job, action="resume")
+    with pytest.raises(RequestError, match="expired"):
+        call("execution/heartbeat", token=tokens["first"], **fence, session=None)
+    assert ipc(socket, "/v1/execution/claim", token=tokens["backup"], data={})["assignment"] is None
+    assert call("execution/stop", token=tokens["first"], **fence) == {"state": "stopped"}
+    assert call("execution/control", token=app, id=job, action="resume")["state"] == "pending"
+    resumed = ipc(socket, "/v1/execution/claim", token=tokens["first"], data={})["assignment"]
+    assert resumed["generation"] == fence["generation"] + 1
+    assert resumed["id"] == job
+    assert resumed["session"] == "11111111-1111-1111-1111-111111111111"
+    with pytest.raises(RequestError, match="superseded"):
+        call("execution/stop", token=tokens["first"], **fence)
+
+
+def test_followup_check_replaces_stale_local_head_before_delivery(service):
+    call, tokens, original = provision_recovery(service)
+    socket = service[4]
+    app = call("credential", project="recovery", environment="preview", enabled=True)["token"]
+    call("enroll", token=app, repository="example/recovery", environment="preview")
+    fence = {key: original[key] for key in ("id", "generation", "lease")}
+    call("execution/checked", token=tokens["first"], head="a" * 40, **fence)
+    new = call("execution/instruction", token=app, id=original["id"],
+               instruction_id="refreshed-head", text="Update the feature.")
+    claimed = ipc(socket, "/v1/execution/claim", token=tokens["first"], data={})["assignment"]
+    newer = {key: claimed[key] for key in ("id", "generation", "lease")}
+    assert newer["id"] == new["execution"]
+    call("execution/checked", token=tokens["first"], head="b" * 40, **newer)
+    assert [row["id"] for row in call("execution/checked", token=app)["jobs"]] == [newer["id"]]
+    exact = {"pr": 1, "head": "a" * 40, "base": "c" * 40, "merge": "d" * 40, "tree": "e" * 40}
+    with pytest.raises(RequestError, match="superseded"):
+        call("execution/delivered", token=app, id=original["id"], candidate=exact)
+    assert "candidate" in call("execution/delivered", token=app, id=newer["id"],
+                               candidate={**exact, "head": "b" * 40})
+
+
+def test_quota_stalls_do_not_consume_the_interruption_retry_budget(service):
+    import sqlite3
+
+    call, tokens, active = provision_recovery(service)
+    socket = service[4]
+    for _ in range(4):
+        fence = {key: active[key] for key in ("id", "generation", "lease")}
+        assert call("execution/defer", token=tokens["first"], **fence,
+                    reason="provider_quota") == {"state": "pending"}
+        with sqlite3.connect(socket.parent / "state/state.sqlite3") as db:
+            db.execute("UPDATE executor_account_cooldowns SET until_epoch=1")
+        active = ipc(socket, "/v1/execution/claim", token=tokens["first"], data={})["assignment"]
+        assert active["generation"] == fence["generation"] + 1
+    for expected in ("pending", "pending", "failed"):
+        fence = {key: active[key] for key in ("id", "generation", "lease")}
+        assert call("execution/defer", token=tokens["first"], **fence,
+                    reason="executor_interrupted") == {"state": expected}
+        if expected == "pending":
+            active = ipc(socket, "/v1/execution/claim", token=tokens["first"], data={})["assignment"]
+
+
+def test_shared_github_budget_recovers_and_keeps_scope(service):
+    call, provision, process, start, _, _ = service
+    tokens = {name: provision(name, "preview", "example/" + name) for name in ("a", "b", "c")}
+    for name, subject, consumer in (
+        ("a", "github-user-1", "source"), ("b", "github-user-1", "core"),
+        ("b", "github-user-1", "delivery"), ("c", "github-installation-1", "core"),
+    ):
+        call("github/budget/bind", project=name, environment="preview", consumer=consumer,
+             subject=subject, reserve=2)
+
+    def acquire(project, consumer, bucket="core", critical=False):
+        return call("github/budget/reserve", token=tokens[project], consumer=consumer, bucket=bucket,
+                    operation="read", critical=critical)
+
+    def complete(project, lease, **observation):
+        return call("github/budget/finish", token=tokens[project], lease=lease, observation=observation)
+
+    probe = acquire("a", "source")["lease"]
+    now = int(time.time())
+    with pytest.raises(RequestError, match="out of scope"):
+        complete("b", probe, status=200)
+    complete("a", probe, status=200, limit=5000, remaining=2, used=4998,
+             reset=now + 500, expires=now + 500)
+    assert acquire("b", "core", critical=True)["reason"] == "reserved"
+    critical = acquire("b", "delivery", critical=True)["lease"]
+    complete("b", critical, status=403, limit=5000, remaining=0, used=5000,
+             reset=now + 500, expires=now + 500, retry_at=now + 505)
+    assert acquire("b", "delivery", critical=True)["reason"] == "cooldown"
+    independent = acquire("c", "core")
+    assert independent["admitted"]
+    complete("c", independent["lease"], status=200)
+    graphql = acquire("b", "core", "graphql")
+    assert graphql["admitted"]
+    complete("b", graphql["lease"], status=403)
+    next_graphql = acquire("b", "core", "graphql")["lease"]
+    complete("b", next_graphql, status=429, throttle=2, retry_at=now + 60)
+    assert acquire("a", "source", "search")["retry_at"] == now + 60
+    with pytest.raises(RequestError, match="out of scope"):
+        call("github/budget/host", token=tokens["a"])
+    status = call("github/budget/status", token=tokens["a"])
+    assert {row["project"] for row in status["metrics"]} == {"a"}
+    assert all("subject" not in row for row in status["windows"])
+    assert any(row["remaining"] == 0 and row["retry_at"] == now + 505 for row in status["windows"])
+    process.terminate()
+    process.wait(timeout=5)
+    start()
+    assert acquire("b", "delivery", critical=True)["retry_at"] == now + 505
+    assert acquire("c", "core")["admitted"]
+
+
+def test_github_cache_reuses_identical_get_and_preserves_authorization(service, tmp_path, monkeypatch):
+    from email.message import Message
+    from io import BytesIO
+    import sqlite3
+    from urllib.error import HTTPError
+    from urllib.request import Request
+
+    from app.github_budget import classify, json_read
+
+    call, provision, _, _, socket, _ = service
+    token = provision("repo", "preview", "example/repo")
+    call("github/budget/bind", project="repo", environment="preview", consumer="core",
+         subject="test-user", reserve=0)
+    keyfile = tmp_path / "app-token"
+    keyfile.write_text(token)
+    keyfile.chmod(0o600)
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    monkeypatch.setenv("BASE_AGENT_SOCKET", str(socket))
+    monkeypatch.setenv("BASE_AGENT_APP_TOKEN_FILE", str(keyfile))
+    monkeypatch.setenv("BASE_GITHUB_BUDGET_ENABLED", "true")
+    monkeypatch.setenv("BASE_GITHUB_READ_CACHE_DIR", str(cache))
+    requests = []
+    url = "https://api.github.com/repos/example/repo/issues"
+
+    def opener(outbound):
+        requests.append(outbound)
+        headers = Message()
+        headers["ETag"] = '"exact"'
+        if outbound.get_header("If-none-match"):
+            raise HTTPError(url, 304, "not modified", headers, BytesIO(b""))
+        response = BytesIO(b'[{"number":1}]')
+        response.status, response.headers = 200, headers
+        return response
+
+    def read(auth):
+        return json_read(Request(url, headers={"Authorization": "Bearer " + auth}), opener, consumer="core")
+
+    assert read("first") == read("first") == [{"number": 1}]
+    assert len(requests) == 1
+    assert read("second") == [{"number": 1}]
+    assert len(requests) == 2
+    with sqlite3.connect(cache / "reads.sqlite3") as db:
+        db.execute("UPDATE reads SET checked=0")
+    assert read("first") == [{"number": 1}]
+    assert requests[-1].get_header("If-none-match") == '"exact"'
+    metrics = call("github/budget/status", token=token)["metrics"]
+    assert metrics[0]["requests"] == 3 and metrics[0]["cache_hits"] == 2
+    assert "retry_at" not in classify(403, {}, now=100)
+    assert 108 <= classify(429, {"Retry-After": "8"}, now=100)["retry_at"] <= 111
+    observed = classify(403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "960",
+                              "Date": "Thu, 01 Jan 1970 00:15:00 GMT"}, now=100)
+    assert observed["retry_at"] == 165 and observed["reset"] == 960
+
+
+def test_budget_reserves_concurrency_for_mac_ci_under_three_app_load(service, tmp_path, monkeypatch):
+    from email.message import Message
+    from io import BytesIO
+    from urllib.request import Request
+
+    from deploy.macci import runner
+
+    call, provision, _, _, socket, _ = service
+    apps = {name: provision(name, "preview", "example/" + name) for name in ("a", "b", "c")}
+    for project in apps:
+        call("github/budget/bind", project=project, environment="preview", consumer="core",
+             subject="same-user", reserve=5)
+
+    def request_read(project):
+        return call("github/budget/reserve", token=apps[project], consumer="core", bucket="core",
+                    operation="read", critical=False)
+
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        admissions = list(workers.map(request_read, apps))
+    assert all(row["admitted"] for row in admissions)
+    assert request_read("a")["reason"] == "concurrency"
+
+    macci = call("macci/credential", project="a", environment="preview", enabled=True)["token"]
+    call("github/budget/bind", project="a", environment="preview", consumer="macci",
+         subject="same-user", reserve=5)
+    token_file = tmp_path / "macci-token"
+    token_file.touch(mode=0o600)
+    token_file.write_text(macci)
+    routes = tmp_path / "agent-service.json"
+    routes.touch(mode=0o600)
+    import json
+    routes.write_text(json.dumps({"example/a": {"socket": str(socket), "token_file": str(token_file)}}))
+    monkeypatch.setenv("BASE_GITHUB_BUDGET_ENABLED", "true")
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.setattr(runner, "ISOLATED", True)
+    monkeypatch.setattr(runner, "REPOS", {"example/a": {"preview"}})
+    opened = []
+
+    def fetch(outbound):
+        opened.append(outbound.full_url)
+        response = BytesIO(b'{"state":"success"}')
+        response.status, response.headers = 200, Message()
+        return response
+
+    request = Request("https://api.github.com/repos/example/a/statuses/" + "a" * 40,
+                      data=b"{}")
+    with runner.github_open(request, fetch) as response:
+        assert json.load(response) == {"state": "success"}
+    assert opened == [request.full_url]
+    host = call("github/budget/host")
+    metric = next(row for row in host["metrics"] if row["consumer"] == "macci")
+    assert metric["operation"] == "write" and metric["subject"] == "same-user" and metric["requests"] == 1
