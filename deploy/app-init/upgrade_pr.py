@@ -140,6 +140,15 @@ PROVEN_TEMPLATE_ADOPTIONS = frozenset({
 })
 
 
+# V0.2.14 and earlier initializers omitted frontend/tests. A previously
+# repaired app can already contain the exact historical upstream tests.
+# Adopt only these known omissions, never arbitrary application test files.
+PROVEN_FRONTEND_TEST_ADOPTIONS = frozenset({
+    "frontend/tests/diagnostics-page.test.mjs",
+    "frontend/tests/release-page.test.mjs",
+})
+
+
 def render_proven_old_source(raw, params):
     """Apply only the old generator's audited, literal template substitutions."""
     source = raw.decode("utf-8", "strict")
@@ -163,7 +172,8 @@ def adopt_verified_template_baselines(source, old_sha, params, before, after, cu
     parameters, is byte-for-byte identical to the tracked app main blob.
     """
     result = dict(before)
-    for path in sorted(PROVEN_TEMPLATE_ADOPTIONS & after.keys() & current.keys()):
+    eligible = PROVEN_TEMPLATE_ADOPTIONS | PROVEN_FRONTEND_TEST_ADOPTIONS
+    for path in sorted(eligible & after.keys() & current.keys()):
         if path in result or not planner.managed(path):
             continue
         try:
