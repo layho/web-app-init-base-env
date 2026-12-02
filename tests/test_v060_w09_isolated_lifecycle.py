@@ -66,9 +66,9 @@ RESERVED_SHA256 = {
     "deploy/app-init/bootstrap.sh": "328c620d64fa79ff1ea04d03ca59caacd59ce008923dd8b50956f9ff714f7d20",
     # Reviewed W07/W11 host preflight, isolated adapter, and generated helper files.
     # Host service console and its regression tests are included in generated apps.
-    "deploy/app-init/app_init.py": "6a76596c5a7271812481517e81b5cc3ae6f9fcf6f5418e709054bd8988ec5bfa",
+    "deploy/app-init/app_init.py": "3327000489e061901dd4a49ab96044904cd33d247ce393e24f197ecf837bea60",
     "deploy/app-init/upgrade_plan.py": "3d05a4cea6665da4fafc7416202ae7fafb281cf6770feb64a795640634cf6ae0",
-    "deploy/app-init/upgrade_pr.py": "babdcfc1851bc8da9bde684638a4d481451223971dd527b2b1a4a07b3449a48a",
+    "deploy/app-init/upgrade_pr.py": "9c1547ee3a956aabf780395f8c51e55e32149a3ae9701c13afa376e04e689609",
     "deploy/app-init/upgrade_scheduler.py": "a08e620d272815792d870eb9b2a10bc653bd39eece960f94e3b38329eedd5052",
     "deploy/app-init/upgrade_auto_merge.py": "2b42e2759ff8afe5905d9f9f295b06c5509aa727af98afe543ed58365c5be5c8",
     "deploy/app-init/upgrade_runtime_auto.py": "ec9bccdbfa473ff4f710236896754c58a972ce68466fd453a056d640cf39064d",

@@ -107,6 +107,8 @@ def copy_foundation(source, target, repository, title, domain, port, label):
     for package in (
         "app/control_joint", "app/control_authz", "app/control_board",
         "app/control_diagnostics", "app/control_scheduler", "app/control_delivery",
+        "app/control_events", "app/control_deploy", "app/control_identity",
+        "app/control_lifecycle", "app/control_upgrade",
     ):
         paths += [
             path.relative_to(source).as_posix()
@@ -170,6 +172,9 @@ def copy_foundation(source, target, repository, title, domain, port, label):
         "title": title, "foundation": foundation,
     }, indent=2) + "\n", encoding="utf-8")
     (target / "README.md").write_text(f"# {title}\n\n应用基座。开发需求通过意见反馈登记。\n", encoding="utf-8")
+    # Upgrade planning also renders this template, without calling seed().
+    # Validate the new template before either initialization or upgrade proceeds.
+    validate_generated_application(target)
 
 
 def sync_rollback_test_fix(root):
@@ -214,8 +219,18 @@ def validate_generated_application(target):
                 raise RuntimeError(f"生成应用 Python 语法错误：{relative}: {exc}") from None
             if folder != "app":
                 continue
-            # Resolve local relative imports used by the generated runtime.
+            # Resolve both relative and absolute project-local imports.
             for node in ast.walk(tree):
+                names = []
+                if isinstance(node, ast.Import):
+                    names = [entry.name for entry in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                    names = [node.module] if node.module else []
+                for name in names:
+                    if name.startswith(("app.", "app_modules.", "scripts.")):
+                        module = target.joinpath(*name.split("."))
+                        need(module.with_suffix(".py").is_file() or (module / "__init__.py").is_file(),
+                             f"生成应用缺少本地模块：{relative} -> {name}")
                 if not isinstance(node, ast.ImportFrom) or node.level == 0:
                     continue
                 package = path.parent
@@ -230,7 +245,7 @@ def validate_generated_application(target):
                         module = package / item.name
                         need(module.with_suffix(".py").is_file() or (module / "__init__.py").is_file(),
                              f"生成应用缺少本地模块：{relative} -> {item.name}")
-    print("生成应用静态检查通过：必要文件、Python 语法与相对导入", flush=True)
+    print("生成应用静态检查通过：必要文件、Python 语法与本地导入", flush=True)
 
 
 def seed(source, remote, target, repository, title, domain, port, label, *, github_login=False):
