@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from deploy.agent_service.install import activate, artifact, stage
+from deploy.agent_service.install import LEGACY_FILES, activate, artifact, select, stage
 
 
 def test_pinned_install_rolls_back_a_failed_health_check(tmp_path):
@@ -33,3 +33,29 @@ def test_pinned_install_rolls_back_a_failed_health_check(tmp_path):
         activate(tmp_path, after, restart, lambda sha: sha == before)
     assert observations == [before, after, before]
     assert current.readlink() == Path(before)
+
+
+def test_new_installer_keeps_a_verified_pre_grok_rollback_target(tmp_path):
+    source = Path(__file__).resolve().parents[1]
+    old, old_files = artifact(source, LEGACY_FILES)
+    for name, body in old_files.items():
+        destination = tmp_path / old / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(body)
+    select(tmp_path, old)
+    select(tmp_path, old, "known-good")
+    new, new_files = artifact(source)
+    stage(tmp_path, new, new_files)
+    current = tmp_path / "current"
+    restarts = []
+
+    def restart():
+        restarts.append(str(current.readlink()))
+
+    with pytest.raises(RuntimeError, match="new runtime"):
+        activate(tmp_path, new, restart, lambda version: version == old)
+    assert current.readlink() == Path(old)
+    assert restarts == [new, old]
+    activate(tmp_path, new, restart, lambda version: version == new)
+    assert current.readlink() == Path(new)
+    assert (tmp_path / "known-good").readlink() == Path(new)

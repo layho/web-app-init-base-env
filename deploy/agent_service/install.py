@@ -25,11 +25,13 @@ FILES = (
     )),
 )
 ROOT = Path("/usr/local/libexec/base-agent")
+GROK_MODULE = "deploy/agent_service/grok.py"
+LEGACY_FILES = tuple(name for name in FILES if name != GROK_MODULE)
 
 
-def artifact(source):
+def artifact(source, inventory=FILES):
     files = {}
-    for name in FILES:
+    for name in inventory:
         fd = os.open(source / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
@@ -96,7 +98,17 @@ def activate(root, version, restart, verify):
     def read_link(link):
         if link.is_symlink():
             target = link.readlink()
-            if not re.fullmatch(r"[0-9a-f]{64}", str(target)) or artifact(root / target)[0] != str(target):
+            if not re.fullmatch(r"[0-9a-f]{64}", str(target)):
+                raise ValueError("existing runtime selection cannot be verified")
+            directory = root / target
+            try:
+                observed = artifact(directory)[0]
+            except FileNotFoundError as error:
+                if error.filename != str(directory / GROK_MODULE):
+                    raise
+                # Apply the old inventory only to a previously installed generation.
+                observed = artifact(directory, LEGACY_FILES)[0]
+            if observed != str(target):
                 raise ValueError("existing runtime selection cannot be verified")
             return target
         if link.exists():
