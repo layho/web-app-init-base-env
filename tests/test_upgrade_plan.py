@@ -224,3 +224,11 @@ def test_frontend_build_inputs_are_included_in_upgrade_plan(tmp_path):
 ])
 def test_frontend_mjs_scope_does_not_adopt_app_owned_or_sensitive_files(path):
     assert not p.managed(path)
+
+
+def test_manage_only_shared_preview_journal_not_host_execution_scripts():
+    path = "deploy/macci/preview_journal.py"
+    assert p.managed(path)
+    assert not p.managed("deploy/macci/runner.py")
+    assert not p.managed("deploy/macci/merge_preview.py")
+    assert p.plan({}, {path: b"journal"}, {})[0].action == "add"

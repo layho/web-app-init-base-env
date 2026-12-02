@@ -16,6 +16,7 @@ from tempfile import TemporaryDirectory
 MAX_FILE = 8 * 1024 * 1024
 PROTECTED = {".app-init.json", "README.md", "app/project_info.json", "app/release_notes.json"}
 ROOT_FILES = {".gitignore", "requirements.txt", "frontend/index.html", "frontend/package.json",
+              "deploy/macci/preview_journal.py",
               "frontend/package-lock.json", "frontend/tsconfig.json", "frontend/vite.config.ts"}
 APP_OWNED_PREFIXES = ("app_modules/", "frontend/src/app-modules/", "migrations/modules/")
 MODULE_SEEDS = {"app_modules/__init__.py", "app_modules/registry.py"}

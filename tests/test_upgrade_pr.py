@@ -288,6 +288,7 @@ def test_repaired_frontend_test_never_adopts_unproven_local_content(path, local,
     "app/control_identity/lease.py",
     "app/control_lifecycle/service.py",
     "app/control_upgrade/service.py",
+    "deploy/macci/preview_journal.py",
 ])
 def test_repaired_control_packages_adopt_only_verified_old_source(path):
     params = dict(repository="example/app", domain="app.example.com",

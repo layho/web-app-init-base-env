@@ -180,7 +180,7 @@ def adopt_verified_template_baselines(source, old_sha, params, before, after, cu
     parameters, is byte-for-byte identical to the tracked app main blob.
     """
     result = dict(before)
-    eligible = PROVEN_TEMPLATE_ADOPTIONS | PROVEN_FRONTEND_TEST_ADOPTIONS | {
+    eligible = PROVEN_TEMPLATE_ADOPTIONS | PROVEN_FRONTEND_TEST_ADOPTIONS | {"deploy/macci/preview_journal.py"} | {
         path for path in after
         if path.startswith(PROVEN_CONTROL_PACKAGE_PREFIXES) and path.endswith(".py")
     }

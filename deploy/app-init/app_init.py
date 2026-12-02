@@ -100,6 +100,7 @@ def copy_foundation(source, target, repository, title, domain, port, label):
         "scripts/apply_migrations.py", "scripts/hash_admin_password.py", "scripts/sync_feedback.py",
         "scripts/sync_development_tasks.py", "deploy/macmini/manage.sh", "deploy/macmini/acceptance.py",
         "deploy/macmini/acceptance.sh", "deploy/macmini/release.py", "app/control_routes_w11.py", "tests/test_auth.py",
+        "deploy/macci/preview_journal.py",
         "tests/test_deploy_script.py", "tests/test_development_tasks.py", "tests/test_feedback.py",
         "tests/test_feedback_issue_body.py", "tests/test_foundation_version.py", "tests/test_upgrade_status.py", "tests/test_feedback_progress.py", "tests/test_release_acceptance.py",
         "tests/test_uvicorn_shutdown.py", "tests/test_request_limits.py", "tests/test_hostops_gateway.py", "tests/test_host_service_console.py", "tests/test_hostops_tasks.py", "tests/test_module_sdk.py", "tests/test_integration_queue.py", "tests/test_integration_diagnostics.py",
@@ -217,9 +218,7 @@ def validate_generated_application(target):
                 tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(relative))
             except (SyntaxError, UnicodeError) as exc:
                 raise RuntimeError(f"生成应用 Python 语法错误：{relative}: {exc}") from None
-            if folder != "app":
-                continue
-            # Resolve both relative and absolute project-local imports.
+            # Resolve absolute project-local imports in runtime, scripts and tests.
             for node in ast.walk(tree):
                 names = []
                 if isinstance(node, ast.Import):
@@ -227,11 +226,11 @@ def validate_generated_application(target):
                 elif isinstance(node, ast.ImportFrom) and node.level == 0:
                     names = [node.module] if node.module else []
                 for name in names:
-                    if name.startswith(("app.", "app_modules.", "scripts.")):
+                    if name.startswith(("app.", "app_modules.", "scripts.", "deploy.macci.", "deploy.macmini.")):
                         module = target.joinpath(*name.split("."))
                         need(module.with_suffix(".py").is_file() or (module / "__init__.py").is_file(),
                              f"生成应用缺少本地模块：{relative} -> {name}")
-                if not isinstance(node, ast.ImportFrom) or node.level == 0:
+                if folder != "app" or not isinstance(node, ast.ImportFrom) or node.level == 0:
                     continue
                 package = path.parent
                 for _ in range(node.level - 1):
