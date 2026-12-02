@@ -3,6 +3,8 @@
 Run this file only from a root-owned, unwritable copy, with system Python -I.
 The root process stays on the system interpreter. Homebrew Python starts only
 after the process has dropped to the non-production executor account.
+The launcher is pinned to DIGEST and stops when that public release moves.
+Socket inode ACL replay is not enabled.
 """
 
 import errno
@@ -11,11 +13,13 @@ import os
 import plistlib
 import pwd
 import re
+import shutil
 import socket
-import stat
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from http import client as http_client
 from pathlib import Path
@@ -41,16 +45,22 @@ SECRET_PATHS = {
     "preview_env": (Path("/Users/layho/web-app-init-base-env-preview/.env"), os.R_OK),
     "preview_secret": (Path("/Users/layho/web-app-init-base-env-preview/.base-preview.env"), os.R_OK),
 }
+SERVICE_PREFIXES = ("/private/var/db/base-agent", "/usr/local/libexec/base-agent", "/Library/LaunchDaemons")
+UPDATE_ORDER = (
+    "Review this installer digest before running it as root.",
+    "Confirm runtime current and known-good still match the pinned release.",
+    "Install the executor only while the pin matches. The launcher stops when the public release moves.",
+    "After a reviewed public upgrade, review a new installer pin before installing it.",
+    "Leave this pull request in draft. Ready publishes and restarts the live Agent Service.",
+)
 
-LAUNCHER = r'''import os, pwd, stat, re, time, subprocess
+LAUNCHER = r'''import os, pwd, stat, re
 from pathlib import Path
 root = Path("/private/var/db/base-agent-executor")
 runtime = Path("/usr/local/libexec/base-agent")
 release = runtime / "__DIGEST__"
 sock = "/private/var/db/base-agent/socket/service.sock"
-reapply = __REAPPLY__
 use_group = __SETGROUPS__
-watch = __WATCH__
 
 def fail(message):
     raise SystemExit(message)
@@ -70,19 +80,6 @@ def load_token():
     if not re.fullmatch(rb"[A-Za-z0-9_-]{43}", token):
         fail("invalid executor credential")
     return token
-
-def apply_socket_ace():
-    if not reapply:
-        return
-    listed = subprocess.run(["/bin/ls", "-le", sock], capture_output=True, text=True, timeout=10)
-    if "user:_basecodex allow write" in listed.stdout:
-        return
-    result = subprocess.run(
-        ["/bin/chmod", "+a", "user:_basecodex allow write", sock],
-        capture_output=True, text=True, timeout=10,
-    )
-    if result.returncode:
-        fail("socket access was not restored")
 
 def drop_and_exec(token):
     user = pwd.getpwnam("_basecodex")
@@ -109,31 +106,15 @@ def drop_and_exec(token):
     argv = [binary, "-B", "-s", "-m", "deploy.agent_service.executor",
             "--socket", sock, "--token-fd", str(read_fd),
             "--workspace-root", user.pw_dir, "--binary", "/opt/homebrew/bin/codex",
-            "--home", user.pw_dir, "--codex-home", user.pw_dir + "/.codex", "--vendor", "codex"]
-    if watch:
-        argv.append("--watch")
+            "--home", user.pw_dir, "--codex-home", user.pw_dir + "/.codex", "--vendor", "codex",
+            "--watch"]
     os.execve(binary, argv, {"HOME": user.pw_dir, "PATH": "/opt/homebrew/bin:/usr/bin:/bin", "LANG": "en_US.UTF-8"})
 
 if os.geteuid() != 0 or (runtime / "current").resolve() != release:
     fail("runtime changed; operator review required")
 for directory in (root, runtime, release):
     protected(directory)
-if reapply:
-    while True:
-        apply_socket_ace()
-        child = os.fork()
-        if child == 0:
-            try:
-                drop_and_exec(load_token())
-            except SystemExit as exc:
-                os.write(2, str(exc.code or "executor failed").encode() + b"\n")
-                os._exit(1)
-            except BaseException:
-                os._exit(1)
-        os.waitpid(child, 0)
-        time.sleep(5)
-else:
-    drop_and_exec(load_token())
+drop_and_exec(load_token())
 '''
 
 
@@ -145,7 +126,9 @@ def secrets_denied(probe):
 
 
 def plan(model, steps, probe, executor_uid, service_gid):
-    """Choose the next allowlisted permission change from one dropped-privilege probe."""
+    """Choose the next allowlisted directory permission from one dropped-privilege probe."""
+    if "socket-write" in steps:
+        return ("stop", "socket-write")
     if probe.get("error"):
         return ("stop", str(probe["error"]))
     if probe.get("uid") != executor_uid:
@@ -162,18 +145,15 @@ def plan(model, steps, probe, executor_uid, service_gid):
         return ("stop", probe.get("errno") or "unavailable")
     if "search" not in steps:
         return ("add-search",)
-    if "socket-write" not in steps:
-        return ("add-socket-write",)
     if model == "group":
         return ("switch-acl",)
     return ("stop", "EACCES")
 
 
 def launcher_settings(model, steps):
-    # Directory file_inherit also grants write on the socket lock, so a restarted
-    # service gets its socket ACE from the root launcher instead of an inherited ACL.
-    reapply = "socket-write" in steps
-    return {"reapply": reapply, "setgroups": model == "group", "watch": not reapply}
+    if "socket-write" in steps or model not in {"group", "acl"}:
+        raise RuntimeError("socket inode ACL replay is not enabled")
+    return {"setgroups": model == "group"}
 
 
 def entries_added(before, after):
@@ -249,13 +229,169 @@ def group_search(path, service_gid, changed):
 
 
 def launcher_source(settings):
+    if set(settings) != {"setgroups"}:
+        raise RuntimeError("socket inode ACL replay is not enabled")
     source = (LAUNCHER
               .replace("__DIGEST__", DIGEST)
-              .replace("__REAPPLY__", "True" if settings["reapply"] else "False")
-              .replace("__SETGROUPS__", "True" if settings["setgroups"] else "False")
-              .replace("__WATCH__", "True" if settings["watch"] else "False"))
+              .replace("__SETGROUPS__", "True" if settings["setgroups"] else "False"))
     compile(source, "launcher.py", "exec")
     return source
+
+
+def service_path(path):
+    text = os.path.abspath(str(path))
+    return any(text == prefix or text.startswith(prefix + "/") for prefix in SERVICE_PREFIXES)
+
+
+def socket_inode_ok(path):
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISSOCK(info.st_mode)
+
+
+def bind_private_socket(path, umask_value):
+    if os.path.lexists(path):
+        raise RuntimeError("measurement socket already exists")
+    handle = socket.socket(socket.AF_UNIX)
+    previous = os.umask(umask_value)
+    try:
+        handle.bind(str(path))
+    except OSError:
+        handle.close()
+        raise
+    finally:
+        os.umask(previous)
+    if not socket_inode_ok(path):
+        handle.close()
+        raise RuntimeError("measurement socket was replaced")
+    handle.listen(4)
+    return handle
+
+
+def try_connect(path):
+    client = socket.socket(socket.AF_UNIX)
+    client.settimeout(3)
+    try:
+        client.connect(str(path))
+        return True, None
+    except OSError as exc:
+        return False, errno.errorcode.get(exc.errno or 0, "unavailable")
+    finally:
+        client.close()
+
+
+def connect_and_exit(path):
+    completed = subprocess.run(
+        ["/usr/bin/python3", "-I", "-c",
+         "import socket,sys\n"
+         "s=socket.socket(socket.AF_UNIX)\n"
+         "s.settimeout(3)\n"
+         "s.connect(sys.argv[1])\n"
+         "s.close()\n",
+         str(path)],
+        check=False, capture_output=True, timeout=10,
+    )
+    return completed.returncode == 0
+
+
+def measure_directory_model(root=None):
+    """Measure a private directory socket. This never touches the service socket."""
+    created = None
+    if root is None:
+        created = Path(tempfile.mkdtemp(prefix="ba-m.", dir="/tmp"))
+        os.chmod(created, 0o700)
+        root = created
+    parent = Path(os.path.realpath(str(root.parent)))
+    socket_name = str(root / "service.sock")
+    if (created is not None and service_path(created)) or service_path(root) or service_path(parent) or root.is_symlink() or len(socket_name) > 100:
+        raise RuntimeError("measurement refused on a service path")
+    if created is None:
+        if root.exists():
+            raise RuntimeError("measurement refused on a service path")
+        root.mkdir(mode=0o700)
+        os.chmod(root, 0o700)
+    opened = []
+    listener = None
+    result = {
+        "recreated": False, "permission_denied": False,
+        "replaced_object_refused": False, "recovered_after_exit": False,
+    }
+    sock_path = root / "service.sock"
+    try:
+        listener = bind_private_socket(sock_path, 0o777)
+        opened.append(listener)
+        connected, reason = try_connect(sock_path)
+        mode_denied = (not connected) and reason == "EACCES" and socket_inode_ok(sock_path)
+        listener.close()
+        listener = None
+        sock_path.unlink()
+        listener = bind_private_socket(sock_path, 0o077)
+        opened.append(listener)
+        first = sock_path.lstat().st_ino
+        connected, _reason = try_connect(sock_path)
+        if not connected:
+            return result
+        previous = root / "previous.sock"
+        sock_path.rename(previous)
+        replacement = bind_private_socket(sock_path, 0o077)
+        opened.append(replacement)
+        second = sock_path.lstat()
+        connected, _reason = try_connect(sock_path)
+        result["recreated"] = (
+            second.st_ino != first and socket_inode_ok(previous) and socket_inode_ok(sock_path) and connected
+        )
+        listener.close()
+        listener = replacement
+        previous.unlink()
+        os.chmod(root, 0o000)
+        try:
+            connected, reason = try_connect(sock_path)
+        finally:
+            os.chmod(root, 0o700)
+        result["permission_denied"] = mode_denied and (not connected) and reason == "EACCES"
+        listener.close()
+        listener = None
+        held = root / "held.sock"
+        sock_path.rename(held)
+        sock_path.symlink_to(held.name)
+        link_refused = not socket_inode_ok(sock_path)
+        sock_path.unlink()
+        sock_path.write_bytes(b"replaced")
+        file_refused = not socket_inode_ok(sock_path)
+        sock_path.unlink()
+        held.rename(sock_path)
+        result["replaced_object_refused"] = link_refused and file_refused and socket_inode_ok(sock_path)
+        sock_path.unlink()
+        listener = bind_private_socket(sock_path, 0o077)
+        opened.append(listener)
+        exited = connect_and_exit(sock_path)
+        connected, _reason = try_connect(sock_path)
+        result["recovered_after_exit"] = exited and connected
+        return result
+    finally:
+        for handle in opened:
+            handle.close()
+        try:
+            os.chmod(root, 0o700)
+        except OSError:
+            pass
+        if created is not None and not service_path(created):
+            shutil.rmtree(created, ignore_errors=True)
+
+
+def access_report(measurement):
+    keys = ("recreated", "permission_denied", "replaced_object_refused", "recovered_after_exit")
+    passed = all(measurement.get(key) is True for key in keys)
+    return {
+        "production_service": "not-measured",
+        "directory_model": "measured" if passed else "failed",
+        "recreated": bool(measurement.get("recreated")),
+        "permission_denied": bool(measurement.get("permission_denied")),
+        "replaced_object_refused": bool(measurement.get("replaced_object_refused")),
+        "recovered_after_exit": bool(measurement.get("recovered_after_exit")),
+    }
 
 
 def loaded():
@@ -371,10 +507,6 @@ def add_search(service_gid, added, changed):
     add_ace(SOCK.parent, "user:_basecodex allow search", added)
 
 
-def add_socket_write(added):
-    add_ace(SOCK, "user:_basecodex allow write", added)
-
-
 def install():
     protected_script()
     require(os.geteuid() == 0 and os.uname().sysname == "Darwin", "authorized Mac operator required")
@@ -417,6 +549,15 @@ def install():
     config = {key: agent[key] for key in ("vendor", "account", "model", "effort")}
     config["agent"] = AGENT
 
+    survival = access_report(measure_directory_model())
+    if survival["directory_model"] != "measured":
+        print(json.dumps({
+            "release": DIGEST, "result": "FAIL", "restart_survival": survival,
+            "upgrade_behavior": "launcher stops when the public release digest changes",
+            "update_order": list(UPDATE_ORDER),
+        }, sort_keys=True), flush=True)
+        raise RuntimeError("directory access model was not measured")
+
     added, changed, probes = {}, [], []
     model, steps = "group", set()
     chosen = None
@@ -434,9 +575,6 @@ def install():
             if action[0] == "add-search":
                 add_search(service.pw_gid, added, changed)
                 steps.add("search")
-            elif action[0] == "add-socket-write":
-                add_socket_write(added)
-                steps.add("socket-write")
             elif action[0] == "switch-acl":
                 model = "acl"
             else:
@@ -447,7 +585,9 @@ def install():
         raise
     report = {
         "release": DIGEST, "model": chosen, "steps": sorted(steps), "probes": probes,
-        "restart_survives": bool(chosen) and "socket-write" not in steps,
+        "restart_survival": survival,
+        "upgrade_behavior": "launcher stops when the public release digest changes",
+        "update_order": list(UPDATE_ORDER),
     }
     if chosen is None:
         report["result"] = "FAIL"
