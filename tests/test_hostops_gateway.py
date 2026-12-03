@@ -42,6 +42,30 @@ def test_admin_view_and_staleness(client, monkeypatch):
     assert client.get(url).json()["hosts"][0]["state"] == "stale"
 
 
+def test_foundation_diagnostics_restore_overview_without_controller(client, monkeypatch):
+    monkeypatch.setattr(agent_pool, "scope_available", lambda scope: False)
+    monkeypatch.setattr(agent_pool.host_service_console.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(agent_pool.host_service_console.os, "getuid", lambda: 501)
+    prefix = "/api/hostops/v1"
+    monkeypatch.setenv("APP_BASE_PREVIEW", "1")
+    assert client.get(prefix + "/hosts").status_code == 401
+    monkeypatch.setattr(auth, "authorize_session", lambda *args: "admin")
+    assert client.get(prefix + "/agent-pool/capabilities").json() == {
+        "host_management": False, "application_agent": False, "host_diagnostics": True,
+    }
+    assert client.post(prefix + "/agent/heartbeat", json=payload(),
+                       headers={"Authorization": "Bearer " + "a" * 40}).status_code == 200
+    snapshot = client.get(prefix + "/hosts")
+    assert snapshot.status_code == 200 and snapshot.json()["hosts"][0]["state"] == "online"
+    assert snapshot.headers["cache-control"] == "no-store"
+    assert client.get(prefix + "/local-services").status_code == 403
+    assert client.post(prefix + "/local-services/macci/action", json={"action": "run"}).status_code == 403
+    assert client.get(prefix + "/agent-pool").status_code == 503
+    monkeypatch.delenv("APP_BASE_PREVIEW")
+    assert client.get(prefix + "/hosts").status_code == 403
+    assert not client.get(prefix + "/agent-pool/capabilities").json()["host_diagnostics"]
+
+
 def test_disabled_gateway(client, monkeypatch):
     monkeypatch.delenv("HOSTOPS_ENABLED")
     assert client.post("/api/hostops/v1/agent/heartbeat", json=payload()).status_code == 503

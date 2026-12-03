@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from . import auth
+from . import auth, host_service_console
 from .agent_service_client import RequestError, ServiceUnavailable, request as agent_request
 from .db import get_db
 
@@ -85,10 +85,15 @@ def require_controller(request, db):
     return actor
 
 
+def host_diagnostics_available():
+    return host_service_console.enabled() and configured_host_identity() is not None
+
+
 @router.get("/capabilities")
 def capabilities(request: Request, response: Response, db: Session = Depends(get_db)):
     verify(request, response, db)
-    return {"host_management": scope_available("controller"), "application_agent": scope_available("application")}
+    return {"host_management": scope_available("controller"), "application_agent": scope_available("application"),
+            "host_diagnostics": host_diagnostics_available()}
 
 
 @router.get("/github-budget")

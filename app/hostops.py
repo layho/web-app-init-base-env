@@ -10,8 +10,8 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from . import host_service_console
-from .agent_pool import configured_host_identity, require_controller, router as agent_pool_router
+from . import auth, host_service_console
+from .agent_pool import configured_host_identity, host_diagnostics_available, require_controller, router as agent_pool_router
 import logging
 import subprocess
 from .db import get_db
@@ -195,7 +195,10 @@ def host_evidence(host):
 
 @router.get("/hosts")
 def hosts(request: Request, response: Response, db: Session = Depends(get_db)):
-    require_controller(request, db)
+    if host_diagnostics_available():
+        auth.authorize_session(request, db)
+    else:
+        require_controller(request, db)
     response.headers["Cache-Control"] = "no-store"
     host, _ = settings()
     age,data=host_evidence(host)
