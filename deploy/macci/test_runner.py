@@ -123,6 +123,82 @@ class RunnerTests(unittest.TestCase):
             test.assert_not_called()
             status.assert_not_called()
 
+    def test_foundation_managed_and_owner_lanes_share_one_merge_gate(self):
+        import fcntl
+        from contextlib import ExitStack, nullcontext
+        from unittest.mock import Mock
+
+        for branch, registered, expected in (
+            ("agent/task-1", True, "managed"),
+            ("agent/task-1", False, "wait"),
+            ("codex/owner-fix", False, "owner"),
+        ):
+            with self.subTest(branch=branch, registered=registered), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+                root = Path(tmp)
+                token = root / "github-token"
+                token.write_text("a" * 40)
+                token.chmod(0o600)
+                candidate = pr()
+                candidate["head"]["ref"] = branch
+                candidate["user"] = {"login": "layho"}
+
+                def api(_, path):
+                    if "/pulls?" in path:
+                        return [candidate]
+                    if "/statuses?" in path:
+                        return []
+                    return candidate
+
+                coordinator = []
+
+                def run(args, **_):
+                    if str(args[1]).endswith("merge_preview.py"):
+                        with (root / "preview-merge.lock").open("a") as gate:
+                            fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        coordinator.append(args)
+
+                managed = Mock()
+                managed.routes = {REPO: {}}
+                managed.resolve.return_value = {"repository": REPO} if registered else None
+                for name, value in {"ROOT": root, "REPOS": {REPO: {"preview"}}, "ISOLATED": False}.items():
+                    stack.enter_context(patch.object(runner, name, value))
+                for name, value in {
+                    "token_file": token, "lock": nullcontext(), "deliver_pending_reports": True,
+                    "docker_command": None, "pending_preview_manual_requests": {},
+                    "current_candidate": (HEAD, BASE, MERGE), "ManagedReceipts": managed,
+                    "Progress": nullcontext(Mock()), "finish_progress": None,
+                }.items():
+                    stack.enter_context(patch.object(runner, name, return_value=value))
+                stack.enter_context(patch.object(runner, "api", side_effect=api))
+                stack.enter_context(patch.object(runner.subprocess, "run", side_effect=run))
+                stack.enter_context(patch("sys.argv", ["runner.py"]))
+                preflight = stack.enter_context(patch.object(runner, "advance_preview_before_test", return_value=True))
+                test = stack.enter_context(patch.object(runner, "test_candidate",
+                                                        return_value=("success", MERGE, "passed")))
+                status = stack.enter_context(patch.object(runner, "status"))
+                self.assertEqual(runner.main(), 0)
+                preflight.assert_called_once()
+                self.assertEqual(len(coordinator), int(expected != "wait"))
+                self.assertEqual(test.call_count, int(expected != "wait"))
+                self.assertEqual(managed.persist.call_count, int(expected == "managed"))
+                self.assertEqual(managed.resolve.call_count, int(expected != "owner"))
+                if expected == "owner":
+                    self.assertEqual(status.call_args.args[-2:], ("success", "passed"))
+
+    def test_managed_fallback_is_limited_to_foundation_owner_ordinary_branches(self):
+        candidate = pr()
+        candidate["head"]["ref"] = "codex/fix"
+        candidate["user"] = {"login": "layho"}
+        routes = {REPO: {}, "layho/other": {}}
+        with patch.object(runner, "ISOLATED", False):
+            self.assertFalse(runner.uses_managed_receipt(REPO, candidate, routes))
+            self.assertTrue(runner.uses_managed_receipt("layho/other", candidate, routes))
+            self.assertTrue(runner.uses_managed_receipt(REPO, {**candidate, "author_association": "MEMBER"}, routes))
+            candidate["head"]["ref"] = "agent/task"
+            self.assertTrue(runner.uses_managed_receipt(REPO, candidate, routes))
+        with patch.object(runner, "ISOLATED", True):
+            self.assertTrue(runner.uses_managed_receipt(REPO, candidate, routes))
+
     def test_allowlist(self):
         self.assertTrue(runner.eligible(REPO, pr()))
         for key, value in [('author_association', 'NONE'), ('state', 'closed'), ('number', -1)]:

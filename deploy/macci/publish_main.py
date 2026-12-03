@@ -47,16 +47,39 @@ def parse(issue):
 def local_receipt(sha, issue):
     if not m.valid(sha):
         return False
+    files = []
     try:
-        fd = os.open(RECEIPTS / (sha + ".json"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        target = m.preview_target()
+        if target is None:
+            if os.path.lexists(m.PREVIEW_TARGET_CONFIG):
+                return False
+            path, owner, children = RECEIPTS, os.getuid(), ()
+        else:
+            path, owner = Path(target["checkout"]), target["service_uid"]
+            if path.resolve(strict=True) != path:
+                return False
+            children = ("logs", "release-acceptance")
+        directory = None
+        for part in (path, *children):
+            directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                dir_fd=directory)
+            files.append(directory)
+            info = os.fstat(directory)
+            if info.st_uid != owner or info.st_mode & 0o022:
+                return False
+        fd = os.open(sha + ".json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         with os.fdopen(fd, "r") as stream:
             info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_mode & 0o077
+                    or info.st_nlink != 1 or info.st_size > 4096):
                 return False
-            data = json.loads(stream.read(4096))
+            data = json.loads(stream.read(4097))
         return isinstance(data, dict) and type(data.get("issue")) is int and data["issue"] == issue
     except (OSError, ValueError, TypeError):
         return False
+    finally:
+        for directory in reversed(files):
+            os.close(directory)
 
 
 def ref(token, name):

@@ -37,6 +37,33 @@ class PublishTests(unittest.TestCase):
             path.symlink_to("/dev/null")
             self.assertFalse(p.local_receipt(A,100))
 
+    def test_pinned_receipt_uses_only_the_dedicated_checkout(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            new = root / "preview"
+            receipts = new / "logs/release-acceptance"
+            receipts.mkdir(parents=True, mode=0o700)
+            old = root / "legacy"
+            old.mkdir()
+            path = receipts / (A + ".json")
+            path.write_text('{"issue":100}')
+            path.chmod(0o600)
+            legacy = old / (A + ".json")
+            legacy.write_text('{"issue":101}')
+            legacy.chmod(0o600)
+            config = root / "pinned"
+            config.touch()
+            target = {"checkout": str(new), "service_uid": os.getuid()}
+            with patch.object(p, "RECEIPTS", old), patch.object(p.m, "PREVIEW_TARGET_CONFIG", config), \
+                 patch.object(p.m, "preview_target", return_value=target) as pinned:
+                self.assertTrue(p.local_receipt(A, 100))
+                self.assertFalse(p.local_receipt(A, 101))
+                receipts.rename(receipts.with_name("moved"))
+                receipts.symlink_to(receipts.with_name("moved"))
+                self.assertFalse(p.local_receipt(A, 100))
+                pinned.return_value = None
+                self.assertFalse(p.local_receipt(A, 101))
+
     @patch.object(p.m,"git")
     @patch.object(p,"accepted",return_value=None)
     def test_missing_receipt_never_pushes(self,accepted,git):

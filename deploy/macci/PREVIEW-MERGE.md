@@ -14,3 +14,10 @@ A Web request only writes a wake to that marker. The existing coordinator
 still rechecks the exact candidate, owner authorization and formal MacCI
 receipt. Keep the job's existing runtime, lock and sole ownership of pushing
 Preview. A submitted wake is separate from observed coordinator execution.
+
+With a managed Foundation route, project branches under `agent/` still require
+an exact registration and durable scoped receipt. Ordinary branches from the
+repository owner retain their existing manual and automatic formal test path.
+Both lanes share the existing Preview lock and wake the same coordinator
+after success. Application repositories and isolated MacCI keep their existing
+managed-only behavior.
