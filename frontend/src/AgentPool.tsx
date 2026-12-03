@@ -39,6 +39,55 @@ const reasons: Record<string, string> = {
   provider_quota: '账户额度耗尽', executor_interrupted: '执行进程中断', local_regression: '联合回归未通过',
 }
 
+// This view only receives a project-scoped GET loader, never an action API.
+export function AgentProjectStatus({load}: {load: ApplicationAgentApi['project']}) {
+  const latest = useRef(load)
+  latest.current = load
+  const [snapshot, setSnapshot] = useState<{project: Project; receivedAt: number} | null>(null)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    const controller = new AbortController()
+    let timer: number | undefined
+    const refresh = async () => {
+      try {
+        const project = await latest.current(controller.signal)
+        if (!controller.signal.aborted) {
+          setSnapshot({project, receivedAt: Date.now()})
+          setFailed(false)
+        }
+      } catch {
+        if (!controller.signal.aborted) {
+          setSnapshot(null)
+          setFailed(true)
+        }
+      } finally {
+        if (!controller.signal.aborted) timer = window.setTimeout(() => void refresh(), 5000)
+      }
+    }
+    void refresh()
+    return () => { controller.abort(); window.clearTimeout(timer) }
+  }, [])
+  if (!snapshot) return <Alert type={failed ? 'warning' : 'info'} showIcon
+    message={failed ? '当前应用 Agent 状态读取失败' : '正在读取当前应用 Agent 状态'}
+    description={failed ? '可能是服务离线、连接异常或权限变化；不会将未知状态显示为正常。系统会自动重试。' : undefined}/>
+  const {project, receivedAt} = snapshot
+  return <Card title={project.project + ' · ' + project.environment} size="small">
+    <Space direction="vertical" style={{width:'100%'}}>
+      <Typography.Text type="secondary">最近成功读取：{new Date(receivedAt).toLocaleString('zh-CN', {hour12:false})} · 仅当前应用</Typography.Text>
+      <Typography.Text>{project.repository}</Typography.Text>
+      {project.delivery && <Space wrap><Tag>交付状态：{project.delivery.state}</Tag><Typography.Text code>{project.delivery.merge}</Typography.Text></Space>}
+      <Table<Execution> size="small" rowKey="id" dataSource={project.executions} locale={{emptyText:'当前应用暂无执行记录'}} columns={[
+        {title:'任务',dataIndex:'task'}, {title:'状态',dataIndex:'state',render:value=>states[value] || value},
+        {title:'实例',dataIndex:'agent'}, {title:'诊断',dataIndex:'reason',render:value=>reasons[value] || value || '—'},
+      ]}/>
+      <Table size="small" title={()=>'执行事件'} rowKey="sequence" dataSource={project.logs} locale={{emptyText:'当前应用暂无执行事件'}} columns={[
+        {title:'时间',dataIndex:'timestamp',render:value=>new Date(value * 1000).toLocaleString('zh-CN',{hour12:false})},
+        {title:'执行',dataIndex:'execution'}, {title:'事件',dataIndex:'stage',render:value=>reasons[value] || value},
+      ]}/>
+    </Space>
+  </Card>
+}
+
 export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
   const latest = useRef(api)
   latest.current = api
