@@ -14,7 +14,7 @@ import type { ProjectInfo } from './ProjectInfoPage'
 import { WorkbenchPage } from './v2/workbench/WorkbenchPage'
 import { overviewEvidence } from './v2/workbench/facts'
 import { HostOpsPage } from './HostOpsPage'
-import { AgentPool, GitHubBudget } from './AgentPool'
+import { AgentPool, AgentProjectStatus, GitHubBudget } from './AgentPool'
 import { WorkspaceShell } from './WorkspaceShell'
 import { LoginPage } from './LoginPage'
 import { FeedbackDelivery } from './FeedbackDelivery'
@@ -110,7 +110,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [session, setSession] = useState<Session | null>(null)
   const [branding, setBranding] = useState<AppBranding>({ workspace_name: appName, reference_name: appName })
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsTab, setSettingsTab] = useState<'branding' | 'password' | 'foundation' | 'appearance' | 'agent' | 'github'>('branding')
+  const [settingsTab, setSettingsTab] = useState<'branding' | 'password' | 'foundation' | 'appearance' | 'agent-status' | 'agent' | 'github'>('branding')
   const [capabilities, setCapabilities] = useState<AgentCapabilities | null>(null)
   const [settingsSaving, setSettingsSaving] = useState(false)
   const [brandingForm] = Form.useForm<AppBranding>()
@@ -463,12 +463,13 @@ function App({preference,onThemeChange}:AppearanceProps) {
       {taskReadError&&<Alert type="error" showIcon message="开发任务数据读取失败 · 已保留上次记录" description="系统将自动重试；当前记录可能不是最新。" style={{marginBottom:12}}/>}
       {page!=='tasks'&&developmentTasks?.active_refresh_status?.state==='failed'&&<Alert type="error" showIcon message="活跃任务同步失败" description={developmentTasks.active_refresh_status.reason??'原因未记录'} action={<Button size="small" onClick={()=>navigate('tasks')}>查看任务诊断</Button>} style={{marginBottom:12}}/>}
       {page!=='tasks'&&['failed','interrupted'].includes(developmentTasks?.refresh_status?.state??'')&&<Alert type="error" showIcon message="历史任务同步失败" description={developmentTasks?.refresh_status?.reason??'同步中断'} action={<Button size="small" onClick={()=>navigate('tasks')}>查看任务诊断</Button>} style={{marginBottom:12}}/>}
-      <Modal title="系统设置" width={['foundation', 'agent', 'github'].includes(settingsTab) ? 760 : 520} open={settingsOpen} footer={null} onCancel={() => setSettingsOpen(false)} destroyOnHidden>
+      <Modal title="系统设置" width={['foundation', 'agent-status', 'agent', 'github'].includes(settingsTab) ? 760 : 520} open={settingsOpen} footer={null} onCancel={() => setSettingsOpen(false)} destroyOnHidden>
         <Space wrap style={{marginBottom:16}}>
           <Button type={settingsTab === 'branding' ? 'primary' : 'default'} onClick={() => setSettingsTab('branding')}>名称设置</Button>
           <Button type={settingsTab === 'appearance' ? 'primary' : 'default'} onClick={()=>setSettingsTab('appearance')}>外观设置</Button>
           <Button type={settingsTab === 'password' ? 'primary' : 'default'} onClick={() => setSettingsTab('password')}>修改密码</Button>
           <Button type={settingsTab === 'foundation' ? 'primary' : 'default'} onClick={() => {setSettingsTab('foundation');void loadOperations('project')}}>基座升级</Button>
+          <Button type={settingsTab === 'agent-status' ? 'primary' : 'default'} onClick={() => setSettingsTab('agent-status')}>Agent 状态</Button>
           {capabilities?.application_agent === true && <Button type={settingsTab === 'agent' ? 'primary' : 'default'} onClick={() => setSettingsTab('agent')}>Agent 设置</Button>}
           {(capabilities?.application_agent || capabilities?.host_management) && <Button type={settingsTab === 'github' ? 'primary' : 'default'} onClick={() => setSettingsTab('github')}>GitHub API</Button>}
         </Space>
@@ -476,7 +477,15 @@ function App({preference,onThemeChange}:AppearanceProps) {
           <Form.Item name="workspace_name" label="工作台名称" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Form.Item name="reference_name" label="引用名称（浏览器 Title）" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Button type="primary" htmlType="submit" loading={settingsSaving}>保存</Button>
-        </Form> : settingsTab === 'foundation' ? <FoundationVersionPanel info={projectInfo?.foundation_version} loading={loadingOperations === 'project'} onRefresh={() => void loadOperations('project', true)} /> : settingsTab === 'agent' ? capabilities?.application_agent === true && <AgentPool api={{
+        </Form> : settingsTab === 'foundation' ? <FoundationVersionPanel info={projectInfo?.foundation_version} loading={loadingOperations === 'project'} onRefresh={() => void loadOperations('project', true)} /> : settingsTab === 'agent-status' ? <Space direction="vertical" size="middle" style={{width:'100%'}}>
+          <Alert type="info" showIcon message="Agent 状态 · 只读" description="此入口不启用调度、不修改配置，也不授予宿主管理权限。仅在当前应用已有授权时读取本应用任务和事件。"/>
+          {!capabilities ? <Alert type="warning" message="Agent 权限状态尚未确认" description="等待能力接口返回；系统会自动重试。"/> : <Descriptions column={1} size="small">
+            <Descriptions.Item label="当前应用 Agent 访问权限">{capabilities.application_agent ? '已配置 · 实际连接见下方' : '未获确认或不可用'}</Descriptions.Item>
+            <Descriptions.Item label="宿主管理权限">{capabilities.host_management ? '已配置' : '未获确认或不可用'}</Descriptions.Item>
+          </Descriptions>}
+          {capabilities?.application_agent === true ? <AgentProjectStatus load={signal => api('/api/hostops/v1/agent-pool/project', {signal})}/> :
+            <Alert type="warning" showIcon message="暂无可读取的当前应用执行记录" description="宿主服务安装或隔离试运行成功，不代表本 Web 应用已获授权。未授权的其他项目和全局运行数据不会在此显示。"/>}
+        </Space> : settingsTab === 'agent' ? capabilities?.application_agent === true && <AgentPool api={{
           project: signal => api('/api/hostops/v1/agent-pool/project', {signal}),
           act: change => api('/api/hostops/v1/agent-pool/project', {method:'POST', body:JSON.stringify(change)}, session.csrf_token),
         }} /> : settingsTab === 'github' ? (capabilities?.application_agent || capabilities?.host_management) && <GitHubBudget
