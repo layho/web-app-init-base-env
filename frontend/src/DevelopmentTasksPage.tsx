@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { receiptPresentation } from './macciReceiptView'
-import type { ReceiptDiagnostic } from './macciReceiptView'
+import { receiptPresentation, historicalPassLabel } from './macciReceiptView'
+import type { ReceiptDiagnostic, PreviousPass } from './macciReceiptView'
 import { AppstoreOutlined, UnorderedListOutlined, ReloadOutlined, UserOutlined, BranchesOutlined, ClockCircleOutlined, RightOutlined } from '@ant-design/icons'
 import './task-board.css'
 import { Alert, Button, Card, Descriptions, Drawer, Empty, Flex, Modal, Select, Input, Space, Table, Tag, Typography } from 'antd'
@@ -35,7 +35,6 @@ type DevelopmentTask = {
   note: string
 }
 
-type PreviousPass = {base:string; merge:string; finished_at:string; reason:'base_changed'|'candidate_changed'}
 type PRRecord = { head_branch?: string | null; base_branch?: string | null; number: number; title: string; url: string; head: string; base: string | null; test: {state: string; previous_pass?: PreviousPass|null; receipt_diagnostic?: ReceiptDiagnostic; started_at?: string; finished_at?: string; duration_seconds?: number | null; phase?: string; tested_merge?: string | null; progress?: {phase:string;heartbeat_at:string;heartbeat_stale:boolean;elapsed_seconds:number}|null; failure_report?: {run_id:string; failures:{file:string;category:string;test?:string;line?:number;column?:number}[]}|null}; head_status?: {state: string; at: string | null}; log?: {pytest: Record<string, number> | null; phase: string} | null; merge_state: string; merge_blocked?: boolean; mergeability?: string; conflict?: {blocked: boolean; base_sha: string; candidate_files: string[]; file_scope: string; reason: string | null}; merged_at: string | null; merge_sha: string | null; deployment: {state: string; at: string | null} }
 type PRTracking = { active_synced_at?: string; history_synced_at?: string|null; running_sha?: string | null; synced_at: string | null; stale: boolean; prs: PRRecord[]; repository?: string; branch?: string; can_release_draft?: boolean; manual_actions_available?: boolean }
 export type TaskSnapshot = { github_retry_at?: number | null; active_refresh_status?: {state:string;reason?:string;updated_at?:string;first_failed_at?:string;last_success_at?:string|null}; refresh_status?: {state: string; token_health_checked_at?: string | null; phase?: string; requests?: number; elapsed_seconds?: number; reason?: string; token_health?: Record<string, {state:string; reason?:string; login?:string; permission?:string; remaining?:number; limit?:number; permissions?:Record<string,boolean>; elapsed_seconds?:number}>}; synced_at: string | null; stale: boolean; tasks: DevelopmentTask[]; pr_tracking?: PRTracking }
@@ -108,8 +107,9 @@ function receiptStatus(row: PRRecord, stale: boolean) {
   const active = row.merge_state === 'open' || row.merge_state === 'draft'
   const detail = receiptPresentation(row.test.receipt_diagnostic, stale)
   const previous = row.test.previous_pass
-  if (active && !stale && previous && ['unknown','pending'].includes(row.test.state))
-    return <Tag color="warning" style={{whiteSpace:'normal'}} title={'曾通过 '+previous.finished_at+' · base '+previous.base+' · merge '+previous.merge}>{previous.reason==='base_changed'?'旧基线曾通过 · 基线变化':'旧候选曾通过 · 候选变化'} · {row.test.state==='pending'?'重新测试中':'待重新测试'}</Tag>
+  const historical = historicalPassLabel(previous, row.test.state, stale)
+  if (active && previous && historical)
+    return <Tag color="warning" style={{whiteSpace:'normal'}} title={'曾通过 '+previous.finished_at+' · base '+previous.base+' · merge '+previous.merge}>{historical}</Tag>
   if (active && row.test.state === 'success' && !detail.matched)
     return <Tag color="warning" title={detail.hint}>成功信号 · {detail.label}</Tag>
   if (active && !stale && ['failure','error'].includes(row.test.state) && row.test.failure_report)
@@ -347,7 +347,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
         {key:rowKey+'-deploy',kind:'deploy',title:'部署',task:t,pr,tracked},
       ]}
     })
-    return {key,kind:'task',title:'#'+t.number+' '+t.title,task:t,tracked:children.length===1?children[0].tracked:undefined,children:children.length?children:undefined}
+    return {key,kind:'task',title:'#'+t.number+' '+t.title,task:t,tracked:children.length===1&&children[0].tracked?.test.previous_pass&&['unknown','pending'].includes(children[0].tracked.test.state)?children[0].tracked:undefined,children:children.length?children:undefined}
   })
   const tasks = <Flex vertical gap={8} className="task-dashboard">
       <Space wrap size={8}><Typography.Text type="secondary">运行 SHA：{data?.pr_tracking?.running_sha?.slice(0,10)??'未核实'} · 同步：{formatDate(data?.synced_at??null)}</Typography.Text><Tag color={data?.stale?'warning':'default'}>{data?.stale?'数据过期':'最近记录'}</Tag><Button size="small" danger={healthBad} onClick={()=>setDiagnosticsOpen(true)}>同步及异常诊断</Button></Space>
