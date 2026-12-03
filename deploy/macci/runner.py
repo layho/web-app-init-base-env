@@ -1279,6 +1279,32 @@ def configure_isolated_route(path, repo):
     ROOT, REPOS, ISOLATED = path, {repo: {"preview"}}, True
 
 
+def advance_preview_before_test():
+    """Drain an already-authorized Preview integration before spending another test."""
+    coordinator = Path(__file__).resolve().with_name("merge_preview.py")
+    try:
+        subprocess.run([sys.executable, str(coordinator)], check=True, timeout=180)
+    except (OSError, subprocess.SubprocessError):
+        print("Preview integration preflight unavailable; defer new candidate", flush=True)
+        return False
+    return True
+
+
+@contextmanager
+def preview_test_guard(enabled):
+    """Serialize legacy Preview testing with its existing merge coordinator."""
+    if not enabled:
+        yield True
+        return
+    with (ROOT / "preview-merge.lock").open("a") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--configure', action='store_true')
@@ -1402,79 +1428,94 @@ def main():
                     if completed(statuses, base, expected_merge) and not args.force and not request_matches:
                         reconcile_progress(token, repo, head, base, expected_merge, statuses)
                         continue
-                    # Recheck the live state and exact candidate immediately before
-                    # dispatch. A development hold or moving ref invalidates dispatch.
-                    latest = api(token, f'/repos/{repo}/pulls/{pr["number"]}')
-                    if not test_requested(latest, explicit=explicit or request_matches) or current_candidate(token, repo, latest) != candidate:
-                        continue
-                    if request_matches and ((latest.get("user") or {}).get("login") != "layho"
-                                            or request["expires_at"] <= int(time.time())
-                                            or not claim_preview_manual_request(request, candidate, statuses)):
-                        print(f'PR #{pr["number"]}: manual request already claimed or local claim unavailable', flush=True)
-                        continue
-                    binding = None
-                    if repo in managed.routes:
-                        # Managed candidates come from the project queue. Explicit
-                        # legacy Draft requests continue only on unmanaged profiles.
-                        if latest.get("draft") is not False:
-                            continue
-                        try:
-                            binding = managed.resolve(repo, pr["number"], candidate, token)
-                        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, http.client.HTTPException):
-                            print("Managed MacCI candidate lookup deferred", flush=True)
-                            continue
-                        if binding is None:
-                            continue
-                    print(f'Testing {repo} PR #{pr["number"]}: {head} against {base}', flush=True)
-                    status(token, repo, head, base, None, 'pending')
-                    logfile = ROOT / f'{repo.replace("/", "--")}-{pr["number"]}-{head[:12]}-{base[:12]}.log'
-                    run_id=uuid.uuid4().hex
-                    started=time.time()
-                    with logfile.open('a', encoding='utf-8') as log:
-                        offset=log.tell()
-                        with Progress(token,repo,head,base,expected_merge) as progress:
-                            state, merge, detail = test_candidate(repo, pr, log, progress.update,
-                                                                  token=token if ISOLATED else None)
-                    # Restrict extraction to this attempt and a bounded tail.
-                    try:
-                        with logfile.open("rb") as stream:
-                            stream.seek(max(offset, logfile.stat().st_size - 262144))
-                            diagnostic = failure_summary(stream.read(262144).decode("utf-8", errors="replace"), detail)
-                    except OSError:
-                        diagnostic = []
-                        print("MacCI failure summary unavailable; terminal result retained", flush=True)
-                    if binding is not None:
-                        if state == "success" and merge != expected_merge:
-                            state, detail = "error", "ref-changed"
-                        managed.persist({
-                            **binding, "run_id": run_id, "state": state, "phase": detail,
-                            "started_at": int(started), "finished_at": max(int(started), int(time.time())),
-                            "failures": diagnostic if detail != "ref-changed" else [],
-                        })
-                        deliver_pending_reports(token)
-                        print(f"{state}: {logfile}", flush=True)
-                        return 0 if state == "success" else 1
-                    try:
+                    legacy_preview = (repo == "layho/web-app-init-base-env"
+                                      and repo not in managed.routes and not ISOLATED)
+                    # First give the existing authorized merger a chance to drain
+                    # a previously tested candidate. Never do this for managed
+                    # routes or explicit/manual Draft tests.
+                    if legacy_preview and not explicit and not request_matches:
+                        if not advance_preview_before_test():
+                            break
+                    with preview_test_guard(legacy_preview) as acquired:
+                        if not acquired:
+                            print("Preview integration in progress; defer test", flush=True)
+                            break
+                        # Recheck the live state and exact candidate immediately before
+                        # dispatch. A development hold or moving ref invalidates dispatch.
                         latest = api(token, f'/repos/{repo}/pulls/{pr["number"]}')
-                        unchanged = (test_requested(latest, explicit=explicit or request_matches) and current_candidate(token, repo, latest) == candidate)
-                    except (OSError, ValueError, KeyError, TypeError):
-                        unchanged = False
-                    if not unchanged or (state == 'success' and merge != expected_merge):
-                        state, detail = 'error', 'ref-changed'
-                    status(token, repo, head, base, expected_merge, state, detail)
-                    # The heartbeat thread is stopped before the terminal status.
-                    finish_progress(token, repo, head, base, expected_merge, state)
-                    if request_matches:
-                        finish_preview_manual_request(request)
-                    if state != "success":
-                        report={"schema":1,"repository":repo,"pr":pr["number"],"head":head,"base":base,"merge":expected_merge,
-                                "run_id":run_id,"state":state,"phase":detail,"started_at":int(started),
-                                "finished_at":int(time.time()),"failures":diagnostic if detail!="ref-changed" else []}
+                        if not test_requested(latest, explicit=explicit or request_matches) or current_candidate(token, repo, latest) != candidate:
+                            if legacy_preview:
+                                print("Preview candidate changed before dispatch; refresh next tick", flush=True)
+                                break
+                            continue
+                        if request_matches and ((latest.get("user") or {}).get("login") != "layho"
+                                                or request["expires_at"] <= int(time.time())
+                                                or not claim_preview_manual_request(request, candidate, statuses)):
+                            print(f'PR #{pr["number"]}: manual request already claimed or local claim unavailable', flush=True)
+                            continue
+                        binding = None
+                        if repo in managed.routes:
+                            # Managed candidates come from the project queue. Explicit
+                            # legacy Draft requests continue only on unmanaged profiles.
+                            if latest.get("draft") is not False:
+                                continue
+                            try:
+                                binding = managed.resolve(repo, pr["number"], candidate, token)
+                            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, http.client.HTTPException):
+                                print("Managed MacCI candidate lookup deferred", flush=True)
+                                continue
+                            if binding is None:
+                                continue
+                        print(f'Testing {repo} PR #{pr["number"]}: {head} against {base}', flush=True)
+                        status(token, repo, head, base, None, 'pending')
+                        logfile = ROOT / f'{repo.replace("/", "--")}-{pr["number"]}-{head[:12]}-{base[:12]}.log'
+                        run_id=uuid.uuid4().hex
+                        started=time.time()
+                        with logfile.open('a', encoding='utf-8') as log:
+                            offset=log.tell()
+                            with Progress(token,repo,head,base,expected_merge) as progress:
+                                state, merge, detail = test_candidate(repo, pr, log, progress.update,
+                                                                      token=token if ISOLATED else None)
+                        # Restrict extraction to this attempt and a bounded tail.
                         try:
-                            save_report(report)
+                            with logfile.open("rb") as stream:
+                                stream.seek(max(offset, logfile.stat().st_size - 262144))
+                                diagnostic = failure_summary(stream.read(262144).decode("utf-8", errors="replace"), detail)
+                        except OSError:
+                            diagnostic = []
+                            print("MacCI failure summary unavailable; terminal result retained", flush=True)
+                        if binding is not None:
+                            if state == "success" and merge != expected_merge:
+                                state, detail = "error", "ref-changed"
+                            managed.persist({
+                                **binding, "run_id": run_id, "state": state, "phase": detail,
+                                "started_at": int(started), "finished_at": max(int(started), int(time.time())),
+                                "failures": diagnostic if detail != "ref-changed" else [],
+                            })
                             deliver_pending_reports(token)
-                        except (OSError,ValueError,TypeError):
-                            print("MacCI report unavailable; local test log retained",flush=True)
+                            print(f"{state}: {logfile}", flush=True)
+                            return 0 if state == "success" else 1
+                        try:
+                            latest = api(token, f'/repos/{repo}/pulls/{pr["number"]}')
+                            unchanged = (test_requested(latest, explicit=explicit or request_matches) and current_candidate(token, repo, latest) == candidate)
+                        except (OSError, ValueError, KeyError, TypeError):
+                            unchanged = False
+                        if not unchanged or (state == 'success' and merge != expected_merge):
+                            state, detail = 'error', 'ref-changed'
+                        status(token, repo, head, base, expected_merge, state, detail)
+                        # The heartbeat thread is stopped before the terminal status.
+                        finish_progress(token, repo, head, base, expected_merge, state)
+                        if request_matches:
+                            finish_preview_manual_request(request)
+                        if state != "success":
+                            report={"schema":1,"repository":repo,"pr":pr["number"],"head":head,"base":base,"merge":expected_merge,
+                                    "run_id":run_id,"state":state,"phase":detail,"started_at":int(started),
+                                    "finished_at":int(time.time()),"failures":diagnostic if detail!="ref-changed" else []}
+                            try:
+                                save_report(report)
+                                deliver_pending_reports(token)
+                            except (OSError,ValueError,TypeError):
+                                print("MacCI report unavailable; local test log retained",flush=True)
                     if state == "success" and repo == "layho/web-app-init-base-env" and latest.get("draft") is False:
                         # Run the installed trusted coordinator immediately, not candidate code.
                         coordinator = Path(__file__).resolve().with_name("merge_preview.py")

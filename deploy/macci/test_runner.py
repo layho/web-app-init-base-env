@@ -74,6 +74,55 @@ class RunnerTests(unittest.TestCase):
                     else:
                         test.assert_not_called()
 
+    def test_legacy_preview_guard_blocks_merger_and_releases(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "ROOT", Path(tmp)):
+            with runner.preview_test_guard(True) as acquired:
+                self.assertTrue(acquired)
+                with (Path(tmp) / "preview-merge.lock").open("a") as merger:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(merger, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    with runner.preview_test_guard(True) as busy:
+                        self.assertFalse(busy)
+            with runner.preview_test_guard(True) as acquired:
+                self.assertTrue(acquired)
+            with runner.preview_test_guard(False) as acquired:
+                self.assertTrue(acquired)
+
+    def test_legacy_preview_drains_prior_merge_before_test_dispatch(self):
+        from contextlib import ExitStack, nullcontext
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            token = root / "github-token"
+            token.write_text("a" * 40)
+            token.chmod(0o600)
+            ready = {**pr(), "user": {"login": "layho"}}
+            def api(_, path):
+                if "/pulls?" in path:
+                    return [ready]
+                if "/statuses?" in path:
+                    return []
+                return ready
+            for name, value in {"ROOT": root, "REPOS": {REPO: {"preview"}}, "ISOLATED": False}.items():
+                stack.enter_context(patch.object(runner, name, value))
+            for name, value in {"token_file": token, "lock": nullcontext(), "deliver_pending_reports": True,
+                                "docker_command": None, "pending_preview_manual_requests": {}}.items():
+                stack.enter_context(patch.object(runner, name, return_value=value))
+            stack.enter_context(patch.object(runner, "api", side_effect=api))
+            stack.enter_context(patch.object(runner.subprocess, "run"))
+            stack.enter_context(patch("sys.argv", ["runner.py"]))
+            preflight = stack.enter_context(patch.object(runner, "advance_preview_before_test", return_value=True))
+            # Prior candidate integrates while preflight runs. The old candidate
+            # cannot be tested after the branch moves.
+            stack.enter_context(patch.object(runner, "current_candidate", side_effect=[
+                (HEAD, BASE, MERGE), (HEAD, "d" * 40, "e" * 40)]))
+            test = stack.enter_context(patch.object(runner, "test_candidate"))
+            status = stack.enter_context(patch.object(runner, "status"))
+            self.assertEqual(runner.main(), 0)
+            preflight.assert_called_once()
+            test.assert_not_called()
+            status.assert_not_called()
+
     def test_allowlist(self):
         self.assertTrue(runner.eligible(REPO, pr()))
         for key, value in [('author_association', 'NONE'), ('state', 'closed'), ('number', -1)]:

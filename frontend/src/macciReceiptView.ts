@@ -21,3 +21,11 @@ export function receiptPresentation(diagnostic: ReceiptDiagnostic | undefined, s
   const [label, hint] = reason && Object.prototype.hasOwnProperty.call(guidance, reason) ? guidance[reason] : ['可信回执待核实', '请立即同步当前 PR，核对最新 MacCI 原始回执。']
   return {matched: false, label, hint}
 }
+
+export type PreviousPass = {base:string; merge:string; finished_at:string; reason:'base_changed'|'candidate_changed'}
+
+export function historicalPassLabel(previous: PreviousPass | null | undefined, state: string, stale: boolean): string | null {
+  if (!previous || stale || !['unknown','pending'].includes(state)) return null
+  const reason = previous.reason==='base_changed'?'旧基线曾通过 · 基线变化':'旧候选曾通过 · 候选变化'
+  return reason+' · '+(state==='pending'?'重新测试中':'待重新测试')
+}
