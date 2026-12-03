@@ -85,3 +85,15 @@ test('only running candidate row offers acceptance controls',()=>{
   assert.equal(buttons.filter(b=>b.includes('验收不通过')).length,1)
   assert.ok(html.includes('版本与部署列表'))
 })
+
+test('historical MacCI success explains retesting without overriding a current result', async()=>{
+  const {historicalPassLabel}=await server.ssrLoadModule('/src/macciReceiptView.ts')
+  const previous={base:'a'.repeat(40),merge:'b'.repeat(40),finished_at:'2026-12-03T07:41:24Z',reason:'base_changed'}
+  assert.equal(historicalPassLabel(previous,'unknown',false),'旧基线曾通过 · 基线变化 · 待重新测试')
+  assert.equal(historicalPassLabel(previous,'pending',false),'旧基线曾通过 · 基线变化 · 重新测试中')
+  assert.equal(historicalPassLabel({...previous,reason:'candidate_changed'},'unknown',false),'旧候选曾通过 · 候选变化 · 待重新测试')
+  assert.equal(historicalPassLabel(previous,'unknown',true),null)
+  assert.equal(historicalPassLabel(previous,'success',false),null)
+  assert.equal(historicalPassLabel(previous,'failure',false),null)
+  assert.equal(historicalPassLabel(null,'unknown',false),null)
+})
