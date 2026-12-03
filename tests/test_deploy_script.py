@@ -679,3 +679,41 @@ fi
     exported = Path((root / "tested-tree").read_text())
     assert not exported.exists()
     assert (root / ".webapp-deploy.lock").is_dir()
+
+
+def test_exact_preview_target_accepts_only_canonical_repository_origins(tmp_path):
+    text = SCRIPT.read_text()
+    function = text[text.index("preview_exact_target() {"):text.index("\nupdate() {")]
+    home = tmp_path.resolve()
+    checkout = home / "web-app-init-base-env-preview"
+    checkout.mkdir()
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1"}
+    subprocess.run(["git", "init", "-q"], cwd=checkout, env=env, check=True)
+    command = [
+        "/bin/bash", "-c",
+        function + '\nROOT="$PWD" TRACK_BRANCH=preview WEB=com.layho.basepreview.web '
+        'APP_BASE_PREVIEW=1 preview_exact_target "$1"',
+        "check", "a" * 40,
+    ]
+
+    def configure(*args):
+        subprocess.run(["git", "config", "--local", *args], cwd=checkout, env=env, check=True)
+
+    def accepted():
+        return subprocess.run(command, cwd=checkout, env=env).returncode == 0
+
+    for origin in ("git@github.com:layho/web-app-init-base-env.git",
+                   "https://github.com/layho/web-app-init-base-env.git"):
+        configure("remote.origin.url", origin)
+        assert accepted()
+    configure("--add", "remote.origin.url", origin)
+    assert not accepted()
+    configure("--unset-all", "remote.origin.url")
+    for unsafe in ("https://other.example/layho/web-app-init-base-env.git",
+                   "https://github.com/layho/other.git",
+                   "https://username@github.com/layho/web-app-init-base-env.git"):
+        configure("remote.origin.url", unsafe)
+        assert not accepted()
+    configure("remote.origin.url", origin)
+    configure("url.https://other.example/.insteadOf", "https://github.com/")
+    assert not accepted()

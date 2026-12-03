@@ -594,14 +594,20 @@ control_journal() {
   V060_JOINT_CALLER=manage.sh "$adapter" "${1:-status}"
 }
 preview_exact_target() {
-  local expected="$1"
+  local expected="$1" origin
   [[ "$expected" =~ ^[0-9a-f]{40}$ ]] &&
     test "${TRACK_BRANCH:-}" = preview &&
     test "${WEB:-}" = com.layho.basepreview.web &&
     test "${APP_BASE_PREVIEW:-}" = 1 &&
     test "$ROOT" = "$HOME/web-app-init-base-env-preview" &&
-    test ! -L "$HOME/web-app-init-base-env-preview" &&
-    test "$(git remote get-url origin)" = git@github.com:layho/web-app-init-base-env.git
+    test ! -L "$HOME/web-app-init-base-env-preview" || return 1
+  origin="$(git config --local --get-all remote.origin.url)" || return 1
+  case "$origin" in
+    git@github.com:layho/web-app-init-base-env.git|https://github.com/layho/web-app-init-base-env.git)
+      test "$(git remote get-url origin)" = "$origin"
+      ;;
+    *) return 1 ;;
+  esac
 }
 update() {
   local old new expected="${1:-}" fault="${2:-}"
