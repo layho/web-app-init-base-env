@@ -155,6 +155,29 @@ def receipt_diagnostic(statuses, base, candidate, owner):
     return {**result, "reason": None, "matches": True}
 
 
+def historical_pass(statuses, base, candidate, owner):
+    """Return trusted past success for this HEAD, never current merge authority."""
+    if not valid_sha(base):
+        return None
+    previous = []
+    for row in statuses:
+        if (not isinstance(row, dict) or row.get("context") != CONTEXT
+                or row.get("state") != "success"
+                or (row.get("creator") or {}).get("login") != owner):
+            continue
+        match = STATUS.fullmatch(row.get("description") or "")
+        stamp = instant(row.get("created_at"))
+        if not match or match[3] != "passed" or not valid_sha(match[2]) or stamp is None:
+            continue
+        old_base, old_merge = match[1], match[2]
+        if old_base == base and (not valid_sha(candidate) or old_merge == candidate):
+            continue
+        previous.append((stamp, {"base": old_base, "merge": old_merge,
+                                  "finished_at": row["created_at"],
+                                  "reason": "base_changed" if old_base != base else "candidate_changed"}))
+    return max(previous, key=lambda pair: pair[0])[1] if previous else None
+
+
 def head_status_diagnostic(statuses):
     """Describe latest GitHub MacCI signal separately from exact-base evidence.
 
@@ -514,6 +537,7 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
         if pr.get("state") == "open":
             test["progress"] = advisory_progress(statuses,base,pr.get("merge_commit_sha"),test,repo.split("/")[0])
             test["receipt_diagnostic"] = receipt_diagnostic(statuses, base, pr.get("merge_commit_sha"), repo.split("/")[0])
+            test["previous_pass"] = historical_pass(statuses, base, pr.get("merge_commit_sha"), repo.split("/")[0])
         log = log_summary(number, head, base, test, repo)
         if test.get("state") in {"failure","error"} and test.get("tested_merge"):
             comments = github("GET", prefix + "/issues/" + str(number) + "/comments?per_page=100")
