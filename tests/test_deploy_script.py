@@ -3,11 +3,37 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
 SCRIPT = Path(__file__).resolve().parents[1] / "deploy" / "macmini" / "manage.sh"
 
 def test_macmini_shell_syntax():
     result = subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="uses BSD stat and macOS ACL output")
+def test_dedicated_preview_toolchain_rejects_unprotected_entries(tmp_path):
+    script = SCRIPT.read_text()
+    helper = script[script.index("  protected_toolchain_entry() {"):script.index('  directory="$toolchain"')]
+    link = tmp_path / "usr"
+    link.symlink_to("/usr")
+
+    def accepted(path):
+        result = subprocess.run(
+            ["/bin/bash", "-c", helper + '\nprotected_toolchain_entry "$1"', "check", str(path)],
+            capture_output=True,
+            text=True,
+        )
+        return result.returncode == 0
+
+    assert accepted("/usr/bin")
+    assert not accepted(link)
+    assert not accepted(tmp_path / "missing")
+    if tmp_path.stat().st_uid != 0:
+        assert not accepted(tmp_path)
+    tmp_path.chmod(0o777)
+    assert not accepted(tmp_path)
 
 
 def test_private_env_requires_owner_only_regular_file(tmp_path):

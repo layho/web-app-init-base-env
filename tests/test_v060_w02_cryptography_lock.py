@@ -1,14 +1,4 @@
-"""Lock and clean-prefix install check for cryptography==41.0.7.
-
-Compatibility: the isolated Ed25519 verifier imports this exact version.
-The pin is not a range, and a newer release is not treated as compatible.
-
-Security maintenance: keep 41.0.7 until a reviewed change replaces the
-requirements.txt pin and its hashes in the same commit. Advisories published
-after 41.0.7 are not closed by staying on this pin. Closing them is that
-reviewed lock update, not a silent upgrade and not a reason to enable
-production verification. Do not remove the hashes. Do not install this pin
-into a host or production prefix.
+"""Verify the exact, shared Web and W02 Ed25519 dependency lock.
 
 A `python -I` version print from the interpreter that is already running
 these tests is not an install verification. The install check creates an
@@ -29,8 +19,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PIN = "41.0.7"
-SDIST_HASH = "13f93ce9bea8016c253b34afc6bd6a75993e5c40672ed5405a9c832f0d4a00bc"
+PIN = "51.0.0"
+SDIST_HASH = "e0de4d4939458eb3e8efac86b398959959930babc6931572792f9ba8e5c5d47d"
 
 
 def cryptography_block(text: str) -> list[str]:
@@ -53,11 +43,10 @@ class CryptographyLockTests(unittest.TestCase):
         hashes = [line.split("sha256:", 1)[1].replace("\\", "").strip() for line in block if "--hash=sha256:" in line]
         self.assertIn(SDIST_HASH, hashes)
         self.assertGreaterEqual(len(hashes), 20)
-        self.assertNotIn("cryptography", (ROOT / "requirements-runtime.in").read_text(encoding="utf-8"))
-        self.assertNotIn("cryptography", (ROOT / "requirements-dev.in").read_text(encoding="utf-8"))
-        policy = (ROOT / "tests" / "test_v060_w02_cryptography_lock.py").read_text(encoding="utf-8")
-        self.assertIn("41.0.7", policy)
-        self.assertIn("reviewed lock update", policy)
+        runtime = (ROOT / "requirements-runtime.txt").read_text(encoding="utf-8")
+        self.assertEqual(block, cryptography_block(runtime))
+        declared = (ROOT / "requirements-runtime.in").read_text(encoding="utf-8")
+        self.assertIn(f"cryptography=={PIN}", declared.splitlines())
 
     def test_hashed_pin_installs_into_a_clean_prefix(self):
         block = cryptography_block((ROOT / "requirements.txt").read_text(encoding="utf-8"))

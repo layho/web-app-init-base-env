@@ -2,7 +2,43 @@
 # Application deployment and maintenance on macOS.
 set -euo pipefail
 umask 077
-export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+if [[ "$OSTYPE" == darwin* && "$(/usr/bin/id -un)" == _basepreview ]]; then
+  # The dedicated Web identity carries a Controller credential. Resolve tools
+  # only from the administrator's Preview installation and macOS system paths.
+  toolchain=/private/etc/basepreview/toolchain/bin
+  protected_toolchain_entry() {
+    local entry="$1" ownership owner mode details
+    [[ ! -L "$entry" ]] &&
+      ownership="$(/usr/bin/stat -f '%u %Lp' "$entry")" &&
+      read -r owner mode <<<"$ownership" &&
+      [[ "$owner" == 0 && "$mode" =~ ^[0-7]{3,4}$ ]] &&
+      (( (8#$mode & 022) == 0 )) &&
+      details="$(/bin/ls -lde "$entry")" &&
+      [[ "$details" != *$'\n'* ]]
+  }
+  directory="$toolchain"
+  while :; do
+    if [[ ! -d "$directory" ]] || ! protected_toolchain_entry "$directory"; then
+      echo 'Unsafe dedicated Preview toolchain directory' >&2
+      exit 2
+    fi
+    [[ "$directory" == / ]] && break
+    directory="${directory%/*}"
+    directory="${directory:-/}"
+  done
+  for tool in python3 node npm; do
+    if [[ ! -f "$toolchain/$tool" || ! -x "$toolchain/$tool" ]] ||
+       ! protected_toolchain_entry "$toolchain/$tool"; then
+      echo "Missing or unsafe dedicated Preview tool: $tool" >&2
+      exit 2
+    fi
+  done
+  export PATH="$toolchain:/usr/bin:/bin:/usr/sbin:/sbin"
+  export PIP_REQUIRE_HASHES=1
+  readonly PATH PIP_REQUIRE_HASHES
+else
+  export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+fi
 ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 cd "$ROOT"
 LABEL_PREFIX="com.example.webapp"
