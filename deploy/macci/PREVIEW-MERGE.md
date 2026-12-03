@@ -5,3 +5,12 @@ Owner directive 2026-12-01: Preview is a continuously updated acceptance environ
 The installed runner invokes the installed coordinator immediately after a successful test. The coordinator verifies both parents, rechecks the candidate and receipt, and pushes the exact tested merge commit without force. The coordinator then appends to the existing macOS Preview updater WatchPaths signal; the updater retains its normal deployment checks, rollback and scheduled fallback. A successful signal is not deployment evidence. Confirm update_ok and public running SHA. If the signal is unavailable, the existing scheduled updater remains available. New bases require fresh exact tests. Main publication still requires user acceptance of the actual running candidate.
 
 Use the fixed trusted runtime installer described in [UPGRADE.md](UPGRADE.md) to activate the reviewed runtime; repository merge alone does not update installed host services. Retain existing credentials, journal reconciliation and branch protections. Dry-run never pushes or signals. The existing LaunchAgent is a fallback; do not interrupt running work. Never execute candidate modules with host credentials or use force push.
+
+For a dedicated macOS `_basepreview` Web identity, pre-provision the regular
+`merge-request` marker in the administrator-pinned Preview evidence directory.
+Give the MacCI reader only the directory traversal and file access it needs.
+Add that fixed path to `WatchPaths` on the existing Preview coordinator job.
+A Web request only writes a wake to that marker. The existing coordinator
+still rechecks the exact candidate, owner authorization and formal MacCI
+receipt. Keep the job's existing runtime, lock and sole ownership of pushing
+Preview. A submitted wake is separate from observed coordinator execution.
