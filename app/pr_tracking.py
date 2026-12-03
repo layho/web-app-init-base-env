@@ -161,11 +161,14 @@ def historical_pass(statuses, base, candidate, owner):
         return None
     previous = []
     for row in statuses:
-        if (not isinstance(row, dict) or row.get("context") != CONTEXT
-                or row.get("state") != "success"
-                or (row.get("creator") or {}).get("login") != owner):
+        if not isinstance(row, dict):
             continue
-        match = STATUS.fullmatch(row.get("description") or "")
+        creator, description = row.get("creator"), row.get("description")
+        if (row.get("context") != CONTEXT or row.get("state") != "success"
+                or not isinstance(creator, dict) or creator.get("login") != owner
+                or not isinstance(description, str)):
+            continue
+        match = STATUS.fullmatch(description)
         stamp = instant(row.get("created_at"))
         if not match or match[3] != "passed" or not valid_sha(match[2]) or stamp is None:
             continue
