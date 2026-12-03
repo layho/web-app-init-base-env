@@ -4,7 +4,7 @@ from datetime import timedelta, timezone
 from sqlalchemy import select
 from app.db import SessionLocal
 from app import feedback_progress, feedback_attachments
-from app.github_budget import BudgetDeferred, json_read
+from app.github_budget import BudgetDeferred, TrustStoreUnavailable, describe_transport_failure, json_read, trusted_https_context
 from app.models import UserFeedback, utcnow
 
 REPO = "layho/web-app-init-base-env" if os.getenv("APP_PREVIEW_FEEDBACK") == "1" else "example/web-app"
@@ -22,7 +22,11 @@ def github(method, path, data=None, *, diagnostic=False):
         headers={"Authorization":"Bearer "+feedback_token(),"Accept":"application/vnd.github+json",
                  "X-GitHub-Api-Version":"2022-11-28","User-Agent":"web-app-feedback",
                  "Content-Type":"application/json"})
-    return json_read(req, lambda outbound: urllib.request.urlopen(outbound, timeout=20),
+    try:
+        context = trusted_https_context()
+    except TrustStoreUnavailable as exc:
+        raise urllib.error.URLError(describe_transport_failure(exc))
+    return json_read(req, lambda outbound: urllib.request.urlopen(outbound, timeout=20, context=context),
                      consumer="feedback", critical=not diagnostic)
 
 
@@ -112,7 +116,11 @@ def main():
                 print("Synced feedback",entry.id,"to issue",entry.github_issue_number)
             except (urllib.error.URLError,ValueError,KeyError) as exc:
                 db.rollback()
-                reason = f"GitHub HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else type(exc).__name__
+                if isinstance(exc, urllib.error.HTTPError):
+                    reason = f"GitHub HTTP {exc.code}"
+                else:
+                    detail = str(getattr(exc, "reason", "") or "")
+                    reason = detail if detail.startswith("GH-REST-") else describe_transport_failure(exc)
                 print(f"Feedback sync failed for ID {entry.id}: {operation}: {reason}", flush=True)
                 return 1
     return 0

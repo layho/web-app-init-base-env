@@ -138,6 +138,11 @@ load_env() {
     export https_proxy="$proxy" HTTPS_PROXY="$proxy" http_proxy="$proxy" HTTP_PROXY="$proxy"
     export no_proxy="localhost,127.0.0.1,::1" NO_PROXY="localhost,127.0.0.1,::1"
   fi
+  # python.org framework builds look for a CA file they do not ship. Point them
+  # at the system bundle. Refuse a symlink so this cannot redirect trust.
+  if test -z "${SSL_CERT_FILE:-}" && test ! -L /etc/ssl/cert.pem && test -f /etc/ssl/cert.pem; then
+    export SSL_CERT_FILE=/etc/ssl/cert.pem
+  fi
   APP_ALLOW_BOOTSTRAP_LOCK="${APP_ALLOW_BOOTSTRAP_LOCK:-false}"
   APP_GITHUB_FEEDBACK_TOKEN="${APP_GITHUB_FEEDBACK_TOKEN:-}"
   test "$APP_PUBLIC_ORIGIN" = "$EXPECTED_ORIGIN" || { log 'Wrong origin'; exit 1; }
