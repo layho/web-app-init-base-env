@@ -221,6 +221,12 @@ def test_migrated_definition_accepts_only_the_rendered_socket_writer(tmp_path):
     destination.write_bytes(template)
     rendered = template.replace(b"__HOST_ID__", b"macmini-office")
     require_migrated_definition(release, rendered)
+    from deploy.agent_service.install import public_preview_definition
+    protected = public_preview_definition(rendered)
+    require_migrated_definition(release, protected, public_preview_definition)
+    with pytest.raises(RuntimeError, match="migrated"):
+        require_migrated_definition(release, protected.replace(b"_basepreview", b"_untrusted"),
+                                    public_preview_definition)
     args = plistlib.loads(rendered)["ProgramArguments"]
     assert args[args.index("--socket-writer") + 1] == "_basecodex"
     assert "file_inherit" not in rendered.decode()

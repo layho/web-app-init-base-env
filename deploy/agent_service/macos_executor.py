@@ -16,6 +16,7 @@ import os
 import plistlib
 import pwd
 import re
+import runpy
 import shutil
 import socket
 import sqlite3
@@ -31,8 +32,8 @@ BASE = Path("/private/var/db/base-agent")
 ROOT = Path("/private/var/db/base-agent-executor")
 SOCK = BASE / "socket/service.sock"
 RUNTIME = Path("/usr/local/libexec/base-agent")
-DIGEST = "d14159f9861150a0e8a9d16200336fbc345ce554671a4b656e12bf744a63e985"
-INSTALLER_DIGEST = "34894c578aff680f136dc451a94cce32595364457be6dbb55283e60db33bf8b3"
+DIGEST = "a1ec026aebfe8efb40e67ccd4718624c7c97ad0495c2167f3bb4e0bb43d1db31"
+INSTALLER_DIGEST = "9cdc2e3ea53089ee374e36f0f45523bb627c7141393ee590f31d09c5db2317f6"
 RELEASE = RUNTIME / DIGEST
 LABEL = "com.layho.base-agent.executor.codex"
 UNIT = Path("/Library/LaunchDaemons") / (LABEL + ".plist")
@@ -654,7 +655,7 @@ def require_pinned_installer(path, expected):
     require(hashlib.sha256(path.read_bytes()).hexdigest() == expected, "unexpected installer")
 
 
-def require_migrated_definition(release, unit_bytes):
+def require_migrated_definition(release, unit_bytes, public_profile=None):
     template = (release / SERVICE_DEFINITION).read_bytes()
     try:
         live = plistlib.loads(unit_bytes)
@@ -668,7 +669,8 @@ def require_migrated_definition(release, unit_bytes):
         "service definition was not migrated by the installer",
     )
     approved = template.replace(b"__HOST_ID__", host.encode())
-    require(unit_bytes == approved and b"file_inherit" not in unit_bytes,
+    expected = (approved,) if public_profile is None else (approved, public_profile(approved))
+    require(unit_bytes in expected and b"file_inherit" not in unit_bytes,
             "service definition was not migrated by the installer")
 
 
@@ -685,7 +687,8 @@ def install():
     require((RUNTIME / "current").resolve() == RELEASE and (RUNTIME / "known-good").resolve() == RELEASE,
             "unexpected release")
     require_pinned_installer(INSTALLER, INSTALLER_DIGEST)
-    require_migrated_definition(RELEASE, SERVICE_UNIT.read_bytes())
+    profile = runpy.run_path(str(INSTALLER))["public_preview_definition"]
+    require_migrated_definition(RELEASE, SERVICE_UNIT.read_bytes(), profile)
     require(not UNIT.exists() and not loaded(), "existing executor service; review first")
     for directory in (Path("/private/var/db"), Path("/Library/LaunchDaemons"), RUNTIME, RELEASE):
         info = directory.lstat()
