@@ -37,7 +37,7 @@ const deployLabels: Record<string, string> = { request_waiting: "已登记请求
 type AppBranding = { workspace_name: string; reference_name: string }
 type RunningVersion = { version: string; running_sha: string; manual_update_available: boolean }
 type Session = { username: string; csrf_token: string }
-type AgentCapabilities = { host_management: boolean; application_agent: boolean }
+type AgentCapabilities = { host_management: boolean; application_agent: boolean; host_diagnostics: boolean }
 type FeedbackInput = { category: string; message: string }
 type Feedback = FeedbackInput & {
   id: number; status: string; github_issue_number: number | null
@@ -122,7 +122,8 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [deployStatus, setDeployStatus] = useState<DeployStatus | null>(null)
   const [requestedPage, setPage] = useState<Page>(() =>
     window.location.hash === '#hostops' || /^\/hostops\/?$/.test(window.location.pathname) ? 'hostops' : 'workspace')
-  const page = requestedPage === 'hostops' && capabilities?.host_management !== true ? 'workspace' : requestedPage
+  const showHostOps = capabilities?.host_management === true || capabilities?.host_diagnostics === true
+  const page = requestedPage === 'hostops' && !showHostOps ? 'workspace' : requestedPage
   const [records, setRecords] = useState<Feedback[]>([])
   const [feedbackOpen, setFeedbackOpen] = useState(false)
   const [draftId,setDraftId]=useState<number|null>(null)
@@ -172,14 +173,14 @@ function App({preference,onThemeChange}:AppearanceProps) {
     return () => { active = false; pending?.abort(); window.clearInterval(timer); window.removeEventListener('focus', refresh) }
   }, [session])
   useEffect(() => {
-    if (capabilities?.host_management === false && requestedPage === 'hostops') {
+    if (capabilities && !showHostOps && requestedPage === 'hostops') {
       setPage('workspace')
       if (window.location.hash === '#hostops' || /^\/hostops\/?$/.test(window.location.pathname)) {
         window.history.replaceState(null, '', '/' + window.location.search)
       }
     }
     if (capabilities?.application_agent !== true && settingsTab === 'agent') setSettingsTab('branding')
-  }, [capabilities, requestedPage, settingsTab])
+  }, [capabilities, showHostOps, requestedPage, settingsTab])
   useEffect(() => {
     let active = true
     api<AppBranding>('/api/branding').then(data => { if(active) setBranding(data) }).catch(() => {})
@@ -405,7 +406,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
   }
 
   function navigate(key: Page) {
-    if (key === 'hostops' && capabilities?.host_management !== true) key = 'workspace'
+    if (key === 'hostops' && !showHostOps) key = 'workspace'
     if (key !== 'hostops' && (window.location.hash === '#hostops' || /^\/hostops\/?$/.test(window.location.pathname))) {
       window.history.replaceState(null, '', '/' + window.location.search)
     }
@@ -427,7 +428,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
       brandMark="应用"
       username={session.username}
       activePage={page}
-      navigation={navigation.filter(item => item.key !== 'hostops' || capabilities?.host_management === true)}
+      navigation={navigation.filter(item => item.key !== 'hostops' || showHostOps)}
       onNavigate={navigate}
       onLogout={logout}
       logoutDisabled={busy}
@@ -538,7 +539,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
             await loadOperations('releases')
           }} />
       ) : page === 'hostops' ? (
-        <HostOpsPage load={signal => api('/api/hostops/v1/hosts', {signal})} agentApi={{
+        <HostOpsPage canManage={capabilities?.host_management === true} load={signal => api('/api/hostops/v1/hosts', {signal})} agentApi={{
           pool: signal => api('/api/hostops/v1/agent-pool', {signal}),
           save: change => api('/api/hostops/v1/agent-pool',{method:'POST',body:JSON.stringify(change)},session.csrf_token),
         }} serviceApi={{

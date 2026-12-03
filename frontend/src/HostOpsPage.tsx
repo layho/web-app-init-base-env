@@ -21,7 +21,7 @@ const serviceNames: Record<string,string> = {
   'macci.publish':'Main 发布协调器', 'macci.receipts':'回执发送器', 'panel.merge':'Panel 合并协调器',
 }
 
-export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,agentApi}: {load: (signal: AbortSignal) => Promise<HostResponse>; taskApi:TaskApi;evidenceApi:EvidenceApi;serviceApi:LocalServiceApi;agentApi:AgentPoolApi}) {
+export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,agentApi,canManage}: {load: (signal: AbortSignal) => Promise<HostResponse>; taskApi:TaskApi;evidenceApi:EvidenceApi;serviceApi:LocalServiceApi;agentApi:AgentPoolApi;canManage:boolean}) {
   const loader = useRef(load)
   loader.current = load
   const controller = useRef<AbortController | null>(null)
@@ -29,7 +29,8 @@ export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,agentApi}: {loa
   const [error,setError] = useState('')
   const [loading,setLoading] = useState(true)
   const [lastRead,setLastRead] = useState<number | null>(null)
-  const [tab,setTab] = useState('overview')
+  const [selectedTab,setTab] = useState('overview')
+  const tab = canManage ? selectedTab : 'overview'
   async function refresh() {
     if (controller.current) return
     const request = new AbortController()
@@ -83,6 +84,7 @@ export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,agentApi}: {loa
       <Space wrap><Tag color={state.color}>{state.label}</Tag><Button onClick={()=>void refresh()} loading={loading}>刷新状态</Button></Space>
     </Flex>
     {error && <Alert type="warning" showIcon message={error}/>}
+    {!canManage && <Alert type="info" showIcon message="当前仅可查看宿主状态，受控运维与 Agent 资源池需要宿主管理授权"/>}
     <Tabs activeKey={tab} onChange={setTab} items={[
       {key:'overview',label:'运行概览',children:<Flex vertical gap="middle">
         {host?.state === 'stale' && <Alert type="warning" showIcon message="心跳已过期，下列数据为历史快照，并非当前运行证据"/>}
@@ -91,7 +93,7 @@ export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,agentApi}: {loa
           <Card size="small" title="系统环境"><Typography.Title level={4}>{snapshot?.system ?? '未上报'}</Typography.Title><Typography.Text type="secondary">{snapshot?.architecture ?? '架构未上报'}</Typography.Text></Card>
           <Card size="small" title="磁盘容量">{disk ? <><Typography.Title level={4}>{disk.free} GiB 可用</Typography.Title><Progress percent={disk.percent}/><Typography.Text type="secondary">总容量 {disk.total} GiB</Typography.Text></> : <Typography.Text type="secondary">未上报</Typography.Text>}</Card>
         </div>
-        <Card size="small" title="服务管理" extra={<Button type="link" onClick={()=>setTab('services')}>查看服务清单、执行与日志</Button>}>{serviceTable}</Card>
+        <Card size="small" title="宿主服务" extra={canManage && <Button type="link" onClick={()=>setTab('services')}>查看服务清单、执行与日志</Button>}>{serviceTable}</Card>
         <Card size="small" title="Agent 能力"><Space wrap>{snapshot?.capabilities.length ? snapshot.capabilities.map(c=><Tag key={c}>{c}</Tag>) : '暂无能力上报'}</Space></Card>
       </Flex>},
       {key:'terminal',label:'远程终端',children:tab==='terminal'?<HostOpsTasks api={taskApi} host={host?.host_id} online={host?.state==='online'} mode="terminal"/>:null},
@@ -100,7 +102,7 @@ export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,agentApi}: {loa
       {key:'records',label:'执行记录',children:tab==='records'?<HostOpsTasks api={taskApi} host={host?.host_id} online={host?.state==='online'} mode="records"/>:null},
       {key:'agents',label:'Agent 资源池',children:tab==='agents'?<AgentPool api={agentApi}/>:null},
       {key:'security',label:'安全授权',children:tab==='security'?<HostOpsPolicy api={evidenceApi}/>:null},
-    ]}/>
+    ].filter(item => canManage || item.key === 'overview')}/>
     <Typography.Text type="secondary">最近读取：{lastRead === null ? '未取得数据' : new Date(lastRead).toLocaleString('zh-CN',{hour12:false})} · 每15秒刷新一次</Typography.Text>
   </Flex>
 }
