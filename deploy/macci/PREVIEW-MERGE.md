@@ -21,3 +21,11 @@ repository owner retain their existing manual and automatic formal test path.
 Both lanes share the existing Preview lock and wake the same coordinator
 after success. Application repositories and isolated MacCI keep their existing
 managed-only behavior.
+
+Once the administrator-pinned Preview target is present, the Foundation worker
+retains the isolated container's tested frontend under the MacCI-owned results
+directory. The manifest binds Head, Base, Merge and Tree and hashes every
+file. The dedicated Web updater verifies and stages it before the worktree
+switch. A missing or changed artifact blocks an update. A changed native
+dependency lock requires its own approved environment; the dedicated Web
+account does not build or run candidate tests with its Controller credentials.

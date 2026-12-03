@@ -1,11 +1,14 @@
 """Read the administrator-pinned Preview/MacCI cross-UID target contract."""
 import argparse
+import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import stat
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 
 
@@ -138,17 +141,87 @@ def rollback_observer_status():
         return "unavailable"
 
 
+def stage_frontend(checkout, sha, target):
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise PreviewTargetError("invalid frontend candidate SHA")
+    fields = subprocess.check_output(
+        ["/usr/bin/git", "-C", str(checkout), "show", "-s", "--format=%H %P %T", sha],
+        text=True, timeout=15,
+    ).split()
+    if len(fields) != 4 or fields[0] != sha:
+        raise PreviewTargetError("candidate must be the exact integration commit")
+    merge, base, head, tree = fields
+    expected = {"merge": merge, "base": base, "head": head, "tree": tree}
+    owner = target["reader_uid"]
+    results = checked_result_dir(target)
+    directory = results / "frontend" / sha
+    for part in (directory.parent, directory):
+        info = part.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != owner or info.st_mode & 0o022:
+            raise PreviewTargetError("unsafe MacCI frontend artifact directory")
+
+    def read_asset(path, cap):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(source.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_mode & 0o022
+                    or info.st_nlink != 1 or info.st_size > cap):
+                raise PreviewTargetError("unsafe MacCI frontend artifact file")
+            data = source.read(cap + 1)
+        if len(data) > cap:
+            raise PreviewTargetError("oversize MacCI frontend artifact file")
+        return data
+
+    manifest = json.loads(read_asset(directory / "manifest.json", 131072))
+    if not isinstance(manifest, dict) or set(manifest) != {"candidate", "files"} or manifest["candidate"] != expected:
+        raise PreviewTargetError("MacCI frontend artifact does not match the candidate")
+    files = manifest["files"]
+    if (not isinstance(files, dict) or not 2 <= len(files) <= 512
+            or not {"index.html", "build-sha.txt"} <= files.keys()):
+        raise PreviewTargetError("invalid MacCI frontend manifest")
+    output = checkout / "frontend"
+    if output.resolve(strict=True) != output or os.path.lexists(output / "dist.next"):
+        raise PreviewTargetError("frontend staging directory is unavailable")
+    left = 32 * 1024 * 1024
+    with TemporaryDirectory(prefix=".dist-", dir=output) as folder:
+        staged = Path(folder) / "frontend"
+        staged.mkdir(mode=0o700)
+        for name, digest in files.items():
+            relative = PurePosixPath(name)
+            if (relative.is_absolute() or not relative.parts or str(relative) != name
+                    or any(part.startswith(".") for part in relative.parts)
+                    or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+                raise PreviewTargetError("invalid MacCI asset path or digest")
+            source = directory / "dist" / name
+            if source.parent.resolve(strict=True) != source.parent:
+                raise PreviewTargetError("MacCI asset path uses a symlink")
+            data = read_asset(source, left)
+            left -= len(data)
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise PreviewTargetError("MacCI asset digest mismatch")
+            if name == "build-sha.txt" and data != (sha + "\n").encode("ascii"):
+                raise PreviewTargetError("wrong MacCI frontend version marker")
+            destination = staged / name
+            destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with destination.open("xb") as stream:
+                stream.write(data)
+        staged.rename(output / "dist.next")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--print-evidence-log", metavar="CHECKOUT")
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--print-evidence-log", metavar="CHECKOUT")
+    action.add_argument("--stage-frontend", nargs=2, metavar=("CHECKOUT", "SHA"))
     args = parser.parse_args(argv)
-    if not args.print_evidence_log:
-        parser.error("--print-evidence-log is required")
     target = read_target(role="service")
-    checkout = Path(args.print_evidence_log).resolve(strict=True)
+    checkout = Path(args.print_evidence_log or args.stage_frontend[0]).resolve(strict=True)
     if checkout != Path(target["checkout"]) or Path.cwd().resolve() != checkout:
         raise SystemExit("Preview MacCI target checkout mismatch")
-    print(checked_evidence_dir(target) / "operations.tsv")
+    if args.stage_frontend:
+        stage_frontend(checkout, args.stage_frontend[1], target)
+    else:
+        print(checked_evidence_dir(target) / "operations.tsv")
     return 0
 
 

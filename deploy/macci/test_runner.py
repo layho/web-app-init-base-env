@@ -199,6 +199,37 @@ class RunnerTests(unittest.TestCase):
         with patch.object(runner, "ISOLATED", True):
             self.assertTrue(runner.uses_managed_receipt(REPO, candidate, routes))
 
+    def test_preview_frontend_archive_is_bound_without_candidate_marker(self):
+        import io
+        import json
+
+        def bundle(extra=None):
+            output = io.BytesIO()
+            with tarfile.open(fileobj=output, mode="w") as archive:
+                item = tarfile.TarInfo("dist/index.html")
+                body = b"<html>fixture</html>"
+                item.size = len(body)
+                archive.addfile(item, io.BytesIO(body))
+                if extra is not None:
+                    archive.addfile(extra)
+            return output.getvalue()
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder).resolve() / "candidate"
+            binding = {"head": HEAD, "base": BASE, "merge": MERGE, "tree": "d" * 40}
+            files = runner.stage_preview_frontend(bundle(), binding, path)
+            self.assertEqual(json.loads((path / "manifest.json").read_text()),
+                             {"candidate": binding, "files": files})
+            self.assertEqual((path / "dist/build-sha.txt").read_text(), MERGE + "\n")
+        for name in ("dist/build-sha.txt", "dist/index.html", "dist/../outside"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                runner.preview_frontend_files(bundle(tarfile.TarInfo(name)))
+        link = tarfile.TarInfo("dist/linked")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "/private"
+        with self.assertRaises(ValueError):
+            runner.preview_frontend_files(bundle(link))
+
     def test_allowlist(self):
         self.assertTrue(runner.eligible(REPO, pr()))
         for key, value in [('author_association', 'NONE'), ('state', 'closed'), ('number', -1)]:

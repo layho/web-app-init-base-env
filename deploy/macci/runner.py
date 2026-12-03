@@ -5,17 +5,19 @@ from contextlib import closing, contextmanager
 import fcntl
 from functools import lru_cache
 from getpass import getpass
+import hashlib
 import http.client
 import io
 import importlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import socket
 import sqlite3
 import subprocess
 import stat
+import selectors
 import sys
 import tarfile
 import time
@@ -260,6 +262,143 @@ def docker_command():
     return endpoint
 
 
+MAX_PREVIEW_FRONTEND_BYTES = 32 * 1024 * 1024
+MAX_PREVIEW_FRONTEND_FILES = 512
+
+
+def copy_preview_frontend(docker, container, docker_env):
+    if not re.fullmatch(r"macci-[a-f0-9]{32}", container):
+        raise ValueError("unexpected MacCI container label")
+    cmd = [*docker, "cp", f"{container}:/work/frontend/dist", "-"]
+    deadline = time.monotonic() + 45
+    output = bytearray()
+    with subprocess.Popen(cmd, env=docker_env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+        with selectors.DefaultSelector() as selector:
+            selector.register(child.stdout, selectors.EVENT_READ)
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise RuntimeError("timed out reading MacCI build output")
+                    data = os.read(child.stdout.fileno(), 65536)
+                    if not data:
+                        break
+                    output.extend(data)
+                    if len(output) > MAX_PREVIEW_FRONTEND_BYTES:
+                        raise ValueError("MacCI output exceeds the artifact limit")
+                if child.wait(timeout=max(0.1, deadline - time.monotonic())):
+                    raise RuntimeError("Docker could not copy MacCI output")
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait(timeout=3)
+    return bytes(output)
+
+
+def preview_frontend_files(payload):
+    if len(payload) > MAX_PREVIEW_FRONTEND_BYTES:
+        raise ValueError("MacCI output exceeds the artifact limit")
+    files = {}
+    seen = set()
+    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:") as archive:
+        for item in archive:
+            location = PurePosixPath(item.name)
+            if (not location.parts or location.parts[0] != "dist" or item.name != str(location)
+                    or ".." in location.parts or item.name in seen or len(seen) >= MAX_PREVIEW_FRONTEND_FILES):
+                raise ValueError("noncanonical or repeated MacCI archive member")
+            seen.add(item.name)
+            if item.isdir():
+                continue
+            if not item.isfile() or len(location.parts) < 2 or item.size > MAX_PREVIEW_FRONTEND_BYTES:
+                raise ValueError("MacCI archive contains an unsupported file")
+            name = str(location.relative_to("dist"))
+            if any(not part or part.startswith(".") for part in location.parts[1:]) or name == "build-sha.txt":
+                raise ValueError("MacCI archive contains a reserved file")
+            with archive.extractfile(item) as stream:
+                files[name] = stream.read()
+    if not files.get("index.html"):
+        raise ValueError("MacCI frontend artifact has no entry page")
+    for name in files:
+        if any(str(parent) in files for parent in PurePosixPath(name).parents):
+            raise ValueError("MacCI artifact contains a conflicting file path")
+    return files
+
+
+def stage_preview_frontend(payload, binding, output):
+    if (set(binding) != {"head", "base", "merge", "tree"}
+            or not all(isinstance(sha, str) and SHA.fullmatch(sha) for sha in binding.values())):
+        raise ValueError("exact MacCI candidate required")
+    files = preview_frontend_files(payload)
+    meta = output.parent.lstat()
+    if (output.parent.resolve(strict=True) != output.parent or not stat.S_ISDIR(meta.st_mode)
+            or meta.st_uid != os.geteuid() or meta.st_mode & 0o022):
+        raise ValueError("unsafe Preview artifact destination")
+    # The candidate does not supply the deployment version marker.
+    files["build-sha.txt"] = (binding["merge"] + "\n").encode("ascii")
+    manifest = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+    output.mkdir(mode=0o700)
+    assets = output / "dist"
+    assets.mkdir(mode=0o700)
+    for name, data in files.items():
+        path = assets / name
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+    fd = os.open(output / "manifest.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as stream:
+        json.dump({"candidate": binding, "files": manifest}, stream, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return manifest
+
+
+def retain_preview_frontend(docker, container, docker_env, binding):
+    target = preview_target()
+    if target is None:
+        raise RuntimeError("administrator-pinned Preview frontend result target is unavailable")
+    result = Path(target["result_dir"])
+    directory = result / "frontend"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    metadata = directory.lstat()
+    if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid()
+            or metadata.st_mode & 0o022):
+        raise ValueError("unsafe Preview frontend result directory")
+    final = directory / binding["merge"]
+    payload = copy_preview_frontend(docker, container, docker_env)
+    with TemporaryDirectory(prefix=".stage-", dir=directory) as folder:
+        staged = Path(folder) / "output"
+        files = stage_preview_frontend(payload, binding, staged)
+        if os.path.lexists(final):
+            info = final.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise ValueError("unsafe previously retained Preview frontend")
+            manifest = private_receipt_file(final / "manifest.json", 131072)
+            if manifest != (staged / "manifest.json").read_bytes():
+                raise ValueError("Preview frontend differs for an already retained exact candidate")
+            for name, digest in files.items():
+                path = final / "dist" / name
+                if path.parent.resolve(strict=True) != path.parent:
+                    raise ValueError("previously retained Preview frontend uses a symlink")
+                data = private_receipt_file(path, MAX_PREVIEW_FRONTEND_BYTES)
+                if hashlib.sha256(data).hexdigest() != digest:
+                    raise ValueError("previously retained Preview frontend digest mismatch")
+            return
+        staged.rename(final)
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def test_candidate(repo, pr, log, progress=lambda phase: None, *, token=None):
     head, base = identity(pr)
     job = 'macci-' + uuid.uuid4().hex
@@ -293,10 +432,21 @@ def test_candidate(repo, pr, log, progress=lambda phase: None, *, token=None):
                     run(docker + ['build', '--file', '.macci.Dockerfile', '--tag', image, '-'], log, timeout=1800, stdin=source, env=docker_env)
                 phase = 'test'
                 progress(phase)
+                export_frontend = repo == PREVIEW_REPO and not ISOLATED and os.path.lexists(PREVIEW_TARGET_CONFIG)
+                build_context = ['--env', 'VITE_BASE_PREVIEW=1', '--env', f'VITE_BUILD_SHA={merge}'] if export_frontend else []
                 run(docker + ['run', '--name', job, '--network', 'none', '--cap-drop', 'ALL',
-                     '--security-opt', 'no-new-privileges', '--pids-limit', '256', '--memory', '3g', '--cpus', '2', image], log, timeout=1200, env=docker_env)
+                     '--security-opt', 'no-new-privileges', '--pids-limit', '256', '--memory', '3g', '--cpus', '2',
+                     *build_context, image], log, timeout=1200, env=docker_env)
+                if export_frontend:
+                    phase = "frontend"
+                    tree = subprocess.check_output(
+                        ['git', '-C', str(gitdir), 'show', '-s', '--format=%T', merge],
+                        text=True, timeout=30,
+                    ).strip()
+                    retain_preview_frontend(docker, job, docker_env,
+                                            {"head": head, "base": base, "merge": merge, "tree": tree})
             return 'success', merge, 'passed'
-        except (OSError, subprocess.SubprocessError, RuntimeError, tarfile.TarError) as exc:
+        except (OSError, subprocess.SubprocessError, RuntimeError, tarfile.TarError, ValueError) as exc:
             print(type(exc).__name__, str(exc), file=log, flush=True)
             if phase == 'test' and isinstance(exc, subprocess.CalledProcessError):
                 phase = {41: 'pytest', 42: 'compile', 43: 'frontend'}.get(exc.returncode, phase)

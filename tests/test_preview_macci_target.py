@@ -99,3 +99,50 @@ def test_copied_target_is_rejected_on_another_host(tmp_path, monkeypatch):
     host.chmod(0o444)
     with pytest.raises(target_module.PreviewTargetError, match="another host"):
         target_module.read_target(config_path=path, root_uid=os.getuid())
+
+
+def test_stage_frontend_binds_exact_commit_and_rejects_tampered_bytes(tmp_path):
+    import hashlib
+    import subprocess
+
+    checkout = tmp_path.resolve() / "preview"
+    checkout.mkdir()
+    (checkout / "frontend").mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(checkout), *args], text=True).strip()
+
+    git("init", "-q")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    git("commit", "--allow-empty", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    git("commit", "--allow-empty", "-qm", "head")
+    head = git("rev-parse", "HEAD")
+    tree = git("rev-parse", "HEAD^{tree}")
+    merge = git("commit-tree", tree, "-p", base, "-p", head, "-m", "candidate")
+
+    results = tmp_path.resolve() / "results"
+    retained = results / "frontend" / merge
+    assets = retained / "dist/assets"
+    assets.mkdir(parents=True, mode=0o700)
+    built = {"index.html": b"page", "assets/app.js": b"export {};", "build-sha.txt": (merge + "\n").encode()}
+    for path, content in built.items():
+        filename = retained / "dist" / path
+        filename.write_bytes(content)
+        filename.chmod(0o600)
+    manifest = retained / "manifest.json"
+    manifest.write_text(json.dumps({
+        "candidate": {"merge": merge, "base": base, "head": head, "tree": tree},
+        "files": {path: hashlib.sha256(content).hexdigest() for path, content in built.items()},
+    }))
+    target = {"result_dir": str(results), "reader_uid": os.getuid()}
+    (assets / "app.js").write_bytes(b"tampered")
+    with pytest.raises(target_module.PreviewTargetError, match="digest mismatch"):
+        target_module.stage_frontend(checkout, merge, target)
+    assert not (checkout / "frontend/dist.next").exists()
+    (assets / "app.js").write_bytes(built["assets/app.js"])
+    target_module.stage_frontend(checkout, merge, target)
+    assert (checkout / "frontend/dist.next/assets/app.js").read_bytes() == built["assets/app.js"]
+    with pytest.raises(target_module.PreviewTargetError, match="staging directory"):
+        target_module.stage_frontend(checkout, merge, target)

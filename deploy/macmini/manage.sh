@@ -2,9 +2,11 @@
 # Application deployment and maintenance on macOS.
 set -euo pipefail
 umask 077
+PREVIEW_PREBUILT=0
 if [[ "$OSTYPE" == darwin* && "$(/usr/bin/id -un)" == _basepreview ]]; then
   # The dedicated Web identity carries a Controller credential. Resolve tools
   # only from the administrator's Preview installation and macOS system paths.
+  PREVIEW_PREBUILT=1
   toolchain=/private/etc/basepreview/toolchain/bin
   protected_toolchain_entry() {
     local entry="$1" ownership owner mode details
@@ -39,6 +41,7 @@ if [[ "$OSTYPE" == darwin* && "$(/usr/bin/id -un)" == _basepreview ]]; then
 else
   export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 fi
+readonly PREVIEW_PREBUILT
 ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 cd "$ROOT"
 LABEL_PREFIX="com.example.webapp"
@@ -695,33 +698,61 @@ update() {
     log "Previous Python environment backup exists; manual recovery required"
     exit 1
   fi
-  record_operation update_candidate "$new"
-  git merge --ff-only "$new"
-  # Never auto-migrate or pretend DB rollback is transactional.
-  # Dependencies must be installed before importing the new migration checker.
-  UPDATE_FAILURE=update_dependencies_failed
-  record_operation update_dependencies "$new"
-  if ! dependencies; then
-    rollback "$old" "$new"; exit 1
-  fi
-  # Pending migration is an operational prerequisite, not a defective release.
-  # Do not blacklist the SHA: after a reviewed manual migration the same SHA
-  # must be eligible on the next update tick.
-  UPDATE_FAILURE=update_schema_failed
-  if ! check_schema; then
-    record_operation update_blocked "$new"
-    log "Schema gate blocked $new; back up DB and apply reviewed migration manually"
-    rollback "$old" "$new" retryable; exit 1
-  fi
-  UPDATE_FAILURE=update_test_build_failed
-  record_operation update_test_build "$new"
-  if ! test_app; then
-    UPDATE_DETAIL=host_test_failed
-    rollback "$old" "$new"; exit 1
-  fi
-  if ! build; then
-    UPDATE_DETAIL=frontend_build_failed
-    rollback "$old" "$new"; exit 1
+  if test "${PREVIEW_PREBUILT:-0}" = 1; then
+    UPDATE_FAILURE=update_dependencies_failed
+    local new_lock current_lock version
+    new_lock="$(git show "$new:requirements.txt" | shasum -a 256 | awk '{print $1}')"
+    current_lock="$(shasum -a 256 requirements.txt | awk '{print $1}')"
+    version="$(python3 --version | awk '{print $2}')"
+    if test "$new_lock" != "$current_lock" || ! test -x .venv/bin/uvicorn ||
+       test "$(cat .venv/.requirements-fingerprint 2>/dev/null || true)" != "$version-$new_lock"; then
+      log 'Dedicated Preview requires approved native dependencies for a changed lock'
+      exit 1
+    fi
+    UPDATE_FAILURE=update_test_build_failed
+    if ! python3 -I "$ROOT/app/preview_macci_target.py" --stage-frontend "$ROOT" "$new"; then
+      log 'Exact isolated MacCI frontend artifact is unavailable or invalid'
+      exit 1
+    fi
+    record_operation update_candidate "$new"
+    if ! git merge --ff-only "$new"; then
+      rm -rf frontend/dist.next
+      exit 1
+    fi
+    UPDATE_FAILURE=update_schema_failed
+    if ! PGOPTIONS='-c default_transaction_read_only=on' check_schema; then
+      record_operation update_blocked "$new"
+      rollback "$old" "$new" retryable; exit 1
+    fi
+  else
+    record_operation update_candidate "$new"
+    git merge --ff-only "$new"
+    # Never auto-migrate or pretend DB rollback is transactional.
+    # Dependencies must be installed before importing the new migration checker.
+    UPDATE_FAILURE=update_dependencies_failed
+    record_operation update_dependencies "$new"
+    if ! dependencies; then
+      rollback "$old" "$new"; exit 1
+    fi
+    # Pending migration is an operational prerequisite, not a defective release.
+    # Do not blacklist the SHA: after a reviewed manual migration the same SHA
+    # must be eligible on the next update tick.
+    UPDATE_FAILURE=update_schema_failed
+    if ! check_schema; then
+      record_operation update_blocked "$new"
+      log "Schema gate blocked $new; back up DB and apply reviewed migration manually"
+      rollback "$old" "$new" retryable; exit 1
+    fi
+    UPDATE_FAILURE=update_test_build_failed
+    record_operation update_test_build "$new"
+    if ! test_app; then
+      UPDATE_DETAIL=host_test_failed
+      rollback "$old" "$new"; exit 1
+    fi
+    if ! build; then
+      UPDATE_DETAIL=frontend_build_failed
+      rollback "$old" "$new"; exit 1
+    fi
   fi
   UPDATE_FAILURE=update_restart_failed
   if test -d frontend/dist; then
