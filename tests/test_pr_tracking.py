@@ -281,6 +281,22 @@ def test_receipt_diagnostic_latest_identity_and_exact_candidate():
 
 
 
+def test_previous_pass_distinguishes_changed_base_from_current_evidence():
+    good = {**status("success", "2026-12-03T07:41:24Z"), "creator": {"login": "layho"}}
+    new_base = "d" * 40
+    new_merge = "e" * 40
+    assert p.historical_pass([good], new_base, new_merge, "layho") == {
+        "base": B, "merge": M, "finished_at": "2026-12-03T07:41:24Z", "reason": "base_changed"}
+    assert p.evidence([good], new_base)["state"] == "unknown"
+    assert p.historical_pass([good], B, new_merge, "layho")["reason"] == "candidate_changed"
+    assert p.historical_pass([good], B, M, "layho") is None
+    assert p.historical_pass([good], B, None, "layho") is None
+    assert p.historical_pass([{**good, "creator": {"login": "outsider"}}], new_base, new_merge, "layho") is None
+    assert p.historical_pass([{**good, "created_at": "invalid"}], new_base, new_merge, "layho") is None
+    assert p.historical_pass([{**good, "state": "failure"}], new_base, new_merge, "layho") is None
+    assert p.historical_pass([{**good, "description": f"base={B} merge=unknown passed"}], new_base, new_merge, "layho") is None
+
+
 def test_failure_detail_log_is_exact_and_filtered(tmp_path, monkeypatch):
     monkeypatch.setattr(p, "LOG_ROOT", tmp_path)
     log = tmp_path / f"layho--web-app-init-base-env-19-{H[:12]}-{B[:12]}.log"
