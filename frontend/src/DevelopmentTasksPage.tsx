@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { receiptPresentation } from './macciReceiptView'
-import type { ReceiptDiagnostic } from './macciReceiptView'
+import { receiptPresentation, historicalPassLabel } from './macciReceiptView'
+import type { ReceiptDiagnostic, PreviousPass } from './macciReceiptView'
 import { AppstoreOutlined, UnorderedListOutlined, ReloadOutlined, UserOutlined, BranchesOutlined, ClockCircleOutlined, RightOutlined } from '@ant-design/icons'
 import './task-board.css'
 import { Alert, Button, Card, Descriptions, Drawer, Empty, Flex, Modal, Select, Input, Space, Table, Tag, Typography } from 'antd'
@@ -35,7 +35,7 @@ type DevelopmentTask = {
   note: string
 }
 
-type PRRecord = { head_branch?: string | null; base_branch?: string | null; number: number; title: string; url: string; head: string; base: string | null; test: {state: string; receipt_diagnostic?: ReceiptDiagnostic; started_at?: string; finished_at?: string; duration_seconds?: number | null; phase?: string; tested_merge?: string | null; progress?: {phase:string;heartbeat_at:string;heartbeat_stale:boolean;elapsed_seconds:number}|null; failure_report?: {run_id:string; failures:{file:string;category:string;test?:string;line?:number;column?:number}[]}|null}; head_status?: {state: string; at: string | null}; log?: {pytest: Record<string, number> | null; phase: string} | null; merge_state: string; merge_blocked?: boolean; mergeability?: string; conflict?: {blocked: boolean; base_sha: string; candidate_files: string[]; file_scope: string; reason: string | null}; merged_at: string | null; merge_sha: string | null; deployment: {state: string; at: string | null} }
+type PRRecord = { head_branch?: string | null; base_branch?: string | null; number: number; title: string; url: string; head: string; base: string | null; test: {state: string; previous_pass?: PreviousPass|null; receipt_diagnostic?: ReceiptDiagnostic; started_at?: string; finished_at?: string; duration_seconds?: number | null; phase?: string; tested_merge?: string | null; progress?: {phase:string;heartbeat_at:string;heartbeat_stale:boolean;elapsed_seconds:number}|null; failure_report?: {run_id:string; failures:{file:string;category:string;test?:string;line?:number;column?:number}[]}|null}; head_status?: {state: string; at: string | null}; log?: {pytest: Record<string, number> | null; phase: string} | null; merge_state: string; merge_blocked?: boolean; mergeability?: string; conflict?: {blocked: boolean; base_sha: string; candidate_files: string[]; file_scope: string; reason: string | null}; merged_at: string | null; merge_sha: string | null; deployment: {state: string; at: string | null} }
 type PRTracking = { active_synced_at?: string; history_synced_at?: string|null; running_sha?: string | null; synced_at: string | null; stale: boolean; prs: PRRecord[]; repository?: string; branch?: string; can_release_draft?: boolean; manual_actions_available?: boolean }
 export type TaskSnapshot = { github_retry_at?: number | null; active_refresh_status?: {state:string;reason?:string;updated_at?:string;first_failed_at?:string;last_success_at?:string|null}; refresh_status?: {state: string; token_health_checked_at?: string | null; phase?: string; requests?: number; elapsed_seconds?: number; reason?: string; token_health?: Record<string, {state:string; reason?:string; login?:string; permission?:string; remaining?:number; limit?:number; permissions?:Record<string,boolean>; elapsed_seconds?:number}>}; synced_at: string | null; stale: boolean; tasks: DevelopmentTask[]; pr_tracking?: PRTracking }
 
@@ -106,6 +106,10 @@ function matchesSearch(query:string, fields:unknown[]) {
 function receiptStatus(row: PRRecord, stale: boolean) {
   const active = row.merge_state === 'open' || row.merge_state === 'draft'
   const detail = receiptPresentation(row.test.receipt_diagnostic, stale)
+  const previous = row.test.previous_pass
+  const historical = historicalPassLabel(previous, row.test.state, stale)
+  if (active && previous && historical)
+    return <Tag color="warning" style={{whiteSpace:'normal'}} title={'曾通过 '+previous.finished_at+' · base '+previous.base+' · merge '+previous.merge}>{historical}</Tag>
   if (active && row.test.state === 'success' && !detail.matched)
     return <Tag color="warning" title={detail.hint}>成功信号 · {detail.label}</Tag>
   if (active && !stale && ['failure','error'].includes(row.test.state) && row.test.failure_report)
@@ -245,7 +249,8 @@ function PRTrackingPage({data, tasks, onRefresh, cooling, onReleaseDraft, onRequ
           {key:'duration',label:'测试耗时',children:duration(selected.test.progress?.elapsed_seconds ?? selected.test.duration_seconds)},
           {key:'rate',label:'Pytest 通过率',children:passRate(selected)},
           {key:'head',label:'PR HEAD',children:<Typography.Text copyable code style={{overflowWrap:'anywhere'}}>{selected.head}</Typography.Text>},
-          {key:'base',label:'测试基线',children:selected.base ?? '未记录'},
+          {key:'base',label:'当前基线',children:selected.base ?? '未记录'},
+          ...(selected.test.previous_pass ? [{key:'previousPass',label:'历史测试通过（不作为当前授权）',children:<Flex vertical gap={2}><span>{formatDate(selected.test.previous_pass.finished_at)}</span><Typography.Text code copyable>base {selected.test.previous_pass.base}</Typography.Text><Typography.Text code copyable>merge {selected.test.previous_pass.merge}</Typography.Text></Flex>}] : []),
           {key:'tested',label:'测试候选 SHA',children:selected.test.tested_merge ?? '未记录'},
           {key:'merge',label:'合并 SHA',children:selected.merge_sha ?? '未合并'},
           {key:'mergedAt',label:'合并时间',children:formatDate(selected.merged_at)},
@@ -342,7 +347,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
         {key:rowKey+'-deploy',kind:'deploy',title:'部署',task:t,pr,tracked},
       ]}
     })
-    return {key,kind:'task',title:'#'+t.number+' '+t.title,task:t,children:children.length?children:undefined}
+    return {key,kind:'task',title:'#'+t.number+' '+t.title,task:t,tracked:children.length===1&&children[0].tracked?.test.previous_pass&&['unknown','pending'].includes(children[0].tracked.test.state)?children[0].tracked:undefined,children:children.length?children:undefined}
   })
   const tasks = <Flex vertical gap={8} className="task-dashboard">
       <Space wrap size={8}><Typography.Text type="secondary">运行 SHA：{data?.pr_tracking?.running_sha?.slice(0,10)??'未核实'} · 同步：{formatDate(data?.synced_at??null)}</Typography.Text><Tag color={data?.stale?'warning':'default'}>{data?.stale?'数据过期':'最近记录'}</Tag><Button size="small" danger={healthBad} onClick={()=>setDiagnosticsOpen(true)}>同步及异常诊断</Button></Space>
@@ -422,7 +427,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
         columns={[
           {title:'任务 / 交付记录',dataIndex:'title',width:310,render:(title:string,r)=> <Space size={4}><Tag>{r.kind==='task'?(r.task.source==='pr'?'代码':'任务'):r.kind==='pr'?'PR':'记录'}</Tag><Typography.Text style={{overflowWrap:'anywhere'}}>{title}</Typography.Text></Space>},
           {title:'负责人 / 执行者',width:140,render:(_,r)=>r.kind==='task'?r.task.owner||'未指定':r.kind==='pr'?r.pr?.owner||'未记录':r.kind==='test'&&r.tracked?.test.progress&&!r.tracked.test.progress.heartbeat_stale?'MacCI（有心跳）':'未记录'},
-          {title:'当前阶段 / 动作',width:240,render:(_,r)=>r.kind==='task'?<Flex vertical gap={2}><Tag color={statusColors[r.task.status]??'default'}>{r.task.delivery_status??r.task.status}</Tag>{r.task.note&&<Typography.Text type="secondary" ellipsis={{tooltip:r.task.note}}>{r.task.note}</Typography.Text>}</Flex>:r.kind==='test'?(r.tracked?.test.progress?.phase?progressLabels[r.tracked.test.progress.phase]??r.tracked.test.progress.phase:phaseLabels[r.pr?.test?.phase??'']??'未记录'):r.kind==='merge'?(mergeLabels[r.pr?.merge_state??'']??'未记录'):r.kind==='deploy'?(deployLabels[r.pr?.deployment?.state??'']??'未记录'):(mergeLabels[r.pr?.merge_state??'']??'未记录')},
+          {title:'当前阶段 / 动作',width:240,render:(_,r)=>r.kind==='task'?<Flex vertical gap={2}><Tag color={statusColors[r.task.status]??'default'}>{r.task.delivery_status??r.task.status}</Tag>{r.task.note&&<Typography.Text type="secondary" ellipsis={{tooltip:r.task.note}}>{r.task.note}</Typography.Text>}</Flex>:r.kind==='test'?(r.tracked?.test.progress?.phase?progressLabels[r.tracked.test.progress.phase]??r.tracked.test.progress.phase:!data?.pr_tracking?.stale&&r.tracked?.test.previous_pass&&r.tracked.test.state==='unknown'?'旧证据失效 · 待重新测试':phaseLabels[r.pr?.test?.phase??'']??'未记录'):r.kind==='merge'?(mergeLabels[r.pr?.merge_state??'']??'未记录'):r.kind==='deploy'?(deployLabels[r.pr?.deployment?.state??'']??'未记录'):(mergeLabels[r.pr?.merge_state??'']??'未记录')},
           {title:'测试',width:190,render:(_,r)=>r.kind==='merge'||r.kind==='deploy'?'—':r.tracked?receiptStatus(r.tracked,data?.pr_tracking?.stale??true):r.kind==='task'&&r.task.test_failures?.length?<Tag color="error" style={{whiteSpace:'normal'}}>{!data?.pr_tracking?.stale&&r.task.delivery_status==='测试回执已发 · 等待修复'?'测试回执已发 · 等待修复':'失败'}</Tag>:r.pr?.test?.state||r.task.test_state?ciTag(r.pr?.test?.state??r.task.test_state??'unknown'):'—'},
           {title:'交付',width:165,render:(_,r)=>r.kind==='test'||r.kind==='merge'?'—':r.kind==='deploy'?deliveryTag(r.pr?.deployment?.state):deliveryTag(r.kind==='task'?r.task.delivery_state:r.pr?.delivery_state)},
           {title:'最近活动',width:155,render:(_,r)=>formatDate(r.kind==='task'?r.task.updated_at:r.kind==='test'?r.pr?.test?.finished_at??r.pr?.test?.started_at??null:r.kind==='deploy'?r.pr?.deployment?.at??null:r.pr?.merged_at??null)},
