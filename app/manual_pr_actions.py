@@ -424,6 +424,28 @@ def published_preview_equivalent(read, preview, main):
             and (target.get("repo") or {}).get("full_name") == REPO)
 
 
+def signal_preview_merge():
+    """Wake the existing coordinator without giving Web control of its GUI job."""
+    try:
+        target = preview_macci_target.read_target(role="service")
+        if Path(__file__).resolve().parents[1] != Path(target["checkout"]):
+            raise ValueError("unexpected Preview checkout")
+        evidence = preview_macci_target.checked_evidence_dir(target)
+        # The administrator provisions this file and the coordinator's
+        # WatchPaths wiring. A wake carries no candidate or release authority.
+        fd = os.open(evidence / "merge-request", os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != target["service_uid"]
+                    or info.st_nlink != 1 or info.st_mode & 0o022):
+                raise ValueError("unsafe Preview merge wake file")
+            os.pwrite(fd, b"1", 0)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        raise ManualActionError("Preview 合并请求通道尚未配置或不可用") from None
+
+
 def request_merge(number, head, base):
     pr, merge = current_pr(number, head, base)
     if pr.get("draft"):
@@ -447,14 +469,19 @@ def request_merge(number, head, base):
         label = MERGE_LABEL
     else:
         label = APP_MERGE_LABEL
-    try:
-        subprocess.run(["/bin/launchctl", "kickstart",
-                        f"gui/{os.getuid()}/{label}"],
-                       check=True, timeout=6, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError):
-        raise ManualActionError("合并服务未启动或无法唤醒，请检查 MacCI 服务状态") from None
+    message = "已唤醒实例专属安全合并程序，仍须核验 OWNER 审查和实际合并回执"
+    if scope == (REPO, "preview") and pwd.getpwuid(os.getuid()).pw_name == "_basepreview":
+        signal_preview_merge()
+        message = "已提交 Preview 合并检查请求，请核对实际协调器和合并回执"
+    else:
+        try:
+            subprocess.run(["/bin/launchctl", "kickstart",
+                            f"gui/{os.getuid()}/{label}"],
+                           check=True, timeout=6, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            raise ManualActionError("合并服务未启动或无法唤醒，请检查 MacCI 服务状态") from None
     return {"accepted": True, "action": "merge-check", "number": number,
             "head": head, "base": base,
             "requested_at": datetime.now(timezone.utc).isoformat(),
-            "message": "已唤醒实例专属安全合并程序，仍须核验 OWNER 审查和实际合并回执"}
+            "message": message}

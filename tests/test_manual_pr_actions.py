@@ -429,3 +429,39 @@ def test_dedicated_preview_without_target_does_not_read_github(monkeypatch, tmp_
     monkeypatch.setattr(m, "api", lambda *_: pytest.fail("missing pin must stop before GitHub"))
     with pytest.raises(m.ManualActionError, match="请求通道尚未配置"):
         m.request_test(71, HEAD, BASE)
+
+
+def test_dedicated_preview_merge_signals_preprovisioned_file(monkeypatch, tmp_path):
+    setup(monkeypatch)
+    marker = tmp_path / "merge-request"
+    marker.touch(mode=0o600)
+    target = {"checkout": str(Path(m.__file__).resolve().parents[1]), "service_uid": os.getuid()}
+    monkeypatch.setattr(m.preview_macci_target, "read_target", lambda *, role: target)
+    monkeypatch.setattr(m.preview_macci_target, "checked_evidence_dir", lambda _: tmp_path)
+    monkeypatch.setattr(m.pwd, "getpwuid", lambda _: SimpleNamespace(pw_name="_basepreview"))
+    monkeypatch.setattr(m.subprocess, "run", lambda *args, **kw: pytest.fail("cross-UID launchctl"))
+    for _ in range(2):
+        response = m.request_merge(71, HEAD, BASE)
+        assert response["accepted"] and "已提交" in response["message"]
+        assert marker.read_bytes() == b"1"
+    setup(monkeypatch, status="failure")
+    marker.write_bytes(b"")
+    with pytest.raises(m.ManualActionError, match="MacCI"):
+        m.request_merge(71, HEAD, BASE)
+    assert marker.read_bytes() == b""
+
+
+def test_dedicated_preview_merge_rejects_missing_or_linked_marker(monkeypatch, tmp_path):
+    target = {"checkout": str(Path(m.__file__).resolve().parents[1]), "service_uid": os.getuid()}
+    monkeypatch.setattr(m.preview_macci_target, "read_target", lambda *, role: target)
+    monkeypatch.setattr(m.preview_macci_target, "checked_evidence_dir", lambda _: tmp_path)
+    marker = tmp_path / "merge-request"
+    with pytest.raises(m.ManualActionError, match="不可用"):
+        m.signal_preview_merge()
+    assert not marker.exists()
+    protected = tmp_path / "other"
+    protected.write_bytes(b"keep")
+    marker.symlink_to(protected)
+    with pytest.raises(m.ManualActionError, match="不可用"):
+        m.signal_preview_merge()
+    assert protected.read_bytes() == b"keep"
