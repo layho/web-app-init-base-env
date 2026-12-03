@@ -234,6 +234,7 @@ def grant_socket_writer(socket_path, writer):
 
 def serve(socket_path, state, host, token_path=None, source_config=None, guard_root=None,
           socket_writer=None):
+    socket_writers = ((socket_writer,) if isinstance(socket_writer, str) else socket_writer or ())
     os.umask(0o077)
     # Create the service directories during installation, using the service account.
     checked_directory(state, 0o077)
@@ -265,8 +266,8 @@ def serve(socket_path, state, host, token_path=None, source_config=None, guard_r
                 stop = Event()
                 try:
                     socket_path.chmod(0o660)
-                    if socket_writer:
-                        grant_socket_writer(socket_path, socket_writer)
+                    for writer in dict.fromkeys(socket_writers):
+                        grant_socket_writer(socket_path, writer)
                     print(f"agent-service: ready (protocol {PROTOCOL})", flush=True)
                     if sources:
                         start_polling(socket_path, sources, stop)
@@ -284,7 +285,7 @@ def main():
     parser.add_argument("--controller-token-file", type=Path)
     parser.add_argument("--github-sources-file", type=Path)
     parser.add_argument("--execution-guards", type=Path)
-    parser.add_argument("--socket-writer", default=None)
+    parser.add_argument("--socket-writer", action="append")
     args = parser.parse_args()
     try:
         serve(args.socket, args.state, args.host, args.controller_token_file,

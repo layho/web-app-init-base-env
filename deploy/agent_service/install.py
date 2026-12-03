@@ -8,6 +8,8 @@ import http.client
 import json
 import os
 from pathlib import Path
+import plistlib
+import pwd
 import re
 import socket
 import stat
@@ -26,6 +28,11 @@ FILES = (
     )),
 )
 ROOT = Path("/usr/local/libexec/base-agent")
+CONTROLLER_PYTHON = Path("/Library/Developer/CommandLineTools/usr/bin/python3")
+MACOS_DEFINITION = "deploy/agent_service/service/com.layho.base-agent.plist"
+CODEX_LAUNCHER = Path("/private/var/db/base-agent-executor/launcher.py")
+CODEX_JOB = "system/com.layho.base-agent.executor.codex"
+EXECUTION_GUARD_ARGS = ("--execution-guards", "/private/var/db/base-agent-guards")
 GROK_MODULE = "deploy/agent_service/grok.py"
 BUDGET_MODULE = "deploy/agent_service/budget.py"
 PRE_BUDGET_FILES = tuple(name for name in FILES if name not in {BUDGET_MODULE, "app/github_budget.py"})
@@ -202,7 +209,7 @@ def sync_service_definition(root, unit, relative, host):
     return payload
 
 
-def write_service_definition(path, payload):
+def write_service_definition(path, payload, *, mode=0o644):
     if path.is_symlink():
         raise ValueError("refusing to replace a symlinked service definition")
     fd, temporary = tempfile.mkstemp(prefix=".service-", dir=path.parent)
@@ -210,8 +217,8 @@ def write_service_definition(path, payload):
         with os.fdopen(fd, "wb") as stream:
             stream.write(payload)
             stream.flush()
+            os.fchmod(stream.fileno(), mode)
             os.fsync(stream.fileno())
-        os.chmod(temporary, 0o644)
         os.replace(temporary, path)
     except Exception:
         try:
@@ -221,19 +228,102 @@ def write_service_definition(path, payload):
         raise
 
 
-def install(source, expected, host):
+def public_preview_definition(payload):
+    """Render the approved Mac mini profile with its existing task fences."""
+    definition = plistlib.loads(payload)
+    args = definition["ProgramArguments"]
+    legacy = ["/opt/homebrew/bin/python3", "-s", "-m", "deploy.agent_service.server"]
+    if (args[:4] != legacy or args[-2:] != ["--socket-writer", "_basecodex"]
+            or definition["UserName"] != "_baseagent" or definition["WorkingDirectory"] != str(ROOT / "current")):
+        raise ValueError("public Preview requires the approved macOS service template")
+    bootstrap = (
+        "import pathlib,runpy,sys;"
+        "sys.path.insert(0,str(pathlib.Path.cwd().resolve()));"
+        "runpy.run_module('deploy.agent_service.server',run_name='__main__')"
+    )
+    definition["ProgramArguments"] = [
+        str(CONTROLLER_PYTHON), "-I", "-B", "-c", bootstrap,
+        *args[4:], *EXECUTION_GUARD_ARGS, "--socket-writer", "_basepreview",
+    ]
+    return plistlib.dumps(definition, sort_keys=False)
+
+
+def check_public_preview_python():
+    accounts = [pwd.getpwnam(name) for name in ("_baseagent", "_basecodex", "_basepreview")]
+    if any(account.pw_uid <= 0 for account in accounts) or len({account.pw_uid for account in accounts}) != 3:
+        raise ValueError("public Preview identities must be distinct non-root accounts")
+    resolved = CONTROLLER_PYTHON.resolve(strict=True)
+    for entry in {*CONTROLLER_PYTHON.parents, *resolved.parents, CONTROLLER_PYTHON, resolved}:
+        info = entry.lstat()
+        if info.st_uid != 0 or not stat.S_ISLNK(info.st_mode) and info.st_mode & 0o022:
+            raise ValueError(f"unsafe macOS system Python path: {entry}")
+        listing = subprocess.check_output(["/bin/ls", "-lde", str(entry)], text=True,
+                                          env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"}, timeout=5)
+        if len(listing.splitlines()) != 1:
+            raise ValueError(f"unexpected ACL on macOS system Python path: {entry}")
+    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "-R=anchor apple", str(resolved)],
+                   env={"PATH": "/usr/bin:/bin"}, check=True, timeout=10)
+
+
+def preview_previous_definition(actual, template):
+    """Accept the original installed unit or its single authorized guard edit."""
+    existing = plistlib.loads(actual)
+    approved = plistlib.loads(template)
+    if existing == approved:
+        return actual
+    approved["ProgramArguments"].extend(EXECUTION_GUARD_ARGS)
+    if existing == approved:
+        return actual
+    if existing == plistlib.loads(public_preview_definition(template)):
+        return actual
+    raise ValueError("existing public Preview definition differs from its approved release")
+
+
+def retarget_codex_launcher(source, previous, target):
+    for digest in (previous, target):
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("invalid executor release pin")
+    pin = re.compile(rb'(?m)^release = runtime / "([0-9a-f]{64})"$')
+    if pin.findall(source) != [previous.encode()]:
+        raise ValueError("installed Codex launcher does not pin the selected release")
+    updated = pin.sub(f'release = runtime / "{target}"'.encode(), source)
+    compile(updated, str(CODEX_LAUNCHER), "exec")
+    return updated
+
+
+def stopped_codex_launcher():
+    result = subprocess.run(["/bin/launchctl", "print", CODEX_JOB], text=True,
+                            capture_output=True, timeout=5)
+    if result.returncode == 0 or "could not find service" not in result.stderr.lower():
+        raise ValueError("drain and unload the existing Codex executor before changing its release pin")
+    directory = CODEX_LAUNCHER.parent
+    meta = directory.lstat()
+    if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != 0 or stat.S_IMODE(meta.st_mode) != 0o700:
+        raise ValueError("unsafe installed executor directory")
+    fd = os.open(CODEX_LAUNCHER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o500 or info.st_size > 32768):
+            raise ValueError("unsafe installed executor launcher")
+        return stream.read(32769)
+
+
+def install(source, expected, host, *, public_preview=False):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}", host):
         raise ValueError("invalid host identity")
     digest, files = artifact(source)
     if digest != expected:
         raise ValueError("release digest mismatch")
+    if public_preview and sys.platform != "darwin":
+        raise ValueError("public Preview profile is only supported on macOS")
     if sys.platform == "darwin":
         unit = Path("/Library/LaunchDaemons/com.layho.base-agent.plist")
         socket = Path("/private/var/db/base-agent/socket/service.sock")
-        definition = files["deploy/agent_service/service/com.layho.base-agent.plist"].replace(
+        definition = files[MACOS_DEFINITION].replace(
             b"__HOST_ID__", host.encode(),
         )
-        relative = "deploy/agent_service/service/com.layho.base-agent.plist"
+        relative = MACOS_DEFINITION
         domain = "system/com.layho.base-agent"
     elif sys.platform.startswith("linux"):
         unit = Path("/etc/systemd/system/base-agent.service")
@@ -245,10 +335,18 @@ def install(source, expected, host):
         relative = "deploy/agent_service/service/base-agent.service"
     else:
         raise ValueError("unsupported host")
+    if public_preview:
+        check_public_preview_python()
+        if not (ROOT / "current").is_symlink() or not (ROOT / "known-good").is_symlink():
+            raise ValueError("public Preview transition requires an existing validated generation")
+        definition = public_preview_definition(definition)
     safe_directory(ROOT.parent)
     with installation(ROOT):
         stage(ROOT, digest, files)
         created = not unit.exists() and not unit.is_symlink()
+        rollback_definition = None
+        if public_preview and created:
+            raise ValueError("public Preview transition requires an installed service definition")
         if not created:
             meta = unit.lstat()
             if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o022:
@@ -262,14 +360,39 @@ def install(source, expected, host):
                     previous_definition = service_definition(ROOT, known.readlink(), relative, host)
                 except ValueError:
                     previous_definition = None
-            classify_service_definition(unit.read_bytes(), definition, previous_definition)
+            installed = unit.read_bytes()
+            if public_preview:
+                selected = (ROOT / "current").readlink()
+                if known.readlink() != selected or not verify_health(socket, str(selected)):
+                    raise ValueError("public Preview transition requires a healthy selected generation")
+                if previous_definition is None:
+                    raise ValueError("public Preview rollback definition unavailable")
+                rollback_definition = preview_previous_definition(installed, previous_definition)
+                if str(selected) == digest and installed != definition:
+                    raise ValueError("public Preview transition requires a distinct approved generation")
+                former_launcher = stopped_codex_launcher()
+                proposed_launcher = retarget_codex_launcher(former_launcher, str(selected), digest)
+            else:
+                classify_service_definition(installed, definition, previous_definition)
         if created:
             with unit.open("xb") as stream:
                 stream.write(definition)
             unit.chmod(0o644)
 
         def restart():
-            sync_service_definition(ROOT, unit, relative, host)
+            if public_preview:
+                forward = str((ROOT / "current").readlink()) == digest
+                payload = definition if forward else rollback_definition
+                launcher = proposed_launcher if forward else former_launcher
+                on_disk = stopped_codex_launcher()
+                if on_disk not in (former_launcher, proposed_launcher):
+                    raise ValueError("executor launcher changed during maintenance")
+                if on_disk != launcher:
+                    write_service_definition(CODEX_LAUNCHER, launcher, mode=0o500)
+                if unit.read_bytes() != payload:
+                    write_service_definition(unit, payload)
+            else:
+                sync_service_definition(ROOT, unit, relative, host)
             if sys.platform == "darwin":
                 loaded = subprocess.run(["/bin/launchctl", "print", domain], capture_output=True, timeout=10)
                 if loaded.returncode == 0:
@@ -299,6 +422,7 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("--digest")
     parser.add_argument("--host")
+    parser.add_argument("--public-preview", action="store_true")
     args = parser.parse_args()
     if args.digest is None and args.host is None:
         print(artifact(args.source)[0])
@@ -307,7 +431,7 @@ def main():
         parser.error("activation requires an authorized root operator and an exact digest/host")
     os.umask(0o022)
     try:
-        install(args.source, args.digest, args.host)
+        install(args.source, args.digest, args.host, public_preview=args.public_preview)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Agent Service installation failed: {error}\n")
     print(f"Verified Agent Service release {args.digest}")

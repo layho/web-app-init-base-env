@@ -117,3 +117,121 @@ def test_socket_writer_migration_restores_the_previous_definition(tmp_path):
     assert args[args.index("--socket-writer") + 1] == "_basecodex"
     assert plistlib.loads(unit.read_bytes())["UserName"] == "_baseagent"
     assert "file_inherit" not in unit.read_bytes().decode()
+
+
+def test_public_preview_profile_preserves_executor_and_approved_guard():
+    from deploy.agent_service.install import (
+        CONTROLLER_PYTHON, EXECUTION_GUARD_ARGS, MACOS_DEFINITION,
+        preview_previous_definition, public_preview_definition,
+    )
+
+    source = Path(__file__).resolve().parents[1]
+    template = (source / MACOS_DEFINITION).read_bytes().replace(b"__HOST_ID__", b"macmini-office")
+    public = plistlib.loads(public_preview_definition(template))
+    args = public["ProgramArguments"]
+    assert args[:4] == [str(CONTROLLER_PYTHON), "-I", "-B", "-c"]
+    assert args[-6:] == ["--socket-writer", "_basecodex", *EXECUTION_GUARD_ARGS,
+                        "--socket-writer", "_basepreview"]
+    assert public["UserName"] == "_baseagent"
+    assert public["WorkingDirectory"] == "/usr/local/libexec/base-agent/current"
+
+    guarded = plistlib.loads(template)
+    guarded["ProgramArguments"].extend(EXECUTION_GUARD_ARGS)
+    before = plistlib.dumps(guarded)
+    assert preview_previous_definition(before, template) == before
+    activated = public_preview_definition(template)
+    assert preview_previous_definition(activated, template) == activated
+    guarded["ProgramArguments"][-1] = "/private/tmp/untrusted"
+    with pytest.raises(ValueError, match="differs"):
+        preview_previous_definition(plistlib.dumps(guarded), template)
+
+
+def test_public_preview_socket_roles_survive_real_process_restart():
+    import json
+    import pwd
+    import secrets
+    import subprocess
+    import sys
+    import tempfile
+    import time
+
+    from deploy.agent_service.install import (
+        CONTROLLER_PYTHON, LocalConnection, MACOS_DEFINITION, public_preview_definition,
+    )
+
+    if sys.platform != "darwin" or not CONTROLLER_PYTHON.exists():
+        pytest.skip("requires macOS Command Line Tools")
+    writers = ("_basecodex", "_basepreview")
+    for writer in writers:
+        try:
+            pwd.getpwnam(writer)
+        except KeyError:
+            pytest.skip("Preview maintenance users are not present")
+    source = Path(__file__).resolve().parents[1]
+    digest, files = artifact(source)
+    profile = plistlib.loads(public_preview_definition(
+        files[MACOS_DEFINITION].replace(b"__HOST_ID__", b"fixture")))
+
+    with tempfile.TemporaryDirectory(prefix="ba-sock.", dir="/private/tmp") as short:
+        work = Path(short)
+        release = stage(work, digest, files)
+        replacements = {"--state": work / "state", "--execution-guards": work / "guards",
+                        "--socket": work / "service.sock", "--controller-token-file": work / "controller"}
+        for option in ("--state", "--execution-guards"):
+            replacements[option].mkdir(mode=0o700)
+        secret = secrets.token_urlsafe(32)
+        credential = replacements["--controller-token-file"]
+        credential.touch(mode=0o600)
+        credential.write_text(secret)
+        args = profile["ProgramArguments"]
+        for option, path in replacements.items():
+            args[args.index(option) + 1] = str(path)
+        socket_path = replacements["--socket"]
+        lock = work / "service.sock.lock"
+
+        for _ in range(2):
+            with (work / "start.log").open("wb") as log:
+                process = subprocess.Popen(args, cwd=release, env={"PATH": "/usr/bin:/bin"},
+                                           stdout=log, stderr=subprocess.STDOUT)
+                try:
+                    for attempt in range(50):
+                        if process.poll() is not None:
+                            pytest.fail((work / "start.log").read_text())
+                        try:
+                            conn = LocalConnection(socket_path)
+                            try:
+                                conn.request("GET", "/v1/health")
+                                response = conn.getresponse()
+                                if response.status == 200 and json.load(response).get("release") == digest:
+                                    break
+                            finally:
+                                conn.close()
+                        except OSError:
+                            pass
+                        time.sleep(0.1)
+                    else:
+                        pytest.fail("staged Controller did not publish its expected health")
+                    acls = subprocess.check_output(["/bin/ls", "-le", str(socket_path)], text=True)
+                    for writer in writers:
+                        assert f"user:{writer} allow write" in acls
+                    assert "inherit" not in acls
+                    assert len(subprocess.check_output(["/bin/ls", "-le", str(lock)], text=True).splitlines()) == 1
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+                    process.wait(timeout=8)
+
+
+def test_codex_repin_preserves_config_and_rejects_ambiguous_pin():
+    from deploy.agent_service.install import retarget_codex_launcher
+
+    old, new = "a" * 64, "b" * 64
+    original = (f'from pathlib import Path\nruntime = Path("/runtime")\n'
+                f'release = runtime / "{old}"\nargs = ("--execution-guards", "/guard")\n').encode()
+    repinned = retarget_codex_launcher(original, old, new)
+    assert repinned == original.replace(old.encode(), new.encode())
+    assert retarget_codex_launcher(repinned, new, old) == original
+    with pytest.raises(ValueError, match="does not pin"):
+        retarget_codex_launcher(original + original, old, new)
+    with pytest.raises(ValueError, match="does not pin"):
+        retarget_codex_launcher(original, new, old)
