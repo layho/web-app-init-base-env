@@ -3,7 +3,7 @@ import type { PointerEvent as ReactPointerEvent } from 'react'
 import { defaultWidths, minimumWidths, maximumWidth, widthsKey, expandedKey, clampWidth, parseWidths, parseExpanded, versionLabel, compareVersions, candidateKey, taskIdentity } from './task-tree-view'
 import { receiptPresentation, historicalPassLabel } from './macciReceiptView'
 import type { ReceiptDiagnostic, PreviousPass } from './macciReceiptView'
-import { AppstoreOutlined, UnorderedListOutlined, ReloadOutlined, UserOutlined, BranchesOutlined, ClockCircleOutlined, RightOutlined } from '@ant-design/icons'
+import { AppstoreOutlined, UnorderedListOutlined, ReloadOutlined, UserOutlined, BranchesOutlined, ClockCircleOutlined, RightOutlined, PlusOutlined, ExclamationCircleOutlined, ThunderboltOutlined, MoreOutlined } from '@ant-design/icons'
 import './task-board.css'
 import { Alert, Button, Card, Descriptions, Drawer, Empty, Flex, Modal, Select, Input, Space, Table, Tag, Typography } from 'antd'
 
@@ -285,11 +285,12 @@ function PRTrackingPage({data, tasks, onRefresh, cooling, onReleaseDraft, onRequ
   </Flex>
 }
 
-export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft, onRequestRepair, failureApi }: {
+export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequirement, onReleaseDraft, onRequestRepair, failureApi }: {
   failureApi: FailureApi
   data: TaskSnapshot | null
   loading: boolean
   onRefresh: () => void
+  onNewRequirement: () => void
   onReleaseDraft: (number: number, head: string) => Promise<void>
   onRequestRepair: (number: number, head: string, base: string) => Promise<{url: string; created: boolean}>
 }) {
@@ -332,7 +333,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
   const timestamp=(t:DevelopmentTask)=>{const ts=Date.parse(t.updated_at ?? '');return Number.isFinite(ts)?ts:0}
   const visibleTasks = [...allTasks].filter(t => {
     const c=category(t)
-    return (version==='all'||versionLabel(t.title)===version) && (owner==='all' || (t.owner || '未指定')===owner) && (urgency==='all' || urgencyOf(t)===urgency) && (filter==='all' || (filter==='current' && c!=='done' && c!=='closed') || filter===c) &&
+    return (version==='all'||versionLabel(t.title)===version) && (owner==='all' || (t.owner || '未指定')===owner) && (urgency==='all' || urgencyOf(t)===urgency) && (filter==='all' || (filter==='current' && c!=='done' && c!=='closed') || (filter==='doing'&&['active','testing'].includes(c)) || filter===c) &&
       matchesSearch(search,[t.number,t.title,t.owner,t.github_actor,t.note,t.status,t.delivery_status,...(t.pr_numbers??[]),...(t.prs??[]).flatMap(p=>[p.number,p.title,p.merge_sha,phaseLabels[p.test?.phase??'']]),...(data?.pr_tracking?.prs??[]).filter(p=>t.pr_numbers?.includes(p.number)).flatMap(p=>[p.head,p.base,p.head_branch,p.title,ciLabels[p.test.state],phaseLabels[p.test.phase??'']])])
   }).sort((a,b)=>{
     if(order==='number_desc')return Math.max(b.number,...(b.pr_numbers??[]))-Math.max(a.number,...(a.pr_numbers??[]))||b.number-a.number
@@ -350,7 +351,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
   const healthBad=activeSync?.state==='failed'||sync?.state==='failed'||sync?.state==='interrupted'||Object.values(sync?.token_health ?? {}).some(item=>item.state!=='ok')
   const owners=[...new Set(allTasks.map(t=>t.owner || '未指定'))].sort()
   const taskKey=taskIdentity
-  const shownLanes=lanes.filter(l=>filter==='all'||filter===l.key||(filter==='current'&&!['done','closed'].includes(l.key)))
+  const shownLanes=lanes.filter(l=>filter==='all'||filter===l.key||(filter==='doing'&&['active','testing'].includes(l.key))||(filter==='current'&&!['done','closed'].includes(l.key)))
   type TreeRow = {key:string; kind:'version'|'task'|'pr'|'reference'|'candidate'|'test'|'merge'|'deploy'; title:string; task:DevelopmentTask; pr?:LinkedPR; tracked?:PRRecord; children?:TreeRow[]}
   const seenPRs=new Set<number>()
   const taskRows:TreeRow[]=visibleTasks.map(t=>{
@@ -409,11 +410,18 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
       {data?.synced_at && <Typography.Text type="secondary">GitHub 最近同步 {formatDate(data.synced_at)}</Typography.Text>}
         </Flex>
       </Drawer>
-      <div className="task-kpis">{lanes.map(l=><button key={l.key} type="button" className={"task-kpi task-tone-"+l.key+(filter===l.key?" is-selected":"")} aria-pressed={filter===l.key} onClick={()=>setFilter(filter===l.key?"current":l.key)}><span>{l.label}</span><strong>{counts[l.key]??0}</strong></button>)}</div>
+      <div className="task-kpis">{[
+        {key:'all',tone:'todo',label:'全部任务',count:allTasks.length,icon:<UnorderedListOutlined/>,detail:'工作空间 · 同步记录'},
+        {key:'doing',tone:'active',label:'正在进行',count:(counts.active??0)+(counts.testing??0),icon:<ThunderboltOutlined/>,detail:'开发 / 测试'},
+        {key:'review',tone:'review',label:'等待验收',count:counts.review??0,icon:<ClockCircleOutlined/>,detail:'需要业务确认'},
+        {key:'blocked',tone:'blocked',label:'异常 / 受阻',count:counts.blocked??0,icon:<ExclamationCircleOutlined/>,detail:'需要处理'},
+      ].map(l=><button key={l.key} type="button" className={"task-kpi task-tone-"+l.tone+(filter===l.key?" is-selected":"")} aria-pressed={filter===l.key} onClick={()=>setFilter(filter===l.key?"current":l.key)}><span className="task-stat-label"><span>{l.label}</span><span className="task-stat-icon">{l.icon}</span></span><strong>{data?.synced_at?String(l.count).padStart(2,'0'):'—'}</strong><span className="task-stat-detail">{l.detail}</span></button>)}</div>
+      <section className="task-delivery-panel" aria-label="开发与交付">
+      <div className="task-section-heading"><strong>开发与交付</strong><Tag>树形工作台</Tag></div>
       <Space wrap className="task-toolbar">
         <Input.Search allowClear placeholder="搜索任务、PR、负责人、版本或状态" value={search} onChange={e=>setSearch(e.target.value)} className="task-search"/>
         <Select value={filter} onChange={setFilter} style={{width:155}} options={[
-          {value:'current',label:'当前任务'},{value:'all',label:'全部任务'},{value:'todo',label:'待开发'},{value:'active',label:'开发中'},
+          {value:'current',label:'当前任务'},{value:'all',label:'全部任务'},{value:'doing',label:'正在进行'},{value:'todo',label:'待开发'},{value:'active',label:'开发中'},
           {value:'blocked',label:'受阻 / 失败'},{value:'testing',label:'测试中'},{value:'review',label:'待验收 / 发布'},
           {value:'done',label:'已完成'},{value:'closed',label:'已关闭'}
         ]}/>
@@ -462,10 +470,11 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onReleaseDraft,
           {title:columnTitle('测试',3),width:treeWidths[3],render:(_,r)=>r.kind==='version'||r.kind==='candidate'||r.kind==='reference'||r.kind==='merge'||r.kind==='deploy'?'—':r.tracked?receiptStatus(r.tracked,data?.pr_tracking?.stale??true):r.kind==='task'&&r.task.test_failures?.length?<Tag color="error" style={{whiteSpace:'normal'}}>{!data?.pr_tracking?.stale&&r.task.delivery_status==='测试回执已发 · 等待修复'?'测试回执已发 · 等待修复':'失败'}</Tag>:r.pr?.test?.state||r.task.test_state?ciTag(r.pr?.test?.state??r.task.test_state??'unknown'):'—'},
           {title:columnTitle('交付',4),width:treeWidths[4],render:(_,r)=>r.kind==='version'||r.kind==='candidate'||r.kind==='reference'||r.kind==='test'||r.kind==='merge'?'—':r.kind==='deploy'?deliveryTag(r.pr?.deployment?.state):deliveryTag(r.kind==='task'?r.task.delivery_state:r.pr?.delivery_state)},
           {title:columnTitle('最近活动',5),width:treeWidths[5],render:(_,r)=>r.kind==='version'||r.kind==='candidate'?'—':formatDate(r.kind==='task'?r.task.updated_at:r.kind==='test'?r.pr?.test?.finished_at??r.pr?.test?.started_at??null:r.kind==='deploy'?r.pr?.deployment?.at??null:r.pr?.merged_at??null)},
-          {title:columnTitle('操作',6),width:treeWidths[6],render:(_,r)=>r.kind==='version'?'—':<Button type="link" size="small" onClick={()=>r.kind!=='task'&&r.tracked?setPRDetail(r.tracked.number):setTaskSelected(taskKey(r.task))}>查看详情</Button>},
+          {title:columnTitle('操作',6),width:treeWidths[6],render:(_,r)=>r.kind==='version'?'—':<Button type="text" size="small" icon={<MoreOutlined/>} aria-label={'查看 '+r.title+' 详情'} onClick={()=>r.kind!=='task'&&r.tracked?setPRDetail(r.tracked.number):setTaskSelected(taskKey(r.task))}/>},
         ]}/></>}
+      </section>
     </Flex>
-  return <Card className="task-page" title={<div className="task-heading"><strong>开发任务</strong><small>追踪开发、测试、验收与发布的完整交付链路</small></div>} extra={<Button icon={<ReloadOutlined/>} onClick={onRefresh} loading={loading} disabled={syncing || cooling}>{cooling ? "额度冷却中" : syncing ? "同步中" : "立即同步"}</Button>}>
+  return <Card className="task-page" title={<div className="task-heading"><span className="task-eyebrow">WORKSPACE / 开发交付</span><strong>开发任务</strong><small>一个工作台，追踪需求、开发、测试与交付。</small></div>} extra={<Space wrap><Button icon={<ReloadOutlined/>} onClick={onRefresh} loading={loading} disabled={syncing || cooling}>{cooling ? "额度冷却中" : syncing ? "同步中" : "立即同步"}</Button><Button type="primary" icon={<PlusOutlined/>} onClick={onNewRequirement}>提交需求</Button></Space>}>
     {tasks}
     {data?.pr_tracking && <div style={{marginTop:8}}><PRTrackingPage tasks={data.tasks} data={data.pr_tracking} onRefresh={onRefresh} cooling={cooling} onReleaseDraft={onReleaseDraft} onRequestRepair={onRequestRepair} failureApi={failureApi} selectedNumber={prDetail} setSelectedNumber={setPRDetail}/></div>}
     <Drawer title={selectedTask ? '#' + selectedTask.number + ' · 完整交付链路' : '交付链路'}

@@ -1,5 +1,5 @@
-export const defaultWidths=[340,120,245,150,130,155,92] as const
-export const minimumWidths=[225,90,160,100,100,86,72] as const
+export const defaultWidths=[340,120,245,112,112,94,58] as const
+export const minimumWidths=[225,90,160,100,100,86,54] as const
 export const maximumWidth=800
 export const widthsKey='foundation.taskTree.widths.v1'
 export const expandedKey='foundation.taskTree.expanded.v1'
