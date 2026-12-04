@@ -161,7 +161,7 @@ def test_unified_tasks_handles_missing_or_partial_tracking():
     issue = development_tasks.parse_issue(ISSUE, "owner/repo")
     assert len(development_tasks.unified_tasks([issue], {})) == 1
     row = development_tasks.unified_tasks([], {"prs":[{"number":80,"title":"Partial PR"}]})[0]
-    assert row["delivery_status"] == "等待测试"
+    assert row["delivery_status"] == "等待测试状态回执"
     assert row["deployment_state"] == "unverified"
 
 
@@ -702,3 +702,10 @@ def test_pr_delta_stops_at_overlap_cutoff():
                 {"number":1,"updated_at":(now-timedelta(minutes=5)).isoformat()}]
     assert [p["number"] for p in pr_tracking.list_updated_prs(request,"/repos/owner/repo",now-timedelta(minutes=2))]==[2]
     assert len(calls)==1 and "sort=updated" in calls[0]
+
+
+def test_stale_open_pr_does_not_claim_waiting_for_test():
+    pr = {"number": 327, "merge_state": "open", "test": {"state": "unknown"}}
+    row = development_tasks.unified_tasks([], {"prs": [pr], "stale": True})[0]
+    assert row["delivery_status"] == "测试及交付状态同步异常 · 待核实"
+    assert row["test_state"] == "unknown"
