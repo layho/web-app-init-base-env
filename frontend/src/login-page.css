@@ -58,3 +58,9 @@
   .foundation-login .login-header>small{display:none}
   .foundation-login .login-theme{margin-left:auto}
 }
+
+.foundation-login .login-card-logo{display:grid;place-items:center;width:42px;height:42px;margin-bottom:17px;border-radius:13px;color:var(--app-primary);background:linear-gradient(145deg,var(--app-paper),var(--app-accent-bg));border:1px solid var(--app-border);box-shadow:var(--app-rim),2px 3px 7px var(--app-shade)}
+.foundation-login .login-card-logo svg{width:26px;height:26px}
+.foundation-login #login-heading{font-size:23px;margin:0;line-height:1.35}
+.foundation-login .login-subtitle{font-size:12px;margin:6px 0 18px}
+.foundation-login .login-field,.foundation-login .login-submit{border-radius:10px}

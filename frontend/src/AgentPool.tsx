@@ -60,6 +60,7 @@ export function AgentProjectStatus({load}: {load: ApplicationAgentApi['project']
       } catch {
         if (!controller.signal.aborted) {
           setSnapshot(null)
+          setSelectedExecution(null)
           setFailed(true)
         }
       } finally {
@@ -82,7 +83,7 @@ export function AgentProjectStatus({load}: {load: ApplicationAgentApi['project']
       <Typography.Text type="secondary">最近成功读取：{new Date(receivedAt).toLocaleString('zh-CN', {hour12:false})} · 仅当前应用</Typography.Text>
       <Typography.Text>{project.repository}</Typography.Text>
       {project.delivery && <Space wrap><Tag>交付状态：{project.delivery.state}</Tag><Typography.Text code>{project.delivery.merge}</Typography.Text></Space>}
-      <div className="foundation-agent-grid">{cards.map(({agent,executions})=>{const e=executions[0];return <Card key={agent} className="foundation-agent-card"><div className="foundation-agent-card-head"><span className="foundation-agent-symbol"><RobotOutlined/></span><strong>{agent}</strong><Tag color={e.state==='leased'?'processing':e.state==='failed'?'error':e.state==='completed'?'success':'default'}>{states[e.state]??e.state}</Tag></div><div className="foundation-agent-meta"><span>任务 / 最近执行</span><strong title={e.task}>{e.task}</strong><span>Session</span><strong title={e.session??undefined}>{e.session??'未记录'}</strong><span>剩余额度</span><strong>未上报</strong><span>执行记录</span><strong>{executions.length}</strong></div><Space wrap><Button size="small" onClick={()=>setSelectedExecution(e.id)}>查看会话</Button><Button size="small" type="text" onClick={()=>setSelectedExecution(e.id)}>日志</Button></Space></Card>})}</div>
+      <div className="foundation-agent-grid">{cards.map(({agent,executions})=>{const e=executions[0];return <Card key={agent} className="foundation-agent-card"><div className="foundation-agent-card-head"><span className="foundation-agent-symbol"><RobotOutlined/></span><strong>{agent}</strong><Tag color={e.state==='leased'?'processing':e.state==='failed'?'error':e.state==='completed'?'success':'default'}>{states[e.state]??e.state}</Tag></div><div className="foundation-agent-meta"><span>任务 / 最近执行</span><strong title={e.task}>{e.task}</strong><span>Session</span><strong title={e.session??undefined}>{e.session??'未记录'}</strong><span>最近心跳</span><strong>未上报</strong><span>剩余额度</span><strong>未上报</strong><span>执行记录</span><strong>{executions.length}</strong></div><Space wrap><Button size="small" onClick={()=>setSelectedExecution(e.id)}>查看会话</Button><Button size="small" type="text" onClick={()=>setSelectedExecution(e.id)}>日志</Button></Space></Card>})}</div>
       {!cards.length&&<Empty description="当前应用暂无执行记录"/>}
       <Table<Execution> size="small" rowKey="id" scroll={{x:680}} dataSource={project.executions} locale={{emptyText:'当前应用暂无执行记录'}} columns={[
         {title:'任务',dataIndex:'task'}, {title:'状态',dataIndex:'state',render:value=>states[value] || value},

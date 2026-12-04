@@ -35,3 +35,10 @@ test('blank brand falls back and arbitrary brand text is escaped',()=>{
   assert.match(markup({brand:'<script>alert(1)</script>'}),/&lt;script&gt;/)
   assert.doesNotMatch(markup({brand:'<script>alert(1)</script>'}),/<script>/)
 })
+
+test('frozen login visual retains actual authentication and no fake remember-session control',()=>{
+  const html=markup()
+  assert.match(html,/class="login-card-logo"/)
+  assert.match(html,/欢迎回来/)
+  assert.doesNotMatch(html,/记住会话|登录演示/)
+})

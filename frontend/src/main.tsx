@@ -583,7 +583,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
           }} />
       ) : page === 'agents' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
-          <div className="workspace-page-heading"><Typography.Title level={3}>Agent 管理</Typography.Title><Typography.Text type="secondary">运行概览、当前应用调度和已授权的宿主资源</Typography.Text></div>
+          <header className="foundation-page-head"><span className="foundation-eyebrow">AGENT POOL / 执行资源</span><h1>Agent 管理</h1><p>会话、任务、能力与额度统一展示。</p></header>
           <Tabs activeKey={activeAgentTab} onChange={setAgentTab} items={[
             {key:'overview', label:'运行概览', children:activeAgentTab === 'overview' ? <Space direction="vertical" size="middle" style={{width:'100%'}}>
           <Alert type="info" showIcon message="Agent 状态 · 只读" description="此入口不启用调度、不修改配置，也不授予宿主管理权限。仅在当前应用已有授权时读取本应用任务和事件。"/>

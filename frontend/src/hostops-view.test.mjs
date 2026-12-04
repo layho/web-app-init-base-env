@@ -57,3 +57,14 @@ test('Agent management moves to navigation without expanding permissions', async
   assert.ok(host.includes("const tab = canManage ? selectedTab : 'overview'"))
   assert.ok(host.includes("].filter(item => canManage || item.key === 'overview')"))
 })
+
+test('service detail is read-only and scoped by host and service id',async()=>{
+  const {readFile}=await import('node:fs/promises')
+  const source=await readFile(new URL('./HostOpsPage.tsx',import.meta.url),'utf8')
+  assert.ok(source.includes('hosts.find(h=>h.host_id===selectedService?.hostId)'))
+  assert.ok(source.includes('detailHost?.snapshot?.services.find(s=>s.service_id===selectedService?.serviceId)'))
+  assert.ok(source.includes('setSelectedService(null)'))
+  const drawer=source.slice(source.indexOf('<Drawer title="服务详情'),source.indexOf('</Drawer>'))
+  assert.ok(drawer.includes('canManage&&<Button'))
+  assert.ok(!drawer.includes('serviceApi.action'))
+})

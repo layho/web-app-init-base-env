@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { DashboardOutlined, DatabaseOutlined, HddOutlined, CheckCircleOutlined, ReloadOutlined } from '@ant-design/icons'
-import { Alert, Button, Card, Empty, Flex, Progress, Space, Table, Tabs, Tag, Typography } from 'antd'
+import { Alert, Button, Card, Descriptions, Drawer, Empty, Flex, Progress, Space, Table, Tabs, Tag, Typography } from 'antd'
 import { diskView, hostState, serviceState } from './hostops-view.mjs'
 import './hostops.css'
 import { HostOpsTasks } from './HostOpsTasks'
@@ -29,6 +29,7 @@ export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,canManage}: {lo
   const [loading,setLoading] = useState(true)
   const [lastRead,setLastRead] = useState<number | null>(null)
   const [selectedTab,setTab] = useState('overview')
+  const [selectedService,setSelectedService]=useState<{hostId:string;serviceId:string}|null>(null)
   const tab = canManage ? selectedTab : 'overview'
   async function refresh() {
     if (controller.current) return
@@ -44,6 +45,7 @@ export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,canManage}: {lo
     } catch (e) {
       if (!request.signal.aborted) {
         setHosts([])
+        setSelectedService(null)
         setLastRead(null)
         const status = typeof e === 'object' && e !== null && 'status' in e ? e.status : null
         setError(status === 503 ? 'HostOps 尚未启用或配置不完整' : status === 401 ? '登录已失效，请重新登录' : '无法读取宿主状态，请检查连接后重试')
@@ -68,6 +70,8 @@ export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,canManage}: {lo
   const state = hostState(host?.state)
   const snapshot = host?.snapshot
   const disk = diskView(snapshot?.disk)
+  const detailHost=hosts.find(h=>h.host_id===selectedService?.hostId)
+  const detailService=detailHost?.snapshot?.services.find(s=>s.service_id===selectedService?.serviceId)
   const serviceTable = <Table<Service> size="small" rowKey="service_id" pagination={false}
     dataSource={snapshot?.services ?? []} scroll={{x:480}}
     locale={{emptyText:<Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无宿主服务回执"/>}}
@@ -75,6 +79,7 @@ export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,canManage}: {lo
       {title:'服务名称',dataIndex:'service_id',render:(id:string)=>serviceNames[id] ?? id},
       {title:'状态',dataIndex:'state',render:(value:string)=>{const s=serviceState(value);return <Tag color={s.color}>{s.label}</Tag>}},
       {title:'最近退出码',dataIndex:'last_exit_code',render:(value:number|null|undefined)=>value ?? '未上报'},
+      {title:'操作',width:88,render:(_,row)=><Button size="small" onClick={()=>host&&setSelectedService({hostId:host.host_id,serviceId:row.service_id})}>详情</Button>},
     ]}/>
   const unavailable = (title:string, description:string) => <Card title={title}><Alert type="info" showIcon message="功能尚未开放" description={description}/></Card>
   return <Flex vertical gap="middle">
@@ -105,6 +110,9 @@ export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,canManage}: {lo
       {key:'records',label:'执行记录',children:tab==='records'?<HostOpsTasks api={taskApi} host={host?.host_id} online={host?.state==='online'} mode="records"/>:null},
       {key:'security',label:'安全授权',children:tab==='security'?<HostOpsPolicy api={evidenceApi}/>:null},
     ].filter(item => canManage || item.key === 'overview')}/>
+    <Drawer title="服务详情 · 只读诊断" width="min(460px,100vw)" open={selectedService!==null} onClose={()=>setSelectedService(null)}>
+      {detailHost&&detailService?<Flex vertical gap="middle">{detailHost.state!=='online'&&<Alert type="warning" message="当前宿主未确认在线，以下为历史或未知状态。"/>}<Typography.Title level={4}>{serviceNames[detailService.service_id]??detailService.service_id}</Typography.Title><Descriptions bordered column={1} size="small" items={[{key:'host',label:'宿主',children:detailHost.host_id},{key:'service',label:'服务 ID',children:detailService.service_id},{key:'state',label:'回执状态',children:serviceState(detailService.state).label},{key:'exit',label:'最近退出码',children:detailService.last_exit_code??'未上报'},{key:'identity',label:'运行身份',children:'未上报'},{key:'heartbeat',label:'宿主心跳年龄',children:detailHost.age_seconds==null?'未上报':detailHost.age_seconds+' 秒'}]}/><Typography.Text type="secondary">此处仅显示宿主实际回执，不推断服务进程身份或独立心跳。{canManage?'受控操作与日志请使用服务管理。':'当前没有宿主运维权限。'}</Typography.Text>{canManage&&<Button onClick={()=>{setSelectedService(null);setTab('services')}}>打开服务管理</Button>}</Flex>:<Empty description="该宿主或服务回执已不在当前快照"/>}
+    </Drawer>
     <Typography.Text type="secondary">最近读取：{lastRead === null ? '未取得数据' : new Date(lastRead).toLocaleString('zh-CN',{hour12:false})} · 每15秒刷新一次</Typography.Text>
   </Flex>
 }
