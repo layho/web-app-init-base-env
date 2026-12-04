@@ -1,7 +1,7 @@
 /// <reference types="vite/client" />
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { AppstoreOutlined, HistoryOutlined, ProfileOutlined, CloudDownloadOutlined, UnorderedListOutlined } from '@ant-design/icons'
+import { AppstoreOutlined, HistoryOutlined, ProfileOutlined, CloudDownloadOutlined, UnorderedListOutlined, RobotOutlined, GlobalOutlined } from '@ant-design/icons'
 import { Alert, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Form, Input, Modal, Popover, Select, Space, Table, Tag, Typography, theme } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import 'antd/dist/reset.css'
@@ -14,7 +14,8 @@ import type { ProjectInfo } from './ProjectInfoPage'
 import { WorkbenchPage } from './v2/workbench/WorkbenchPage'
 import { overviewEvidence } from './v2/workbench/facts'
 import { HostOpsPage } from './HostOpsPage'
-import { AgentPool, AgentProjectStatus, GitHubBudget } from './AgentPool'
+import { GitHubBudget } from './AgentPool'
+import { AgentManagementPage } from './AgentManagementPage'
 import { WorkspaceShell } from './WorkspaceShell'
 import { LoginPage } from './LoginPage'
 import { FeedbackDelivery } from './FeedbackDelivery'
@@ -75,6 +76,8 @@ const navigation = [
   { key: 'feedback', label: '需求管理', icon: <ProfileOutlined /> },
   { key: 'tasks', label: '开发任务', icon: <UnorderedListOutlined /> },
   { key: 'releases', label: '更新记录', icon: <HistoryOutlined /> },
+  { key: 'agents', label: 'Agent 管理', icon: <RobotOutlined /> },
+  { key: 'network', label: '网络管理', icon: <GlobalOutlined /> },
   { key: 'logs', label: '运行诊断', icon: <ProfileOutlined /> },
   { key: 'hostops', label: '宿主机管理', icon: <CloudDownloadOutlined /> },
 ] as const
@@ -110,7 +113,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [session, setSession] = useState<Session | null>(null)
   const [branding, setBranding] = useState<AppBranding>({ workspace_name: appName, reference_name: appName })
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsTab, setSettingsTab] = useState<'branding' | 'password' | 'foundation' | 'appearance' | 'agent-status' | 'agent' | 'github'>('branding')
+  const [settingsTab, setSettingsTab] = useState<'branding' | 'password' | 'foundation' | 'appearance'>('branding')
   const [capabilities, setCapabilities] = useState<AgentCapabilities | null>(null)
   const [settingsSaving, setSettingsSaving] = useState(false)
   const [brandingForm] = Form.useForm<AppBranding>()
@@ -123,7 +126,8 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [requestedPage, setPage] = useState<Page>(() =>
     window.location.hash === '#hostops' || /^\/hostops\/?$/.test(window.location.pathname) ? 'hostops' : 'workspace')
   const showHostOps = capabilities?.host_management === true || capabilities?.host_diagnostics === true
-  const page = requestedPage === 'hostops' && !showHostOps ? 'workspace' : requestedPage
+  const showNetwork = capabilities?.application_agent === true || capabilities?.host_management === true
+  const page = (requestedPage === 'hostops' && !showHostOps) || (requestedPage === 'network' && !showNetwork) ? 'workspace' : requestedPage
   const [records, setRecords] = useState<Feedback[]>([])
   const [feedbackOpen, setFeedbackOpen] = useState(false)
   const [draftId,setDraftId]=useState<number|null>(null)
@@ -179,8 +183,8 @@ function App({preference,onThemeChange}:AppearanceProps) {
         window.history.replaceState(null, '', '/' + window.location.search)
       }
     }
-    if (capabilities?.application_agent !== true && settingsTab === 'agent') setSettingsTab('branding')
-  }, [capabilities, showHostOps, requestedPage, settingsTab])
+    if (capabilities && !showNetwork && requestedPage === 'network') setPage('workspace')
+  }, [capabilities, showHostOps, showNetwork, requestedPage])
   useEffect(() => {
     let active = true
     api<AppBranding>('/api/branding').then(data => { if(active) setBranding(data) }).catch(() => {})
@@ -406,7 +410,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
   }
 
   function navigate(key: Page) {
-    if (key === 'hostops' && !showHostOps) key = 'workspace'
+    if ((key === 'hostops' && !showHostOps) || (key === 'network' && !showNetwork)) key = 'workspace'
     if (key !== 'hostops' && (window.location.hash === '#hostops' || /^\/hostops\/?$/.test(window.location.pathname))) {
       window.history.replaceState(null, '', '/' + window.location.search)
     }
@@ -428,7 +432,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
       brandMark="应用"
       username={session.username}
       activePage={page}
-      navigation={navigation.filter(item => item.key !== 'hostops' || showHostOps)}
+      navigation={navigation.filter(item => (item.key !== 'hostops' || showHostOps) && (item.key !== 'network' || showNetwork))}
       onNavigate={navigate}
       onLogout={logout}
       logoutDisabled={busy}
@@ -464,34 +468,18 @@ function App({preference,onThemeChange}:AppearanceProps) {
       {taskReadError&&<Alert type="error" showIcon message="开发任务数据读取失败 · 已保留上次记录" description="系统将自动重试；当前记录可能不是最新。" style={{marginBottom:12}}/>}
       {page!=='tasks'&&developmentTasks?.active_refresh_status?.state==='failed'&&<Alert type="error" showIcon message="活跃任务同步失败" description={developmentTasks.active_refresh_status.reason??'原因未记录'} action={<Button size="small" onClick={()=>navigate('tasks')}>查看任务诊断</Button>} style={{marginBottom:12}}/>}
       {page!=='tasks'&&['failed','interrupted'].includes(developmentTasks?.refresh_status?.state??'')&&<Alert type="error" showIcon message="历史任务同步失败" description={developmentTasks?.refresh_status?.reason??'同步中断'} action={<Button size="small" onClick={()=>navigate('tasks')}>查看任务诊断</Button>} style={{marginBottom:12}}/>}
-      <Modal title="系统设置" width={['foundation', 'agent-status', 'agent', 'github'].includes(settingsTab) ? 760 : 520} open={settingsOpen} footer={null} onCancel={() => setSettingsOpen(false)} destroyOnHidden>
+      <Modal title="系统设置" width={settingsTab === 'foundation' ? 760 : 520} open={settingsOpen} footer={null} onCancel={() => setSettingsOpen(false)} destroyOnHidden>
         <Space wrap style={{marginBottom:16}}>
           <Button type={settingsTab === 'branding' ? 'primary' : 'default'} onClick={() => setSettingsTab('branding')}>名称设置</Button>
           <Button type={settingsTab === 'appearance' ? 'primary' : 'default'} onClick={()=>setSettingsTab('appearance')}>外观设置</Button>
           <Button type={settingsTab === 'password' ? 'primary' : 'default'} onClick={() => setSettingsTab('password')}>修改密码</Button>
           <Button type={settingsTab === 'foundation' ? 'primary' : 'default'} onClick={() => {setSettingsTab('foundation');void loadOperations('project')}}>基座升级</Button>
-          <Button type={settingsTab === 'agent-status' ? 'primary' : 'default'} onClick={() => setSettingsTab('agent-status')}>Agent 状态</Button>
-          {capabilities?.application_agent === true && <Button type={settingsTab === 'agent' ? 'primary' : 'default'} onClick={() => setSettingsTab('agent')}>Agent 设置</Button>}
-          {(capabilities?.application_agent || capabilities?.host_management) && <Button type={settingsTab === 'github' ? 'primary' : 'default'} onClick={() => setSettingsTab('github')}>GitHub API</Button>}
         </Space>
         {settingsTab === 'appearance' ? <Space direction="vertical" size="middle" style={{width:'100%'}}><Typography.Text strong>界面主题</Typography.Text><ThemeSelect preference={preference} onThemeChange={onThemeChange}/><Typography.Text type="secondary">主题切换立即生效，偏好保存在当前浏览器。跟随系统时自动响应系统外观变化。</Typography.Text></Space> : settingsTab === 'branding' ? <Form form={brandingForm} layout="vertical" onFinish={saveBranding}>
           <Form.Item name="workspace_name" label="工作台名称" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Form.Item name="reference_name" label="引用名称（浏览器 Title）" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Button type="primary" htmlType="submit" loading={settingsSaving}>保存</Button>
-        </Form> : settingsTab === 'foundation' ? <FoundationVersionPanel info={projectInfo?.foundation_version} loading={loadingOperations === 'project'} onRefresh={() => void loadOperations('project', true)} /> : settingsTab === 'agent-status' ? <Space direction="vertical" size="middle" style={{width:'100%'}}>
-          <Alert type="info" showIcon message="Agent 状态 · 只读" description="此入口不启用调度、不修改配置，也不授予宿主管理权限。仅在当前应用已有授权时读取本应用任务和事件。"/>
-          {!capabilities ? <Alert type="warning" message="Agent 权限状态尚未确认" description="等待能力接口返回；系统会自动重试。"/> : <Descriptions column={1} size="small">
-            <Descriptions.Item label="当前应用 Agent 访问权限">{capabilities.application_agent ? '已配置 · 实际连接见下方' : '未获确认或不可用'}</Descriptions.Item>
-            <Descriptions.Item label="宿主管理权限">{capabilities.host_management ? '已配置' : '未获确认或不可用'}</Descriptions.Item>
-          </Descriptions>}
-          {capabilities?.application_agent === true ? <AgentProjectStatus load={signal => api('/api/hostops/v1/agent-pool/project', {signal})}/> :
-            <Alert type="warning" showIcon message="暂无可读取的当前应用执行记录" description="宿主服务安装或隔离试运行成功，不代表本 Web 应用已获授权。未授权的其他项目和全局运行数据不会在此显示。"/>}
-        </Space> : settingsTab === 'agent' ? capabilities?.application_agent === true && <AgentPool api={{
-          project: signal => api('/api/hostops/v1/agent-pool/project', {signal}),
-          act: change => api('/api/hostops/v1/agent-pool/project', {method:'POST', body:JSON.stringify(change)}, session.csrf_token),
-        }} /> : settingsTab === 'github' ? (capabilities?.application_agent || capabilities?.host_management) && <GitHubBudget
-          key={capabilities.host_management ? 'controller' : 'application'}
-          load={signal => api('/api/hostops/v1/agent-pool/github-budget', {signal})}/> : <Form form={passwordForm} layout="vertical" onFinish={changePassword}>
+        </Form> : settingsTab === 'foundation' ? <FoundationVersionPanel info={projectInfo?.foundation_version} loading={loadingOperations === 'project'} onRefresh={() => void loadOperations('project', true)} /> : <Form form={passwordForm} layout="vertical" onFinish={changePassword}>
           <Form.Item name="current_password" label="当前密码" rules={[{required:true}]}><Input.Password autoComplete="current-password"/></Form.Item>
           <Form.Item name="new_password" label="新密码（至少12位）" rules={[{required:true,min:12,max:256}]}><Input.Password autoComplete="new-password"/></Form.Item>
           <Form.Item name="confirm_password" label="确认新密码" dependencies={['new_password']}
@@ -538,11 +526,27 @@ function App({preference,onThemeChange}:AppearanceProps) {
             await api('/api/v1/releases/accept', { method: 'POST', body: JSON.stringify({ sha, version }) }, session.csrf_token)
             await loadOperations('releases')
           }} />
+      ) : page === 'agents' ? (
+        <AgentManagementPage capabilityKnown={capabilities !== null}
+          applicationApi={capabilities?.application_agent === true ? {
+            project: signal => api('/api/hostops/v1/agent-pool/project', {signal}),
+            act: change => api('/api/hostops/v1/agent-pool/project', {method:'POST',body:JSON.stringify(change)},session.csrf_token),
+          } : undefined}
+          hostApi={capabilities?.host_management === true ? {
+            pool: signal => api('/api/hostops/v1/agent-pool', {signal}),
+            save: change => api('/api/hostops/v1/agent-pool',{method:'POST',body:JSON.stringify(change)},session.csrf_token),
+          } : undefined}/>
+      ) : page === 'network' && showNetwork ? (
+        <Space direction="vertical" size="middle" style={{width:'100%',minWidth:0}}>
+          <div className="workspace-page-heading"><Typography.Title level={3}>网络管理</Typography.Title><Typography.Text type="secondary">GitHub API · 实际共享额度与调用记录</Typography.Text></div>
+          <Card title="GitHub API">
+            <GitHubBudget key={capabilities?.host_management === true ? 'controller' : 'application'}
+              load={signal => api('/api/hostops/v1/agent-pool/github-budget', {signal})}/>
+          </Card>
+          <Alert type="info" showIcon message="其他网络监控及代理管理尚未接入" description="当前仅展示已有 GitHub API 数据，不代表 DNS、TLS、代理或其他网络服务已完成健康验证。"/>
+        </Space>
       ) : page === 'hostops' ? (
-        <HostOpsPage canManage={capabilities?.host_management === true} load={signal => api('/api/hostops/v1/hosts', {signal})} agentApi={{
-          pool: signal => api('/api/hostops/v1/agent-pool', {signal}),
-          save: change => api('/api/hostops/v1/agent-pool',{method:'POST',body:JSON.stringify(change)},session.csrf_token),
-        }} serviceApi={{
+        <HostOpsPage canManage={capabilities?.host_management === true} load={signal => api('/api/hostops/v1/hosts', {signal})} serviceApi={{
           list: signal=>api('/api/hostops/v1/local-services',{signal}),
           logs: (id,signal)=>api('/api/hostops/v1/local-services/'+encodeURIComponent(id)+'/logs',{signal}),
           action: (id,action)=>api('/api/hostops/v1/local-services/'+encodeURIComponent(id)+'/action',{method:'POST',body:JSON.stringify({action})},session.csrf_token),
