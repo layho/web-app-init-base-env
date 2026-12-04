@@ -282,18 +282,27 @@ def main():
                 token = stream.read(129).strip()
         else:
             token = read_token(args.token_file)
+        quota_stop = Event()
+        def refresh_quota():
+            windows = read_limits(args.binary, args.home, args.codex_home, args.provider_proxy)
+            try:
+                request(args.socket, "/v1/execution/quota", token=token, data={"windows": windows})
+            except (RequestError, ServiceUnavailable):
+                print("agent executor: quota observation unavailable", flush=True)
+
+        def quota_loop():
+            while not quota_stop.wait(300):
+                refresh_quota()
+
+        quota_worker = None
+        if args.vendor == "codex":
+            refresh_quota()
+            if args.watch:
+                quota_worker = Thread(target=quota_loop, daemon=True)
+                quota_worker.start()
         wait = 5
-        next_quota = 0
         while True:
             try:
-                if args.vendor == "codex" and time.monotonic() >= next_quota:
-                    next_quota = time.monotonic() + 300
-                    windows = read_limits(args.binary, args.home, args.codex_home, args.provider_proxy)
-                    try:
-                        request(args.socket, "/v1/execution/quota", token=token, data={"windows": windows})
-                    except (RequestError, ServiceUnavailable):
-                        # Older controller generations and telemetry failures must not stop work.
-                        print("agent executor: quota observation unavailable", flush=True)
                 result = run_once(
                     args.socket, token, workspace_root=args.workspace_root,
                     binary=args.binary, home=args.home, vendor=args.vendor,
@@ -319,6 +328,11 @@ def main():
             time.sleep(5)
     except (OSError, RuntimeError, ValueError) as error:
         sys.exit(f"agent executor: {type(error).__name__}")
+    finally:
+        if "quota_stop" in locals():
+            quota_stop.set()
+            if quota_worker is not None:
+                quota_worker.join(timeout=20)
 
 
 if __name__ == "__main__":
