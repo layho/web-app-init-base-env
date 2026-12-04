@@ -46,7 +46,7 @@ function PreviewAttemptDiagnostics({data,onOpenTasks,onRefresh,loading}:{data?:P
       <Button loading={loading} onClick={onRefresh}>刷新诊断（只读）</Button>
       <Button onClick={onOpenTasks}>打开任务看板 / 人工干预</Button>
     </Space>
-    <Drawer title="宿主执行回执详情" open={selected!==null} onClose={()=>setSelected(null)}>
+    <Drawer title="宿主执行回执详情" width="min(460px,100vw)" open={selected!==null} onClose={()=>setSelected(null)}>
       {selected&&<Descriptions column={1} size="small" items={[
         {key:'pr',label:'PR',children:'#'+selected.pr},
         {key:'state',label:'状态',children:attemptLabels[selected.state]},
@@ -289,7 +289,7 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
         {title:'操作',width:255,render:(_,row)=><Space wrap size={4}>{row.current&&<>{acceptanceAction()}{canReject&&<Button size="small" danger disabled={loading||rejecting||accepting} onClick={()=>{setRejectError('');setRejectTarget(data?{sha:data.running_sha,version:data.version}:null)}}>验收不通过</Button>}</>}<Button type="link" size="small" onClick={()=>setSelectedKey(row.key)}>详情</Button></Space>},
       ]}/>
     </Card>
-    <Drawer title={selectedRow?.title??'版本详情'} width="min(720px,100vw)" open={selectedKey!==null} onClose={()=>setSelectedKey(null)}>
+    <Drawer title={selectedRow?.title??'版本详情'} width="min(460px,100vw)" open={selectedKey!==null} onClose={()=>setSelectedKey(null)}>
       {selectedRow&&<Flex vertical gap={10}>
         <Descriptions bordered size="small" column={1} items={[
           {key:'version',label:'版本',children:selectedRow.version??'未记录'},
@@ -310,7 +310,7 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
         {selectedRow.sha&&<Card size="small" title="关联部署记录"><OperationTable records={(data?.deployments??[]).filter(row=>row.sha===selectedRow.sha)} loading={loading} onDetails={setDeployment}/></Card>}
       </Flex>}
     </Drawer>
-    <Drawer title="发布详情" width={580} open={deployment !== null} onClose={() => setDeployment(null)}>
+    <Drawer title="发布详情" width="min(460px,100vw)" open={deployment !== null} onClose={() => setDeployment(null)}>
       {deployment && <Descriptions bordered column={1} size="small" items={[
         { key: 'at', label: '运行时间', children: new Date(deployment.at).toLocaleString('zh-CN', { hour12: false }) },
         { key: 'result', label: '发布事件', children: <Tag color={deployment.code.endsWith('_ok') ? 'success' : 'warning'}>{labels[deployment.code] ?? deployment.code}</Tag> },
@@ -370,7 +370,7 @@ export function SystemLogPage({ data, loading, onRefresh, onOpenTasks }: Refresh
       </Space>
       <OperationTable records={filtered} loading={loading} onDetails={setSelected}/>
     </Card>
-    <Drawer title="系统事件详情" width={580} open={selected!==null} onClose={()=>setSelected(null)}>
+    <Drawer title="系统事件详情" width="min(460px,100vw)" open={selected!==null} onClose={()=>setSelected(null)}>
       {selected && <Descriptions bordered size="small" column={1} items={[
         {key:'at',label:'事件时间',children:selected.at},
         {key:'category',label:'分类',children:diagnosticCategory(selected.code)},

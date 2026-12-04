@@ -109,7 +109,7 @@ export function HostOpsTasks({api,host,online,mode}:{api:TaskApi;host?:string;on
         {title:'操作',render:(_,row)=><Space><Button type="link" onClick={()=>setSelected(row.task_id)}>查看详情</Button>{row.state==='QUEUED'&&<Popconfirm title="取消尚未领取的任务？" onConfirm={()=>void cancel(row.task_id)}><Button size="small" danger loading={cancelBusy===row.task_id}>取消</Button></Popconfirm>}</Space>},
       ]}/>
     </Card>
-    <Drawer title="任务执行详情" open={selected!==null} onClose={()=>setSelected(null)} width="min(680px,100vw)">
+    <Drawer title="任务执行详情" open={selected!==null} onClose={()=>setSelected(null)} width="min(460px,100vw)">
       {detailError&&<Alert type="error" message={detailError}/>}
       {displayedTask&&<Descriptions column={1} size="small" bordered items={[
         {key:'id',label:'任务 ID',children:<Typography.Text copyable>{selected}</Typography.Text>},

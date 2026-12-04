@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { Alert, Button, Card, Form, Input, InputNumber, Select, Space, Switch, Table, Tag, Typography } from 'antd'
+import { RobotOutlined } from '@ant-design/icons'
+import { Alert, Button, Card, Drawer, Empty, Form, Input, InputNumber, Select, Space, Switch, Table, Tag, Typography } from 'antd'
 
 type Environment = 'preview' | 'main' | 'standalone'
 type Account = { id: string; concurrency: number }
@@ -45,6 +46,7 @@ export function AgentProjectStatus({load}: {load: ApplicationAgentApi['project']
   latest.current = load
   const [snapshot, setSnapshot] = useState<{project: Project; receivedAt: number} | null>(null)
   const [failed, setFailed] = useState(false)
+  const [selectedExecution,setSelectedExecution]=useState<number|null>(null)
   useEffect(() => {
     const controller = new AbortController()
     let timer: number | undefined
@@ -58,6 +60,7 @@ export function AgentProjectStatus({load}: {load: ApplicationAgentApi['project']
       } catch {
         if (!controller.signal.aborted) {
           setSnapshot(null)
+          setSelectedExecution(null)
           setFailed(true)
         }
       } finally {
@@ -71,21 +74,28 @@ export function AgentProjectStatus({load}: {load: ApplicationAgentApi['project']
     message={failed ? '当前应用 Agent 状态读取失败' : '正在读取当前应用 Agent 状态'}
     description={failed ? '可能是服务离线、连接异常或权限变化；不会将未知状态显示为正常。系统会自动重试。' : undefined}/>
   const {project, receivedAt} = snapshot
-  return <Card title={project.project + ' · ' + project.environment} size="small">
+  const current=project.executions.find(e=>e.id===selectedExecution)
+  const grouped=new Map<string,Execution[]>()
+  for(const e of project.executions){const key=e.agent??'未分配';grouped.set(key,[...(grouped.get(key)??[]),e])}
+  const cards=[...grouped].map(([agent,executions])=>({agent,executions:[...executions].sort((a,b)=>Number(b.state==='leased')-Number(a.state==='leased')||b.id-a.id)}))
+  return <div className="foundation-agent-overview"><Card title={project.project + ' · ' + project.environment} size="small">
     <Space direction="vertical" style={{width:'100%'}}>
       <Typography.Text type="secondary">最近成功读取：{new Date(receivedAt).toLocaleString('zh-CN', {hour12:false})} · 仅当前应用</Typography.Text>
       <Typography.Text>{project.repository}</Typography.Text>
       {project.delivery && <Space wrap><Tag>交付状态：{project.delivery.state}</Tag><Typography.Text code>{project.delivery.merge}</Typography.Text></Space>}
-      <Table<Execution> size="small" rowKey="id" dataSource={project.executions} locale={{emptyText:'当前应用暂无执行记录'}} columns={[
+      <div className="foundation-agent-grid">{cards.map(({agent,executions})=>{const e=executions[0];return <Card key={agent} className="foundation-agent-card"><div className="foundation-agent-card-head"><span className="foundation-agent-symbol"><RobotOutlined/></span><strong>{agent}</strong><Tag color={e.state==='leased'?'processing':e.state==='failed'?'error':e.state==='completed'?'success':'default'}>{states[e.state]??e.state}</Tag></div><div className="foundation-agent-meta"><span>任务 / 最近执行</span><strong title={e.task}>{e.task}</strong><span>Session</span><strong title={e.session??undefined}>{e.session??'未记录'}</strong><span>最近心跳</span><strong>未上报</strong><span>剩余额度</span><strong>未上报</strong><span>执行记录</span><strong>{executions.length}</strong></div><Space wrap><Button size="small" onClick={()=>setSelectedExecution(e.id)}>查看会话</Button><Button size="small" type="text" onClick={()=>setSelectedExecution(e.id)}>日志</Button></Space></Card>})}</div>
+      {!cards.length&&<Empty description="当前应用暂无执行记录"/>}
+      <Table<Execution> size="small" rowKey="id" scroll={{x:680}} dataSource={project.executions} locale={{emptyText:'当前应用暂无执行记录'}} columns={[
         {title:'任务',dataIndex:'task'}, {title:'状态',dataIndex:'state',render:value=>states[value] || value},
         {title:'实例',dataIndex:'agent'}, {title:'诊断',dataIndex:'reason',render:value=>reasons[value] || value || '—'},
+        {title:'会话',render:(_,row)=><Button size="small" type="link" onClick={()=>setSelectedExecution(row.id)}>查看详情</Button>},
       ]}/>
       <Table size="small" title={()=>'执行事件'} rowKey="sequence" dataSource={project.logs} locale={{emptyText:'当前应用暂无执行事件'}} columns={[
         {title:'时间',dataIndex:'timestamp',render:value=>new Date(value * 1000).toLocaleString('zh-CN',{hour12:false})},
         {title:'执行',dataIndex:'execution'}, {title:'事件',dataIndex:'stage',render:value=>reasons[value] || value},
       ]}/>
     </Space>
-  </Card>
+  </Card><Drawer title="Agent 会话与执行事件" width="min(460px,100vw)" open={selectedExecution!==null} onClose={()=>setSelectedExecution(null)}>{current?<Space direction="vertical" size="middle" style={{width:'100%'}}><Typography.Text strong>{current.task}</Typography.Text><Typography.Text>执行 ID：{current.id}</Typography.Text><Typography.Text>Agent：{current.agent??'未分配'}</Typography.Text><Typography.Text copyable={Boolean(current.session)}>Session：{current.session??'未记录'}</Typography.Text><Tag>{states[current.state]??current.state}</Tag><Typography.Text type="secondary">仅展示当前应用实际执行事件，不等同于 CLI 完整日志。</Typography.Text>{project.logs.filter(l=>l.execution===current.id).length?project.logs.filter(l=>l.execution===current.id).map(l=><Card key={l.sequence} size="small"><Typography.Text>{reasons[l.stage]??l.stage}</Typography.Text><div><Typography.Text type="secondary">{new Date(l.timestamp*1000).toLocaleString('zh-CN',{hour12:false})}</Typography.Text></div></Card>):<Empty description="暂无本次执行事件"/>}</Space>:<Empty description="当前快照未包含该执行记录"/>}</Drawer></div>
 }
 
 export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {

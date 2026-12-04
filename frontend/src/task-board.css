@@ -68,3 +68,71 @@
 .workspace-content .task-heading small { color: #aeb8c5; }
 .workspace-content .task-tile-title { color: #e8eaed !important; }
 .workspace-content .task-meta, .workspace-content .task-stage { color: #aeb8c5; }
+
+.task-tree-table .ant-table-thead>tr>th{position:relative;padding:8px 12px}
+.task-tree-table .ant-table-tbody>tr>td{padding:8px 12px;height:50px;overflow:hidden}
+.task-tree-table .task-tree-version>td{height:38px;background:var(--app-subtle);font-weight:600}
+.task-tree-table .task-tree-pr>td,.task-tree-table .task-tree-candidate>td,.task-tree-table .task-tree-test>td{height:43px}
+.task-tree-header{display:block;min-width:0;padding-right:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.task-tree-resizer{position:absolute;z-index:4;right:0;top:5px;bottom:5px;width:12px;cursor:col-resize;touch-action:none;user-select:none}
+.task-tree-resizer:after{content:'';position:absolute;right:4px;top:0;bottom:0;border-right:1px solid var(--app-border)}
+.task-tree-resizer:hover:after,.task-tree-resizer:focus-visible:after{border-right:2px solid var(--app-primary)}
+.task-tree-title{display:inline-flex;max-width:calc(100% - 32px);vertical-align:middle;min-width:0}
+.task-tree-title .ant-space-item:last-child{min-width:0;overflow:hidden}
+.task-tree-title-button{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding-inline:0;text-align:left}
+.task-tree-table .ant-tag{max-width:100%;overflow-wrap:anywhere;margin-inline-end:0}
+
+/* Frozen V080 UI Motion: separate header, four soft metrics, unified delivery panel. */
+html .workspace-content .task-page.ant-card{background:transparent;border:0;box-shadow:none}
+html .workspace-content .task-page>.ant-card-head{padding:0 0 20px;border:0;min-height:0}
+html .workspace-content .task-page>.ant-card-head .ant-card-head-wrapper{align-items:flex-end}
+html .workspace-content .task-page>.ant-card-body{padding:0}
+.task-heading strong{font-size:27px;line-height:1.3;font-weight:650;letter-spacing:-.035em}
+.task-eyebrow{font-size:10px;letter-spacing:.12em;font-weight:650;color:var(--app-primary)}
+.task-kpis{grid-template-columns:repeat(4,minmax(0,1fr));gap:13px;margin:8px 0 11px}
+html .workspace-content .task-kpi{min-width:0;display:grid;gap:5px;padding:14px 16px 13px;border-radius:17px;background:linear-gradient(145deg,var(--app-surface),var(--app-header));border:1px solid var(--app-border);border-top-color:var(--app-hi);border-left-color:var(--app-hi);box-shadow:var(--app-rim),var(--app-shadow)}
+html .workspace-content .task-kpi strong{font-size:29px;line-height:1.1;font-weight:650;letter-spacing:-.055em;font-variant-numeric:tabular-nums;color:var(--app-ink)}
+.task-stat-label{display:flex;align-items:center;justify-content:space-between;gap:6px;color:var(--app-muted)}
+.task-stat-icon{display:grid;place-items:center;width:31px;height:31px;flex:none;border-radius:10px;background:var(--tint);color:var(--tone);font-size:18px}
+.task-stat-detail{font-size:11px;color:var(--app-muted);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.task-delivery-panel{min-width:0;overflow:hidden;border-radius:17px;background:linear-gradient(145deg,var(--app-surface),var(--app-header));border:1px solid var(--app-border);border-top-color:var(--app-hi);border-left-color:var(--app-hi);box-shadow:var(--app-rim),var(--app-shadow)}
+.task-section-heading{display:flex;align-items:center;gap:9px;padding:15px 16px 0;font-size:15px}
+html .workspace-content .task-delivery-panel .task-toolbar{padding:12px 16px;box-shadow:none;border:0;border-radius:0;background:transparent}
+.task-delivery-panel>.ant-space:not(.task-toolbar){padding:0 16px 10px}
+.task-delivery-panel>.ant-typography{display:block;padding:0 16px 8px}
+.task-delivery-panel .task-board{padding:0 12px 12px}
+.task-tree-table{border-top:1px solid var(--app-border)}
+.task-tree-table .ant-table-thead>tr>th{height:40px;font-size:12px}
+.task-tree-table .ant-table-tbody>tr>td{font-size:12px}
+.task-tree-table .ant-table-cell .ant-btn-icon-only{width:24px}
+@container (max-width:600px){.task-kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}}
+@media(max-width:600px){html .workspace-content .task-page>.ant-card-head .ant-card-head-wrapper{flex-wrap:wrap;align-items:flex-start}.task-heading strong{font-size:23px}.task-kpi{padding:11px}.task-stat-icon{width:27px;height:27px}.task-section-heading{padding-inline:12px}}
+
+html[data-table-density="comfortable"] .task-tree-table .ant-table-tbody>tr>td{height:61px}
+html[data-table-density="comfortable"] .task-tree-table .task-tree-version>td{height:42px}
+html[data-table-density="comfortable"] .task-tree-table :is(.task-tree-pr,.task-tree-candidate,.task-tree-test)>td{height:51px}
+
+.task-sync-evidence{font-size:11px}
+.task-bottom-grid{display:grid;grid-template-columns:1.2fr 1fr;gap:14px;margin-top:16px}
+.task-bottom-grid .foundation-overview-card{margin-bottom:0}
+.task-bottom-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:9px}
+.task-bottom-head h2{margin:0;font-size:15px}
+.task-recent-link{display:block;text-overflow:ellipsis;white-space:nowrap;overflow:hidden;max-width:100%;padding-inline:0}
+@container(max-width:600px){.task-bottom-grid{grid-template-columns:1fr}}
+
+/* Keep the original motion prototype hierarchy without removing existing filters. */
+html .workspace-content .task-page>.ant-card-head{padding:0 0 10px}
+.task-section-heading{justify-content:space-between;flex-wrap:wrap}
+.task-section-title{display:flex;align-items:center;gap:8px}
+.task-tree-actions{margin-inline-start:auto}
+.task-delivery-panel .task-toolbar{width:100%;justify-content:flex-start}
+.task-toolbar .ant-space-item:last-child{margin-inline-start:auto}
+.task-search{width:min(220px,100%)}
+.task-advanced-filters .ant-select{width:100%!important;min-width:180px!important}
+.task-row-phase{display:flex;align-items:center;gap:6px;min-width:0}
+.task-row-phase .ant-tag{flex:0 1 auto;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.task-row-phase .ant-typography{min-width:0;flex:1 1 0}
+.task-tree-table .ant-table-tbody>tr>td{padding-block:5px}
+.task-tree-table .task-tree-title-button{color:var(--app-ink);font-weight:550}
+.task-tree-foot{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:10px 16px;color:var(--app-muted);font-size:11px;border-top:1px solid var(--app-border)}
+@container(max-width:600px){.task-tree-actions{margin-inline-start:0}.task-toolbar .ant-space-item:last-child{margin-inline-start:0}.task-row-phase{gap:4px}}

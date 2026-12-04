@@ -1,13 +1,13 @@
 /// <reference types="vite/client" />
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { AppstoreOutlined, HistoryOutlined, ProfileOutlined, CloudDownloadOutlined, UnorderedListOutlined } from '@ant-design/icons'
-import { Alert, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Form, Input, Modal, Popover, Select, Space, Table, Tag, Typography, theme } from 'antd'
+import { AppstoreOutlined, HistoryOutlined, ProfileOutlined, CloudDownloadOutlined, UnorderedListOutlined, RobotOutlined, ApiOutlined, SettingOutlined, UserOutlined, SunOutlined, CheckOutlined } from '@ant-design/icons'
+import { Alert, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Form, Input, Modal, Popover, Select, Space, Switch, Table, Tabs, Tag, Typography, theme } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import 'antd/dist/reset.css'
 import { ReleasePage, SystemLogPage } from './OperationsPage'
 import type { ReleaseHistory, SystemLogs } from './OperationsPage'
-import { DevelopmentTasksPage, workbenchMetrics } from './DevelopmentTasksPage'
+import { DevelopmentTasksPage, workspaceDisplayMetrics } from './DevelopmentTasksPage'
 import type { TaskSnapshot } from './DevelopmentTasksPage'
 import { FoundationVersionPanel } from './ProjectInfoPage'
 import type { ProjectInfo } from './ProjectInfoPage'
@@ -18,8 +18,11 @@ import { AgentPool, AgentProjectStatus, GitHubBudget } from './AgentPool'
 import { WorkspaceShell } from './WorkspaceShell'
 import { LoginPage } from './LoginPage'
 import { FeedbackDelivery } from './FeedbackDelivery'
+import { widthsKey, expandedKey } from './task-tree-view'
 import { getWorkspaceTheme, parseTheme, resolveTheme, themeStorageKey } from './workspace-theme.ts'
 import type { ThemePreference } from './workspace-theme.ts'
+import { readVersionBoundGuide } from './help-snapshot'
+import type { VersionBoundGuide } from './help-snapshot'
 import './appearance.css'
 import type { Delivery } from './FeedbackDelivery'
 
@@ -76,7 +79,10 @@ const navigation = [
   { key: 'tasks', label: '开发任务', icon: <UnorderedListOutlined /> },
   { key: 'releases', label: '更新记录', icon: <HistoryOutlined /> },
   { key: 'logs', label: '运行诊断', icon: <ProfileOutlined /> },
+  { key: 'agents', label: 'Agent 管理', icon: <RobotOutlined /> },
   { key: 'hostops', label: '宿主机管理', icon: <CloudDownloadOutlined /> },
+  { key: 'network', label: '网络管理', icon: <ApiOutlined /> },
+  { key: 'settings', label: '系统设置', icon: <SettingOutlined /> },
 ] as const
 
 type Page = (typeof navigation)[number]['key'] | 'feedback'
@@ -109,8 +115,17 @@ function ThemeSelect({preference,onThemeChange}:AppearanceProps) {
 function App({preference,onThemeChange}:AppearanceProps) {
   const [session, setSession] = useState<Session | null>(null)
   const [branding, setBranding] = useState<AppBranding>({ workspace_name: appName, reference_name: appName })
-  const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsTab, setSettingsTab] = useState<'branding' | 'password' | 'foundation' | 'appearance' | 'agent-status' | 'agent' | 'github'>('branding')
+  const [helpOpen,setHelpOpen]=useState(false)
+  const [helpSnapshot,setHelpSnapshot]=useState<VersionBoundGuide<NonNullable<ProjectInfo['operating_guide']>>|null>(null)
+  const [helpError,setHelpError]=useState<string|null>(null)
+  const [helpRetry,setHelpRetry]=useState(0)
+  const [taskJump,setTaskJump]=useState<{key:string;sequence:number}|null>(null)
+  const [density,setDensity]=useState<'compact'|'comfortable'>(()=>{try{return localStorage.getItem('foundation.ui.density')==='comfortable'?'comfortable':'compact'}catch{return 'compact'}})
+  const [rememberTree,setRememberTree]=useState(()=>{try{return localStorage.getItem('foundation.ui.rememberTree')!=='false'}catch{return true}})
+  const [reduceMotion,setReduceMotion]=useState(()=>{try{return localStorage.getItem('foundation.ui.reduceMotion')==='true'}catch{return false}})
+  useEffect(()=>{document.documentElement.dataset.tableDensity=density;document.documentElement.dataset.reduceMotion=String(reduceMotion);try{localStorage.setItem('foundation.ui.density',density);localStorage.setItem('foundation.ui.rememberTree',String(rememberTree));localStorage.setItem('foundation.ui.reduceMotion',String(reduceMotion));if(!rememberTree)localStorage.removeItem(expandedKey)}catch{/* browser preference only */}},[density,rememberTree,reduceMotion])
+  const [settingsTab, setSettingsTab] = useState<'branding' | 'password' | 'foundation' | 'appearance'>('appearance')
+  const [agentTab, setAgentTab] = useState('overview')
   const [capabilities, setCapabilities] = useState<AgentCapabilities | null>(null)
   const [settingsSaving, setSettingsSaving] = useState(false)
   const [brandingForm] = Form.useForm<AppBranding>()
@@ -123,7 +138,9 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [requestedPage, setPage] = useState<Page>(() =>
     window.location.hash === '#hostops' || /^\/hostops\/?$/.test(window.location.pathname) ? 'hostops' : 'workspace')
   const showHostOps = capabilities?.host_management === true || capabilities?.host_diagnostics === true
-  const page = requestedPage === 'hostops' && !showHostOps ? 'workspace' : requestedPage
+  const showGitHubBudget = capabilities?.application_agent === true || capabilities?.host_management === true
+  const activeAgentTab = (agentTab === 'project' && capabilities?.application_agent === true) || (agentTab === 'pool' && capabilities?.host_management === true) ? agentTab : 'overview'
+  const page = (requestedPage === 'hostops' && !showHostOps) || (requestedPage === 'network' && !showGitHubBudget) ? 'workspace' : requestedPage
   const [records, setRecords] = useState<Feedback[]>([])
   const [feedbackOpen, setFeedbackOpen] = useState(false)
   const [draftId,setDraftId]=useState<number|null>(null)
@@ -137,6 +154,8 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [projectInfo, setProjectInfo] = useState<ProjectInfo | null>(null)
   const [developmentTasks, setDevelopmentTasks] = useState<TaskSnapshot | null>(null)
   const [taskReadError,setTaskReadError]=useState(false)
+  // A failed read must not leave the last snapshot eligible for current-candidate actions.
+  const displayedTasks=taskReadError&&developmentTasks?{...developmentTasks,stale:true,pr_tracking:developmentTasks.pr_tracking?{...developmentTasks.pr_tracking,stale:true}:undefined}:developmentTasks
   const taskReadSequence=useRef(0)
   const taskAppliedSequence=useRef(0)
   const [systemLogs, setSystemLogs] = useState<SystemLogs | null>(null)
@@ -155,6 +174,19 @@ function App({preference,onThemeChange}:AppearanceProps) {
   }, [])
 
   const signedIn = session !== null
+  useEffect(()=>{
+    if(!helpOpen||!session)return
+    const controller=new AbortController()
+    const signal=controller.signal
+    setHelpSnapshot(null);setHelpError(null)
+    void readVersionBoundGuide(
+      ()=>api<RunningVersion>('/api/version',{signal}),
+      async()=> (await api<ProjectInfo>('/api/v1/project-info',{signal})).operating_guide,
+    ).then(result=>{if(!signal.aborted)setHelpSnapshot(result)})
+      .catch(error=>{if(!signal.aborted)setHelpError(error instanceof Error?error.message:'读取使用帮助失败')})
+    return()=>controller.abort()
+  },[helpOpen,session,runningVersion?.running_sha,helpRetry])
+  const currentHelp=helpSnapshot&&(!runningVersion||versionUnavailable||helpSnapshot.identity.running_sha===runningVersion.running_sha)?helpSnapshot:null
   useEffect(() => {
     if (!session) { setCapabilities(null); return }
     let active = true
@@ -179,8 +211,8 @@ function App({preference,onThemeChange}:AppearanceProps) {
         window.history.replaceState(null, '', '/' + window.location.search)
       }
     }
-    if (capabilities?.application_agent !== true && settingsTab === 'agent') setSettingsTab('branding')
-  }, [capabilities, showHostOps, requestedPage, settingsTab])
+    if (capabilities && !showGitHubBudget && requestedPage === 'network') setPage('workspace')
+  }, [capabilities, showHostOps, showGitHubBudget, requestedPage])
   useEffect(() => {
     let active = true
     api<AppBranding>('/api/branding').then(data => { if(active) setBranding(data) }).catch(() => {})
@@ -230,6 +262,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
 
   function showError(error: unknown) {
     if (error instanceof ApiError && error.status === 401 && session) {
+      setHelpOpen(false)
       setSession(null)
       setRunningVersion(null)
       setVersionUnavailable(false)
@@ -263,7 +296,6 @@ function App({preference,onThemeChange}:AppearanceProps) {
       const result = await api<AppBranding>('/api/v1/account/settings',
         {method:'POST', body:JSON.stringify(values)}, session.csrf_token)
       setBranding(result)
-      setSettingsOpen(false)
       setNotice({type:'success',text:'工作台和引用名称已保存'})
     } catch(error) { showError(error) }
     finally { setSettingsSaving(false) }
@@ -277,7 +309,9 @@ function App({preference,onThemeChange}:AppearanceProps) {
         current_password:values.current_password,new_password:values.new_password
       })},session.csrf_token)
       passwordForm.resetFields()
-      setSettingsOpen(false)
+      setHelpOpen(false)
+      setPage('workspace')
+      setSettingsTab('appearance')
       setSession(null)
       setNotice({type:'success',text:'密码已修改，所有会话均已失效，请用新密码重新登录'})
     } catch(error) { showError(error) }
@@ -289,6 +323,9 @@ function App({preference,onThemeChange}:AppearanceProps) {
     setNotice(null)
     try {
       await api('/api/logout', { method: 'POST' }, session?.csrf_token)
+      setHelpOpen(false)
+      passwordForm.resetFields()
+      setSettingsTab('appearance')
       setSession(null)
       setRunningVersion(null)
       setVersionUnavailable(false)
@@ -406,11 +443,15 @@ function App({preference,onThemeChange}:AppearanceProps) {
   }
 
   function navigate(key: Page) {
-    if (key === 'hostops' && !showHostOps) key = 'workspace'
+    if ((key === 'hostops' && !showHostOps) || (key === 'network' && !showGitHubBudget)) key = 'workspace'
     if (key !== 'hostops' && (window.location.hash === '#hostops' || /^\/hostops\/?$/.test(window.location.pathname))) {
       window.history.replaceState(null, '', '/' + window.location.search)
     }
     setPage(key)
+    setTaskJump(null)
+    if(key==='settings')brandingForm.setFieldsValue(branding)
+    else passwordForm.resetFields()
+    setHelpOpen(false)
     setFeedbackOpen(false)
     setSelectedFeedbackId(null)
     setNotice(null)
@@ -428,10 +469,16 @@ function App({preference,onThemeChange}:AppearanceProps) {
       brandMark="应用"
       username={session.username}
       activePage={page}
-      navigation={navigation.filter(item => item.key !== 'hostops' || showHostOps)}
+      navigation={navigation.filter(item => (item.key !== 'hostops' || showHostOps) && (item.key !== 'network' || showGitHubBudget))}
       onNavigate={navigate}
+      searchTasks={developmentTasks?.tasks??[]}
+      searchStale={displayedTasks?.stale??true}
+      onTaskSearch={key=>{navigate('tasks');setTaskJump({key,sequence:Date.now()})}}
       onLogout={logout}
       logoutDisabled={busy}
+      onSettings={() => { setSettingsTab('appearance');navigate('settings') }}
+      onProfile={() => { setSettingsTab('password');navigate('settings') }}
+      onHelp={()=>{setHelpSnapshot(null);setHelpError(null);setHelpOpen(true)}}
       headerActions={<>
         <ThemeSelect preference={preference} onThemeChange={onThemeChange}/>
         {deployStatus && <Popover trigger={['click']} title="更新及部署详情" content={deployStatus.event ? <Space direction="vertical" size={0}>
@@ -447,11 +494,10 @@ function App({preference,onThemeChange}:AppearanceProps) {
            {deployStatus.state === 'update_fetch_failed' && <span>本次更新检查失败，不等于已运行版本部署失败；当前运行 SHA：{deployStatus.running_sha.slice(0,8)}。更新器后续将重试。</span>}
            {deployStatus.last_successful_deployment && <span>最近成功部署：{new Date(deployStatus.last_successful_deployment.at).toLocaleString()} · {deployStatus.last_successful_deployment.sha.slice(0,8)}</span>}
          </Space> : '等待本机更新器回执'} overlayStyle={{maxWidth: 'min(440px, 90vw)'}}>
-          <Button size="small" type="text" style={{maxWidth: 310, overflow: 'hidden', textOverflow: 'ellipsis', color: deployStatus.rollback_failed || /failed|held|unacknowledged|interrupted|mismatch/.test(deployStatus.state) ? '#ffe0a3' : deployStatus.state === 'update_ok' || deployStatus.state === 'update_no_change' ? '#a7f3d0' : '#e0e7ff'}} aria-label="查看更新及部署详情">
+          <Button size="small" type="text" style={{maxWidth: 310, overflow: 'hidden', textOverflow: 'ellipsis', color: deployStatus.rollback_failed || /failed|held|unacknowledged|interrupted|mismatch/.test(deployStatus.state) ? 'var(--app-warning)' : deployStatus.state === 'update_ok' || deployStatus.state === 'update_no_change' ? 'var(--app-success)' : 'var(--app-muted)'}} aria-label="查看更新及部署详情">
             {deployStatus.rollback_failed ? '回滚后服务恢复未确认' : (deployLabels[deployStatus.state] || '更新状态待核实')}{deployStatus.event && ` · ${new Date(deployStatus.event.at).toLocaleString()} · ${deployStatus.event.sha.slice(0,8)}`}{deployStatus.locked ? ' · 更新中' : ''}
           </Button>
         </Popover>}
-        <Button size="small" onClick={() => { brandingForm.setFieldsValue(branding); setSettingsTab('branding'); setSettingsOpen(true) }}>系统设置</Button>
         {runningVersion && !versionUnavailable ? (
           <Tag color="blue" title={runningVersion.running_sha}>
             v{runningVersion.version}{runningVersion.running_sha !== 'unknown' && ` · ${runningVersion.running_sha.slice(0, 8)}`}
@@ -464,34 +510,29 @@ function App({preference,onThemeChange}:AppearanceProps) {
       {taskReadError&&<Alert type="error" showIcon message="开发任务数据读取失败 · 已保留上次记录" description="系统将自动重试；当前记录可能不是最新。" style={{marginBottom:12}}/>}
       {page!=='tasks'&&developmentTasks?.active_refresh_status?.state==='failed'&&<Alert type="error" showIcon message="活跃任务同步失败" description={developmentTasks.active_refresh_status.reason??'原因未记录'} action={<Button size="small" onClick={()=>navigate('tasks')}>查看任务诊断</Button>} style={{marginBottom:12}}/>}
       {page!=='tasks'&&['failed','interrupted'].includes(developmentTasks?.refresh_status?.state??'')&&<Alert type="error" showIcon message="历史任务同步失败" description={developmentTasks?.refresh_status?.reason??'同步中断'} action={<Button size="small" onClick={()=>navigate('tasks')}>查看任务诊断</Button>} style={{marginBottom:12}}/>}
-      <Modal title="系统设置" width={['foundation', 'agent-status', 'agent', 'github'].includes(settingsTab) ? 760 : 520} open={settingsOpen} footer={null} onCancel={() => setSettingsOpen(false)} destroyOnHidden>
-        <Space wrap style={{marginBottom:16}}>
-          <Button type={settingsTab === 'branding' ? 'primary' : 'default'} onClick={() => setSettingsTab('branding')}>名称设置</Button>
-          <Button type={settingsTab === 'appearance' ? 'primary' : 'default'} onClick={()=>setSettingsTab('appearance')}>外观设置</Button>
-          <Button type={settingsTab === 'password' ? 'primary' : 'default'} onClick={() => setSettingsTab('password')}>修改密码</Button>
-          <Button type={settingsTab === 'foundation' ? 'primary' : 'default'} onClick={() => {setSettingsTab('foundation');void loadOperations('project')}}>基座升级</Button>
-          <Button type={settingsTab === 'agent-status' ? 'primary' : 'default'} onClick={() => setSettingsTab('agent-status')}>Agent 状态</Button>
-          {capabilities?.application_agent === true && <Button type={settingsTab === 'agent' ? 'primary' : 'default'} onClick={() => setSettingsTab('agent')}>Agent 设置</Button>}
-          {(capabilities?.application_agent || capabilities?.host_management) && <Button type={settingsTab === 'github' ? 'primary' : 'default'} onClick={() => setSettingsTab('github')}>GitHub API</Button>}
+
+      <Drawer title="使用帮助" placement="right" width="min(460px,100vw)" open={helpOpen} onClose={()=>setHelpOpen(false)}>
+        <Space direction="vertical" size="middle" style={{width:'100%'}}>
+          {currentHelp?<><Typography.Text type="secondary">帮助读取版本：{currentHelp.identity.version} · SHA {currentHelp.identity.running_sha.slice(0,10)}</Typography.Text>{versionUnavailable&&<Alert type="warning" message="运行版本轮询暂不可用；下方内容仅对应上次核实的帮助版本。"/>}<Typography.Title level={4}>{currentHelp.guide.title}</Typography.Title><Typography.Paragraph>{currentHelp.guide.summary}</Typography.Paragraph>{currentHelp.guide.cautions.map((c,i)=><Alert key={i} type="warning" message={c}/>)}{currentHelp.guide.sections.map(section=><section key={section.id}><Typography.Title level={5}>{section.title}</Typography.Title><Typography.Paragraph>{section.summary}</Typography.Paragraph>{section.steps.map((step,i)=><div key={i}><Typography.Text strong>{i+1}. {step.title}</Typography.Text><Typography.Paragraph>{step.detail}</Typography.Paragraph>{step.check&&<Typography.Paragraph type="secondary">验收依据：{step.check}</Typography.Paragraph>}{step.caution&&<Alert type="warning" message={step.caution}/>}</div>)}</section>)}</>:<Alert showIcon type={helpError?'warning':'info'} message={helpError?'使用帮助读取失败':'正在核对运行版本与帮助内容'} description={helpError??'不使用旧缓存或示例指南冒充当前运行版本。'} action={helpError?<Button size="small" onClick={()=>{setHelpError(null);setHelpRetry(n=>n+1)}}>重试</Button>:undefined}/>}
         </Space>
-        {settingsTab === 'appearance' ? <Space direction="vertical" size="middle" style={{width:'100%'}}><Typography.Text strong>界面主题</Typography.Text><ThemeSelect preference={preference} onThemeChange={onThemeChange}/><Typography.Text type="secondary">主题切换立即生效，偏好保存在当前浏览器。跟随系统时自动响应系统外观变化。</Typography.Text></Space> : settingsTab === 'branding' ? <Form form={brandingForm} layout="vertical" onFinish={saveBranding}>
+      </Drawer>
+      {page === 'settings' ? (<section className="foundation-settings-page" aria-label="系统设置">
+        <header className="foundation-page-head"><div><span className="foundation-eyebrow">PREFERENCES / 系统配置</span><h1>系统设置</h1><p>统一管理外观、账号和基座升级。</p></div></header>
+        <div className="foundation-settings-grid">
+          <nav className="foundation-settings-nav" aria-label="设置导航">
+            {([{key:'appearance',label:'外观与主题',icon:<SunOutlined/>},{key:'branding',label:'名称设置',icon:<SettingOutlined/>},{key:'password',label:'账户与安全',icon:<UserOutlined/>},{key:'foundation',label:'基座升级',icon:<HistoryOutlined/>}] as const).map(item=><button type="button" key={item.key} className={settingsTab===item.key?'is-selected':''} aria-current={settingsTab===item.key?'page':undefined} onClick={()=>{if(settingsTab==='password'&&item.key!=='password')passwordForm.resetFields();if(item.key==='branding')brandingForm.setFieldsValue(branding);setSettingsTab(item.key);if(item.key==='foundation')void loadOperations('project')}}>{item.icon}{item.label}</button>)}
+          </nav>
+          <div className="foundation-settings-content">
+        {settingsTab === 'appearance' ? <><Card title="外观主题"><Typography.Paragraph type="secondary">温润的表面、细腻高光与明确的信息层级。</Typography.Paragraph><div className="foundation-theme-previews">{themeOptions.map(option=><button type="button" key={option.value} className={'foundation-theme-option'+(preference===option.value?' is-selected':'')} aria-pressed={preference===option.value} onClick={()=>onThemeChange(option.value as ThemePreference)}><span className={'foundation-mini-ui '+option.value}><i/><span><i/><i/></span></span><span className="foundation-theme-label">{option.label}{preference===option.value&&<CheckOutlined/>}</span></button>)}</div></Card><Card title="显示与交互" style={{marginTop:14}}>
+<div className="foundation-setting-row"><div><strong>表格密度</strong><p>紧凑适合业务表格，舒适适合阅读。</p></div><Space.Compact><Button aria-pressed={density==='compact'} type={density==='compact'?'primary':'default'} onClick={()=>setDensity('compact')}>紧凑</Button><Button aria-pressed={density==='comfortable'} type={density==='comfortable'?'primary':'default'} onClick={()=>setDensity('comfortable')}>舒适</Button></Space.Compact></div>
+<div className="foundation-setting-row"><div><strong>保留展开状态</strong><p>刷新后恢复任务树展开状态。</p></div><Switch aria-label="保留展开状态" checked={rememberTree} onChange={setRememberTree}/></div>
+<div className="foundation-setting-row"><div><strong>减少动效</strong><p>降低界面切换动画。</p></div><Switch aria-label="减少动效" checked={reduceMotion} onChange={setReduceMotion}/></div>
+<div className="foundation-setting-row"><div><strong>恢复表格默认列宽</strong><p>仅重置本地界面偏好。</p></div><Button onClick={()=>{try{localStorage.removeItem(widthsKey);setNotice({type:'success',text:'已恢复任务树默认列宽'})}catch{setNotice({type:'error',text:'浏览器未允许修改本地偏好'})}}}>恢复默认</Button></div>
+</Card></> : settingsTab === 'branding' ? <Card title="名称设置"><Form form={brandingForm} layout="vertical" onFinish={saveBranding}>
           <Form.Item name="workspace_name" label="工作台名称" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Form.Item name="reference_name" label="引用名称（浏览器 Title）" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Button type="primary" htmlType="submit" loading={settingsSaving}>保存</Button>
-        </Form> : settingsTab === 'foundation' ? <FoundationVersionPanel info={projectInfo?.foundation_version} loading={loadingOperations === 'project'} onRefresh={() => void loadOperations('project', true)} /> : settingsTab === 'agent-status' ? <Space direction="vertical" size="middle" style={{width:'100%'}}>
-          <Alert type="info" showIcon message="Agent 状态 · 只读" description="此入口不启用调度、不修改配置，也不授予宿主管理权限。仅在当前应用已有授权时读取本应用任务和事件。"/>
-          {!capabilities ? <Alert type="warning" message="Agent 权限状态尚未确认" description="等待能力接口返回；系统会自动重试。"/> : <Descriptions column={1} size="small">
-            <Descriptions.Item label="当前应用 Agent 访问权限">{capabilities.application_agent ? '已配置 · 实际连接见下方' : '未获确认或不可用'}</Descriptions.Item>
-            <Descriptions.Item label="宿主管理权限">{capabilities.host_management ? '已配置' : '未获确认或不可用'}</Descriptions.Item>
-          </Descriptions>}
-          {capabilities?.application_agent === true ? <AgentProjectStatus load={signal => api('/api/hostops/v1/agent-pool/project', {signal})}/> :
-            <Alert type="warning" showIcon message="暂无可读取的当前应用执行记录" description="宿主服务安装或隔离试运行成功，不代表本 Web 应用已获授权。未授权的其他项目和全局运行数据不会在此显示。"/>}
-        </Space> : settingsTab === 'agent' ? capabilities?.application_agent === true && <AgentPool api={{
-          project: signal => api('/api/hostops/v1/agent-pool/project', {signal}),
-          act: change => api('/api/hostops/v1/agent-pool/project', {method:'POST', body:JSON.stringify(change)}, session.csrf_token),
-        }} /> : settingsTab === 'github' ? (capabilities?.application_agent || capabilities?.host_management) && <GitHubBudget
-          key={capabilities.host_management ? 'controller' : 'application'}
-          load={signal => api('/api/hostops/v1/agent-pool/github-budget', {signal})}/> : <Form form={passwordForm} layout="vertical" onFinish={changePassword}>
+        </Form></Card> : settingsTab === 'foundation' ? <FoundationVersionPanel info={projectInfo?.foundation_version} loading={loadingOperations === 'project'} onRefresh={() => void loadOperations('project', true)} /> : <Card title="账户与安全"><Form form={passwordForm} layout="vertical" onFinish={changePassword}>
           <Form.Item name="current_password" label="当前密码" rules={[{required:true}]}><Input.Password autoComplete="current-password"/></Form.Item>
           <Form.Item name="new_password" label="新密码（至少12位）" rules={[{required:true,min:12,max:256}]}><Input.Password autoComplete="new-password"/></Form.Item>
           <Form.Item name="confirm_password" label="确认新密码" dependencies={['new_password']}
@@ -500,16 +541,18 @@ function App({preference,onThemeChange}:AppearanceProps) {
             }})]}><Input.Password autoComplete="new-password"/></Form.Item>
           <Alert type="warning" showIcon message="修改成功后，所有设备需要重新登录" style={{marginBottom:12}}/>
           <Button type="primary" htmlType="submit" loading={settingsSaving}>确认修改密码</Button>
-        </Form>}
-      </Modal>
-      {page === 'workspace' ? (
+        </Form></Card>}
+
+          </div>
+        </div>
+      </section>) : page === 'workspace' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
-          <WorkbenchPage embedded {...overviewEvidence(developmentTasks,deployStatus,systemLogs?.events ?? null)} metrics={workbenchMetrics(developmentTasks)} snapshotAt={developmentTasks?.synced_at} snapshotStale={developmentTasks?.stale ?? true} project={projectInfo} running={versionUnavailable ? null : runningVersion} versions={{running: versionUnavailable ? null : runningVersion?.version}} />
+          <WorkbenchPage embedded onOpenTasks={()=>navigate('tasks')} {...overviewEvidence(displayedTasks,deployStatus,systemLogs?.events ?? null)} metrics={workspaceDisplayMetrics(developmentTasks)} snapshotAt={developmentTasks?.synced_at} snapshotStale={displayedTasks?.stale ?? true} project={projectInfo} running={versionUnavailable ? null : runningVersion} versions={{running: versionUnavailable ? null : runningVersion?.version}} />
           <Space wrap><Button onClick={() => void loadOperations('tasks', true)} loading={loadingOperations === 'tasks'} disabled={Boolean(developmentTasks?.github_retry_at && developmentTasks.github_retry_at * 1000 > Date.now())}>刷新任务数据</Button><Button type="primary" onClick={() => navigate('tasks')}>开发任务</Button><Button onClick={() => {navigate('feedback');openFeedbackDraft()}}>提交需求</Button><Button onClick={() => navigate('releases')}>更新记录</Button><Button onClick={() => navigate('logs')}>运行诊断</Button></Space>
         </Space>
       ) : page === 'tasks' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
-        <DevelopmentTasksPage data={developmentTasks} loading={loadingOperations === 'tasks'}
+        <DevelopmentTasksPage data={displayedTasks} loading={loadingOperations === 'tasks'} rememberTree={rememberTree} taskJump={taskJump} onNewRequirement={()=>{navigate('feedback');openFeedbackDraft()}}
           onRefresh={() => void loadOperations('tasks', true)} failureApi={{
             detail: (number,head,base,signal)=>api('/api/v1/pr-actions/failure-detail?'+new URLSearchParams({number:String(number),head,base}).toString(),{signal}),
             retry: (number,head,base)=>api('/api/v1/pr-actions/retry-receipt',{method:'POST',body:JSON.stringify({number,head,base})},session.csrf_token),
@@ -538,11 +581,38 @@ function App({preference,onThemeChange}:AppearanceProps) {
             await api('/api/v1/releases/accept', { method: 'POST', body: JSON.stringify({ sha, version }) }, session.csrf_token)
             await loadOperations('releases')
           }} />
-      ) : page === 'hostops' ? (
-        <HostOpsPage canManage={capabilities?.host_management === true} load={signal => api('/api/hostops/v1/hosts', {signal})} agentApi={{
+      ) : page === 'agents' ? (
+        <Space direction="vertical" size="middle" style={{width:'100%'}}>
+          <header className="foundation-page-head"><span className="foundation-eyebrow">AGENT POOL / 执行资源</span><h1>Agent 管理</h1><p>会话、任务、能力与额度统一展示。</p></header>
+          <Tabs activeKey={activeAgentTab} onChange={setAgentTab} items={[
+            {key:'overview', label:'运行概览', children:activeAgentTab === 'overview' ? <Space direction="vertical" size="middle" style={{width:'100%'}}>
+          <Alert type="info" showIcon message="Agent 状态 · 只读" description="此入口不启用调度、不修改配置，也不授予宿主管理权限。仅在当前应用已有授权时读取本应用任务和事件。"/>
+          {!capabilities ? <Alert type="warning" message="Agent 权限状态尚未确认" description="等待能力接口返回；系统会自动重试。"/> : <Descriptions column={1} size="small">
+            <Descriptions.Item label="当前应用 Agent 访问权限">{capabilities.application_agent ? '已配置 · 实际连接见下方' : '未获确认或不可用'}</Descriptions.Item>
+            <Descriptions.Item label="宿主管理权限">{capabilities.host_management ? '已配置' : '未获确认或不可用'}</Descriptions.Item>
+          </Descriptions>}
+          {capabilities?.application_agent === true ? <AgentProjectStatus load={signal => api('/api/hostops/v1/agent-pool/project', {signal})}/> :
+            <Alert type="warning" showIcon message="暂无可读取的当前应用执行记录" description="宿主服务安装或隔离试运行成功，不代表本 Web 应用已获授权。未授权的其他项目和全局运行数据不会在此显示。"/>}
+        </Space> : null},
+            ...(capabilities?.application_agent === true ? [{key:'project', label:'调度设置', children:activeAgentTab === 'project' ? capabilities?.application_agent === true && <AgentPool key="project" api={{
+          project: signal => api('/api/hostops/v1/agent-pool/project', {signal}),
+          act: change => api('/api/hostops/v1/agent-pool/project', {method:'POST', body:JSON.stringify(change)}, session.csrf_token),
+        }} /> : null}] : []),
+            ...(capabilities?.host_management === true ? [{key:'pool', label:'资源池', children:activeAgentTab === 'pool' ? <AgentPool key="pool" api={{
           pool: signal => api('/api/hostops/v1/agent-pool', {signal}),
           save: change => api('/api/hostops/v1/agent-pool',{method:'POST',body:JSON.stringify(change)},session.csrf_token),
-        }} serviceApi={{
+        }} /> : null}] : []),
+          ]}/>
+        </Space>
+      ) : page === 'network' ? (
+        <Space direction="vertical" size="middle" style={{width:'100%'}}>
+          <div className="workspace-page-heading"><Typography.Title level={3}>网络管理</Typography.Title><Typography.Text type="secondary">当前已接入的 GitHub API 额度与调用诊断</Typography.Text></div>
+          <Card title="GitHub API">{(capabilities?.application_agent || capabilities?.host_management) && <GitHubBudget
+          key={capabilities.host_management ? 'controller' : 'application'}
+          load={signal => api('/api/hostops/v1/agent-pool/github-budget', {signal})}/>}</Card>
+        </Space>
+      ) : page === 'hostops' ? (
+        <HostOpsPage canManage={capabilities?.host_management === true} load={signal => api('/api/hostops/v1/hosts', {signal})} serviceApi={{
           list: signal=>api('/api/hostops/v1/local-services',{signal}),
           logs: (id,signal)=>api('/api/hostops/v1/local-services/'+encodeURIComponent(id)+'/logs',{signal}),
           action: (id,action)=>api('/api/hostops/v1/local-services/'+encodeURIComponent(id)+'/action',{method:'POST',body:JSON.stringify({action})},session.csrf_token),
@@ -589,7 +659,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
                   row.status==='draft'?<Button type="link" onClick={()=>openFeedbackDraft(row)}>编辑草稿</Button>:<Button type="link" onClick={() => setSelectedFeedbackId(row.id)}>查看链路</Button> },
               ]} />
           </Card>
-          <Modal title="提交意见反馈" open={feedbackOpen} onCancel={() => { if (!busy) setFeedbackOpen(false) }} footer={null} width={640}>
+          <Modal title={draftId===null?"提交需求":"编辑需求草稿"} open={feedbackOpen} onCancel={() => { if (!busy) setFeedbackOpen(false) }} footer={null} width="min(460px,100vw)">
             <Form form={form} layout="vertical" onFinish={values=>void saveFeedback(values,false)} initialValues={{ category: 'suggestion' }}>
               <Form.Item name="category" label="类型" rules={[{ required: true }]}>
                 <Select options={[
@@ -608,7 +678,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
               </Space>
             </Form>
           </Modal>
-          <Drawer width={620} title={selectedFeedback ? '反馈 #' + selectedFeedback.id : '反馈详情'}
+          <Drawer width="min(460px,100vw)" title={selectedFeedback ? '反馈 #' + selectedFeedback.id : '反馈详情'}
             open={selectedFeedbackId !== null} onClose={() => setSelectedFeedbackId(null)}
             extra={<Button loading={feedbackLoading} onClick={() => void loadFeedback()}>刷新状态</Button>}>
             {selectedFeedback ? <Space direction="vertical" size="middle" style={{ width: '100%' }}>
