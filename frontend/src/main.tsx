@@ -21,6 +21,8 @@ import { FeedbackDelivery } from './FeedbackDelivery'
 import { widthsKey, expandedKey } from './task-tree-view'
 import { getWorkspaceTheme, parseTheme, resolveTheme, themeStorageKey } from './workspace-theme.ts'
 import type { ThemePreference } from './workspace-theme.ts'
+import { readVersionBoundGuide } from './help-snapshot'
+import type { VersionBoundGuide } from './help-snapshot'
 import './appearance.css'
 import type { Delivery } from './FeedbackDelivery'
 
@@ -114,6 +116,9 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [session, setSession] = useState<Session | null>(null)
   const [branding, setBranding] = useState<AppBranding>({ workspace_name: appName, reference_name: appName })
   const [helpOpen,setHelpOpen]=useState(false)
+  const [helpSnapshot,setHelpSnapshot]=useState<VersionBoundGuide<NonNullable<ProjectInfo['operating_guide']>>|null>(null)
+  const [helpError,setHelpError]=useState<string|null>(null)
+  const [helpRetry,setHelpRetry]=useState(0)
   const [taskJump,setTaskJump]=useState<{key:string;sequence:number}|null>(null)
   const [density,setDensity]=useState<'compact'|'comfortable'>(()=>{try{return localStorage.getItem('foundation.ui.density')==='comfortable'?'comfortable':'compact'}catch{return 'compact'}})
   const [rememberTree,setRememberTree]=useState(()=>{try{return localStorage.getItem('foundation.ui.rememberTree')!=='false'}catch{return true}})
@@ -149,6 +154,8 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [projectInfo, setProjectInfo] = useState<ProjectInfo | null>(null)
   const [developmentTasks, setDevelopmentTasks] = useState<TaskSnapshot | null>(null)
   const [taskReadError,setTaskReadError]=useState(false)
+  // A failed read must not leave the last snapshot eligible for current-candidate actions.
+  const displayedTasks=taskReadError&&developmentTasks?{...developmentTasks,stale:true,pr_tracking:developmentTasks.pr_tracking?{...developmentTasks.pr_tracking,stale:true}:undefined}:developmentTasks
   const taskReadSequence=useRef(0)
   const taskAppliedSequence=useRef(0)
   const [systemLogs, setSystemLogs] = useState<SystemLogs | null>(null)
@@ -167,6 +174,19 @@ function App({preference,onThemeChange}:AppearanceProps) {
   }, [])
 
   const signedIn = session !== null
+  useEffect(()=>{
+    if(!helpOpen||!session)return
+    const controller=new AbortController()
+    const signal=controller.signal
+    setHelpSnapshot(null);setHelpError(null)
+    void readVersionBoundGuide(
+      ()=>api<RunningVersion>('/api/version',{signal}),
+      async()=> (await api<ProjectInfo>('/api/v1/project-info',{signal})).operating_guide,
+    ).then(result=>{if(!signal.aborted)setHelpSnapshot(result)})
+      .catch(error=>{if(!signal.aborted)setHelpError(error instanceof Error?error.message:'读取使用帮助失败')})
+    return()=>controller.abort()
+  },[helpOpen,session,runningVersion?.running_sha,helpRetry])
+  const currentHelp=helpSnapshot&&(!runningVersion||versionUnavailable||helpSnapshot.identity.running_sha===runningVersion.running_sha)?helpSnapshot:null
   useEffect(() => {
     if (!session) { setCapabilities(null); return }
     let active = true
@@ -452,13 +472,13 @@ function App({preference,onThemeChange}:AppearanceProps) {
       navigation={navigation.filter(item => (item.key !== 'hostops' || showHostOps) && (item.key !== 'network' || showGitHubBudget))}
       onNavigate={navigate}
       searchTasks={developmentTasks?.tasks??[]}
-      searchStale={developmentTasks?.stale??true}
+      searchStale={displayedTasks?.stale??true}
       onTaskSearch={key=>{navigate('tasks');setTaskJump({key,sequence:Date.now()})}}
       onLogout={logout}
       logoutDisabled={busy}
       onSettings={() => { setSettingsTab('appearance');navigate('settings') }}
       onProfile={() => { setSettingsTab('password');navigate('settings') }}
-      onHelp={()=>{setHelpOpen(true);void loadOperations('project')}}
+      onHelp={()=>{setHelpSnapshot(null);setHelpError(null);setHelpOpen(true)}}
       headerActions={<>
         <ThemeSelect preference={preference} onThemeChange={onThemeChange}/>
         {deployStatus && <Popover trigger={['click']} title="更新及部署详情" content={deployStatus.event ? <Space direction="vertical" size={0}>
@@ -493,8 +513,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
 
       <Drawer title="使用帮助" placement="right" width="min(460px,100vw)" open={helpOpen} onClose={()=>setHelpOpen(false)}>
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
-          <Typography.Text type="secondary">运行版本：{versionUnavailable?'未核实':runningVersion?.version??'未核实'} · SHA {versionUnavailable?'未核实':runningVersion?.running_sha?.slice(0,10)??'未核实'}</Typography.Text>
-          {projectInfo?.operating_guide ? <><Typography.Title level={4}>{projectInfo.operating_guide.title}</Typography.Title><Typography.Paragraph>{projectInfo.operating_guide.summary}</Typography.Paragraph>{projectInfo.operating_guide.cautions.map((c,i)=><Alert key={i} type="warning" message={c}/>)}{projectInfo.operating_guide.sections.map(section=><section key={section.id}><Typography.Title level={5}>{section.title}</Typography.Title><Typography.Paragraph>{section.summary}</Typography.Paragraph>{section.steps.map((step,i)=><div key={i}><Typography.Text strong>{i+1}. {step.title}</Typography.Text><Typography.Paragraph>{step.detail}</Typography.Paragraph>{step.check&&<Typography.Paragraph type="secondary">验收依据：{step.check}</Typography.Paragraph>}{step.caution&&<Alert type="warning" message={step.caution}/>}</div>)}</section>)}</>:<Alert type="info" message={loadingOperations==='project'?'正在读取使用帮助':'未取得运行应用的帮助内容'} description="不使用示例指南冒充当前版本文档。" action={<Button size="small" onClick={()=>void loadOperations('project',true)}>重试</Button>}/>}
+          {currentHelp?<><Typography.Text type="secondary">帮助读取版本：{currentHelp.identity.version} · SHA {currentHelp.identity.running_sha.slice(0,10)}</Typography.Text>{versionUnavailable&&<Alert type="warning" message="运行版本轮询暂不可用；下方内容仅对应上次核实的帮助版本。"/>}<Typography.Title level={4}>{currentHelp.guide.title}</Typography.Title><Typography.Paragraph>{currentHelp.guide.summary}</Typography.Paragraph>{currentHelp.guide.cautions.map((c,i)=><Alert key={i} type="warning" message={c}/>)}{currentHelp.guide.sections.map(section=><section key={section.id}><Typography.Title level={5}>{section.title}</Typography.Title><Typography.Paragraph>{section.summary}</Typography.Paragraph>{section.steps.map((step,i)=><div key={i}><Typography.Text strong>{i+1}. {step.title}</Typography.Text><Typography.Paragraph>{step.detail}</Typography.Paragraph>{step.check&&<Typography.Paragraph type="secondary">验收依据：{step.check}</Typography.Paragraph>}{step.caution&&<Alert type="warning" message={step.caution}/>}</div>)}</section>)}</>:<Alert showIcon type={helpError?'warning':'info'} message={helpError?'使用帮助读取失败':'正在核对运行版本与帮助内容'} description={helpError??'不使用旧缓存或示例指南冒充当前运行版本。'} action={helpError?<Button size="small" onClick={()=>{setHelpError(null);setHelpRetry(n=>n+1)}}>重试</Button>:undefined}/>}
         </Space>
       </Drawer>
       {page === 'settings' ? (<section className="foundation-settings-page" aria-label="系统设置">
@@ -528,12 +547,12 @@ function App({preference,onThemeChange}:AppearanceProps) {
         </div>
       </section>) : page === 'workspace' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
-          <WorkbenchPage embedded onOpenTasks={()=>navigate('tasks')} {...overviewEvidence(developmentTasks,deployStatus,systemLogs?.events ?? null)} metrics={workspaceDisplayMetrics(developmentTasks)} snapshotAt={developmentTasks?.synced_at} snapshotStale={developmentTasks?.stale ?? true} project={projectInfo} running={versionUnavailable ? null : runningVersion} versions={{running: versionUnavailable ? null : runningVersion?.version}} />
+          <WorkbenchPage embedded onOpenTasks={()=>navigate('tasks')} {...overviewEvidence(displayedTasks,deployStatus,systemLogs?.events ?? null)} metrics={workspaceDisplayMetrics(developmentTasks)} snapshotAt={developmentTasks?.synced_at} snapshotStale={displayedTasks?.stale ?? true} project={projectInfo} running={versionUnavailable ? null : runningVersion} versions={{running: versionUnavailable ? null : runningVersion?.version}} />
           <Space wrap><Button onClick={() => void loadOperations('tasks', true)} loading={loadingOperations === 'tasks'} disabled={Boolean(developmentTasks?.github_retry_at && developmentTasks.github_retry_at * 1000 > Date.now())}>刷新任务数据</Button><Button type="primary" onClick={() => navigate('tasks')}>开发任务</Button><Button onClick={() => {navigate('feedback');openFeedbackDraft()}}>提交需求</Button><Button onClick={() => navigate('releases')}>更新记录</Button><Button onClick={() => navigate('logs')}>运行诊断</Button></Space>
         </Space>
       ) : page === 'tasks' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
-        <DevelopmentTasksPage data={developmentTasks} loading={loadingOperations === 'tasks'} rememberTree={rememberTree} taskJump={taskJump} onNewRequirement={()=>{navigate('feedback');openFeedbackDraft()}}
+        <DevelopmentTasksPage data={displayedTasks} loading={loadingOperations === 'tasks'} rememberTree={rememberTree} taskJump={taskJump} onNewRequirement={()=>{navigate('feedback');openFeedbackDraft()}}
           onRefresh={() => void loadOperations('tasks', true)} failureApi={{
             detail: (number,head,base,signal)=>api('/api/v1/pr-actions/failure-detail?'+new URLSearchParams({number:String(number),head,base}).toString(),{signal}),
             retry: (number,head,base)=>api('/api/v1/pr-actions/retry-receipt',{method:'POST',body:JSON.stringify({number,head,base})},session.csrf_token),
