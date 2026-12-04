@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
-import { defaultWidths, minimumWidths, maximumWidth, widthsKey, expandedKey, clampWidth, parseWidths, parseExpanded, versionLabel, compareVersions, candidateKey, taskIdentity, visibleTreeExpansion, rowTestState } from './task-tree-view'
+import { defaultWidths, minimumWidths, maximumWidth, widthsKey, expandedKey, clampWidth, parseWidths, parseExpanded, versionLabel, compareVersions, candidateKey, taskIdentity, visibleTreeExpansion, rowTestState, mergeVisibleExpansion } from './task-tree-view'
 import { receiptPresentation, historicalPassLabel } from './macciReceiptView'
 import type { ReceiptDiagnostic, PreviousPass } from './macciReceiptView'
 import { AppstoreOutlined, UnorderedListOutlined, ReloadOutlined, UserOutlined, BranchesOutlined, ClockCircleOutlined, RightOutlined, PlusOutlined, ExclamationCircleOutlined, ThunderboltOutlined, MoreOutlined } from '@ant-design/icons'
@@ -115,6 +115,7 @@ function matchesSearch(query:string, fields:unknown[]) {
 }
 function receiptStatus(row: PRRecord, stale: boolean) {
   const active = row.merge_state === 'open' || row.merge_state === 'draft'
+  if(stale)return <Tag color="warning" style={{whiteSpace:'normal'}}>历史记录 · {ciLabels[row.test.state]??'未记录'}</Tag>
   const detail = receiptPresentation(row.test.receipt_diagnostic, stale)
   const previous = row.test.previous_pass
   const historical = historicalPassLabel(previous, row.test.state, stale)
@@ -366,12 +367,14 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
   const shownLanes=lanes.filter(l=>filter==='all'||filter===l.key||(filter==='doing'&&['active','testing'].includes(l.key))||(filter==='current'&&!['done','closed'].includes(l.key)))
   type TreeRow = {key:string; kind:'version'|'task'|'pr'|'reference'|'candidate'|'test'|'merge'|'deploy'; title:string; task:DevelopmentTask; pr?:LinkedPR; tracked?:PRRecord; children?:TreeRow[]}
   const seenPRs=new Set<number>()
-  const taskRows:TreeRow[]=visibleTasks.map(t=>{
+  const taskRows:TreeRow[]=[...visibleTasks].sort((a,b)=>compareVersions(versionLabel(a.title),versionLabel(b.title))).map(t=>{
     const key=taskKey(t)
     const numbers=[...new Set([...(t.pr_numbers??[]),...(t.prs??[]).map(p=>p.number),...(t.pr_number?[t.pr_number]:[])])]
     const children:TreeRow[]=numbers.map(n=>{
       const tracked=data?.pr_tracking?.prs.find(p=>p.number===n)
-      const pr:LinkedPR=tracked??t.prs?.find(p=>p.number===n)??{number:n}
+      const linked=t.prs?.find(p=>p.number===n)
+      // Only display metadata may be reused; test identity and states come from one source.
+      const pr:LinkedPR=tracked?{...tracked,owner:linked?.owner,delivery_state:linked?.head===tracked.head&&linked?.base===tracked.base?linked?.delivery_state:undefined}:linked??{number:n}
       const rowKey=key+'-pr-'+n
       const title='#'+n+' '+(pr.title??tracked?.title??'关联代码')
       if(seenPRs.has(n))return {key:rowKey,kind:'reference',title:title+' · 共享 PR 引用',task:t,pr,tracked}
@@ -392,7 +395,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
   const expandableKeys=(rows:TreeRow[]):string[]=>rows.flatMap(row=>row.children?.length?[row.key,...expandableKeys(row.children)]:[])
   const errorKeys=treeRows.flatMap(group=>{const bad=(group.children??[]).filter(row=>category(row.task)==='blocked');return bad.length?[group.key,...expandableKeys(bad)]:[]})
   const visibleExpanded=visibleTreeExpansion(search,treeExpanded,searchExpanded,treeRows.map(r=>r.key),expandableKeys(treeRows))
-  function updateExpansion(keys:string[]){if(search.trim())setSearchExpanded(keys);else setTreeExpanded(keys)}
+  function updateExpansion(keys:string[]){if(search.trim())setSearchExpanded(keys);else setTreeExpanded(old=>mergeVisibleExpansion(old,expandableKeys(treeRows),keys))}
   const recentPRs=[...(data?.pr_tracking?.prs??[])].filter(p=>Number.isFinite(Date.parse(p.test.finished_at??''))).sort((a,b)=>Date.parse(b.test.finished_at!)-Date.parse(a.test.finished_at!))
   const recentWindow=recentPRs.filter(p=>{const age=Date.now()-Date.parse(p.test.finished_at!);return age>=0&&age<=7*24*60*60*1000})
   const tasks = <Flex vertical gap={8} className="task-dashboard">

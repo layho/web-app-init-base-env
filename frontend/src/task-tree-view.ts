@@ -40,3 +40,8 @@ export function rowTestState(kind:string,taskState?:string|null,prState?:string|
   if(kind==='pr'||kind==='test')return prState??null
   return null
 }
+// Updating a filtered tree must not discard the expansion state of hidden branches.
+export function mergeVisibleExpansion(previous:string[]|null,visible:string[],next:string[]):string[]{
+  const shown=new Set(visible)
+  return parseExpanded([...(previous??[]).filter(key=>!shown.has(key)),...next])
+}

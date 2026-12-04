@@ -43,3 +43,10 @@ test('missing PR evidence is not inherited from parent task',()=>{
   assert.equal(rowTestState('test','failure','success'),'success')
   assert.equal(rowTestState('candidate','success','success'),null)
 })
+
+import {mergeVisibleExpansion} from './task-tree-view.ts'
+test('filtering and collapsing visible nodes preserves hidden expansion preferences',()=>{
+  assert.deepEqual(mergeVisibleExpansion(['root-a','root-b','task-b'],['root-a'],[]),['root-b','task-b'])
+  assert.deepEqual(mergeVisibleExpansion(['root-a','root-b'],['root-a'],['root-a']),['root-b','root-a'])
+  assert.deepEqual(mergeVisibleExpansion(null,['root-a'],['root-a']),['root-a'])
+})
