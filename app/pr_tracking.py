@@ -537,7 +537,23 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
         statuses = github("GET", prefix + "/commits/" + head + "/statuses?per_page=100")
         if not isinstance(statuses, list):
             raise ValueError("Invalid statuses")
-        test = evidence(statuses, base) if valid_sha(base) else {"state": "unknown"}
+        # A base-only match may display a terminal result from a different merge
+        # candidate. Pending entries initially use merge=unknown; preserve them,
+        # but require exact merge identity for every terminal result.
+        candidate = merge if merged else pr.get("merge_commit_sha")
+        exact_statuses = []
+        for item in statuses:
+            match = STATUS.fullmatch(item.get("description") or "")
+            if item.get("context") != CONTEXT or not match:
+                continue
+            if (item.get("creator") or {}).get("login") != repo.split("/")[0]:
+                continue
+            if item.get("state") == "pending":
+                if match[2] == "unknown" or match[2] == candidate:
+                    exact_statuses.append(item)
+            elif valid_sha(candidate) and match[2] == candidate:
+                exact_statuses.append(item)
+        test = evidence(exact_statuses, base) if valid_sha(base) else {"state": "unknown"}
         if pr.get("state") == "open":
             test["progress"] = advisory_progress(statuses,base,pr.get("merge_commit_sha"),test,repo.split("/")[0])
             test["receipt_diagnostic"] = receipt_diagnostic(statuses, base, pr.get("merge_commit_sha"), repo.split("/")[0])
