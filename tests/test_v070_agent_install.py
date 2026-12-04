@@ -130,26 +130,34 @@ def test_public_preview_profile_preserves_executor_and_approved_guard():
     public = plistlib.loads(public_preview_definition(template))
     args = public["ProgramArguments"]
     assert args[:4] == [str(CONTROLLER_PYTHON), "-I", "-B", "-c"]
-    assert args[-6:] == ["--socket-writer", "_basecodex", *EXECUTION_GUARD_ARGS,
-                        "--socket-writer", "_basepreview"]
+    assert args[-8:] == ["--socket-writer", "_basecodex", *EXECUTION_GUARD_ARGS,
+                        "--socket-writer", "_basepreview", "--socket-writer", "layho"]
     assert public["UserName"] == "_baseagent"
     assert public["WorkingDirectory"] == "/usr/local/libexec/base-agent/current"
+    assert "file_inherit" not in public_preview_definition(template).decode()
+    with pytest.raises(ValueError, match="unsafe"):
+        public_preview_definition(template, "layho")
 
     guarded = plistlib.loads(template)
     guarded["ProgramArguments"].extend(EXECUTION_GUARD_ARGS)
     before = plistlib.dumps(guarded)
     assert preview_previous_definition(before, template) == before
+    legacy = public_preview_definition(template, ("_basepreview",))
+    assert preview_previous_definition(legacy, template) == legacy
     activated = public_preview_definition(template)
     assert preview_previous_definition(activated, template) == activated
     guarded["ProgramArguments"][-1] = "/private/tmp/untrusted"
     with pytest.raises(ValueError, match="differs"):
         preview_previous_definition(plistlib.dumps(guarded), template)
+    with pytest.raises(ValueError, match="differs"):
+        preview_previous_definition(activated.replace(b"layho", b"other"), template)
 
 
 def test_public_preview_socket_roles_survive_real_process_restart():
     import json
     import pwd
     import secrets
+    import stat
     import subprocess
     import sys
     import tempfile
@@ -161,16 +169,18 @@ def test_public_preview_socket_roles_survive_real_process_restart():
 
     if sys.platform != "darwin" or not CONTROLLER_PYTHON.exists():
         pytest.skip("requires macOS Command Line Tools")
-    writers = ("_basecodex", "_basepreview")
+    source = Path(__file__).resolve().parents[1]
+    digest, files = artifact(source)
+    profile = plistlib.loads(public_preview_definition(
+        files[MACOS_DEFINITION].replace(b"__HOST_ID__", b"fixture")))
+    program = profile["ProgramArguments"]
+    writers = tuple(program[index + 1] for index, item in enumerate(program) if item == "--socket-writer")
+    assert writers == ("_basecodex", "_basepreview", "layho")
     for writer in writers:
         try:
             pwd.getpwnam(writer)
         except KeyError:
             pytest.skip("Preview maintenance users are not present")
-    source = Path(__file__).resolve().parents[1]
-    digest, files = artifact(source)
-    profile = plistlib.loads(public_preview_definition(
-        files[MACOS_DEFINITION].replace(b"__HOST_ID__", b"fixture")))
 
     with tempfile.TemporaryDirectory(prefix="ba-sock.", dir="/private/tmp") as short:
         work = Path(short)
@@ -188,6 +198,7 @@ def test_public_preview_socket_roles_survive_real_process_restart():
             args[args.index(option) + 1] = str(path)
         socket_path = replacements["--socket"]
         lock = work / "service.sock.lock"
+        inodes = []
 
         for _ in range(2):
             with (work / "start.log").open("wb") as log:
@@ -211,15 +222,171 @@ def test_public_preview_socket_roles_survive_real_process_restart():
                         time.sleep(0.1)
                     else:
                         pytest.fail("staged Controller did not publish its expected health")
+                    info = socket_path.lstat()
+                    inodes.append(info.st_ino)
+                    assert stat.S_IMODE(info.st_mode) == 0o660
                     acls = subprocess.check_output(["/bin/ls", "-le", str(socket_path)], text=True)
+                    directory_acl = subprocess.check_output(
+                        ["/bin/ls", "-lde", str(socket_path.parent)], text=True)
                     for writer in writers:
-                        assert f"user:{writer} allow write" in acls
+                        assert acls.count(f"user:{writer} allow write") == 1
+                        assert directory_acl.count(f"user:{writer} allow search") == 1
                     assert "inherit" not in acls
+                    assert "inherit" not in directory_acl
+                    assert "allow write" not in directory_acl
+                    assert "allow search" not in acls
+                    assert stat.S_IMODE(socket_path.parent.lstat().st_mode) & 0o022 == 0
                     assert len(subprocess.check_output(["/bin/ls", "-le", str(lock)], text=True).splitlines()) == 1
                 finally:
                     if process.poll() is None:
                         process.terminate()
                     process.wait(timeout=8)
+        assert len(inodes) == 2 and inodes[0] != inodes[1]
+
+
+def test_named_search_stays_exact_and_refuses_a_wider_ace(tmp_path):
+    import os
+    import socket
+    import stat
+    import subprocess
+    import sys
+
+    from deploy.agent_service.install import acl_entries, grant_named_search
+    from deploy.agent_service.server import grant_directory_search, grant_socket_writer
+
+    if sys.platform != "darwin":
+        pytest.skip("requires macOS ACL")
+    import pwd
+    for name in ("layho", "_basepreview"):
+        try:
+            pwd.getpwnam(name)
+        except KeyError:
+            pytest.skip("Preview maintenance users are not present")
+    directory = (tmp_path / "service").resolve()
+    directory.mkdir(mode=0o750)
+    directory.chmod(0o750)
+    grant_named_search(directory, "layho")
+    grant_named_search(directory, "layho")
+    assert acl_entries(directory) == ["user:layho allow search"]
+    assert stat.S_IMODE(directory.lstat().st_mode) == 0o750
+    assert directory.lstat().st_uid == os.geteuid()
+
+    inherited = (tmp_path / "inherited").resolve()
+    inherited.mkdir(mode=0o750)
+    subprocess.run(["/bin/chmod", "+a", "user:layho allow search,file_inherit", str(inherited)],
+                   check=True, timeout=10)
+    with pytest.raises(ValueError, match="wider"):
+        grant_named_search(inherited, "layho")
+    opened = (tmp_path / "opened").resolve()
+    opened.mkdir(mode=0o750)
+    opened.chmod(0o775)
+    with pytest.raises(ValueError, match="unsafe"):
+        grant_named_search(opened, "layho")
+    linked = tmp_path / "linked"
+    linked.symlink_to(directory, target_is_directory=True)
+    with pytest.raises(ValueError, match="unsafe"):
+        grant_named_search(linked, "layho")
+    with pytest.raises(ValueError, match="unsafe"):
+        grant_named_search(directory, "layho,file_inherit")
+
+    grant_directory_search(directory, "_basepreview")
+    assert set(acl_entries(directory)) == {"user:layho allow search", "user:_basepreview allow search"}
+    assert len(acl_entries(directory)) == 2
+    with pytest.raises(RuntimeError, match="unsafe"):
+        grant_directory_search(directory, "lay ho")
+
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="ba-ace.", dir="/private/tmp") as short:
+        sock_dir = Path(short)
+        sock_dir.chmod(0o750)
+        sock_path = sock_dir / "service.sock"
+        lock = sock_dir / "service.sock.lock"
+        lock.write_bytes(b"")
+        raw = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        raw.bind(str(sock_path))
+        sock_path.chmod(0o660)
+        try:
+            grant_socket_writer(sock_path, "layho")
+            assert acl_entries(sock_path) == ["user:layho allow write"]
+            assert stat.S_IMODE(sock_path.lstat().st_mode) == 0o660
+            assert acl_entries(lock) == []
+            assert acl_entries(sock_dir) == []
+        finally:
+            raw.close()
+
+
+def test_launchd_reload_waits_out_the_bootout_overlap(monkeypatch):
+    from deploy.agent_service import install
+
+    calls = []
+    prints = iter([0, 0, 1])
+    bootstraps = iter([
+        (1, "Bootstrap failed: 37: Operation already in progress\n"),
+        (0, ""),
+    ])
+
+    def fake_run(args, **_kwargs):
+        calls.append(tuple(args))
+        class Result:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        result = Result()
+        action = args[1]
+        if action == "print":
+            result.returncode = next(prints)
+        elif action == "bootout":
+            result.returncode = 0
+        elif action == "bootstrap":
+            result.returncode, result.stderr = next(bootstraps)
+        else:
+            raise AssertionError(args)
+        return result
+
+    monkeypatch.setattr(install.subprocess, "run", fake_run)
+    monkeypatch.setattr(install.time, "sleep", lambda _seconds: None)
+    install.reload_launchd_service("system/com.layho.base-agent", "/Library/LaunchDaemons/com.layho.base-agent.plist")
+    assert [item[1] for item in calls] == ["print", "bootout", "print", "print", "bootstrap", "bootstrap"]
+
+
+def test_launchd_reload_retries_a_bare_exit_37(monkeypatch):
+    from deploy.agent_service import install
+
+    bootstraps = iter([37, 0])
+
+    def fake_run(args, **_kwargs):
+        class Result:
+            returncode = 1 if args[1] == "print" else 0
+            stdout = ""
+            stderr = ""
+        if args[1] == "bootstrap":
+            Result.returncode = next(bootstraps)
+        elif args[1] != "print":
+            raise AssertionError(args)
+        return Result()
+
+    monkeypatch.setattr(install.subprocess, "run", fake_run)
+    monkeypatch.setattr(install.time, "sleep", lambda _seconds: None)
+    install.reload_launchd_service("system/com.layho.base-agent", "/Library/LaunchDaemons/unit.plist")
+    assert list(bootstraps) == []
+
+
+def test_launchd_reload_reports_a_real_bootstrap_error(monkeypatch):
+    from deploy.agent_service import install
+
+    def fake_run(args, **_kwargs):
+        class Result:
+            returncode = 1 if args[1] != "print" else 1
+            stdout = ""
+            stderr = "Bootstrap failed: 5: Input/output error\n" if args[1] == "bootstrap" else ""
+        if args[1] == "print":
+            Result.returncode = 1
+        return Result()
+
+    monkeypatch.setattr(install.subprocess, "run", fake_run)
+    monkeypatch.setattr(install.time, "sleep", lambda _seconds: None)
+    with pytest.raises(RuntimeError, match="Input/output error"):
+        install.reload_launchd_service("system/com.layho.base-agent", "/Library/LaunchDaemons/unit.plist")
 
 
 def test_codex_repin_preserves_config_and_rejects_ambiguous_pin():

@@ -73,6 +73,49 @@ class Forge:
             raise ProjectError("multiple open PRs for task branch")
         return rows[0] if rows else None
 
+    def _same_repository(self, pr):
+        return all(((pr.get(key) or {}).get("repo") or {}).get("full_name", "").lower() == self.repo
+                   for key in ("head", "base"))
+
+    def check_bound(self, pr, head):
+        """Accept one open, ready Preview PR whose head is the checked commit."""
+        if (pr.get("state") != "open" or pr.get("draft") is not False
+                or (pr.get("base") or {}).get("ref") != "preview"
+                or (pr.get("head") or {}).get("sha") != head or not self._same_repository(pr)):
+            raise ProjectError("PR is outside the checked head")
+        return pr
+
+    def adopt_checked(self, head):
+        """Return the single existing ready PR for this commit, without opening another."""
+        if not valid_sha(head):
+            raise ProjectError("missing exact local check")
+        matches = []
+        for page in range(1, 11):
+            rows = self.api(f"repos/{self.repo}/pulls", "--method", "GET", "-f", "state=open",
+                            "-f", "base=preview", "-f", "per_page=100", "-f", f"page={page}")
+            if not isinstance(rows, list):
+                raise ProjectError("unexpected pull list")
+            for pr in rows:
+                if not isinstance(pr, dict):
+                    raise ProjectError("unexpected pull list")
+                if (pr.get("head") or {}).get("sha") != head:
+                    continue
+                if (pr.get("state") != "open" or (pr.get("base") or {}).get("ref") != "preview"
+                        or not self._same_repository(pr)):
+                    continue
+                if pr.get("draft") is True:
+                    raise ProjectError("checked head is held on a draft pull request")
+                if pr.get("draft") is not False:
+                    raise ProjectError("PR draft state is invalid")
+                matches.append(pr)
+            if len(rows) < 100:
+                break
+        else:
+            raise ProjectError("open pull scan exceeded its page limit")
+        if len(matches) > 1:
+            raise ProjectError("multiple open PRs for the checked head")
+        return matches[0] if matches else None
+
     def create(self, branch, title):
         try:
             return self.api(f"repos/{self.repo}/pulls", "-f", f"title={title}",
@@ -194,9 +237,15 @@ class Project:
         if not valid_sha(head) or checkout.resolve() != checkout:
             raise ProjectError("missing exact local check")
         pr = self.forge.find(branch)
-        if pr is not None:
+        if pr is None:
+            # An owner PR already carries this checked commit. Bind that PR
+            # instead of pushing agent/<task> and opening a second one.
+            pr = self.forge.adopt_checked(head)
+            adopted = pr is not None
+        else:
+            adopted = False
             self.forge.check_pull(pr, branch)
-        if pr is None or pr["head"]["sha"] != head:
+        if not adopted and (pr is None or pr["head"]["sha"] != head):
             # Import the immutable commit into a clean repo. GitHub credentials
             # are available only to the new repository.
             with TemporaryDirectory(prefix="agent-push-") as root:
@@ -211,7 +260,10 @@ class Project:
                     git(root, "-c", "credential.helper=!gh auth git-credential", "push", "--",
                         self.forge.remote, f"{head}:{ref}")
             pr = self.forge.create(branch, "Development task " + task) if pr is None else self.forge.pull(pr["number"])
-        self.forge.check_pull(pr, branch)
+        if adopted:
+            pr = self.forge.check_bound(self.forge.pull(pr["number"]), head)
+        else:
+            self.forge.check_pull(pr, branch)
         if pr["head"]["sha"] != head:
             # GitHub can serve the old PR head immediately after the branch push.
             return None
@@ -221,7 +273,8 @@ class Project:
         if not ancestor(checkout, base, head):
             self.queue_integration(checkout, job, base)
             return None
-        pr = self.forge.ready(pr, branch, head)
+        if not adopted:
+            pr = self.forge.ready(pr, branch, head)
         candidate = self.forge.candidate(pr)
         if candidate is not None and candidate["base"] != base:
             return None

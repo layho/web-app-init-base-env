@@ -11,9 +11,9 @@ import re
 import time
 from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.request import HTTPSHandler, Request, build_opener, HTTPRedirectHandler
 
-from .github_budget import BudgetDeferred, json_read
+from .github_budget import BudgetDeferred, TrustStoreUnavailable, describe_transport_failure, json_read, trusted_https_context
 
 REPO = "layho/web-app-init-base-env"
 OWNER = REPO.split("/", 1)[0]
@@ -92,9 +92,13 @@ def github(path, data=None, *, consumer="delivery"):
     # Only idempotent GET requests may be replayed. A POST might have
     # succeeded remotely even if the response was lost.
     delays = (0.5, 1.0) if data is None else ()
+    try:
+        handler = HTTPSHandler(context=trusted_https_context())
+    except TrustStoreUnavailable as exc:
+        raise AcceptanceError(describe_transport_failure(exc)) from None
     for attempt in range(len(delays) + 1):
         try:
-            opener = build_opener(NoRedirect())
+            opener = build_opener(NoRedirect(), handler)
             return json_read(request, lambda outbound: opener.open(outbound, timeout=8),
                              consumer=consumer, critical=consumer == "delivery")
         except BudgetDeferred as exc:
@@ -112,11 +116,11 @@ def github(path, data=None, *, consumer="delivery"):
             if retryable and delays:
                 reason += "；已尝试 " + str(attempt + 1) + " 次"
             raise AcceptanceError(reason) from None
-        except (URLError, OSError, ValueError):
+        except (URLError, OSError, ValueError) as exc:
+            reason = describe_transport_failure(exc)
             if attempt < len(delays):
                 time.sleep(delays[attempt])
                 continue
-            reason = "GH-REST-NETWORK：GitHub 请求失败或回执无效"
             if delays:
                 reason += "；已尝试 " + str(attempt + 1) + " 次"
             raise AcceptanceError(reason) from None

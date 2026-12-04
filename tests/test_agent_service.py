@@ -1008,3 +1008,101 @@ def test_budget_reserves_concurrency_for_mac_ci_under_three_app_load(service, tm
     host = call("github/budget/host")
     metric = next(row for row in host["metrics"] if row["consumer"] == "macci")
     assert metric["operation"] == "write" and metric["subject"] == "same-user" and metric["requests"] == 1
+
+
+def _owner_pull(number, head, *, draft=False, repo="example/repo"):
+    return {
+        "number": number, "state": "open", "draft": draft,
+        "base": {"ref": "preview", "repo": {"full_name": repo}},
+        "head": {"ref": "fix/preview-task-sync-trust-store", "sha": head, "repo": {"full_name": repo}},
+    }
+
+
+def test_adopt_checked_binds_one_ready_pr_and_rejects_duplicates():
+    from deploy.agent_service.project import Forge, ProjectError
+
+    head = "a" * 40
+    forge = Forge("example/repo")
+    forge.api = lambda path, *fields: [_owner_pull(314, head)]
+    assert forge.adopt_checked(head)["number"] == 314
+    forge.api = lambda path, *fields: []
+    assert forge.adopt_checked(head) is None
+    forge.api = lambda path, *fields: [_owner_pull(314, head), _owner_pull(315, head)]
+    with pytest.raises(ProjectError, match="multiple open PRs"):
+        forge.adopt_checked(head)
+    forge.api = lambda path, *fields: [_owner_pull(314, head, draft=True)]
+    with pytest.raises(ProjectError, match="draft pull request"):
+        forge.adopt_checked(head)
+    invalid = _owner_pull(314, head)
+    invalid["draft"] = "unknown"
+    forge.api = lambda path, *fields: [invalid]
+    with pytest.raises(ProjectError, match="draft state"):
+        forge.adopt_checked(head)
+    calls = {"n": 0}
+
+    def full_page(path, *fields):
+        calls["n"] += 1
+        return [{}] * 100
+
+    forge.api = full_page
+    with pytest.raises(ProjectError, match="page limit"):
+        forge.adopt_checked(head)
+    assert calls["n"] == 10
+
+
+def test_publish_adopts_existing_pr_without_opening_another(tmp_path):
+    from deploy.agent_service.project import Forge, Project, git
+
+    class Host(Project):
+        def call(self, endpoint, data=None):
+            if endpoint != "identity":
+                raise AssertionError(endpoint)
+            return {"repository": "example/repo", "environment": "preview", "project": "demo"}
+
+    class Bridge(Forge):
+        def __init__(self):
+            super().__init__("example/repo")
+            self.created = False
+            self.pushed = False
+
+        def api(self, path, *fields):
+            return [_owner_pull(314, self.head)]
+
+        def find(self, branch):
+            return None
+
+        def create(self, branch, title):
+            self.created = True
+            raise AssertionError("opened a second pull request")
+
+        def pull(self, number):
+            return _owner_pull(number, self.head)
+
+        def preview_head(self):
+            return self.base
+
+        def candidate(self, pr):
+            return {"pr": pr["number"], "head": self.head, "base": self.base,
+                    "merge": "c" * 40, "tree": "d" * 40}
+
+        def ready(self, pr, branch, head):
+            raise AssertionError("ready changed an already reviewed pull request")
+
+    forge = Bridge()
+    project = Host(Path("/dev/null"), "token", "example/repo", tmp_path / "ws", forge=forge)
+    task = "task314"
+    checkout = project.root / task
+    checkout.mkdir()
+    git(checkout, "init", "-b", "agent/" + task)
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "-c", "user.name=Test",
+                    "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
+                    "commit", "--allow-empty", "-m", "base"], check=True)
+    forge.base = git(checkout, "rev-parse", "HEAD")
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "-c", "user.name=Test",
+                    "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
+                    "commit", "--allow-empty", "-m", "head"], check=True)
+    forge.head = git(checkout, "rev-parse", "HEAD")
+    candidate = project.publish({"task": task, "checked_head": forge.head})
+    assert candidate == {"pr": 314, "head": forge.head, "base": forge.base,
+                         "merge": "c" * 40, "tree": "d" * 40}
+    assert forge.created is False

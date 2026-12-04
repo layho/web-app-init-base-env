@@ -224,6 +224,11 @@ def test_migrated_definition_accepts_only_the_rendered_socket_writer(tmp_path):
     from deploy.agent_service.install import public_preview_definition
     protected = public_preview_definition(rendered)
     require_migrated_definition(release, protected, public_preview_definition)
+    protected_args = plistlib.loads(protected)["ProgramArguments"]
+    protected_writers = tuple(
+        protected_args[index + 1] for index, item in enumerate(protected_args) if item == "--socket-writer")
+    assert protected_writers == ("_basecodex", "_basepreview", "layho")
+    assert protected_writers[0] == "_basecodex"
     with pytest.raises(RuntimeError, match="migrated"):
         require_migrated_definition(release, protected.replace(b"_basepreview", b"_untrusted"),
                                     public_preview_definition)

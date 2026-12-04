@@ -214,21 +214,83 @@ def instance_lock(path):
         os.close(descriptor)
 
 
-def grant_socket_writer(socket_path, writer):
-    """Grant one executor write on this socket inode. Caller must own the socket.
-
-    The ACE is not inherited, so the sibling lock file does not receive it.
-    """
+def _named_account(writer):
     if not isinstance(writer, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,31}", writer):
         raise RuntimeError("unsafe socket writer")
-    info = socket_path.lstat()
-    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid() or stat.S_ISLNK(info.st_mode):
-        raise RuntimeError("socket writer grant requires the owning socket")
+    return writer
+
+
+def _acl_entries(path):
+    completed = subprocess.run(
+        ["/bin/ls", "-lde", str(path)], check=False, capture_output=True, text=True, timeout=10,
+    )
+    if completed.returncode:
+        raise RuntimeError("socket access grant failed")
+    entries = []
+    for line in completed.stdout.splitlines():
+        text = line.strip()
+        if text[:1].isdigit() and ": " in text:
+            entries.append(text.split(": ", 1)[1])
+    return entries
+
+
+def grant_directory_search(directory, writer):
+    """Rebuild search on the service-owned socket directory after a restart.
+
+    Search is not inherited and does not include list or write. The root-owned
+    parent is granted by the installer; this process cannot own that directory.
+    A replacement socket inode does not keep this directory ACE, so each start
+    adds it again only when the exact entry is missing.
+    """
+    writer = _named_account(writer)
+    info = directory.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_ISLNK(info.st_mode) or directory.resolve() != directory
+            or info.st_mode & 0o022):
+        raise RuntimeError("directory search grant requires the owning directory")
+    ace = f"user:{writer} allow search"
+    entries = _acl_entries(directory)
+    if any(item.startswith(f"user:{writer} ") and item != ace for item in entries):
+        raise RuntimeError("directory search grant refuses a wider named ACE")
+    if ace in entries:
+        return
+    before = stat.S_IMODE(info.st_mode)
     result = subprocess.run(
-        ["/bin/chmod", "+a", f"user:{writer} allow write", str(socket_path)],
+        ["/bin/chmod", "+a", ace, str(directory)], check=False, capture_output=True, text=True, timeout=10,
+    )
+    if result.returncode:
+        raise RuntimeError("directory search grant failed")
+    current = directory.lstat()
+    confirmed = _acl_entries(directory)
+    others = [item for item in entries if item != ace]
+    if (stat.S_IMODE(current.st_mode) != before or current.st_uid != info.st_uid
+            or [item for item in confirmed if item != ace] != others
+            or confirmed.count(ace) != entries.count(ace) + 1):
+        raise RuntimeError("directory search grant failed")
+
+
+def grant_socket_writer(socket_path, writer):
+    """Grant one account write on this socket inode. Caller must own the socket.
+
+    The ACE is not inherited, so the sibling lock file does not receive it.
+    Bind replaces the inode, so the entry is written again after every chmod.
+    """
+    writer = _named_account(writer)
+    info = socket_path.lstat()
+    if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_ISLNK(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o660):
+        raise RuntimeError("socket writer grant requires the owning socket")
+    ace = f"user:{writer} allow write"
+    result = subprocess.run(
+        ["/bin/chmod", "+a", ace, str(socket_path)],
         check=False, capture_output=True, text=True, timeout=10,
     )
     if result.returncode:
+        raise RuntimeError("socket writer grant failed")
+    current = socket_path.lstat()
+    confirmed = _acl_entries(socket_path)
+    if (stat.S_IMODE(current.st_mode) != 0o660 or current.st_uid != info.st_uid
+            or ace not in confirmed or any("inherit" in item for item in confirmed)):
         raise RuntimeError("socket writer grant failed")
 
 
@@ -262,6 +324,8 @@ def serve(socket_path, state, host, token_path=None, source_config=None, guard_r
                 if not stat.S_ISSOCK(socket_stat.st_mode) or socket_stat.st_uid != os.getuid():
                     raise RuntimeError("socket path is occupied")
                 socket_path.unlink()
+            for writer in dict.fromkeys(socket_writers):
+                grant_directory_search(socket_path.parent, writer)
             with Server(socket_path, store, guard_root) as server:
                 stop = Event()
                 try:

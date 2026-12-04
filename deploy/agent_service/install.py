@@ -33,6 +33,13 @@ MACOS_DEFINITION = "deploy/agent_service/service/com.layho.base-agent.plist"
 CODEX_LAUNCHER = Path("/private/var/db/base-agent-executor/launcher.py")
 CODEX_JOB = "system/com.layho.base-agent.executor.codex"
 EXECUTION_GUARD_ARGS = ("--execution-guards", "/private/var/db/base-agent-guards")
+# MacCI runs as the approved operator, uid 501. Connect needs search on the
+# service directories and write on the socket inode. It is not a controller admin.
+MACCI_READER = "layho"
+SERVICE_DIRECTORIES = (
+    Path("/private/var/db/base-agent"),
+    Path("/private/var/db/base-agent/socket"),
+)
 GROK_MODULE = "deploy/agent_service/grok.py"
 BUDGET_MODULE = "deploy/agent_service/budget.py"
 PRE_BUDGET_FILES = tuple(name for name in FILES if name not in {BUDGET_MODULE, "app/github_budget.py"})
@@ -151,6 +158,50 @@ def run(*args):
     subprocess.run(args, check=True, timeout=60)
 
 
+def reload_launchd_service(domain, unit):
+    """Load the plist now on disk. bootout returns before removal finishes.
+
+    A bootstrap in that window fails with EALREADY, errno 37: Operation
+    already in progress. Wait until launchd drops the job, and retry only
+    that overlap. Any other launchctl error is returned with its text.
+    """
+    if not isinstance(domain, str) or not domain.startswith("system/") or "/" in domain[7:]:
+        raise ValueError("unsupported launchd domain")
+
+    def launchctl(*args):
+        completed = subprocess.run(
+            ["/bin/launchctl", *args], check=False, capture_output=True, text=True, timeout=30,
+        )
+        detail = (completed.stderr or completed.stdout or "").strip()
+        return completed.returncode, detail or f"exit {completed.returncode}"
+
+    code, _detail = launchctl("print", domain)
+    if code == 0:
+        code, detail = launchctl("bootout", domain)
+        if code:
+            raise RuntimeError(f"controller bootout failed: {detail}")
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            code, _detail = launchctl("print", domain)
+            if code != 0:
+                break
+            time.sleep(0.2)
+        else:
+            raise RuntimeError("controller remained loaded after bootout")
+        # print can fail before launchd finishes "removing service".
+        time.sleep(0.5)
+    last = "exit 1"
+    for _attempt in range(8):
+        code, last = launchctl("bootstrap", "system", str(unit))
+        if code == 0:
+            return
+        overlapped = code == 37 or "Operation already in progress" in last or "failed (37:" in last
+        if not overlapped:
+            break
+        time.sleep(0.2)
+    raise RuntimeError(f"controller bootstrap failed: {last}")
+
+
 class LocalConnection(http.client.HTTPConnection):
     def __init__(self, path):
         super().__init__("localhost", timeout=2)
@@ -228,29 +279,80 @@ def write_service_definition(path, payload, *, mode=0o644):
         raise
 
 
-def public_preview_definition(payload):
-    """Render the approved Mac mini profile with its existing task fences."""
+def public_preview_definition(payload, extra_writers=("_basepreview", MACCI_READER)):
+    """Render the approved Mac mini profile with its existing task fences.
+
+    The template names the executor. Preview also names the project watcher and
+    the MacCI operator. Each name is a socket writer, not a controller admin.
+    """
     definition = plistlib.loads(payload)
     args = definition["ProgramArguments"]
     legacy = ["/opt/homebrew/bin/python3", "-s", "-m", "deploy.agent_service.server"]
     if (args[:4] != legacy or args[-2:] != ["--socket-writer", "_basecodex"]
             or definition["UserName"] != "_baseagent" or definition["WorkingDirectory"] != str(ROOT / "current")):
         raise ValueError("public Preview requires the approved macOS service template")
+    if (isinstance(extra_writers, str)
+            or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,31}", writer) for writer in extra_writers)):
+        raise ValueError("public Preview socket writer is unsafe")
     bootstrap = (
         "import pathlib,runpy,sys;"
         "sys.path.insert(0,str(pathlib.Path.cwd().resolve()));"
         "runpy.run_module('deploy.agent_service.server',run_name='__main__')"
     )
+    granted = [item for writer in extra_writers for item in ("--socket-writer", writer)]
     definition["ProgramArguments"] = [
         str(CONTROLLER_PYTHON), "-I", "-B", "-c", bootstrap,
-        *args[4:], *EXECUTION_GUARD_ARGS, "--socket-writer", "_basepreview",
+        *args[4:], *EXECUTION_GUARD_ARGS, *granted,
     ]
     return plistlib.dumps(definition, sort_keys=False)
 
 
+def acl_entries(path):
+    completed = subprocess.run(
+        ["/bin/ls", "-lde", str(path)], check=False, capture_output=True, text=True, timeout=10,
+    )
+    if completed.returncode:
+        raise ValueError("directory search grant failed")
+    entries = []
+    for line in completed.stdout.splitlines():
+        text = line.strip()
+        if text[:1].isdigit() and ": " in text:
+            entries.append(text.split(": ", 1)[1])
+    return entries
+
+
+def grant_named_search(directory, user):
+    """Grant one account directory search. The mode and every other ACE stay put.
+
+    The ACE is exactly ``user:<account> allow search``: no list, no write, and
+    no inherit onto the lock file or a replacement socket.
+    """
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,31}", user):
+        raise ValueError("unsafe directory search account")
+    info = directory.lstat()
+    if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
+            or directory.resolve(strict=True) != directory or info.st_mode & 0o022):
+        raise ValueError("unsafe service directory")
+    ace = f"user:{user} allow search"
+    entries = acl_entries(directory)
+    if any(item.startswith(f"user:{user} ") and item != ace for item in entries):
+        raise ValueError("directory search grant refuses a wider named ACE")
+    if ace in entries:
+        return
+    before = stat.S_IMODE(info.st_mode)
+    subprocess.run(["/bin/chmod", "+a", ace, str(directory)], check=True, timeout=10)
+    current = directory.lstat()
+    confirmed = acl_entries(directory)
+    others = [item for item in entries if item != ace]
+    if (stat.S_IMODE(current.st_mode) != before or current.st_uid != info.st_uid
+            or [item for item in confirmed if item != ace] != others
+            or confirmed.count(ace) != entries.count(ace) + 1):
+        raise ValueError("directory search grant changed more than the named search ACE")
+
+
 def check_public_preview_python():
-    accounts = [pwd.getpwnam(name) for name in ("_baseagent", "_basecodex", "_basepreview")]
-    if any(account.pw_uid <= 0 for account in accounts) or len({account.pw_uid for account in accounts}) != 3:
+    accounts = [pwd.getpwnam(name) for name in ("_baseagent", "_basecodex", "_basepreview", MACCI_READER)]
+    if any(account.pw_uid <= 0 for account in accounts) or len({account.pw_uid for account in accounts}) != 4:
         raise ValueError("public Preview identities must be distinct non-root accounts")
     resolved = CONTROLLER_PYTHON.resolve(strict=True)
     for entry in {*CONTROLLER_PYTHON.parents, *resolved.parents, CONTROLLER_PYTHON, resolved}:
@@ -275,6 +377,9 @@ def preview_previous_definition(actual, template):
     if existing == approved:
         return actual
     if existing == plistlib.loads(public_preview_definition(template)):
+        return actual
+    # The first switched profile named the project watcher and not the MacCI reader.
+    if existing == plistlib.loads(public_preview_definition(template, ("_basepreview",))):
         return actual
     raise ValueError("existing public Preview definition differs from its approved release")
 
@@ -391,13 +496,16 @@ def install(source, expected, host, *, public_preview=False):
                     write_service_definition(CODEX_LAUNCHER, launcher, mode=0o500)
                 if unit.read_bytes() != payload:
                     write_service_definition(unit, payload)
+                if forward:
+                    # Root owns the service parent. The service account cannot
+                    # rebuild that search ACE after a later socket bind.
+                    for directory in SERVICE_DIRECTORIES:
+                        for account in ("_basecodex", "_basepreview", MACCI_READER):
+                            grant_named_search(directory, account)
             else:
                 sync_service_definition(ROOT, unit, relative, host)
             if sys.platform == "darwin":
-                loaded = subprocess.run(["/bin/launchctl", "print", domain], capture_output=True, timeout=10)
-                if loaded.returncode == 0:
-                    run("/bin/launchctl", "bootout", domain)
-                run("/bin/launchctl", "bootstrap", "system", str(unit))
+                reload_launchd_service(domain, unit)
             else:
                 run("/usr/bin/systemctl", "daemon-reload")
                 run("/usr/bin/systemctl", "enable", "base-agent.service")

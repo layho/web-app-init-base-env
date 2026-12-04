@@ -277,10 +277,66 @@ def test_transport_retry_is_bounded_and_never_replays_post(monkeypatch, failure,
         assert acceptance.github("/repos/owner/repo/issues") == {"ok": True}
         assert len(calls) == 2 and sleeps == [0.5]
     else:
-        with pytest.raises(acceptance.AcceptanceError, match="GH-REST-NETWORK") as error:
+        expected = "GH-REST-DATA" if failure == "invalid_json" else "GH-REST-NETWORK"
+        with pytest.raises(acceptance.AcceptanceError, match=expected) as error:
             acceptance.github("/repos/owner/repo/issues", data)
         assert "private transport detail" not in str(error.value)
+        assert "not-json" not in str(error.value)
         assert len(calls) == 1 and sleeps == []
+
+
+def test_unsafe_system_bundle_stays_a_tls_error(monkeypatch):
+    import ssl
+    from app import github_budget
+
+    class Empty:
+        verify_mode = ssl.CERT_REQUIRED
+        check_hostname = True
+
+        def cert_store_stats(self):
+            return {"x509_ca": 0}
+
+        def load_verify_locations(self, cafile):
+            raise AssertionError(cafile)
+
+    monkeypatch.setattr(github_budget.ssl, "create_default_context", lambda: Empty())
+
+    def missing(*args, **kwargs):
+        raise FileNotFoundError(args[0] if args else "")
+
+    monkeypatch.setattr(github_budget.os, "open", missing)
+    with pytest.raises(github_budget.TrustStoreUnavailable):
+        github_budget.trusted_https_context()
+    message = github_budget.describe_transport_failure(github_budget.TrustStoreUnavailable("secret path"))
+    assert message.startswith("GH-REST-TLS") and "secret" not in message
+
+
+def test_tls_and_disconnect_are_distinct_and_a_later_read_recovers(monkeypatch):
+    import errno
+    import ssl
+    from urllib.error import URLError
+    from app import github_budget
+    tls = github_budget.describe_transport_failure(URLError(ssl.SSLError("secret certificate path")))
+    refused = github_budget.describe_transport_failure(URLError(OSError(errno.ECONNREFUSED, "secret address")))
+    assert tls.startswith("GH-REST-TLS") and "secret" not in tls
+    assert refused.startswith("GH-REST-NETWORK") and "ECONNREFUSED" in refused and "secret" not in refused
+    context = github_budget.trusted_https_context()
+    assert context.cert_store_stats()["x509_ca"] > 0
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname is True
+    monkeypatch.setattr(acceptance, "github_token", lambda: "test-only")
+    calls, sleeps = [], []
+
+    class Opener:
+        def open(self, request, timeout):
+            calls.append(request.full_url)
+            if len(calls) == 1:
+                raise URLError(OSError(errno.ECONNREFUSED, "down"))
+            return __import__("io").BytesIO(b'{"ok": true}')
+
+    monkeypatch.setattr(acceptance, "build_opener", lambda *args: Opener())
+    monkeypatch.setattr(acceptance.time, "sleep", sleeps.append)
+    assert acceptance.github("/repos/owner/repo/issues") == {"ok": True}
+    assert len(calls) == 2 and sleeps == [0.5]
 
 
 def test_candidate_update_details_never_reuses_unrelated_pr(monkeypatch):

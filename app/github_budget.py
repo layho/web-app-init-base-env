@@ -15,6 +15,8 @@ import stat
 import sqlite3
 import subprocess
 import time
+import errno as errno_mod
+import ssl
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request
@@ -26,6 +28,57 @@ class BudgetDeferred(URLError):
     def __init__(self, reason, retry_at=None):
         super().__init__(reason)
         self.retry_at = retry_at
+
+
+class TrustStoreUnavailable(OSError):
+    """No usable CA bundle. Verification stays enabled."""
+
+
+def trusted_https_context():
+    """Use the platform CA store. A python.org framework build ships none."""
+    context = ssl.create_default_context()
+    if context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname:
+        raise TrustStoreUnavailable("TLS verification is not intact")
+    if context.cert_store_stats().get("x509_ca", 0) > 0:
+        return context
+    bundle = Path("/etc/ssl/cert.pem")
+    try:
+        fd = os.open(bundle, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise TrustStoreUnavailable("system CA bundle is unavailable") from None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                or info.st_mode & 0o022 or not 1 <= info.st_size <= 2_000_000):
+            raise TrustStoreUnavailable("system CA bundle is unsafe")
+    finally:
+        os.close(fd)
+    try:
+        context.load_verify_locations(cafile=str(bundle))
+    except (OSError, ssl.SSLError):
+        raise TrustStoreUnavailable("system CA bundle was rejected") from None
+    if (context.cert_store_stats().get("x509_ca", 0) <= 0
+            or context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname):
+        raise TrustStoreUnavailable("system CA bundle did not enable verification")
+    return context
+
+
+def describe_transport_failure(exc):
+    """Classify a failed GitHub read without the raw response or secret text."""
+    reason = exc.reason if isinstance(exc, URLError) and not isinstance(exc, HTTPError) else exc
+    if isinstance(reason, ssl.SSLError) or isinstance(exc, ssl.SSLError):
+        return "GH-REST-TLS：TLS 证书校验失败，校验未关闭"
+    if isinstance(exc, TrustStoreUnavailable):
+        return "GH-REST-TLS：本机 Python 没有可用的系统证书库，证书校验仍开启"
+    if isinstance(exc, ValueError):
+        return "GH-REST-DATA：GitHub 回执不是有效 JSON"
+    number = getattr(reason, "errno", None)
+    if not isinstance(number, int):
+        number = getattr(exc, "errno", None)
+    name = errno_mod.errorcode.get(number, "") if isinstance(number, int) else ""
+    if name:
+        return "GH-REST-NETWORK：GitHub 连接失败（" + name + "）"
+    return "GH-REST-NETWORK：GitHub 请求失败或回执无效"
 
 
 def credentials():
