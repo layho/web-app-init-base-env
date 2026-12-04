@@ -175,3 +175,125 @@ class PromotionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AdmissionTests(unittest.TestCase):
+    def test_admission_gate_passes_without_macci_receipt_but_promotion_does_not(self):
+        pr, files, status, api = fixture()
+
+        def no_status_api(path, **kwargs):
+            if path.endswith("/commits/" + HEAD + "/statuses"):
+                return []
+            return api(path, **kwargs)
+        with patch.object(m, "api", side_effect=no_status_api):
+            self.assertEqual(m.admission_gate(REPO, 9, BASE, TARGET), HEAD)
+            m.deny("not_checked")
+            self.assertIsNone(m.promotion_gate(REPO, 9, BASE, TARGET))
+            self.assertEqual(m.last_reason, "macci_not_success_or_untrusted")
+
+    def test_admit_marks_ready_once_fully_validated(self):
+        pr, files, status, api = fixture()
+        with patch.object(m, "api", side_effect=api), \
+             patch.object(m, "graphql_ready", return_value=True) as ready:
+            self.assertTrue(m.admit(REPO, {"number": 9}, BASE, TARGET))
+            ready.assert_called_once_with("PR_12345")
+            self.assertEqual(m.last_reason, "admitted")
+
+    def test_admit_keeps_ready_pr_without_extra_writes(self):
+        pr, files, status, api = fixture()
+        ready_pr = {**pr, "draft": False}
+
+        def ready_api(path, **kwargs):
+            if path.endswith("/pulls/9"):
+                return ready_pr
+            return api(path, **kwargs)
+        with patch.object(m, "api", side_effect=ready_api), \
+             patch.object(m, "graphql_ready") as graphql:
+            self.assertTrue(m.admit(REPO, {"number": 9}, BASE, TARGET))
+            graphql.assert_not_called()
+
+    def test_admit_rejects_human_commit(self):
+        pr, files, status, api = fixture()
+
+        def human_api(path, **kwargs):
+            if path.endswith("/git/commits/" + HEAD):
+                return {"parents": [{"sha": BASE}, {"sha": "e" * 40}]}
+            return api(path, **kwargs)
+        with patch.object(m, "api", side_effect=human_api):
+            self.assertFalse(m.admit(REPO, {"number": 9}, BASE, TARGET))
+            self.assertEqual(m.last_reason, "source_parent_mismatch")
+
+    def test_safe_replace_closes_untested_scheduler_draft(self):
+        pr, files, status, api = fixture()
+        calls = []
+
+        def replace_api(path, **kwargs):
+            calls.append((path, kwargs.get("method")))
+            if path.endswith("/commits/" + HEAD + "/statuses"):
+                return []
+            if path.endswith("/pulls/9") and kwargs.get("method") == "PATCH":
+                return {"state": "closed"}
+            if path.endswith("/issues/9/comments"):
+                return {}
+            return api(path, **kwargs)
+        with patch.object(m, "api", side_effect=replace_api):
+            self.assertTrue(m.safe_replace(REPO, {"number": 9}, BASE, "f" * 40, "stale"))
+            self.assertIn(("/repos/" + REPO + "/issues/9/comments", "POST"), calls)
+            self.assertIn(("/repos/" + REPO + "/pulls/9", "PATCH"), calls)
+            self.assertEqual(m.last_reason, "replaced")
+
+    def test_safe_replace_never_closes_tested_or_ready_pr(self):
+        pr, files, status, api = fixture()
+        with patch.object(m, "api", side_effect=api):
+            self.assertFalse(m.safe_replace(REPO, {"number": 9}, BASE, "f" * 40, "stale"))
+            self.assertEqual(m.last_reason, "tested_or_in_flight")
+        ready_pr = {**pr, "draft": False}
+
+        def ready_api(path, **kwargs):
+            if path.endswith("/pulls/9"):
+                return ready_pr
+            return api(path, **kwargs)
+        with patch.object(m, "api", side_effect=ready_api):
+            self.assertFalse(m.safe_replace(REPO, {"number": 9}, BASE, "f" * 40, "stale"))
+            self.assertEqual(m.last_reason, "not_replacable_draft")
+
+    def test_safe_replace_keeps_current_target(self):
+        pr, files, status, api = fixture()
+        with patch.object(m, "api", side_effect=api):
+            self.assertFalse(m.safe_replace(REPO, {"number": 9}, BASE, TARGET, "stale"))
+            self.assertEqual(m.last_reason, "not_a_stale_target")
+
+    def test_safe_replace_closes_terminal_failure_of_older_target(self):
+        pr, files, status, api = fixture()
+        failed = [{"context": m.CONTEXT, "state": "failure",
+                   "creator": {"login": m.OWNER},
+                   "description": f"base={BASE} merge={MERGE} pytest-failed"}]
+        calls = []
+
+        def replace_api(path, **kwargs):
+            calls.append((path, kwargs.get("method")))
+            if path.endswith("/commits/" + HEAD + "/statuses"):
+                return failed
+            if path.endswith("/pulls/9") and kwargs.get("method") == "PATCH":
+                return {"state": "closed"}
+            if path.endswith("/issues/9/comments"):
+                return {}
+            return api(path, **kwargs)
+        with patch.object(m, "api", side_effect=replace_api):
+            self.assertTrue(m.safe_replace(REPO, {"number": 9}, BASE, "f" * 40, "failed-and-stale"))
+            self.assertIn(("/repos/" + REPO + "/pulls/9", "PATCH"), calls)
+            self.assertEqual(m.last_reason, "replaced")
+
+    def test_safe_replace_keeps_pending_test(self):
+        pr, files, status, api = fixture()
+        pending = [{"context": m.CONTEXT, "state": "pending",
+                    "creator": {"login": m.OWNER},
+                    "description": f"base={BASE} merge=unknown pending"}]
+
+        def pending_api(path, **kwargs):
+            if path.endswith("/commits/" + HEAD + "/statuses"):
+                return pending
+            return api(path, **kwargs)
+        with patch.object(m, "api", side_effect=pending_api):
+            self.assertFalse(m.safe_replace(REPO, {"number": 9}, BASE, "f" * 40, "stale"))
+            self.assertEqual(m.last_reason, "tested_or_in_flight")
