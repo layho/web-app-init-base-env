@@ -6,8 +6,6 @@ import { HostOpsTasks } from './HostOpsTasks'
 import type { TaskApi } from './HostOpsTasks'
 import { HostOpsPolicy, HostOpsModules } from './HostOpsEvidence'
 import type { EvidenceApi } from './HostOpsEvidence'
-import { AgentPool } from './AgentPool'
-import type { AgentPoolApi } from './AgentPool'
 import { HostServiceConsole } from './HostServiceConsole'
 import type { LocalServiceApi } from './HostServiceConsole'
 
@@ -21,7 +19,7 @@ const serviceNames: Record<string,string> = {
   'macci.publish':'Main 发布协调器', 'macci.receipts':'回执发送器', 'panel.merge':'Panel 合并协调器',
 }
 
-export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,agentApi,canManage}: {load: (signal: AbortSignal) => Promise<HostResponse>; taskApi:TaskApi;evidenceApi:EvidenceApi;serviceApi:LocalServiceApi;agentApi:AgentPoolApi;canManage:boolean}) {
+export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,canManage}: {load: (signal: AbortSignal) => Promise<HostResponse>; taskApi:TaskApi;evidenceApi:EvidenceApi;serviceApi:LocalServiceApi;canManage:boolean}) {
   const loader = useRef(load)
   loader.current = load
   const controller = useRef<AbortController | null>(null)
@@ -84,7 +82,7 @@ export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,agentApi,canMan
       <Space wrap><Tag color={state.color}>{state.label}</Tag><Button onClick={()=>void refresh()} loading={loading}>刷新状态</Button></Space>
     </Flex>
     {error && <Alert type="warning" showIcon message={error}/>}
-    {!canManage && <Alert type="info" showIcon message="当前仅可查看宿主状态，受控运维与 Agent 资源池需要宿主管理授权"/>}
+    {!canManage && <Alert type="info" showIcon message="当前仅可查看宿主状态，受控运维需要宿主管理授权"/>}
     <Tabs activeKey={tab} onChange={setTab} items={[
       {key:'overview',label:'运行概览',children:<Flex vertical gap="middle">
         {host?.state === 'stale' && <Alert type="warning" showIcon message="心跳已过期，下列数据为历史快照，并非当前运行证据"/>}
@@ -100,7 +98,6 @@ export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,agentApi,canMan
       {key:'services',label:'服务管理',children:tab==='services'?<HostServiceConsole api={serviceApi}/>:null},
       {key:'upgrade',label:'模块升级',children:tab==='upgrade'?<HostOpsModules api={evidenceApi}/>:null},
       {key:'records',label:'执行记录',children:tab==='records'?<HostOpsTasks api={taskApi} host={host?.host_id} online={host?.state==='online'} mode="records"/>:null},
-      {key:'agents',label:'Agent 资源池',children:tab==='agents'?<AgentPool api={agentApi}/>:null},
       {key:'security',label:'安全授权',children:tab==='security'?<HostOpsPolicy api={evidenceApi}/>:null},
     ].filter(item => canManage || item.key === 'overview')}/>
     <Typography.Text type="secondary">最近读取：{lastRead === null ? '未取得数据' : new Date(lastRead).toLocaleString('zh-CN',{hour12:false})} · 每15秒刷新一次</Typography.Text>
