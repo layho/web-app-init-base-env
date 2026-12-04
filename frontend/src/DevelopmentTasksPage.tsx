@@ -5,7 +5,7 @@ import { receiptPresentation, historicalPassLabel } from './macciReceiptView'
 import type { ReceiptDiagnostic, PreviousPass } from './macciReceiptView'
 import { AppstoreOutlined, UnorderedListOutlined, ReloadOutlined, UserOutlined, BranchesOutlined, ClockCircleOutlined, RightOutlined, PlusOutlined, ExclamationCircleOutlined, ThunderboltOutlined, MoreOutlined } from '@ant-design/icons'
 import './task-board.css'
-import { Alert, Button, Card, Descriptions, Drawer, Empty, Flex, Modal, Select, Input, Space, Table, Tag, Typography } from 'antd'
+import { Alert, Button, Card, Descriptions, Drawer, Empty, Flex, Modal, Popover, Select, Input, Space, Table, Tag, Typography } from 'antd'
 
 type LinkedPR = {number: number; head?:string|null; base?:string|null; delivery_state?: string; title?: string; url?: string; owner?: string; test?: {state?: string; started_at?: string; finished_at?: string; phase?: string}; merge_state?: string; merged_at?: string | null; merge_sha?: string | null; deployment?: {state?: string; at?: string | null}; conflict?: {blocked?: boolean}}
 type DevelopmentTask = {
@@ -434,15 +434,16 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
         {key:'blocked',tone:'blocked',label:'异常 / 受阻',count:displayMetrics?.blocked??0,icon:<ExclamationCircleOutlined/>,detail:'需要处理'},
       ].map(l=><button key={l.key} type="button" className={"task-kpi task-tone-"+l.tone+(filter===l.key?" is-selected":"")} aria-pressed={filter===l.key} onClick={()=>setFilter(filter===l.key?"current":l.key)}><span className="task-stat-label"><span>{l.label}</span><span className="task-stat-icon">{l.icon}</span></span><strong>{data?.synced_at?String(l.count).padStart(2,'0'):'—'}</strong><span className="task-stat-detail">{l.detail}</span></button>)}</div>
       <section className="task-delivery-panel" aria-label="开发与交付">
-      <div className="task-section-heading"><strong>开发与交付</strong><Tag>树形工作台</Tag></div>
+      <div className="task-section-heading"><span className="task-section-title"><strong>开发与交付</strong><Tag>{view==='list'?'树形视图':'看板'}</Tag></span>{view==='list'&&<Space wrap size={4} className="task-tree-actions"><Button type="text" size="small" onClick={()=>updateExpansion(expandableKeys(treeRows))}>全部展开</Button><Button type="text" size="small" onClick={()=>updateExpansion([])}>全部折叠</Button><Button type="text" size="small" onClick={()=>updateExpansion(errorKeys)}>展开异常</Button><Button type="text" size="small" onClick={()=>setTreeWidths([...defaultWidths])}>恢复列宽</Button></Space>}</div>
       <Space wrap className="task-toolbar">
         <Input.Search allowClear placeholder="搜索任务、PR、负责人、版本或状态" value={search} onChange={e=>{setSearch(e.target.value);setSearchExpanded(null)}} className="task-search"/>
-        <Select value={filter} onChange={setFilter} style={{width:155}} options={[
+        <Select value={filter} onChange={setFilter} aria-label="任务状态" style={{width:220}} options={[
           {value:'current',label:'当前任务'},{value:'all',label:'全部任务'},{value:'doing',label:'正在进行'},{value:'todo',label:'待开发'},{value:'active',label:'开发中'},
           {value:'blocked',label:'受阻 / 失败'},{value:'testing',label:'测试中'},{value:'review',label:'待验收 / 发布'},
           {value:'done',label:'已完成'},{value:'closed',label:'已关闭'}
         ]}/>
-        <Select aria-label="版本" value={version} onChange={setVersion} style={{minWidth:130}} options={[{value:'all',label:'全部版本'},...versions.map(v=>({value:v,label:v}))]}/>
+        <Select aria-label="版本" value={version} onChange={setVersion} style={{width:220}} options={[{value:'all',label:'全部版本'},...versions.map(v=>({value:v,label:v}))]}/>
+        <Popover trigger="click" placement="bottomRight" title="更多筛选和视图" content={<Space direction="vertical" className="task-advanced-filters" size={8}>
         <Select value={order} onChange={setOrder} style={{width:155}} options={[
           {value:'work',label:'当前工作优先'},{value:'updated',label:'最近更新优先'},
           {value:'number_desc',label:'编号从新到旧'},{value:'number_asc',label:'编号从旧到新'}
@@ -450,9 +451,9 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
         <Select aria-label="负责人" value={owner} onChange={setOwner} style={{minWidth:130}} options={[{value:"all",label:"全部负责人"},...owners.map(v=>({value:v,label:v}))]}/>
         <Select aria-label="优先级" value={urgency} onChange={setUrgency} style={{minWidth:110}} options={[{value:"all",label:"全部优先级"},...["P0","P1","P2","P3","未标记"].map(v=>({value:v,label:v}))]}/>
         <Space.Compact><Button aria-pressed={view==="board"} type={view==="board"?"primary":"default"} icon={<AppstoreOutlined/>} onClick={()=>setView("board")}>看板</Button><Button aria-pressed={view==="list"} type={view==="list"?"primary":"default"} icon={<UnorderedListOutlined/>} onClick={()=>setView("list")}>任务树</Button></Space.Compact>
-        <Typography.Text type="secondary">{visibleTasks.length} / {allTasks.length} 条</Typography.Text>
+        </Space>}><Button>更多筛选</Button></Popover>
+        <Typography.Text type="secondary" title={filter==='current'?'历史任务已隐藏；可通过状态筛选查看':'当前筛选结果 / 全部任务'}>{visibleTasks.length} / {allTasks.length} 条</Typography.Text>
       </Space>
-      {filter==='current'&&<Typography.Text type="secondary">历史任务已隐藏，可通过统计卡片或筛选查看。</Typography.Text>}
       {view==='board' ? <div className="task-board" aria-label="开发任务看板">
         {shownLanes.map(l=>{
           const items=visibleTasks.filter(t=>category(t)===l.key)
@@ -476,19 +477,20 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
             </div>
           </section>
         })}
-      </div> : <><Space wrap size={4}><Button size="small" onClick={()=>updateExpansion(expandableKeys(treeRows))}>全部展开</Button><Button size="small" onClick={()=>updateExpansion([])}>全部折叠</Button><Button size="small" onClick={()=>updateExpansion(errorKeys)}>展开异常</Button><Button size="small" onClick={()=>setTreeWidths([...defaultWidths])}>恢复列宽</Button><Typography.Text type="secondary">版本按标题明确标记分组；拖动列宽自动保存</Typography.Text></Space>
+      </div> : <>
       <Table<TreeRow> className="task-tree-table" rowKey="key" rowClassName={r=>'task-tree-'+r.kind} size="small" tableLayout="fixed" loading={loading} dataSource={treeRows} scroll={{x:treeWidths.reduce((a,b)=>a+b,0),y:520}} pagination={false}
         expandable={{expandedRowKeys:visibleExpanded,onExpandedRowsChange:keys=>updateExpansion(keys.map(String)),indentSize:14}}
         locale={{emptyText:'暂无匹配任务'}}
         columns={[
           {title:columnTitle('任务 / 交付记录',0),dataIndex:'title',width:treeWidths[0],render:(title:string,r)=> r.kind==='version'?<Typography.Text strong>{title}</Typography.Text>:<Space size={4} className="task-tree-title"><Tag>{r.kind==='task'?(r.task.source==='pr'?'代码':'任务'):r.kind==='pr'||r.kind==='reference'?'PR':r.kind==='candidate'?'候选':'记录'}</Tag><Button type="link" size="small" className="task-tree-title-button" title={title} onClick={()=>r.kind!=='task'&&r.tracked?setPRDetail(r.tracked.number):setTaskSelected(taskKey(r.task))}>{title}</Button></Space>},
           {title:columnTitle('负责人 / 执行者',1),width:treeWidths[1],render:(_,r)=>r.kind==='version'?'—':r.kind==='task'?r.task.owner||'未指定':r.kind==='pr'?r.pr?.owner||'未记录':r.kind==='test'&&r.tracked?.test.progress&&!r.tracked.test.progress.heartbeat_stale?'MacCI（有心跳）':'未记录'},
-          {title:columnTitle('当前阶段 / 动作',2),width:treeWidths[2],render:(_,r)=>r.kind==='version'?'—':r.kind==='candidate'?(candidateKey(r.pr?.head,r.pr?.base)?'HEAD / BASE 已记录':'缺少精确候选证据'):r.kind==='task'?<Flex vertical gap={2}><Tag color={statusColors[r.task.status]??'default'}>{r.task.delivery_status??r.task.status}</Tag>{r.task.note&&<Typography.Text type="secondary" ellipsis={{tooltip:r.task.note}}>{r.task.note}</Typography.Text>}</Flex>:r.kind==='test'?(r.tracked?.test.progress?.phase?progressLabels[r.tracked.test.progress.phase]??r.tracked.test.progress.phase:!data?.pr_tracking?.stale&&r.tracked?.test.previous_pass&&r.tracked.test.state==='unknown'?'旧证据失效 · 待重新测试':phaseLabels[r.pr?.test?.phase??'']??'未记录'):r.kind==='merge'?(mergeLabels[r.pr?.merge_state??'']??'未记录'):r.kind==='deploy'?(deployLabels[r.pr?.deployment?.state??'']??'未记录'):(mergeLabels[r.pr?.merge_state??'']??'未记录')},
+          {title:columnTitle('当前阶段 / 动作',2),width:treeWidths[2],render:(_,r)=>r.kind==='version'?'—':r.kind==='candidate'?(candidateKey(r.pr?.head,r.pr?.base)?'HEAD / BASE 已记录':'缺少精确候选证据'):r.kind==='task'?<div className="task-row-phase"><Tag color={statusColors[r.task.status]??'default'} title={r.task.delivery_status??r.task.status}>{r.task.delivery_status??r.task.status}</Tag>{r.task.note&&<Typography.Text type="secondary" ellipsis={{tooltip:r.task.note}}>{r.task.note}</Typography.Text>}</div>:r.kind==='test'?(r.tracked?.test.progress?.phase?progressLabels[r.tracked.test.progress.phase]??r.tracked.test.progress.phase:!data?.pr_tracking?.stale&&r.tracked?.test.previous_pass&&r.tracked.test.state==='unknown'?'旧证据失效 · 待重新测试':phaseLabels[r.pr?.test?.phase??'']??'未记录'):r.kind==='merge'?(mergeLabels[r.pr?.merge_state??'']??'未记录'):r.kind==='deploy'?(deployLabels[r.pr?.deployment?.state??'']??'未记录'):(mergeLabels[r.pr?.merge_state??'']??'未记录')},
           {title:columnTitle('测试',3),width:treeWidths[3],render:(_,r)=>r.kind==='version'||r.kind==='candidate'||r.kind==='reference'||r.kind==='merge'||r.kind==='deploy'?'—':r.tracked?receiptStatus(r.tracked,data?.pr_tracking?.stale??true):r.kind==='task'&&r.task.test_failures?.length?<Tag color="error" style={{whiteSpace:'normal'}}>{!data?.pr_tracking?.stale&&r.task.delivery_status==='测试回执已发 · 等待修复'?'测试回执已发 · 等待修复':'失败'}</Tag>:(()=>{const state=rowTestState(r.kind,r.task.test_state,r.pr?.test?.state);return state?(r.kind!=='task'&&state==='success'?<Tag color="warning">通过记录 · 未核实</Tag>:ciTag(state)):'—'})()},
           {title:columnTitle('交付',4),width:treeWidths[4],render:(_,r)=>r.kind==='version'||r.kind==='candidate'||r.kind==='reference'||r.kind==='test'||r.kind==='merge'?'—':r.kind==='deploy'?deliveryTag(r.pr?.deployment?.state):deliveryTag(r.kind==='task'?r.task.delivery_state:r.pr?.delivery_state)},
           {title:columnTitle('最近活动',5),width:treeWidths[5],render:(_,r)=>r.kind==='version'||r.kind==='candidate'?'—':formatDate(r.kind==='task'?r.task.updated_at:r.kind==='test'?r.pr?.test?.finished_at??r.pr?.test?.started_at??null:r.kind==='deploy'?r.pr?.deployment?.at??null:r.pr?.merged_at??null)},
           {title:columnTitle('操作',6),width:treeWidths[6],render:(_,r)=>r.kind==='version'?'—':<Button type="text" size="small" icon={<MoreOutlined/>} aria-label={'查看 '+r.title+' 详情'} onClick={()=>r.kind!=='task'&&r.tracked?setPRDetail(r.tracked.number):setTaskSelected(taskKey(r.task))}/>},
         ]}/></>}
+      {view==='list'&&<div className="task-tree-foot"><span>拖动列分隔线调整宽度 · 设置自动保存</span><span>版本按任务标题明确标记</span></div>}
       </section>
       <Space wrap size={8} className="task-sync-evidence"><Typography.Text type="secondary">运行 SHA：{data?.pr_tracking?.running_sha?.slice(0,10)??'未核实'} · 同步：{formatDate(data?.synced_at??null)}</Typography.Text><Tag color={data?.stale?'warning':'default'}>{!data?.synced_at?'尚未同步':data.stale?'数据过期':'最近记录'}</Tag><Button size="small" danger={healthBad} onClick={()=>setDiagnosticsOpen(true)}>同步及异常诊断</Button></Space>
       <div className="task-bottom-grid"><section className="foundation-overview-card" aria-label="最近活动"><div className="task-bottom-head"><h2>最近活动</h2><Tag>{data?.pr_tracking?.stale?'历史快照':'现有 PR 回执'}</Tag></div>{recentPRs.length?recentPRs.slice(0,3).map(p=><div className="foundation-activity-line" key={p.number}><span className="foundation-activity-icon"><ClockCircleOutlined/></span><div><Button type="link" size="small" className="task-recent-link" title={p.title} onClick={()=>setPRDetail(p.number)}>#{p.number} {p.title}</Button><small>{phaseLabels[p.test.phase??'']??ciLabels[p.test.state]??'未记录'} · {formatDate(p.test.finished_at??null)}</small></div></div>):<Typography.Text type="secondary">暂无可核实的测试结束记录</Typography.Text>}</section><section className="foundation-overview-card" aria-label="交付概况"><div className="task-bottom-head"><h2>交付概况</h2><Tag>最近 7 天 · 现有记录</Tag></div><Typography.Title level={3} style={{margin:'8px 0'}}>{data?.pr_tracking?.synced_at?recentWindow.length:'—'} <Typography.Text type="secondary">条 PR 测试结束记录</Typography.Text></Typography.Title><Typography.Text type="secondary">只统计当前快照中的 PR 最近测试结束时间，不等于完整运行次数。{data?.pr_tracking?.stale?'快照过期。':''}暂无完整历史趋势，暂不绘制图表。</Typography.Text></section></div>

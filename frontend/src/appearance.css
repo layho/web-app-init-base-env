@@ -73,9 +73,9 @@ html .task-tone-testing {--tone:var(--app-warning);--tint:var(--app-warn-bg);}
 html .task-tone-review {--tone:var(--app-violet);--tint:var(--app-violet-bg);}
 html .task-tone-done {--tone:var(--app-success);--tint:var(--app-good-bg);}
 html .task-tone-blocked {--tone:var(--app-error);--tint:var(--app-bad-bg);}
-html .workspace-content .task-kpi { background:var(--tint); border-color:var(--app-border); color:var(--app-ink); }
+html .workspace-content .task-kpi { background:linear-gradient(145deg,var(--app-surface),var(--app-header)); color:var(--app-ink); }
 html .workspace-content .task-kpi:hover, html .workspace-content .task-kpi.is-selected { border-color:var(--tone); }
-html .workspace-content .task-kpi strong { color:var(--tone); }
+html .workspace-content .task-kpi strong { color:var(--app-ink); }
 html .task-blocked { background:var(--tint); color:var(--tone); }
 html .workspace-content .v2-board-metrics article { background:var(--app-surface); border-color:var(--app-border); color:var(--app-ink); }
 html .workspace-content .v2-board-metrics article:nth-child(1),html .workspace-content .v2-board-metrics article:nth-child(2){background:var(--app-accent-bg)}

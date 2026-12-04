@@ -119,3 +119,20 @@ html[data-table-density="comfortable"] .task-tree-table :is(.task-tree-pr,.task-
 .task-bottom-head h2{margin:0;font-size:15px}
 .task-recent-link{display:block;text-overflow:ellipsis;white-space:nowrap;overflow:hidden;max-width:100%;padding-inline:0}
 @container(max-width:600px){.task-bottom-grid{grid-template-columns:1fr}}
+
+/* Keep the original motion prototype hierarchy without removing existing filters. */
+html .workspace-content .task-page>.ant-card-head{padding:0 0 10px}
+.task-section-heading{justify-content:space-between;flex-wrap:wrap}
+.task-section-title{display:flex;align-items:center;gap:8px}
+.task-tree-actions{margin-inline-start:auto}
+.task-delivery-panel .task-toolbar{width:100%;justify-content:flex-start}
+.task-toolbar .ant-space-item:last-child{margin-inline-start:auto}
+.task-search{width:min(220px,100%)}
+.task-advanced-filters .ant-select{width:100%!important;min-width:180px!important}
+.task-row-phase{display:flex;align-items:center;gap:6px;min-width:0}
+.task-row-phase .ant-tag{flex:0 1 auto;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.task-row-phase .ant-typography{min-width:0;flex:1 1 0}
+.task-tree-table .ant-table-tbody>tr>td{padding-block:5px}
+.task-tree-table .task-tree-title-button{color:var(--app-ink);font-weight:550}
+.task-tree-foot{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:10px 16px;color:var(--app-muted);font-size:11px;border-top:1px solid var(--app-border)}
+@container(max-width:600px){.task-tree-actions{margin-inline-start:0}.task-toolbar .ant-space-item:last-child{margin-inline-start:0}.task-row-phase{gap:4px}}
