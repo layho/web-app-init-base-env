@@ -666,7 +666,8 @@ def active_snapshot(data):
                            "synced_at":latest.isoformat(),"prs":rows})
         result["active_synced_at"] = raw["synced_at"]
         result["history_synced_at"] = data.get("synced_at")
-        result["stale"] = (datetime.now(timezone.utc)-latest).total_seconds()>120
+        # A recent history scan must not conceal an expired active observation.
+        result["stale"] = (datetime.now(timezone.utc)-stamp).total_seconds()>120
         return result
     except (OSError, ValueError, TypeError, KeyError):
         return data
