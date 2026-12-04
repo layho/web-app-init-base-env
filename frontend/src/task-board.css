@@ -68,3 +68,16 @@
 .workspace-content .task-heading small { color: #aeb8c5; }
 .workspace-content .task-tile-title { color: #e8eaed !important; }
 .workspace-content .task-meta, .workspace-content .task-stage { color: #aeb8c5; }
+
+.task-tree-table .ant-table-thead>tr>th{position:relative;padding:8px 12px}
+.task-tree-table .ant-table-tbody>tr>td{padding:8px 12px;height:50px;overflow:hidden}
+.task-tree-table .task-tree-version>td{height:38px;background:var(--app-subtle);font-weight:600}
+.task-tree-table .task-tree-pr>td,.task-tree-table .task-tree-candidate>td,.task-tree-table .task-tree-test>td{height:43px}
+.task-tree-header{display:block;min-width:0;padding-right:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.task-tree-resizer{position:absolute;z-index:4;right:0;top:5px;bottom:5px;width:12px;cursor:col-resize;touch-action:none;user-select:none}
+.task-tree-resizer:after{content:'';position:absolute;right:4px;top:0;bottom:0;border-right:1px solid var(--app-border)}
+.task-tree-resizer:hover:after,.task-tree-resizer:focus-visible:after{border-right:2px solid var(--app-primary)}
+.task-tree-title{display:inline-flex;max-width:calc(100% - 32px);vertical-align:middle;min-width:0}
+.task-tree-title .ant-space-item:last-child{min-width:0;overflow:hidden}
+.task-tree-title-button{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding-inline:0;text-align:left}
+.task-tree-table .ant-tag{max-width:100%;overflow-wrap:anywhere;margin-inline-end:0}
