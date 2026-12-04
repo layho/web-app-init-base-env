@@ -44,7 +44,8 @@ def test_root_pinned_target_reader_uid_and_schema(tmp_path, monkeypatch):
     tmp_path.chmod(0o700)
     _root_owned_temp_ancestors(monkeypatch, tmp_path, os.getuid())
     path = tmp_path / "macci-target.json"
-    expected = _write_target(path)
+    # The dedicated Preview account is uid 487. The rejection must still hold there.
+    expected = _write_target(path, service_uid=1 if os.getuid() != 1 else 2)
     host = tmp_path / "host-id"
     host.write_text(expected["host_id"] + "\n")
     host.chmod(0o444)
