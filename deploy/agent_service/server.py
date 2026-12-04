@@ -48,6 +48,7 @@ HOST_ROUTES = {
     ("POST", "/v1/execution/grant"): ("controller", execution.allow, ("agent", "project", "environment", "enabled")),
     ("POST", "/v1/execution/request"): ("application", execution.request_development, ("sequence",)),
     ("POST", "/v1/execution/claim"): ("executor", execution.claim, ()),
+    ("POST", "/v1/execution/quota"): ("executor", execution.report_quota, ("windows",)),
     ("POST", "/v1/execution/heartbeat"): ("executor", execution.heartbeat, ("id", "generation", "lease", "session")),
     ("POST", "/v1/execution/integrate"): ("application", execution.request_integration, ("id", "base")),
     ("POST", "/v1/execution/defer"): ("executor", execution.defer, ("id", "generation", "lease", "reason")),

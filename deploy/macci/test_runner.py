@@ -1,3 +1,4 @@
+import json
 import tempfile
 import os
 from pathlib import Path
@@ -70,7 +71,10 @@ class RunnerTests(unittest.TestCase):
                     self.assertEqual(runner.main(), 0)
                     if requested_base == BASE:
                         test.assert_called_once()
-                        self.assertEqual(status.call_args.args[-2:], ("success", "passed"))
+                        self.assertEqual(status.call_args.args[-2:], (None, "pending"))
+                        saved = json.loads(next((root / "report-outbox").glob("*.json")).read_text())
+                        self.assertEqual((saved["state"], saved["phase"]), ("success", "passed"))
+                        self.assertIs(saved["terminal_pending"], True)
                     else:
                         test.assert_not_called()
 
@@ -183,7 +187,10 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(managed.persist.call_count, int(expected == "managed"))
                 self.assertEqual(managed.resolve.call_count, int(expected != "owner"))
                 if expected == "owner":
-                    self.assertEqual(status.call_args.args[-2:], ("success", "passed"))
+                    self.assertEqual(status.call_args.args[-2:], (None, "pending"))
+                    saved = json.loads(next((root / "report-outbox").glob("*.json")).read_text())
+                    self.assertEqual((saved["state"], saved["phase"]), ("success", "passed"))
+                    self.assertIs(saved["terminal_pending"], True)
 
     def test_managed_fallback_is_limited_to_foundation_owner_ordinary_branches(self):
         candidate = pr()

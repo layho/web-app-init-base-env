@@ -105,6 +105,62 @@ def test_collect_normal_app_prs_exact_main_without_cross_repo():
     assert all("/repos/" + repo + "/" in u for u in calls)
 
 
+def test_known_merge_candidate_rejects_a_different_terminal_status():
+    repo = "layho/web-app-init-base-env"
+    other = "d" * 40
+    def github(method, path, data=None):
+        if path.endswith("/branches/preview"):
+            return {"commit": {"sha": B}}
+        if "/pulls?" in path:
+            return [{"number": 11, "title": "Exact merge", "state": "open",
+                     "base": {"ref": "preview", "sha": B},
+                     "head": {"sha": H, "repo": {"full_name": repo}},
+                     "draft": False, "merged_at": None, "merge_commit_sha": other}]
+        if path.endswith("/pulls/11"):
+            return {"number": 11, "title": "Exact merge", "state": "open",
+                    "base": {"ref": "preview", "sha": B},
+                    "head": {"sha": H, "repo": {"full_name": repo}},
+                    "draft": False, "merged_at": None, "merge_commit_sha": other,
+                    "mergeable": True, "mergeable_state": "clean",
+                    "user": {"login": "layho"}}
+        if path.endswith("/statuses?per_page=100"):
+            wrong = status("success", "2026-11-22T03:15:20Z", merge=M)
+            exact = status("failure", "2026-11-22T03:16:20Z", merge=other, phase="pytest-failed")
+            wrong["creator"] = exact["creator"] = {"login": "layho"}
+            return [wrong, exact]
+        if path.endswith("/comments?per_page=100"):
+            return []
+        raise AssertionError(path)
+    rows = p.collect(github, repo, "preview")
+    assert rows[0]["test"]["state"] == "failure"
+    assert rows[0]["test"]["tested_merge"] == other
+
+
+def test_known_merge_candidate_does_not_revive_a_different_status():
+    repo = "layho/web-app-init-base-env"
+    other = "d" * 40
+    def github(method, path, data=None):
+        if path.endswith("/branches/preview"):
+            return {"commit": {"sha": B}}
+        if "/pulls?" in path:
+            return [{"number": 12, "state": "open", "base": {"ref": "preview", "sha": B},
+                     "head": {"sha": H, "repo": {"full_name": repo}},
+                     "draft": False, "merged_at": None, "merge_commit_sha": other}]
+        if path.endswith("/pulls/12"):
+            return {"number": 12, "title": "Stale success", "state": "open",
+                    "base": {"ref": "preview", "sha": B},
+                    "head": {"sha": H, "repo": {"full_name": repo}},
+                    "draft": False, "merged_at": None, "merge_commit_sha": other,
+                    "mergeable": True, "mergeable_state": "clean"}
+        if path.endswith("/statuses?per_page=100"):
+            stale = status("success", "2026-11-22T03:15:20Z", merge=M)
+            stale["creator"] = {"login": "layho"}
+            return [stale]
+        raise AssertionError(path)
+    rows = p.collect(github, repo, "preview")
+    assert rows[0]["test"]["state"] == "unknown"
+
+
 def test_tracking_cache_never_leaks_another_application(tmp_path, monkeypatch):
     import json
     monkeypatch.setattr(p, "CACHE", tmp_path / "tracking.json")

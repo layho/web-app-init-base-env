@@ -46,11 +46,24 @@ def run_launchctl(*args):
                           capture_output=True, text=True, timeout=15 if args and args[0] == "kickstart" else 4, check=False)
 
 
+def diagnostic_domains():
+    """Read-only probes of fixed labels; never grant cross-user actions."""
+    uid = os.getuid()
+    domains = [f"gui/{uid}", "system", f"user/{uid}"]
+    try:
+        console_uid = os.stat("/dev/console").st_uid
+        if console_uid > 0 and console_uid != uid:
+            domains.extend((f"gui/{console_uid}", f"user/{console_uid}"))
+    except OSError:
+        pass
+    return domains
+
+
 def probe(labels):
     """Never return launchctl environment or raw command arguments."""
     unknown = False
     for label in labels:
-        for domain in (f"gui/{os.getuid()}", "system"):
+        for domain in diagnostic_domains():
             target = f"{domain}/{label}"
             try:
                 result = run_launchctl("print", target)

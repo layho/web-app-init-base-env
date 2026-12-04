@@ -60,6 +60,9 @@ CREATE TABLE IF NOT EXISTS executor_presence (
 CREATE TABLE IF NOT EXISTS executor_account_cooldowns (
     account TEXT PRIMARY KEY REFERENCES accounts(id), until_epoch INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS executor_account_quota (
+    account TEXT PRIMARY KEY REFERENCES accounts(id), observed INTEGER NOT NULL, windows TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS execution_activity (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT, execution INTEGER NOT NULL REFERENCES executions(id),
     stage TEXT NOT NULL, timestamp INTEGER NOT NULL
@@ -151,6 +154,10 @@ def handoff(db, project, env, expected, owner):
         raise ServiceError(409, "development owner changed")
     busy = db.execute(
         """SELECT 1 FROM executions e LEFT JOIN execution_checks c ON c.execution=e.id
+           LEFT JOIN executor_presence presence ON presence.agent=e.agent
+           LEFT JOIN agents a ON a.id=e.agent
+           LEFT JOIN executor_account_cooldowns cooldown ON cooldown.account=a.account
+           LEFT JOIN executor_account_quota quota ON quota.account=a.account
            WHERE e.project=? AND e.environment=? AND (
              e.state IN ('pending','leased') OR (c.delivered=0 AND NOT EXISTS (
                SELECT 1 FROM executions newer JOIN execution_checks proof ON proof.execution=newer.id
@@ -396,6 +403,38 @@ def note_presence(db, agent, now):
     )
 
 
+def report_quota(db, principal, windows):
+    """Only the authenticated Codex executor can report its registered account."""
+    config = db.execute("SELECT account, vendor FROM agents WHERE id=? AND enabled=1",
+                        (principal.agent,)).fetchone()
+    if config is None or config["vendor"] != "codex":
+        raise ServiceError(403, "quota reporter is not an enabled Codex instance")
+    if not isinstance(windows, list) or len(windows) > 2:
+        raise ServiceError(400, "invalid quota windows")
+    clean = []
+    for item in windows:
+        if not isinstance(item, dict) or set(item) != {"used_percent", "window_minutes", "resets_at"}:
+            raise ServiceError(400, "invalid quota window")
+        used, minutes, reset = (item[k] for k in ("used_percent", "window_minutes", "resets_at"))
+        if (type(used) not in (int, float) or not 0 <= used <= 100
+                or type(minutes) is not int or not 0 < minutes <= 525600
+                or type(reset) is not int or not 0 < reset < 2**53):
+            raise ServiceError(400, "invalid quota values")
+        clean.append(item)
+    now = int(time.time())
+    db.execute("""INSERT INTO executor_account_quota VALUES (?, ?, ?)
+               ON CONFLICT(account) DO UPDATE SET observed=excluded.observed, windows=excluded.windows""",
+               (config["account"], now, json.dumps(clean)))
+    exhausted_until = max((item["resets_at"] for item in clean
+                           if item["used_percent"] >= 100 and item["resets_at"] > now), default=0)
+    if exhausted_until:
+        db.execute("""INSERT INTO executor_account_cooldowns VALUES (?, ?)
+                   ON CONFLICT(account) DO UPDATE SET until_epoch=MAX(until_epoch, excluded.until_epoch)""",
+                   (config["account"], exhausted_until))
+    note_presence(db, principal.agent, now)
+    return {"observed": now}
+
+
 def claim(db, principal, guard_root=None):
     now = int(time.time())
     if guard_root is not None:
@@ -591,8 +630,14 @@ def pending_checks(db, principal):
 def activity(db, principal):
     rows = db.execute(
         """SELECT e.id, e.task, e.state, e.agent, e.session, e.reason,
-                  e.generation, e.expires, c.head AS checked_head, c.delivered
+                  e.generation, e.expires, c.head AS checked_head, c.delivered,
+                  presence.seen AS heartbeat_at, cooldown.until_epoch AS quota_retry_at,
+                  quota.observed AS quota_observed_at, quota.windows AS quota_windows_json
            FROM executions e LEFT JOIN execution_checks c ON c.execution=e.id
+           LEFT JOIN executor_presence presence ON presence.agent=e.agent
+           LEFT JOIN agents a ON a.id=e.agent
+           LEFT JOIN executor_account_cooldowns cooldown ON cooldown.account=a.account
+           LEFT JOIN executor_account_quota quota ON quota.account=a.account
            WHERE e.project=? AND e.environment=? ORDER BY e.id DESC LIMIT 50""",
         (principal.project, principal.environment),
     ).fetchall()
@@ -601,7 +646,13 @@ def activity(db, principal):
            JOIN executions e ON e.id=a.execution WHERE e.project=? AND e.environment=?
            ORDER BY a.sequence DESC LIMIT 100""", (principal.project, principal.environment),
     )
-    return {"executions": [dict(row) for row in rows], "logs": [dict(row) for row in logs]}
+    executions = []
+    for row in rows:
+        item = dict(row)
+        raw = item.pop("quota_windows_json")
+        item["quota_windows"] = json.loads(raw) if raw else []
+        executions.append(item)
+    return {"executions": executions, "logs": [dict(row) for row in logs]}
 
 
 def feedback_activity(db, principal):

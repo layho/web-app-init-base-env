@@ -120,3 +120,17 @@ def test_missing_independent_preview_service_not_reported_as_healthy(monkeypatch
     assert row["interval_seconds"] is None
     assert "测试通过后直接触发" in row["action_reason"]
     assert row["action"] is None
+
+
+def test_foreign_console_domain_is_diagnostic_only(monkeypatch):
+    uid = os.getuid()
+    other = uid + 1000
+    monkeypatch.setattr(console, "diagnostic_domains", lambda: [f"gui/{uid}", "system", f"user/{uid}", f"gui/{other}"])
+    def probe(*args):
+        if args[1] == f"gui/{other}/com.layho.macci":
+            return SimpleNamespace(returncode=0, stdout="state = running\npid = 42", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="could not find service")
+    monkeypatch.setattr(console, "run_launchctl", probe)
+    row = console.probe(("com.layho.macci",))
+    assert row["state"] == "running"
+    assert console.action_for("macci", row)[0] is None

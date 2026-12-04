@@ -227,7 +227,9 @@ def candidate_update_details(running_sha):
             continue
         result[sha] = {"number": number, "title": str(row.get("title") or "")[:300],
                        "url": f"https://github.com/layho/web-app-init-base-env/pull/{number}",
-                       "test_state": (row.get("test") or {}).get("state")}
+                       "test_state": (row.get("test") or {}).get("state"),
+                       "published_in_main": row.get("published_in_main") is True,
+                       "acceptance_decision": (row.get("acceptance") or {}).get("decision")}
     if release_acceptance.enabled():
         try:
             # The association endpoint may also list unrelated containing PRs.
@@ -254,6 +256,32 @@ def candidate_update_details(running_sha):
     return result
 
 
+def deployed_version_metadata(shas):
+    """Read version metadata from exact locally available commits, without fetching."""
+    import re
+    root = Path(__file__).resolve().parents[1]
+    result = {}
+    for sha in dict.fromkeys(shas):
+        if not pr_tracking.valid_sha(sha):
+            continue
+        try:
+            entry = subprocess.run(
+                ["git", "-C", str(root), "cat-file", "-s", f"{sha}:app/release_notes.json"],
+                capture_output=True, text=True, timeout=2, check=True)
+            if not 0 < int(entry.stdout.strip()) <= 1048576:
+                continue
+            raw = subprocess.run(
+                ["git", "-C", str(root), "show", f"{sha}:app/release_notes.json"],
+                capture_output=True, text=True, timeout=2, check=True)
+            notes = json.loads(raw.stdout)
+            version = notes[0]["version"]
+            if isinstance(version, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+-]{0,39}", version):
+                result[sha] = version
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError):
+            continue
+    return result
+
+
 @app.get("/api/release-notes", dependencies=[Depends(authorize)])
 def release_notes(response: Response):
     response.headers["Cache-Control"] = "no-store"
@@ -272,13 +300,18 @@ def release_notes(response: Response):
         block_reason = deployment_block_reason(running_sha)
         if block_reason:
             readiness.update(ready=False, reason=block_reason)
+    updates = candidate_update_details(running_sha)
+    versions = deployed_version_metadata([running_sha, acceptance.get("main_sha"),
+                                          readiness.get("preview_sha"),
+                                          *(row["sha"] for row in deployments)])
     return {
         "version": app.version,
         "running_sha": running_sha,
+        "versions_by_sha": versions,
         "releases": releases,
         "deployments": deployments,
         "candidate_mode": os.getenv("APP_BASE_PREVIEW") == "1",
-        "candidate_updates": candidate_update_details(running_sha),
+        "candidate_updates": updates,
         "acceptance": {**acceptance, **readiness, "ready": readiness["ready"] and acceptance.get("state") == "not_requested" and "is_published" in acceptance},
     }
 
@@ -375,6 +408,8 @@ def list_development_tasks(response: Response, refresh: bool = False):
         except (OSError, ValueError, TypeError, KeyError):
             pass
         result["pr_tracking"] = pr_tracking.active_snapshot(result["pr_tracking"])
+        if result["active_refresh_status"].get("state") == "failed":
+            result["pr_tracking"]["stale"] = True
         # Draft authority differs by repository, but the shared manual
         # MacCI toolbar is available to explicitly allowlisted app workers.
         result["pr_tracking"]["manual_actions_available"] = manual_pr_actions.configured()
