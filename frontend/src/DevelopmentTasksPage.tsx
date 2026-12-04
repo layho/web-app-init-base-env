@@ -339,7 +339,6 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
   const allTasks=data?.tasks ?? []
   const versions=[...new Set(allTasks.map(t=>versionLabel(t.title)))].sort(compareVersions)
   const displayMetrics=workspaceDisplayMetrics(data)
-  const counts=allTasks.reduce<Record<string,number>>((acc,t)=>{const key=category(t);acc[key]=(acc[key]??0)+1;return acc},{})
   const timestamp=(t:DevelopmentTask)=>{const ts=Date.parse(t.updated_at ?? '');return Number.isFinite(ts)?ts:0}
   const visibleTasks = [...allTasks].filter(t => {
     const c=category(t)
@@ -393,7 +392,6 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
   const recentPRs=[...(data?.pr_tracking?.prs??[])].filter(p=>Number.isFinite(Date.parse(p.test.finished_at??''))).sort((a,b)=>Date.parse(b.test.finished_at!)-Date.parse(a.test.finished_at!))
   const recentWindow=recentPRs.filter(p=>{const age=Date.now()-Date.parse(p.test.finished_at!);return age>=0&&age<=7*24*60*60*1000})
   const tasks = <Flex vertical gap={8} className="task-dashboard">
-      <Space wrap size={8} className="task-sync-evidence"><Typography.Text type="secondary">运行 SHA：{data?.pr_tracking?.running_sha?.slice(0,10)??'未核实'} · 同步：{formatDate(data?.synced_at??null)}</Typography.Text><Tag color={data?.stale?'warning':'default'}>{!data?.synced_at?'尚未同步':data.stale?'数据过期':'最近记录'}</Tag><Button size="small" danger={healthBad} onClick={()=>setDiagnosticsOpen(true)}>同步及异常诊断</Button></Space>
       {cooling && retryAt && <Alert type="warning" showIcon message="GitHub API 冷却中，继续显示最近记录" description={'预计 ' + new Date(retryAt * 1000).toLocaleString() + ' 自动恢复同步'}/>}
       {activeSync?.state==='failed'&&<Alert type="error" showIcon message="活跃任务同步失败 · 保留已有记录" description={activeSync.reason??'原因未记录'} action={<Button size="small" disabled={cooling} onClick={onRefresh}>重试同步</Button>}/>}
       {(sync?.state==='failed'||sync?.state==='interrupted')&&<Alert type="error" showIcon message="历史任务同步失败 · 保留已有记录" description={sync.reason??'同步中断，原因未记录'} action={<Button size="small" disabled={cooling} onClick={onRefresh}>重试同步</Button>}/>}
@@ -485,6 +483,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
           {title:columnTitle('操作',6),width:treeWidths[6],render:(_,r)=>r.kind==='version'?'—':<Button type="text" size="small" icon={<MoreOutlined/>} aria-label={'查看 '+r.title+' 详情'} onClick={()=>r.kind!=='task'&&r.tracked?setPRDetail(r.tracked.number):setTaskSelected(taskKey(r.task))}/>},
         ]}/></>}
       </section>
+      <Space wrap size={8} className="task-sync-evidence"><Typography.Text type="secondary">运行 SHA：{data?.pr_tracking?.running_sha?.slice(0,10)??'未核实'} · 同步：{formatDate(data?.synced_at??null)}</Typography.Text><Tag color={data?.stale?'warning':'default'}>{!data?.synced_at?'尚未同步':data.stale?'数据过期':'最近记录'}</Tag><Button size="small" danger={healthBad} onClick={()=>setDiagnosticsOpen(true)}>同步及异常诊断</Button></Space>
       <div className="task-bottom-grid"><section className="foundation-overview-card" aria-label="最近活动"><div className="task-bottom-head"><h2>最近活动</h2><Tag>{data?.pr_tracking?.stale?'历史快照':'现有 PR 回执'}</Tag></div>{recentPRs.length?recentPRs.slice(0,3).map(p=><div className="foundation-activity-line" key={p.number}><span className="foundation-activity-icon"><ClockCircleOutlined/></span><div><Button type="link" size="small" className="task-recent-link" title={p.title} onClick={()=>setPRDetail(p.number)}>#{p.number} {p.title}</Button><small>{phaseLabels[p.test.phase??'']??ciLabels[p.test.state]??'未记录'} · {formatDate(p.test.finished_at??null)}</small></div></div>):<Typography.Text type="secondary">暂无可核实的测试结束记录</Typography.Text>}</section><section className="foundation-overview-card" aria-label="交付概况"><div className="task-bottom-head"><h2>交付概况</h2><Tag>最近 7 天 · 现有记录</Tag></div><Typography.Title level={3} style={{margin:'8px 0'}}>{data?.pr_tracking?.synced_at?recentWindow.length:'—'} <Typography.Text type="secondary">条 PR 测试结束记录</Typography.Text></Typography.Title><Typography.Text type="secondary">只统计当前快照中的 PR 最近测试结束时间，不等于完整运行次数。{data?.pr_tracking?.stale?'快照过期。':''}暂无完整历史趋势，暂不绘制图表。</Typography.Text></section></div>
     </Flex>
   return <Card className="task-page" title={<div className="task-heading"><span className="task-eyebrow">WORKSPACE / 开发交付</span><strong>开发任务</strong><small>一个工作台，追踪需求、开发、测试与交付。</small></div>} extra={<Space wrap><Button icon={<ReloadOutlined/>} onClick={onRefresh} loading={loading} disabled={syncing || cooling}>{cooling ? "额度冷却中" : syncing ? "同步中" : "立即同步"}</Button><Button type="primary" icon={<PlusOutlined/>} onClick={onNewRequirement}>提交需求</Button></Space>}>
