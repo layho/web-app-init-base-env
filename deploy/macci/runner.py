@@ -1540,20 +1540,18 @@ def main():
                                 unchanged = False
                             if not unchanged or (state == 'success' and merge != expected_merge):
                                 state, detail = 'error', 'ref-changed'
-                            status(token, repo, head, base, expected_merge, state, detail)
-                            # The heartbeat thread is stopped before the terminal status.
-                            finish_progress(token, repo, head, base, expected_merge, state)
-                            if request_matches:
-                                finish_preview_manual_request(request)
+                            # Persist failure diagnostics before any remote status write.
                             if state != "success":
                                 report={"schema":1,"repository":repo,"pr":pr["number"],"head":head,"base":base,"merge":expected_merge,
                                         "run_id":run_id,"state":state,"phase":detail,"started_at":int(started),
                                         "finished_at":int(time.time()),"failures":diagnostic if detail!="ref-changed" else []}
-                                try:
-                                    save_report(report)
-                                    deliver_pending_reports(token)
-                                except (OSError,ValueError,TypeError):
-                                    print("MacCI report unavailable; local test log retained",flush=True)
+                                save_report(report)
+                            status(token, repo, head, base, expected_merge, state, detail)
+                            finish_progress(token, repo, head, base, expected_merge, state)
+                            if request_matches:
+                                finish_preview_manual_request(request)
+                            if state != "success":
+                                deliver_pending_reports(token)
                     if state == "success" and foundation and latest.get("draft") is False:
                         # Run the installed trusted coordinator immediately, not candidate code.
                         coordinator = Path(__file__).resolve().with_name("merge_preview.py")
