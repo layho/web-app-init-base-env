@@ -293,17 +293,19 @@ function PRTrackingPage({data, tasks, onRefresh, cooling, onReleaseDraft, onRequ
   </Flex>
 }
 
-export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequirement, rememberTree, onReleaseDraft, onRequestRepair, failureApi }: {
+export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequirement, rememberTree, taskJump, onReleaseDraft, onRequestRepair, failureApi }: {
   failureApi: FailureApi
   data: TaskSnapshot | null
   loading: boolean
   onRefresh: () => void
   onNewRequirement: () => void
   rememberTree?: boolean
+  taskJump?: {key:string;sequence:number}|null
   onReleaseDraft: (number: number, head: string) => Promise<void>
   onRequestRepair: (number: number, head: string, base: string) => Promise<{url: string; created: boolean}>
 }) {
   const [taskSelected, setTaskSelected] = useState<string | null>(null)
+  useEffect(()=>{if(taskJump)setTaskSelected(taskJump.key)},[taskJump])
   const [filter, setFilter] = useState('current')
   const [search, setSearch] = useState('')
   const [order,setOrder]=useState('number_desc')
@@ -532,7 +534,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
         {!selectedTask.prs?.length && <Alert type="info" showIcon message="尚未找到明确关联的 PR"
           description="不会根据任务标题或编号猜测关联关系。代码提交需明确填写所对应的 Issue 编号。" />}
         <Typography.Link href={selectedTask.url} target="_blank" rel="noreferrer">查看原始任务记录</Typography.Link>
-      </Flex> : <Empty description="没有可显示的任务" />}
+      </Flex> : <Empty description="任务记录已更新或暂不可用" />}
     </Drawer>
   </Card>
 }

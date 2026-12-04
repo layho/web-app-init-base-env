@@ -183,3 +183,16 @@ html .workspace-shell .workspace-header{background:color-mix(in srgb,var(--app-h
 html .workspace-shell .workspace-menu .ant-menu-item{min-height:42px;line-height:42px;border-radius:11px}
 html .workspace-shell .workspace-menu .ant-menu-item-group-title{font-size:10px;letter-spacing:.11em;color:var(--app-muted);font-weight:600;padding:16px 10px 7px}
 @media(max-width:900px){html .workspace-shell .workspace-sider .ant-layout-sider-children{padding:17px 8px}html .workspace-shell .workspace-sider .ant-menu-item-group-title{display:none}html .workspace-shell .workspace-sider .ant-menu-item{width:100%;margin-inline:0;padding-inline:0!important;justify-content:center}html .workspace-shell .workspace-sider .ant-menu-title-content{display:none}}
+
+.foundation-quick-trigger{display:flex;align-items:center;gap:8px;min-width:165px;max-width:225px;padding:9px 11px;border-radius:10px;border:1px solid var(--app-border);background:var(--app-subtle);color:var(--app-muted);box-shadow:inset 1px 2px 4px var(--app-shade);cursor:pointer}
+.foundation-quick-trigger>span{flex:1;text-align:left;white-space:nowrap}
+.foundation-quick-trigger kbd{font:10px ui-monospace,monospace;background:var(--app-surface);border:1px solid var(--app-border);border-radius:4px;padding:1px 4px}
+.foundation-quick-results{display:grid;gap:5px;max-height:min(340px,55vh);overflow:auto;margin-top:12px}
+.foundation-quick-results>small{color:var(--app-muted);font-size:11px;padding:6px}
+.foundation-quick-results>button{display:flex;align-items:center;justify-content:space-between;gap:9px;min-width:0;padding:10px 12px;border:1px solid transparent;border-radius:9px;text-align:left;background:transparent;color:var(--app-ink);cursor:pointer}
+.foundation-quick-results>button:hover,.foundation-quick-results>button:focus-visible{background:var(--app-subtle);border-color:var(--app-border)}
+.foundation-quick-results>button>span:first-child{min-width:0}
+.foundation-quick-results strong,.foundation-quick-results small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.foundation-quick-results strong{font-weight:550}.foundation-quick-results small{color:var(--app-muted);font-size:11px}
+@media(max-width:1200px){.foundation-quick-trigger{min-width:0}.foundation-quick-trigger kbd{display:none}}
+@media(max-width:900px){.foundation-quick-trigger>span{display:none}.foundation-quick-trigger{width:36px;height:36px;justify-content:center;padding:0}}

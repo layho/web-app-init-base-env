@@ -1,21 +1,31 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { LogoutOutlined, MenuOutlined, SettingOutlined, UserOutlined, QuestionCircleOutlined } from '@ant-design/icons'
-import { Button, Drawer, Dropdown, Layout, Menu, Space } from 'antd'
+import { LogoutOutlined, MenuOutlined, SettingOutlined, UserOutlined, QuestionCircleOutlined, SearchOutlined, RightOutlined } from '@ant-design/icons'
+import { Button, Drawer, Dropdown, Empty, Input, Layout, Menu, Modal, Space } from 'antd'
 import './workspace.css'
+import { workspaceSearch } from './workspace-search'
+import type { SearchTask, SearchResult } from './workspace-search'
 const { Header, Sider, Content } = Layout
 type NavigationItem<Key extends string> = {key:Key;label:string;icon:ReactNode}
 type WorkspaceShellProps<Key extends string> = {
   appName:string;brandMark:string;username:string;activePage:Key;
   navigation:readonly NavigationItem<Key>[];onNavigate:(key:Key)=>void;
+  searchTasks:readonly SearchTask[];searchStale:boolean;onTaskSearch:(key:string)=>void;
   onLogout:()=>void;onSettings:()=>void;onProfile:()=>void;onHelp:()=>void;logoutDisabled:boolean;headerActions?:ReactNode;children:ReactNode;
 }
 export function WorkspaceShell<Key extends string>({
-  appName,brandMark,username,activePage,navigation,onNavigate,onLogout,onSettings,onProfile,onHelp,logoutDisabled,headerActions,children,
+  appName,brandMark,username,activePage,navigation,onNavigate,searchTasks,searchStale,onTaskSearch,onLogout,onSettings,onProfile,onHelp,logoutDisabled,headerActions,children,
 }:WorkspaceShellProps<Key>) {
   const [narrow,setNarrow]=useState(()=>typeof window!=='undefined'&&window.matchMedia('(max-width: 900px)').matches)
   const [medium,setMedium]=useState(()=>typeof window!=='undefined'&&window.matchMedia('(max-width: 1200px)').matches)
   const [mobileOpen,setMobileOpen]=useState(false)
+  const [quickOpen,setQuickOpen]=useState(false)
+  const [quickQuery,setQuickQuery]=useState('')
+  const quickTrigger=useRef<HTMLButtonElement>(null)
+  const searchResults=workspaceSearch(quickQuery,navigation,searchTasks)
+  function openSearch(){setQuickQuery('');setQuickOpen(true)}
+  function chooseSearch(result:SearchResult<Key>){setQuickOpen(false);if(result.kind==='page')onNavigate(result.key);else onTaskSearch(result.key)}
+  useEffect(()=>{const keydown=(e:KeyboardEvent)=>{if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'&&!e.repeat){if(document.querySelector('[aria-modal="true"]'))return;e.preventDefault();quickTrigger.current?.click()}};window.addEventListener('keydown',keydown);return()=>window.removeEventListener('keydown',keydown)},[])
   useEffect(()=>{
     const rail=window.matchMedia('(max-width: 900px)')
     const mobile=window.matchMedia('(max-width: 600px)')
@@ -41,6 +51,7 @@ export function WorkspaceShell<Key extends string>({
           <span className="workspace-breadcrumb-root">{appName} /</span><strong>{pageTitle}</strong>
         </Space>
         <Space size="small" wrap className="workspace-header-actions">
+          <button type="button" ref={quickTrigger} className="foundation-quick-trigger" onClick={openSearch} aria-label="快速搜索" aria-keyshortcuts="Control+K Meta+K"><SearchOutlined/><span>快速搜索</span><kbd>⌘ K</kbd></button>
           {headerActions}
           <Dropdown trigger={['click']} placement="bottomRight" menu={{items:[
             {key:'identity',label:username,disabled:true},
@@ -56,6 +67,7 @@ export function WorkspaceShell<Key extends string>({
       </Header>
       <Content><main className="workspace-content workspace-content-responsive" aria-label={pageTitle}>{children}</main></Content>
     </Layout>
+    <Modal title="快速搜索" open={quickOpen} footer={null} width="min(520px,100vw)" onCancel={()=>setQuickOpen(false)} destroyOnHidden><div className="foundation-quick-search"><Input autoFocus prefix={<SearchOutlined/>} aria-label="搜索页面或任务" placeholder="输入页面名称、任务编号或负责人" value={quickQuery} onChange={e=>setQuickQuery(e.target.value)} onPressEnter={()=>{if(searchResults.length===1)chooseSearch(searchResults[0])}}/><div className="foundation-quick-results">{searchStale&&quickQuery.trim()&&<small>任务同步尚未核实，结果仅来自当前缓存。</small>}{searchResults.length?searchResults.map(result=><button type="button" key={result.kind+':'+result.key} onClick={()=>chooseSearch(result)}><span><strong>{result.label}</strong><small>{result.kind==='task'?result.detail:'页面'}</small></span><RightOutlined/></button>):<Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有匹配的页面或任务"/>}</div></div></Modal>
     <Button className="foundation-help-float" icon={<QuestionCircleOutlined/>} aria-label="使用帮助" onClick={onHelp}/>
     <Drawer title={appName} placement="left" width={222} open={mobileOpen} onClose={()=>setMobileOpen(false)} destroyOnHidden>{nav(false)}</Drawer>
   </Layout>

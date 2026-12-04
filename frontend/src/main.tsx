@@ -114,6 +114,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [session, setSession] = useState<Session | null>(null)
   const [branding, setBranding] = useState<AppBranding>({ workspace_name: appName, reference_name: appName })
   const [helpOpen,setHelpOpen]=useState(false)
+  const [taskJump,setTaskJump]=useState<{key:string;sequence:number}|null>(null)
   const [density,setDensity]=useState<'compact'|'comfortable'>(()=>{try{return localStorage.getItem('foundation.ui.density')==='comfortable'?'comfortable':'compact'}catch{return 'compact'}})
   const [rememberTree,setRememberTree]=useState(()=>{try{return localStorage.getItem('foundation.ui.rememberTree')!=='false'}catch{return true}})
   const [reduceMotion,setReduceMotion]=useState(()=>{try{return localStorage.getItem('foundation.ui.reduceMotion')==='true'}catch{return false}})
@@ -427,6 +428,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
       window.history.replaceState(null, '', '/' + window.location.search)
     }
     setPage(key)
+    setTaskJump(null)
     if(key==='settings')brandingForm.setFieldsValue(branding)
     else passwordForm.resetFields()
     setHelpOpen(false)
@@ -449,6 +451,9 @@ function App({preference,onThemeChange}:AppearanceProps) {
       activePage={page}
       navigation={navigation.filter(item => (item.key !== 'hostops' || showHostOps) && (item.key !== 'network' || showGitHubBudget))}
       onNavigate={navigate}
+      searchTasks={developmentTasks?.tasks??[]}
+      searchStale={developmentTasks?.stale??true}
+      onTaskSearch={key=>{navigate('tasks');setTaskJump({key,sequence:Date.now()})}}
       onLogout={logout}
       logoutDisabled={busy}
       onSettings={() => { setSettingsTab('appearance');navigate('settings') }}
@@ -528,7 +533,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
         </Space>
       ) : page === 'tasks' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
-        <DevelopmentTasksPage data={developmentTasks} loading={loadingOperations === 'tasks'} rememberTree={rememberTree} onNewRequirement={()=>{navigate('feedback');openFeedbackDraft()}}
+        <DevelopmentTasksPage data={developmentTasks} loading={loadingOperations === 'tasks'} rememberTree={rememberTree} taskJump={taskJump} onNewRequirement={()=>{navigate('feedback');openFeedbackDraft()}}
           onRefresh={() => void loadOperations('tasks', true)} failureApi={{
             detail: (number,head,base,signal)=>api('/api/v1/pr-actions/failure-detail?'+new URLSearchParams({number:String(number),head,base}).toString(),{signal}),
             retry: (number,head,base)=>api('/api/v1/pr-actions/retry-receipt',{method:'POST',body:JSON.stringify({number,head,base})},session.csrf_token),
@@ -635,7 +640,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
                   row.status==='draft'?<Button type="link" onClick={()=>openFeedbackDraft(row)}>编辑草稿</Button>:<Button type="link" onClick={() => setSelectedFeedbackId(row.id)}>查看链路</Button> },
               ]} />
           </Card>
-          <Modal title="提交意见反馈" open={feedbackOpen} onCancel={() => { if (!busy) setFeedbackOpen(false) }} footer={null} width={640}>
+          <Modal title={draftId===null?"提交需求":"编辑需求草稿"} open={feedbackOpen} onCancel={() => { if (!busy) setFeedbackOpen(false) }} footer={null} width="min(520px,100vw)">
             <Form form={form} layout="vertical" onFinish={values=>void saveFeedback(values,false)} initialValues={{ category: 'suggestion' }}>
               <Form.Item name="category" label="类型" rules={[{ required: true }]}>
                 <Select options={[
