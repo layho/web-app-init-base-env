@@ -67,12 +67,12 @@ export function HostServiceConsole({api}:{api:LocalServiceApi}) {
         ]}/>
       <Typography.Paragraph type="secondary" style={{margin:'12px 0 0'}}>每15秒刷新。定时服务空闲不代表故障；调度周期不等于精确下次执行时间。最近读取：{date(inventory?.observed_at)}</Typography.Paragraph>
     </Card>
-    <Drawer title={(inventory?.services.find(r=>r.service_id===selected)?.name??'服务')+' · 日志与诊断'} open={selected!==null} onClose={()=>setSelected(null)} width="min(800px,100vw)" extra={<Button size="small" loading={logLoading} onClick={()=>setLogRefresh(n=>n+1)}>刷新日志</Button>}>
+    <Drawer title={(inventory?.services.find(r=>r.service_id===selected)?.name??'服务')+' · 日志与诊断'} open={selected!==null} onClose={()=>setSelected(null)} width="min(460px,100vw)" extra={<Button size="small" loading={logLoading} onClick={()=>setLogRefresh(n=>n+1)}>刷新日志</Button>}>
       {logError&&<Alert type="error" showIcon message={logError}/>}
       {logLoading&&<Typography.Text type="secondary">正在读取日志…</Typography.Text>}
       {logs&&logs.service_id===selected&&<Flex vertical gap={12}>
         <Typography.Text type="secondary">仅展示固定服务日志中的诊断字段及结构化事件；未识别内容不返回。日志可能含历史错误，不等同于当前故障。</Typography.Text>
-        {logs.events.length>0&&<Table<Event> size="small" rowKey={(_,index)=>String(index)} dataSource={logs.events} pagination={{pageSize:10}} columns={[{title:'时间',dataIndex:'at',render:date},{title:'事件',dataIndex:'code'},{title:'SHA',dataIndex:'sha',render:(s:string)=><Typography.Text code title={s}>{s.slice(0,10)}</Typography.Text>},{title:'详情',dataIndex:'detail',render:(s:string)=>s??'—'}]}/>}
+        {logs.events.length>0&&<Table<Event> size="small" scroll={{x:520}} rowKey={(_,index)=>String(index)} dataSource={logs.events} pagination={{pageSize:10}} columns={[{title:'时间',dataIndex:'at',render:date},{title:'事件',dataIndex:'code'},{title:'SHA',dataIndex:'sha',render:(s:string)=><Typography.Text code title={s}>{s.slice(0,10)}</Typography.Text>},{title:'详情',dataIndex:'detail',render:(s:string)=>s??'—'}]}/>}
         {logs.sources.map(source=><Card key={source.name} size="small" title={source.name} extra={<Typography.Text type="secondary">{date(source.modified_at)}</Typography.Text>}><pre className="hostops-terminal">{source.lines.join('\n')||'无可展示的诊断内容'}</pre><Typography.Text type="secondary">未展示 {source.omitted} 行（非诊断内容或超出条数限制）</Typography.Text></Card>)}
         {!logs.sources.length&&!logs.events.length&&<Empty description="当前服务没有可读取的日志；可能尚未生成或当前用户无权限"/>}
       </Flex>}

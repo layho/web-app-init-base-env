@@ -659,7 +659,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
                   row.status==='draft'?<Button type="link" onClick={()=>openFeedbackDraft(row)}>编辑草稿</Button>:<Button type="link" onClick={() => setSelectedFeedbackId(row.id)}>查看链路</Button> },
               ]} />
           </Card>
-          <Modal title={draftId===null?"提交需求":"编辑需求草稿"} open={feedbackOpen} onCancel={() => { if (!busy) setFeedbackOpen(false) }} footer={null} width="min(520px,100vw)">
+          <Modal title={draftId===null?"提交需求":"编辑需求草稿"} open={feedbackOpen} onCancel={() => { if (!busy) setFeedbackOpen(false) }} footer={null} width="min(460px,100vw)">
             <Form form={form} layout="vertical" onFinish={values=>void saveFeedback(values,false)} initialValues={{ category: 'suggestion' }}>
               <Form.Item name="category" label="类型" rules={[{ required: true }]}>
                 <Select options={[
@@ -678,7 +678,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
               </Space>
             </Form>
           </Modal>
-          <Drawer width={620} title={selectedFeedback ? '反馈 #' + selectedFeedback.id : '反馈详情'}
+          <Drawer width="min(460px,100vw)" title={selectedFeedback ? '反馈 #' + selectedFeedback.id : '反馈详情'}
             open={selectedFeedbackId !== null} onClose={() => setSelectedFeedbackId(null)}
             extra={<Button loading={feedbackLoading} onClick={() => void loadFeedback()}>刷新状态</Button>}>
             {selectedFeedback ? <Space direction="vertical" size="middle" style={{ width: '100%' }}>

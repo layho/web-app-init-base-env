@@ -68,3 +68,13 @@ test('service detail is read-only and scoped by host and service id',async()=>{
   assert.ok(drawer.includes('canManage&&<Button'))
   assert.ok(!drawer.includes('serviceApi.action'))
 })
+
+test('detail drawers use the frozen responsive 460px width across modules',async()=>{
+  const {readFile}=await import('node:fs/promises')
+  for(const name of ['main.tsx','HostOpsTasks.tsx','HostServiceConsole.tsx','OperationsPage.tsx']){
+    const source=await readFile(new URL('./'+name,import.meta.url),'utf8')
+    const drawers=source.match(/<Drawer\b[^\n]*>/g)??[]
+    assert.ok(drawers.length,name)
+    for(const drawer of drawers)assert.ok(drawer.includes('width="min(460px,100vw)"'),name+': '+drawer)
+  }
+})
