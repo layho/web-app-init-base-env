@@ -151,6 +151,9 @@ def handoff(db, project, env, expected, owner):
         raise ServiceError(409, "development owner changed")
     busy = db.execute(
         """SELECT 1 FROM executions e LEFT JOIN execution_checks c ON c.execution=e.id
+           LEFT JOIN executor_presence presence ON presence.agent=e.agent
+           LEFT JOIN agents a ON a.id=e.agent
+           LEFT JOIN executor_account_cooldowns cooldown ON cooldown.account=a.account
            WHERE e.project=? AND e.environment=? AND (
              e.state IN ('pending','leased') OR (c.delivered=0 AND NOT EXISTS (
                SELECT 1 FROM executions newer JOIN execution_checks proof ON proof.execution=newer.id
@@ -591,7 +594,8 @@ def pending_checks(db, principal):
 def activity(db, principal):
     rows = db.execute(
         """SELECT e.id, e.task, e.state, e.agent, e.session, e.reason,
-                  e.generation, e.expires, c.head AS checked_head, c.delivered
+                  e.generation, e.expires, c.head AS checked_head, c.delivered,
+                  presence.seen AS heartbeat_at, cooldown.until_epoch AS quota_retry_at
            FROM executions e LEFT JOIN execution_checks c ON c.execution=e.id
            WHERE e.project=? AND e.environment=? ORDER BY e.id DESC LIMIT 50""",
         (principal.project, principal.environment),
