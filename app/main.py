@@ -375,6 +375,8 @@ def list_development_tasks(response: Response, refresh: bool = False):
         except (OSError, ValueError, TypeError, KeyError):
             pass
         result["pr_tracking"] = pr_tracking.active_snapshot(result["pr_tracking"])
+        if result["active_refresh_status"].get("state") == "failed":
+            result["pr_tracking"]["stale"] = True
         # Draft authority differs by repository, but the shared manual
         # MacCI toolbar is available to explicitly allowlisted app workers.
         result["pr_tracking"]["manual_actions_available"] = manual_pr_actions.configured()
