@@ -24,6 +24,50 @@ from urllib.request import Request
 from .agent_service_client import RequestError, ServiceUnavailable, request
 
 
+def github_proxy_url():
+    """Use the configured Clash listener. The diagnostics service owns failover."""
+    value = os.getenv("BASE_GITHUB_PROXY", os.getenv("APP_INIT_PROXY", "http://127.0.0.1:7897"))
+    try:
+        parsed = urlsplit(value)
+        valid = (parsed.scheme == "http" and parsed.port is not None
+                 and 0 < parsed.port <= 65535 and parsed.username is None and parsed.password is None
+                 and parsed.path in ("", "/") and not parsed.query and not parsed.fragment
+                 and re.fullmatch(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\]):[0-9]{1,5}", parsed.netloc))
+    except ValueError:
+        valid = False
+    if not valid:
+        raise URLError("GitHub proxy configuration is invalid")
+    return "http://" + parsed.netloc
+
+
+def github_environment(environ=None):
+    """Route dedicated GitHub subprocesses without changing process-wide proxy settings."""
+    env = dict(os.environ if environ is None else environ)
+    proxy = github_proxy_url()
+    for key in ("ALL_PROXY", "all_proxy"):
+        env.pop(key, None)
+    env.update({key: proxy for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")})
+    env.update(NO_PROXY="localhost,127.0.0.1,::1", no_proxy="localhost,127.0.0.1,::1")
+    return env
+
+
+def github_request_route(outbound):
+    target = urlsplit(outbound.full_url)
+    if target.scheme != "https" or target.netloc not in {
+        "github.com", "api.github.com", "raw.githubusercontent.com", "codeload.github.com",
+        "objects.githubusercontent.com", "release-assets.githubusercontent.com",
+    }:
+        raise URLError("GitHub request destination is outside the proxy route")
+    proxy_host = urlsplit(github_proxy_url()).netloc
+    if getattr(outbound, "_tunnel_host", None):
+        if outbound.host != proxy_host:
+            raise URLError("GitHub request proxy changed")
+    else:
+        outbound.set_proxy(proxy_host, "http")
+    outbound.add_unredirected_header("Host", target.netloc)
+    return outbound
+
+
 class BudgetDeferred(URLError):
     def __init__(self, reason, retry_at=None):
         super().__init__(reason)
@@ -170,7 +214,8 @@ def gh_json(path, fields, *, connection):
     outward = Request("https://api.github.com/" + path.lstrip("/"), method=method)
 
     def invoke(outbound):
-        process = subprocess.run([*command, "--include", path, *fields], capture_output=True, timeout=60)
+        process = subprocess.run([*command, "--include", path, *fields], capture_output=True, timeout=60,
+                                 env=github_environment())
         wire = process.stdout.replace(b"\r\n", b"\n")
         raw, separator, body = wire.partition(b"\n\n")
         status, _, headers = raw.partition(b"\n")
@@ -193,6 +238,7 @@ def gh_json(path, fields, *, connection):
 
 @contextmanager
 def open_github(outbound, opener, *, consumer, critical=False, connection=None):
+    github_request_route(outbound)
     if os.getenv("BASE_GITHUB_BUDGET_ENABLED") != "true":
         with opener(outbound) as response:
             yield response

@@ -22,23 +22,12 @@ github_reachable() {
   done
 }
 
-if ! github_reachable --noproxy '*'; then
-  printf '%s\n' '无法访问 GitHub 网站或 API。若有 HTTP 代理，请填写地址，例如 http://127.0.0.1:7890。'
-  while true; do
-    read -r -p 'HTTP 代理地址（直接回车表示没有代理）：' proxy
-    [[ -n "$proxy" ]] || fail 'GitHub 网络不可用。网络恢复后重新执行 app-init。'
-    if [[ ! "$proxy" =~ ^http://([A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\]):[0-9]{1,5}/?$ ]]; then
-      printf '%s\n' '请输入不含账号密码的 HTTP 代理地址，格式为 http://主机:端口。'
-    elif github_reachable --noproxy '' --proxy "$proxy"; then
-      export APP_INIT_PROXY="$proxy"
-      export https_proxy="$proxy" HTTPS_PROXY="$proxy" http_proxy="$proxy" HTTP_PROXY="$proxy"
-      export no_proxy="localhost,127.0.0.1,::1" NO_PROXY="localhost,127.0.0.1,::1"
-      break
-    else
-      printf '%s\n' '这个代理未通过 GitHub 网站及 API 连通性检查，请检查代理是否已启动或换一个地址。'
-    fi
-  done
-fi
+proxy="${BASE_GITHUB_PROXY-${APP_INIT_PROXY-http://127.0.0.1:7897}}"
+[[ "$proxy" =~ ^http://([A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\]):[0-9]{1,5}/?$ ]] ||
+  fail 'GitHub 代理格式无效，请提供不含凭据的 HTTP 代理地址。'
+github_reachable --noproxy '' --proxy "$proxy" ||
+  fail 'GitHub 代理不可用，请等待宿主网络诊断服务恢复后重试。'
+export BASE_GITHUB_PROXY="$proxy" APP_INIT_PROXY="$proxy"
 printf '%s\n' 'GitHub 网络检查通过。'
 
 if ! xcode-select -p >/dev/null 2>&1; then
@@ -51,7 +40,8 @@ git init -q "$work"
 export GIT_TERMINAL_PROMPT=0
 
 git -C "$work" remote add origin "https://github.com/$foundation.git"
-git -C "$work" -c credential.helper= fetch --quiet --depth=1 --no-tags origin "refs/heads/$branch" ||
+env no_proxy= NO_PROXY= git -C "$work" -c http.proxy="$proxy" -c http.version=HTTP/1.1 \
+  -c credential.helper= fetch --quiet --depth=1 --no-tags origin "refs/heads/$branch" ||
   fail "无法下载公开基座 $foundation，请检查网络后重试。"
 git -C "$work" checkout --quiet --detach FETCH_HEAD
 printf '已拉取基座 %s\n' "$(git -C "$work" rev-parse HEAD)"

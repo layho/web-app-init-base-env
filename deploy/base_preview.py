@@ -63,7 +63,7 @@ def main():
         with app_init.initialization_lock(locks / ".init-lock"):
             if not root.exists():
                 app_init.need(not root.is_symlink() and not args.verify, "验收站尚未安装")
-                subprocess.run(["git", "clone", "--branch", TRACK, "--single-branch", REMOTE, root], check=True)
+                app_init.git(root.parent, "clone", "--branch", TRACK, "--single-branch", REMOTE, root)
             verify_checkout(root)
             port_file = root / ".base-preview.env"
             private_env = root / ".env"
@@ -81,6 +81,7 @@ def main():
             if args.verify:
                 app_init.verify_public(root, DOMAIN, sha, username, password, REPOSITORY)
                 return 0
+            app_init.configure_github_transport(root, REMOTE)
             # Do not touch Cloudflare, database or services if another process owns this port.
             check_free(port)
             app_init.check_dependencies(args.install_deps)

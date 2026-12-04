@@ -63,17 +63,18 @@ PLAN_SCOPES = frozenset(
     }
 )
 RESERVED_SHA256 = {
-    "deploy/app-init/bootstrap.sh": "328c620d64fa79ff1ea04d03ca59caacd59ce008923dd8b50956f9ff714f7d20",
+    # #231 changes only the listed GitHub transport entry points.
+    "deploy/app-init/bootstrap.sh": "4a5838c709c72c868daae8123b9066539380f4319dc3649d680b1269da1feb5b",
     # Reviewed W07/W11 host preflight, isolated adapter, and generated helper files.
     # Host service console and its regression tests are included in generated apps.
-    "deploy/app-init/app_init.py": "73f9483a785f5800e577c47ad9754646d69754a35fd1afb4f530085ad38f1c32",
+    "deploy/app-init/app_init.py": "e676c8ce5c9f5d563f907c9cd4253ccfb6339d4a72b50350a9aaed2ba1cf118c",
     "deploy/app-init/upgrade_plan.py": "6f228711c2e0e317ded455ec51ae487f1d2ff45a2dd7f3a29111b23d09fa6765",
-    "deploy/app-init/upgrade_pr.py": "ec4655d299a90a42cd1abd3b13d7d069e2d0655cfad13f603e7c96d16519c3a7",
+    "deploy/app-init/upgrade_pr.py": "45795ff245d4c814a5dd01f3db8258834f7ad2aedb47ead5108f5a98efcca7f6",
     "deploy/app-init/upgrade_scheduler.py": "a08e620d272815792d870eb9b2a10bc653bd39eece960f94e3b38329eedd5052",
-    "deploy/app-init/upgrade_auto_merge.py": "d3926d4d27c1b5c84d0cd9a45e0b942ec7213f65e45b1fcd61f2b8cb5a3beb45",
-    "deploy/app-init/upgrade_runtime_auto.py": "6b8ffde3602c12f593f7429b591a9866cfaec356f6589bbed734e8549b76c528",
+    "deploy/app-init/upgrade_auto_merge.py": "63a02ed5ed3f1da9d759000efc11b4a8b6cb603548f25a0889f5ad5fcfb92884",
+    "deploy/app-init/upgrade_runtime_auto.py": "8f91cce655b4d53019a6a4369634f1daa63899235ce266cf59cf37a0c71039e0",
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
-    "app/foundation_version.py": "d32ba7f7a609ad7f8a046b7fee4aa646c943f3f4d04930fb8a389aa1d807c0a5",
+    "app/foundation_version.py": "b5f98906b51bad9bc4de9756c9f7c3378ea6dec0ee74675135578ba1a713e697",
     "app/auth.py": "4ebd6b43e360bdbf7c8c2ea4aecd8c4ec3050b388acd8bcd88ea9ffe82075d9e",
     # #236 adds an allowlisted TypeScript diagnostic event; W09 isolation assertions still apply.
     "app/operations.py": "274590b6cbaf02553d414d25de897a76247bc85575bb71543d149a0b780881b6",

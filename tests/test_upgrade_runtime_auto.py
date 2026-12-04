@@ -85,7 +85,9 @@ class RuntimeAutoUpdateTests(unittest.TestCase):
         invokes = []
         def command(args, **kwargs):
             invokes.append(args)
-            if args[:2] == ["git", "clone"]:
+            if args[0] == "git" and "clone" in args:
+                self.assertIn("http.version=HTTP/1.1", args)
+                self.assertIn("ProxyCommand=", kwargs["env"]["GIT_SSH_COMMAND"])
                 # The temp checkout belongs only to the verified test.
                 root = Path(args[-1])
                 (root / "deploy/app-init").mkdir(parents=True)
@@ -97,7 +99,8 @@ class RuntimeAutoUpdateTests(unittest.TestCase):
              patch.object(auto.subprocess, "run", side_effect=command):
             self.assertEqual(auto.run_once(), "upgraded")
         self.assertEqual(len(invokes), 2)
-        self.assertEqual(invokes[0][:2], ["git", "clone"])
+        self.assertEqual(invokes[0][:6], ["git", "-c", "http.proxy=" + auto.upgrade.github_proxy(),
+                                         "-c", "http.version=HTTP/1.1", "clone"])
         self.assertNotIn("--no-checkout", invokes[0])
         self.assertIn("--apply", invokes[1])
         self.assertIn("--upgrade", invokes[1])

@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import socket
 import sqlite3
 import subprocess
@@ -21,7 +22,8 @@ import tarfile
 import time
 import threading
 from tempfile import NamedTemporaryFile, TemporaryDirectory
-from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
+from urllib.parse import urlsplit
 import uuid
 
 ROOT = Path.home() / '.local/share/macmini-pr-tests'
@@ -57,12 +59,27 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def github_proxy():
+    configured = os.getenv("BASE_GITHUB_PROXY", "http://127.0.0.1:7897")
+    if not re.fullmatch(r"http://(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\]):[0-9]{1,5}", configured):
+        raise OSError("invalid MacCI GitHub proxy")
+    if not 0 < urlsplit(configured).port <= 65535:
+        raise OSError("invalid MacCI GitHub proxy port")
+    return configured
+
+
+def github_git_ssh():
+    authority = urlsplit(github_proxy()).netloc
+    tunnel = shlex.quote(f"ProxyCommand=/usr/bin/nc -X connect -x {authority} %h %p")
+    return "ssh -o BatchMode=yes -o HostName=ssh.github.com -o Port=443 -o " + tunnel
+
+
 def api(token, path, data=None):
     req = Request('https://api.github.com' + path,
                   data=json.dumps(data).encode() if data is not None else None,
                   headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json',
                            'Content-Type': 'application/json', 'User-Agent': 'macmini-pr-tests'})
-    opener = build_opener(NoRedirect())
+    opener = build_opener(ProxyHandler({}), NoRedirect())
     with github_open(req, lambda outbound: opener.open(outbound, timeout=30)) as response:
         return json.load(response)
 
@@ -98,6 +115,8 @@ def budget_opener():
 
 
 def github_open(outbound, opener):
+    outbound.set_proxy(urlsplit(github_proxy()).netloc, "http")
+    outbound.add_unredirected_header("Host", urlsplit(outbound.full_url).netloc)
     if os.getenv("BASE_GITHUB_BUDGET_ENABLED") != "true":
         return opener(outbound)
     matched = re.match(r"https://api\.github\.com/repos/([^/]+/[^/?]+)(?:[/\?]|$)", outbound.full_url)
@@ -207,6 +226,7 @@ def fetch_merge_ref(gitdir, repo, number, log, env, *, token=None):
     """Retry only the exact GitHub merge ref; never substitute another SHA."""
     command = ['git', '-C', str(gitdir), 'fetch', '--no-tags', '--depth=2',
                f'git@github.com:{repo}.git', f'refs/pull/{number}/merge']
+    env = {**env, "GIT_SSH_COMMAND": github_git_ssh(), "NO_PROXY": "", "no_proxy": ""}
     if ISOLATED:
         if not token:
             raise ValueError('Isolated Git fetch requires the scoped GitHub credential')
@@ -214,10 +234,12 @@ def fetch_merge_ref(gitdir, repo, number, log, env, *, token=None):
         env = {key: value for key, value in env.items()
                if not key.startswith(('GIT_CONFIG', 'GIT_TRACE')) and key != 'GIT_CURL_VERBOSE'}
         env.update(GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_GLOBAL=os.devnull,
-                   GIT_CONFIG_COUNT='3', GIT_CONFIG_KEY_0='credential.helper', GIT_CONFIG_VALUE_0='',
+                   GIT_CONFIG_COUNT='5', GIT_CONFIG_KEY_0='credential.helper', GIT_CONFIG_VALUE_0='',
                    GIT_CONFIG_KEY_1='http.https://github.com/.extraHeader',
                    GIT_CONFIG_VALUE_1='Authorization: Basic ' + auth,
-                   GIT_CONFIG_KEY_2='http.followRedirects', GIT_CONFIG_VALUE_2='false')
+                   GIT_CONFIG_KEY_2='http.followRedirects', GIT_CONFIG_VALUE_2='false',
+                   GIT_CONFIG_KEY_3='http.proxy', GIT_CONFIG_VALUE_3=github_proxy(),
+                   GIT_CONFIG_KEY_4='http.version', GIT_CONFIG_VALUE_4='HTTP/1.1')
         command[-2] = f"https://github.com/{repo}.git"
     for attempt in range(3):
         try:

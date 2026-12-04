@@ -5,7 +5,7 @@ success and clean three-way planner actions can authorize a downstream merge.
 """
 import json
 import re
-from urllib.request import Request, build_opener
+from urllib.request import Request, build_opener, ProxyHandler
 from urllib.error import HTTPError, URLError
 import upgrade_pr as upgrade
 
@@ -32,7 +32,7 @@ def api(path, *, method="GET", payload=None):
                   headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
                            "Content-Type": "application/json", "User-Agent": "foundation-upgrade-auto-merge"})
     try:
-        opener = build_opener(upgrade.NoRedirect())
+        opener = build_opener(ProxyHandler({}), upgrade.NoRedirect())
         with upgrade.github_open(req, lambda outbound: opener.open(outbound, timeout=12), critical=True) as response:
             result = response.read(1024 * 1024 + 1)
             if len(result) > 1024 * 1024:
@@ -182,7 +182,7 @@ def graphql_ready(node_id):
                   headers={"Authorization": "Bearer " + upgrade.read_token(),
                            "Content-Type": "application/json", "User-Agent": "foundation-upgrade-auto-merge"})
     try:
-        opener = build_opener(upgrade.NoRedirect())
+        opener = build_opener(ProxyHandler({}), upgrade.NoRedirect())
         with upgrade.github_open(req, lambda outbound: opener.open(outbound, timeout=12), critical=True) as resp:
             outcome = json.load(resp)
         if outcome.get("errors"):

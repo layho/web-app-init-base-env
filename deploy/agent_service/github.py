@@ -9,7 +9,7 @@ from pathlib import Path
 import stat
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, Request, build_opener, ProxyHandler
 
 from .client import request
 from app.github_budget import open_github
@@ -34,7 +34,7 @@ def github_page(repo, parameters, token, *, budget_connection=None):
     headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    opener = build_opener(NoRedirect())
+    opener = build_opener(ProxyHandler({}), NoRedirect())
     with open_github(Request(url, headers=headers), lambda outbound: opener.open(outbound, timeout=20),
                      consumer="source", connection=budget_connection) as reply:
         data = reply.read(MAX_PAGE_BYTES + 1)

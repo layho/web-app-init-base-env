@@ -135,6 +135,7 @@ load_env() {
   local proxy
   proxy="$(git config --local --get http.proxy || true)"
   if test -n "$proxy"; then
+    export BASE_GITHUB_PROXY="${BASE_GITHUB_PROXY:-$proxy}"
     export https_proxy="$proxy" HTTPS_PROXY="$proxy" http_proxy="$proxy" HTTP_PROXY="$proxy"
     export no_proxy="localhost,127.0.0.1,::1" NO_PROXY="localhost,127.0.0.1,::1"
   fi
@@ -567,9 +568,26 @@ fetch_reason() {
   esac
 }
 fetch_with_retry() {
-  local attempt=1 err reason rc=1
+  local attempt=1 err reason rc=1 origin proxy ssh_command bypass="${no_proxy:-${NO_PROXY:-}}"
+  origin="$(git config --local --get remote.origin.url)"
+  ssh_command='ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2'
+  local transport=(-c http.lowSpeedLimit=1 -c http.lowSpeedTime=20)
+  case "$origin" in
+    https://github.com/*|git@github.com:*)
+      proxy="$(git config --local --get http.proxy || true)"
+      proxy="${BASE_GITHUB_PROXY-${proxy:-http://127.0.0.1:7897}}"
+      if [[ ! "$proxy" =~ ^http://([A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\]):[0-9]{1,5}$ ]]; then
+        UPDATE_DETAIL=proxy
+        log 'GitHub proxy configuration is invalid'
+        return 1
+      fi
+      transport+=(-c "http.proxy=$proxy" -c http.version=HTTP/1.1)
+      bypass='localhost,127.0.0.1,::1'
+      ssh_command="$ssh_command -o HostName=ssh.github.com -o Port=443 -o 'ProxyCommand=/usr/bin/nc -X connect -x ${proxy#http://} %h %p'"
+      ;;
+  esac
   while test "$attempt" -le 3; do
-    if err="$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2' git -c http.lowSpeedLimit=1 -c http.lowSpeedTime=20 fetch --quiet origin "${TRACK_BRANCH:-main}" 2>&1)"; then
+    if err="$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$ssh_command" no_proxy="$bypass" NO_PROXY="$bypass" git "${transport[@]}" fetch --quiet origin "${TRACK_BRANCH:-main}" 2>&1)"; then
       return 0
     else
       rc=$?

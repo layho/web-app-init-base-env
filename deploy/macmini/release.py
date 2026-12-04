@@ -10,6 +10,7 @@ import tempfile
 import time
 
 from acceptance import ORIGIN, REPO, SOURCE, command, git, local_request, require
+from app.github_budget import github_environment
 
 
 UPDATER = "com.example.webapp.updater"
@@ -18,7 +19,7 @@ GITHUB_REMOTE = {f"git@github.com:{REPO}.git", f"https://github.com/{REPO}.git",
 
 
 def github_json(*args):
-    result = subprocess.check_output(["gh", *args], text=True)
+    result = subprocess.check_output(["gh", *args], text=True, env=github_environment())
     return json.loads(result)
 
 

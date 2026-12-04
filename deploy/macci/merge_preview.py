@@ -17,7 +17,8 @@ import subprocess
 import sys
 import time
 from tempfile import TemporaryDirectory
-from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
+from urllib.parse import urlsplit
 from urllib.error import URLError
 
 REPO = "layho/web-app-init-base-env"
@@ -148,13 +149,19 @@ def api(token, path):
     request = Request("https://api.github.com/repos/" + REPO + path,
                       headers={"Authorization": "Bearer " + token,
                                "Accept": "application/vnd.github+json", "User-Agent": "macci-preview-merge"})
-    opener = build_opener(NoRedirect())
+    opener = build_opener(ProxyHandler({}), NoRedirect())
     with github_open(request, lambda outbound: opener.open(outbound, timeout=20)) as response:
         return json.load(response)
 
 
 def github_open(outbound, opener):
+    if __package__:
+        from .runner import github_proxy
+    else:
+        from runner import github_proxy
     if os.getenv("BASE_GITHUB_BUDGET_ENABLED") != "true":
+        outbound.set_proxy(urlsplit(github_proxy()).netloc, "http")
+        outbound.add_unredirected_header("Host", urlsplit(outbound.full_url).netloc)
         return opener(outbound)
     if __package__:
         from .runner import github_open as budget_open
@@ -655,8 +662,12 @@ def authorization(token, number):
 
 
 def git(folder, *args):
+    if __package__:
+        from .runner import github_git_ssh
+    else:
+        from runner import github_git_ssh
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0",
-           "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
+           "GIT_SSH_COMMAND": github_git_ssh(),
            "GIT_CONFIG_NOSYSTEM": "1"}
     # Never pass a GitHub token as a command argument.
     return subprocess.check_output(

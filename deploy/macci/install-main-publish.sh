@@ -18,17 +18,20 @@ if launchctl print "$domain/$label" >/dev/null 2>&1; then
 fi
 "$python" -m unittest -v test_publish_main
 "$python" publish_main.py --dry-run
-git ls-remote git@github.com:layho/web-app-init-base-env.git refs/heads/main >/dev/null
+GIT_SSH_COMMAND="$("$python" -c 'from runner import github_git_ssh; print(github_git_ssh())')" \
+  git ls-remote git@github.com:layho/web-app-init-base-env.git refs/heads/main >/dev/null
 mkdir -p "$HOME/Library/LaunchAgents"
 install -m 700 publish_main.py "$root/publish_main.py"
 "$python" - "$root" "$python" "$plist" <<'PY'
 import plistlib, sys
 from pathlib import Path
+from runner import github_proxy
 root, python, name = sys.argv[1:]
 job = {"Label": "com.layho.macci-main-publish",
        "ProgramArguments": [python, root+"/publish_main.py"],
        "WorkingDirectory": root, "StartInterval": 60, "RunAtLoad": True,
-       "EnvironmentVariables": {"HOME": str(Path.home()), "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"},
+       "EnvironmentVariables": {"HOME": str(Path.home()), "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                                "BASE_GITHUB_PROXY": github_proxy()},
        "StandardOutPath": root+"/main-publish.log", "StandardErrorPath": root+"/main-publish.stderr.log"}
 path=Path(name)
 if path.exists():

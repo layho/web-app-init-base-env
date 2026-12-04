@@ -6,6 +6,7 @@ from app.db import SessionLocal
 from app import feedback_progress, feedback_attachments, feedback_queue
 from app.github_budget import BudgetDeferred, TrustStoreUnavailable, describe_transport_failure, json_read, trusted_https_context
 from app.models import UserFeedback, utcnow
+from app.release_acceptance import NoRedirect
 
 REPO = "layho/web-app-init-base-env" if os.getenv("APP_PREVIEW_FEEDBACK") == "1" else "example/web-app"
 API = "https://api.github.com"
@@ -26,7 +27,9 @@ def github(method, path, data=None, *, diagnostic=False):
         context = trusted_https_context()
     except TrustStoreUnavailable as exc:
         raise urllib.error.URLError(describe_transport_failure(exc))
-    return json_read(req, lambda outbound: urllib.request.urlopen(outbound, timeout=20, context=context),
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(),
+                                         urllib.request.HTTPSHandler(context=context))
+    return json_read(req, lambda outbound: opener.open(outbound, timeout=20),
                      consumer="feedback", critical=not diagnostic)
 
 

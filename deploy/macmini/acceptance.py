@@ -21,6 +21,10 @@ import urllib.request
 
 
 SOURCE = Path(__file__).resolve().parents[2]
+if str(SOURCE) not in sys.path:
+    sys.path.insert(0, str(SOURCE))
+from app.github_budget import github_environment, github_proxy_url, github_request_route
+
 REPO = "example/web-app"
 ORIGIN = "https://app.example.com"
 ROLES = ("feedback", "updater", "web")
@@ -62,7 +66,14 @@ def command(args, **kwargs):
 
 
 def git(repo, *args):
-    return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+    if args[0] not in {"clone", "fetch", "ls-remote", "push"}:
+        return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+    env = github_environment()
+    proxy = github_proxy_url()
+    tunnel = shlex.quote("ProxyCommand=/usr/bin/nc -X connect -x " + urllib.parse.urlsplit(proxy).netloc + " %h %p")
+    env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes -o HostName=ssh.github.com -o Port=443 -o " + tunnel
+    return subprocess.check_output(["git", "-c", "http.proxy=" + proxy, "-c", "http.version=HTTP/1.1",
+                                    "-C", repo, *args], env=env, text=True).strip()
 
 
 def local_request(port, path, expected, body=None, headers=None):
@@ -147,7 +158,8 @@ def github(token, path, data=None):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
                 return None
 
-        with urllib.request.build_opener(NoRedirect()).open(request, timeout=20) as response:
+        github_request_route(request)
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()).open(request, timeout=20) as response:
             return json.load(response)
     except urllib.error.HTTPError as error:
         raise RuntimeError(f"GitHub API 返回 {error.code}") from None

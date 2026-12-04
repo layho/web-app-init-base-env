@@ -11,8 +11,9 @@ from pathlib import Path
 import re
 import subprocess
 import stat
-from urllib.parse import urlencode
-from urllib.request import Request, build_opener, HTTPRedirectHandler
+import shlex
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
 from urllib.error import HTTPError, URLError
 import sys
 from tempfile import TemporaryDirectory
@@ -43,9 +44,30 @@ def run(args, *, data=None, timeout=120, env=None):
     return proc.stdout
 
 
+def github_proxy():
+    value = os.getenv("BASE_GITHUB_PROXY", "http://127.0.0.1:7897")
+    if (not re.fullmatch(r"http://(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\]):[0-9]{1,5}", value)
+            or not 0 < urlsplit(value).port <= 65535):
+        raise ValueError("Invalid GitHub proxy")
+    return value
+
+
+def github_git_config():
+    return ["-c", "http.proxy=" + github_proxy(), "-c", "http.version=HTTP/1.1"]
+
+
+def github_git_env(env=None):
+    result = dict(os.environ if env is None else env)
+    tunnel = shlex.quote("ProxyCommand=/usr/bin/nc -X connect -x " + urlsplit(github_proxy()).netloc + " %h %p")
+    result.update(NO_PROXY="", no_proxy="", GIT_TERMINAL_PROMPT="0",
+                  GIT_SSH_COMMAND=f"ssh -o BatchMode=yes -o HostName=ssh.github.com -o Port=443 -o {tunnel}")
+    return result
+
+
 def git(root, *args, data=None, env=None):
-    return run(["git", "-c", "core.hooksPath=/dev/null", "-C", str(root), *args],
-               data=data, env=env)
+    network = args[0] in {"clone", "fetch", "ls-remote", "push"}
+    return run(["git", "-c", "core.hooksPath=/dev/null", *(github_git_config() if network else []),
+                "-C", str(root), *args], data=data, env=github_git_env(env) if network else env)
 
 
 def line(root, *args):
@@ -53,7 +75,8 @@ def line(root, *args):
 
 
 def remote_ref(url, ref):
-    output = run(["git", "ls-remote", "--refs", url, ref]).decode().splitlines()
+    output = run(["git", *github_git_config(), "ls-remote", "--refs", url, ref],
+                 env=github_git_env()).decode().splitlines()
     if not output:
         return None
     if len(output) != 1:
@@ -352,7 +375,7 @@ def github(path, *, query=None, payload=None, token=None):
                   headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
                            "User-Agent": "foundation-upgrade-scheduler", "Content-Type": "application/json"})
     try:
-        opener = build_opener(NoRedirect())
+        opener = build_opener(ProxyHandler({}), NoRedirect())
         with github_open(req, lambda outbound: opener.open(outbound, timeout=20), critical=payload is not None) as response:
             return json.loads(response.read(8 * 1024 * 1024 + 1))
     except HTTPError as exc:
@@ -362,6 +385,8 @@ def github(path, *, query=None, payload=None, token=None):
 
 
 def github_open(outbound, opener, *, critical=False):
+    outbound.set_proxy(urlsplit(github_proxy()).netloc, "http")
+    outbound.add_unredirected_header("Host", urlsplit(outbound.full_url).netloc)
     if os.getenv("BASE_GITHUB_BUDGET_ENABLED") != "true":
         return opener(outbound)
     # The installed scheduler lives outside the repository. Its optional
@@ -518,8 +543,8 @@ def coordinate(repository, legacy_base=None, create_pr=False, *, expected_target
     with TemporaryDirectory(prefix="foundation-upgrade-") as tmp:
         folder = Path(tmp)
         source, app = folder / "foundation", folder / "app"
-        run(["git", "clone", "--no-checkout", "--single-branch", "--branch", "main", SOURCE_URL, str(source)])
-        run(["git", "clone", "--no-checkout", "--single-branch", "--branch", "main", app_url, str(app)])
+        git(source.parent, "clone", "--no-checkout", "--single-branch", "--branch", "main", SOURCE_URL, str(source))
+        git(app.parent, "clone", "--no-checkout", "--single-branch", "--branch", "main", app_url, str(app))
         app_sha = line(app, "rev-parse", "refs/remotes/origin/main")
         target_sha = line(source, "rev-parse", "refs/remotes/origin/main")
         if (expected_target is not None and target_sha != expected_target) or (expected_app is not None and app_sha != expected_app):
