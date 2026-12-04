@@ -1,9 +1,17 @@
 # 当前版本计划
 
-## V0.7.0 — #231 开发中
-- 启动基线为 Main/Preview `09fc3b6f2446a1d16e0e296367aafb9b1d7d419b`，#267 已合并。
-- [#231 最新正文](https://github.com/layho/web-app-init-base-env/issues/231) 定义 W01–W05 和实际验收。先隔离验证单 Codex 闭环，再扩展多 Agent、多应用和管理界面。
-- 责任 Agent 自查、自测、修复。精确 MacCI 测试通过自动部署 Preview，用户验收后按授权策略发布。现有宿主授权和正式运行复核继续执行。
+## V0.8.0 — 已获用户启动（2026-12-05），17 个工作包
+- 总计划 #279；工作包 #298–#313 与 #124（W04）。基线：main `3022361404356833e5b6c8920feaa9491029d67a`、preview `bc5c6cebd08081d8e3b14b79a10ff73ddcc67c00`。
+- 首要交付目标：#306 宿主特权维护与一次授权（P0），关键路径 W00 #298 → W01 #299/W02 #300/W05 #302 最小前置 → W09 #306。
+- 必交 P0 另含：#271 Quality Guard（W01/W02/W03）、#310 网络管理中心（W13）、#124 会话持久化（W04）、#313 全版本集成验收（W16）。
+- 基线核销与任务准入契约：docs/v080/00-w00-reconciliation.md（W00 交付）；来源标签 `preview-demand` 按依赖就绪逐包释放。
+- 责任 Agent 自查、自测、修复；每包独立 PR、精确候选、正式 MacCI 回执；沿用既有 Preview 自动部署与 Main 验收发布机制。
+- UI 实施基准：`Foundation-V080-UI-Motion.html` SHA-256 `5b914813dbb37b51db2a5da1a448092ed682b3f8f055c66403dca0a0205cd35a`（原型原件待上传仓库后校验）。
+
+## V0.7.0 — #231 收尾中
+- 当前 main `3022361`、preview `bc5c6ce`；基座验收记录 #325/#328（候选 `17a4daf1`/`b9b83f1`，expected_main `3022361`）待用户功能验收与 Main 发布。
+- 在途修复 PR #329（任务状态同步与宿主服务跨域只读诊断）正式 MacCI 已通过（head `3dfa42ad`），待自动合并。
+- [#231 最新正文](https://github.com/layho/web-app-init-base-env/issues/231) 为 V0.7.0 权威规格：责任 Agent 自查自修复、精确 MacCI 自动部署 Preview、用户验收后发布 Main；不恢复独立 AI 审查。
 - 下列旧版本记录保留当时状态。
 
 ## V0.2.15 — GitHub 已正式发布，实机补验待完成
