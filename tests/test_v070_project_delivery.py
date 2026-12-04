@@ -151,6 +151,7 @@ def test_published_repair_waits_for_pr_projection_without_repush(tmp_path, monke
     bridge = object.__new__(module.Project)
     bridge.root = tmp_path
     bridge.forge = forge
+    bridge.identity = {"project": "demo", "environment": "preview"}
 
     def exact_remote(_path, *args):
         if args[:2] == ("init", "--bare"):
@@ -161,6 +162,9 @@ def test_published_repair_waits_for_pr_projection_without_repush(tmp_path, monke
 
     monkeypatch.setattr(module, "git", exact_remote)
     monkeypatch.setattr(module, "ancestor", lambda *_args: True)
+    # The Quality Guard gate is covered by tests/test_verify.py; this fixture
+    # only models the repush projection and treats the gate as passed.
+    monkeypatch.setattr(module, "verify_ready", lambda *_args, **_kwargs: {})
     job = {"task": "task", "checked_head": head}
     assert bridge.publish(job) is None
     assert bridge.publish(job) == expected

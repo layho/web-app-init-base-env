@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "R-QG-PS",
+      "category": "platform",
+      "check": "platform_ps_sanity",
+      "necessity": "required",
+      "cost": "cheap",
+      "timeout": 20,
+      "args": {}
+    },
+    {
+      "id": "R-QG-REG",
+      "category": "security_recovery",
+      "check": "registry_guard",
+      "necessity": "required",
+      "cost": "cheap",
+      "timeout": 120,
+      "args": {}
+    },
+    {
+      "id": "R-QG-PLAT-TESTS",
+      "category": "platform",
+      "check": "pytest",
+      "necessity": "required",
+      "cost": "medium",
+      "timeout": 180,
+      "args": {"selection": ["tests/test_platform_adapter.py"]}
+    },
+    {
+      "id": "R-QG-HIST-SYNC",
+      "category": "history_regression",
+      "check": "pytest",
+      "necessity": "required",
+      "cost": "medium",
+      "timeout": 180,
+      "args": {"selection": ["tests/test_pr_tracking.py", "tests/test_development_tasks.py"]}
+    },
+    {
+      "id": "R-QG-ENV",
+      "category": "environment",
+      "check": "noop",
+      "necessity": "observation",
+      "cost": "cheap",
+      "timeout": 10,
+      "args": {}
+    },
+    {
+      "id": "R-QG-E2E",
+      "category": "full_chain",
+      "check": "noop",
+      "necessity": "observation",
+      "cost": "expensive",
+      "timeout": 10,
+      "args": {}
+    },
+    {
+      "id": "R-QG-EVID",
+      "category": "evidence",
+      "check": "noop",
+      "necessity": "observation",
+      "cost": "cheap",
+      "timeout": 10,
+      "args": {}
+    }
+  ]
+}

@@ -1,0 +1,133 @@
+"""Verify library tests: snapshot integrity, checks, gate resolution and evidence."""
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from app import verify
+from app.verify import RuleResult, Snapshot, VerifyError, necessary_failures, run_check
+
+
+def test_snapshot_integrity_and_rules():
+    snapshot = Snapshot.load()
+    assert snapshot.version == 1
+    assert len(snapshot.rules) >= 4
+    categories = {rule.category for rule in snapshot.rules}
+    assert "platform" in categories and "history_regression" in categories
+
+
+def test_tampered_snapshot_is_rejected(tmp_path):
+    target = tmp_path / "snapshot.json"
+    shutil.copy(verify.SNAPSHOT_PATH, target)
+    data = json.loads(target.read_text())
+    data["rules"][0]["necessity"] = "observation"  # candidate self-weakening
+    target.write_text(json.dumps(data, indent=1))
+    with pytest.raises(VerifyError, match="digest mismatch"):
+        Snapshot.load(path=target)
+
+
+def test_invalid_snapshot_shapes_are_rejected(tmp_path):
+    target = tmp_path / "snapshot.json"
+    target.write_text('{"version": 1, "rules": [{"id": "x", "unknown_field": 1}]}')
+    with pytest.raises(VerifyError, match="digest mismatch|invalid rule"):
+        Snapshot.load(path=target)
+
+
+def test_platform_ps_sanity_check_passes():
+    rule = next(rule for rule in Snapshot.load().rules if rule.check == "platform_ps_sanity")
+    result = run_check(rule)
+    assert result.state == "pass" and result.executed
+
+
+def test_unknown_check_is_invalid():
+    from app.verify import Rule
+    result = run_check(Rule(id="R-X", category="platform", check="no_such_check"))
+    assert result.state == "invalid"
+
+
+def test_necessary_failures_blocks_only_required_rules():
+    snapshot = Snapshot.load()
+    failed_required = RuleResult(rule="R-QG-PS", state="fail", detail="x")
+    failed_observation = RuleResult(rule="R-QG-E2E", state="fail", detail="x")
+    unknown_required = RuleResult(rule="R-QG-PS", state="unknown", detail="x")
+    blockers = necessary_failures([failed_required, failed_observation, unknown_required], snapshot)
+    assert [item.rule for item in blockers] == ["R-QG-PS", "R-QG-PS"]
+
+
+def test_evidence_bindings_and_redactions():
+    record = verify.evidence(
+        {"host": "test-host", "project": "p", "environment": "preview",
+         "head": "a" * 40, "base": "b" * 40, "rules_version": 1},
+        [RuleResult(rule="R-QG-PS", state="pass")],
+        rules_digest=verify.SNAPSHOT_DIGEST, duration=0.1, redactions=("host",))
+    assert record["schema"] == 1
+    assert "host" not in record
+    assert record["head"] == "a" * 40
+    assert record["rules_digest"] == verify.SNAPSHOT_DIGEST
+    assert record["results"][0]["state"] == "pass"
+
+
+def _make_base_repo(tmp_path, base_snapshot=None, base_verify=None):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+    (repo / "app").mkdir()
+    shutil.copy(verify.SNAPSHOT_PATH, repo / "app" / "verify_rules_snapshot.json")
+    shutil.copy(Path(verify.__file__), repo / "app" / "verify.py")
+    if base_snapshot is not None:
+        (repo / "app" / "verify_rules_snapshot.json").write_text(base_snapshot)
+    if base_verify is not None:
+        (repo / "app" / "verify.py").write_text(base_verify)
+    subprocess.run(["git", "-C", str(repo), "add", "app"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"], check=True)
+    return repo, subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+
+def test_verify_ready_uses_base_snapshot_not_candidate_edits(tmp_path, monkeypatch):
+    from deploy.agent_service.project import verify_ready
+    base_snapshot = json.dumps({
+        "version": 1,
+        "rules": [
+            {"id": "R-QG-PS", "category": "platform", "check": "platform_ps_sanity",
+             "necessity": "required", "cost": "cheap", "timeout": 20, "args": {}},
+            {"id": "R-QG-E2E", "category": "full_chain", "check": "noop",
+             "necessity": "observation", "cost": "expensive", "timeout": 10, "args": {}},
+        ]})
+    import hashlib
+    expected_digest = hashlib.sha256(base_snapshot.encode()).hexdigest()
+    base_verify = Path(verify.__file__).read_text().replace(
+        'SNAPSHOT_DIGEST = "' + verify.SNAPSHOT_DIGEST + '"',
+        'SNAPSHOT_DIGEST = "' + expected_digest + '"')
+    repo, base = _make_base_repo(tmp_path, base_snapshot=base_snapshot, base_verify=base_verify)
+    # Candidate weakens the working-tree snapshot: this must not affect the gate.
+    candidate = {"version": 1, "rules": [
+        {"id": "R-QG-NOOP", "category": "evidence", "check": "noop",
+         "necessity": "required", "cost": "cheap", "timeout": 10, "args": {}}]}
+    (repo / "app" / "verify_rules_snapshot.json").write_text(json.dumps(candidate, indent=1))
+    record = verify_ready(repo, "a" * 40, base, "project-x", "preview")
+    assert record["rules_digest"] == expected_digest
+    assert record["project"] == "project-x"
+    rule_ids = {row["rule"] for row in record["results"]}
+    assert rule_ids == {"R-QG-PS", "R-QG-E2E"}  # base rules ran, not the weakened candidate set
+
+
+def test_verify_ready_blocks_when_required_check_fails(tmp_path):
+    from deploy.agent_service.project import ProjectError, verify_ready
+    base_snapshot = json.dumps({
+        "version": 1,
+        "rules": [{"id": "R-QG-IMPOSSIBLE", "category": "platform", "check": "pytest",
+                   "necessity": "required", "cost": "cheap", "timeout": 60,
+                   "args": {"selection": ["tests/does_not_exist.py"]}}]})
+    import hashlib
+    digest = hashlib.sha256(base_snapshot.encode()).hexdigest()
+    base_verify = Path(verify.__file__).read_text().replace(
+        'SNAPSHOT_DIGEST = "' + verify.SNAPSHOT_DIGEST + '"',
+        'SNAPSHOT_DIGEST = "' + digest + '"')
+    repo, base = _make_base_repo(tmp_path, base_snapshot=base_snapshot, base_verify=base_verify)
+    with pytest.raises(ProjectError, match="Quality Guard blocked Ready"):
+        verify_ready(repo, "a" * 40, base, "project-x", "preview")
