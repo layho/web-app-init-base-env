@@ -437,6 +437,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
       onNavigate={navigate}
       onLogout={logout}
       logoutDisabled={busy}
+      onSettings={() => { brandingForm.setFieldsValue(branding); setSettingsTab('branding'); setSettingsOpen(true) }}
       headerActions={<>
         <ThemeSelect preference={preference} onThemeChange={onThemeChange}/>
         {deployStatus && <Popover trigger={['click']} title="更新及部署详情" content={deployStatus.event ? <Space direction="vertical" size={0}>
@@ -452,11 +453,10 @@ function App({preference,onThemeChange}:AppearanceProps) {
            {deployStatus.state === 'update_fetch_failed' && <span>本次更新检查失败，不等于已运行版本部署失败；当前运行 SHA：{deployStatus.running_sha.slice(0,8)}。更新器后续将重试。</span>}
            {deployStatus.last_successful_deployment && <span>最近成功部署：{new Date(deployStatus.last_successful_deployment.at).toLocaleString()} · {deployStatus.last_successful_deployment.sha.slice(0,8)}</span>}
          </Space> : '等待本机更新器回执'} overlayStyle={{maxWidth: 'min(440px, 90vw)'}}>
-          <Button size="small" type="text" style={{maxWidth: 310, overflow: 'hidden', textOverflow: 'ellipsis', color: deployStatus.rollback_failed || /failed|held|unacknowledged|interrupted|mismatch/.test(deployStatus.state) ? '#ffe0a3' : deployStatus.state === 'update_ok' || deployStatus.state === 'update_no_change' ? '#a7f3d0' : '#e0e7ff'}} aria-label="查看更新及部署详情">
+          <Button size="small" type="text" style={{maxWidth: 310, overflow: 'hidden', textOverflow: 'ellipsis', color: deployStatus.rollback_failed || /failed|held|unacknowledged|interrupted|mismatch/.test(deployStatus.state) ? 'var(--app-warning)' : deployStatus.state === 'update_ok' || deployStatus.state === 'update_no_change' ? 'var(--app-success)' : 'var(--app-muted)'}} aria-label="查看更新及部署详情">
             {deployStatus.rollback_failed ? '回滚后服务恢复未确认' : (deployLabels[deployStatus.state] || '更新状态待核实')}{deployStatus.event && ` · ${new Date(deployStatus.event.at).toLocaleString()} · ${deployStatus.event.sha.slice(0,8)}`}{deployStatus.locked ? ' · 更新中' : ''}
           </Button>
         </Popover>}
-        <Button size="small" onClick={() => { brandingForm.setFieldsValue(branding); setSettingsTab('branding'); setSettingsOpen(true) }}>系统设置</Button>
         {runningVersion && !versionUnavailable ? (
           <Tag color="blue" title={runningVersion.running_sha}>
             v{runningVersion.version}{runningVersion.running_sha !== 'unknown' && ` · ${runningVersion.running_sha.slice(0, 8)}`}

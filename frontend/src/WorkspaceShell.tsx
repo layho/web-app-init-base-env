@@ -1,82 +1,57 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
-import { LogoutOutlined } from '@ant-design/icons'
-import { Button, Layout, Menu, Space, Typography } from 'antd'
+import { LogoutOutlined, MenuOutlined, SettingOutlined, UserOutlined } from '@ant-design/icons'
+import { Button, Drawer, Dropdown, Layout, Menu, Space } from 'antd'
 import './workspace.css'
-
 const { Header, Sider, Content } = Layout
-
-type NavigationItem<Key extends string> = {
-  key: Key
-  label: string
-  icon: ReactNode
-}
-
+type NavigationItem<Key extends string> = {key:Key;label:string;icon:ReactNode}
 type WorkspaceShellProps<Key extends string> = {
-  appName: string
-  brandMark: string
-  username: string
-  activePage: Key
-  navigation: readonly NavigationItem<Key>[]
-  onNavigate: (key: Key) => void
-  onLogout: () => void
-  logoutDisabled: boolean
-  headerActions?: ReactNode
-  children: ReactNode
+  appName:string;brandMark:string;username:string;activePage:Key;
+  navigation:readonly NavigationItem<Key>[];onNavigate:(key:Key)=>void;
+  onLogout:()=>void;onSettings:()=>void;logoutDisabled:boolean;headerActions?:ReactNode;children:ReactNode;
 }
-
 export function WorkspaceShell<Key extends string>({
-  appName, brandMark, username, activePage, navigation, onNavigate, onLogout, logoutDisabled, headerActions, children,
-}: WorkspaceShellProps<Key>) {
-  const [narrow, setNarrow] = useState(() => window.matchMedia('(max-width: 767px)').matches)
-  const pageTitle = navigation.find(item => item.key === activePage)?.label
-
-  return (
-    <Layout className="workspace-shell" style={{ flexDirection: 'column' }}>
-        <Header className="workspace-header">
-          <div className="workspace-brand" aria-label={appName}>
-            <span className="workspace-mark" aria-hidden="true">{brandMark}</span>
-            <span className="workspace-name">{appName}</span>
-          </div>
-          <Space size="small" wrap className="workspace-header-actions">
-            {headerActions}
-            <Typography.Text className="workspace-user">{username}</Typography.Text>
-            <Button icon={<LogoutOutlined />} onClick={onLogout} disabled={logoutDisabled}>退出登录</Button>
-          </Space>
-        </Header>
-      <Layout className="workspace-frame">
-      <Sider
-        className="workspace-sider"
-        theme="light"
-        width={228}
-        collapsedWidth={76}
-        breakpoint="md"
-        collapsed={narrow}
-        onBreakpoint={setNarrow}
-        trigger={null}
-      >
-        <nav aria-label="主导航">
-          <Menu
-            className="workspace-menu"
-            mode="inline"
-            inlineCollapsed={narrow}
-            selectedKeys={[activePage]}
-            items={navigation.map(item => ({ ...item, title: item.label }))}
-            onClick={({ key }) => {
-              const item = navigation.find(page => page.key === key)
-              if (item) onNavigate(item.key)
-            }}
-          />
-        </nav>
-      </Sider>
-      <Layout className="workspace-body">
-        <Content>
-          <main className="workspace-content workspace-content-responsive" aria-label={pageTitle}>
-            {children}
-          </main>
-        </Content>
-      </Layout>
-      </Layout>
+  appName,brandMark,username,activePage,navigation,onNavigate,onLogout,onSettings,logoutDisabled,headerActions,children,
+}:WorkspaceShellProps<Key>) {
+  const [narrow,setNarrow]=useState(()=>window.matchMedia('(max-width: 900px)').matches)
+  const [mobileOpen,setMobileOpen]=useState(false)
+  useEffect(()=>{
+    const rail=window.matchMedia('(max-width: 900px)')
+    const mobile=window.matchMedia('(max-width: 600px)')
+    const update=()=>{setNarrow(rail.matches);if(!mobile.matches)setMobileOpen(false)}
+    rail.addEventListener('change',update);mobile.addEventListener('change',update);update()
+    return()=>{rail.removeEventListener('change',update);mobile.removeEventListener('change',update)}
+  },[])
+  const pageTitle=navigation.find(item=>item.key===activePage)?.label
+  const nav=(collapsed:boolean)=><nav aria-label="主导航"><Menu className="workspace-menu" mode="inline"
+    inlineCollapsed={collapsed} selectedKeys={[activePage]}
+    items={navigation.map(item=>({...item,title:item.label}))}
+    onClick={({key})=>{const item=navigation.find(page=>page.key===key);if(item){setMobileOpen(false);onNavigate(item.key)}}}/></nav>
+  return <Layout className="workspace-shell">
+    <Sider className="workspace-sider" theme="light" width={222} collapsedWidth={66} collapsed={narrow} trigger={null}>
+      <div className="workspace-brand" aria-label={appName}><span className="workspace-mark" aria-hidden="true">{brandMark}</span><span className="workspace-name">{appName}</span></div>
+      {nav(narrow)}
+    </Sider>
+    <Layout className="workspace-body">
+      <Header className="workspace-header">
+        <Space size="small" className="workspace-breadcrumb">
+          <Button className="workspace-mobile-toggle" type="text" icon={<MenuOutlined/>} aria-label="展开导航" aria-expanded={mobileOpen} onClick={()=>setMobileOpen(true)}/>
+          <span className="workspace-breadcrumb-root">{appName} /</span><strong>{pageTitle}</strong>
+        </Space>
+        <Space size="small" wrap className="workspace-header-actions">
+          {headerActions}
+          <Dropdown trigger={['click']} placement="bottomRight" menu={{items:[
+            {key:'identity',label:username,disabled:true},
+            {key:'settings',label:'系统设置',icon:<SettingOutlined/>},
+            {type:'divider'},
+            {key:'logout',label:'退出登录',icon:<LogoutOutlined/>,danger:true,disabled:logoutDisabled},
+          ],onClick:({key})=>{if(key==='settings')onSettings();if(key==='logout'&&!logoutDisabled)onLogout()}}}>
+            <Button className="workspace-profile" icon={<UserOutlined/>} aria-label="用户菜单" aria-haspopup="menu"/>
+          </Dropdown>
+        </Space>
+      </Header>
+      <Content><main className="workspace-content workspace-content-responsive" aria-label={pageTitle}>{children}</main></Content>
     </Layout>
-  )
+    <Drawer title={appName} placement="left" width={222} open={mobileOpen} onClose={()=>setMobileOpen(false)} destroyOnHidden>{nav(false)}</Drawer>
+  </Layout>
 }
