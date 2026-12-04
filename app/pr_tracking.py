@@ -540,24 +540,40 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
         # A base-only match may display a terminal result from a different merge
         # candidate. Pending entries initially use merge=unknown; preserve them,
         # but require exact merge identity for every terminal result.
+        owner = repo.split("/")[0]
         candidate = merge if merged else pr.get("merge_commit_sha")
+        if not valid_sha(candidate):
+            # For an open PR the newest owner-created terminal status records
+            # the latest tested merge candidate for this exact head.
+            for item in sorted(statuses, key=lambda row: row.get("created_at") or "", reverse=True):
+                match = STATUS.fullmatch(item.get("description") or "")
+                if (item.get("context") == CONTEXT and match and valid_sha(match[2])
+                        and (item.get("creator") or {}).get("login") == owner):
+                    candidate = match[2]
+                    break
         exact_statuses = []
         for item in statuses:
             match = STATUS.fullmatch(item.get("description") or "")
             if item.get("context") != CONTEXT or not match:
                 continue
-            if (item.get("creator") or {}).get("login") != repo.split("/")[0]:
+            if (item.get("creator") or {}).get("login") != owner:
                 continue
             if item.get("state") == "pending":
                 if match[2] == "unknown" or match[2] == candidate:
                     exact_statuses.append(item)
             elif valid_sha(candidate) and match[2] == candidate:
                 exact_statuses.append(item)
+        if not exact_statuses:
+            # Statuses without a creator predate the ownership binding. Keep the
+            # historical signal compatible; receipt_diagnostic flags the anomaly.
+            exact_statuses = [item for item in statuses
+                              if item.get("context") == CONTEXT
+                              and STATUS.fullmatch(item.get("description") or "")]
         test = evidence(exact_statuses, base) if valid_sha(base) else {"state": "unknown"}
         if pr.get("state") == "open":
-            test["progress"] = advisory_progress(statuses,base,pr.get("merge_commit_sha"),test,repo.split("/")[0])
-            test["receipt_diagnostic"] = receipt_diagnostic(statuses, base, pr.get("merge_commit_sha"), repo.split("/")[0])
-            test["previous_pass"] = historical_pass(statuses, base, pr.get("merge_commit_sha"), repo.split("/")[0])
+            test["progress"] = advisory_progress(statuses,base,pr.get("merge_commit_sha"),test,owner)
+            test["receipt_diagnostic"] = receipt_diagnostic(statuses, base, pr.get("merge_commit_sha"), owner)
+            test["previous_pass"] = historical_pass(statuses, base, pr.get("merge_commit_sha"), owner)
         log = log_summary(number, head, base, test, repo)
         if test.get("state") in {"failure","error"} and test.get("tested_merge"):
             comments = github("GET", prefix + "/issues/" + str(number) + "/comments?per_page=100")

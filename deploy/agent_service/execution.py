@@ -637,6 +637,7 @@ def activity(db, principal):
            LEFT JOIN executor_presence presence ON presence.agent=e.agent
            LEFT JOIN agents a ON a.id=e.agent
            LEFT JOIN executor_account_cooldowns cooldown ON cooldown.account=a.account
+           LEFT JOIN executor_account_quota quota ON quota.account=a.account
            WHERE e.project=? AND e.environment=? ORDER BY e.id DESC LIMIT 50""",
         (principal.project, principal.environment),
     ).fetchall()

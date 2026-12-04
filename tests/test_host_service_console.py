@@ -128,7 +128,7 @@ def test_foreign_console_domain_is_diagnostic_only(monkeypatch):
     monkeypatch.setattr(console, "diagnostic_domains", lambda: [f"gui/{uid}", "system", f"user/{uid}", f"gui/{other}"])
     def probe(*args):
         if args[1] == f"gui/{other}/com.layho.macci":
-            return SimpleNamespace(returncode=0, stdout="state = running\\npid = 42", stderr="")
+            return SimpleNamespace(returncode=0, stdout="state = running\npid = 42", stderr="")
         return SimpleNamespace(returncode=1, stdout="", stderr="could not find service")
     monkeypatch.setattr(console, "run_launchctl", probe)
     row = console.probe(("com.layho.macci",))
