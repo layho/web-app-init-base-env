@@ -122,3 +122,14 @@ test('theme preference defaults to system and manual choice overrides system cha
   assert.notEqual(light.token.colorBgContainer,dark.token.colorBgContainer)
   assert.equal(light.headerHeight,dark.headerHeight)
 })
+
+test('overview and task page use matching four-stat counts without counting unclaimed as running',async()=>{
+  const {workspaceDisplayMetrics}=await server.ssrLoadModule('/src/DevelopmentTasksPage.tsx')
+  const snapshot={synced_at:'2026-11-25T00:00:00Z',stale:false,tasks:[
+    {status:'已完成'},{status:'已关闭'},{status:'未记录开发状态'},{status:'开发中'},
+    {status:'开发中',test_state:'pending'},{status:'受阻'},{status:'待验收',merge_state:'merged',deployment_state:'running'},
+  ]}
+  assert.deepEqual(workspaceDisplayMetrics(snapshot),{tasks:7,active:2,review:1,done:1,blocked:1})
+  assert.equal(workspaceDisplayMetrics(null),null)
+  assert.equal(workspaceDisplayMetrics({...snapshot,synced_at:null}),null)
+})
