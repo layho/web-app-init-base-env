@@ -603,6 +603,30 @@ def activity(db, principal):
     )
     return {"executions": [dict(row) for row in rows], "logs": [dict(row) for row in logs]}
 
+
+def feedback_activity(db, principal):
+    """Return only this Preview's registered feedback issue and checked candidate."""
+    rows = db.execute(
+        """SELECT st.external_id, e.id AS execution, e.state, e.agent,
+                  (SELECT min(a.timestamp) FROM execution_activity a
+                   JOIN executions history ON history.id=a.execution
+                   WHERE history.project=st.project AND history.environment=s.environment
+                     AND history.task=st.task AND a.stage='claimed') AS claimed_at,
+                  c.pr, c.head, c.merge
+           FROM source_tasks st
+           JOIN sources s ON s.project=st.project AND s.id=st.source
+           JOIN projects p ON p.id=st.project AND p.repository=s.location
+           LEFT JOIN executions e ON e.id=(SELECT max(id) FROM executions
+               WHERE project=st.project AND environment=s.environment AND task=st.task)
+           LEFT JOIN macci_candidates c ON c.project=st.project AND c.environment=s.environment
+               AND c.task=st.task AND c.current=1
+           WHERE st.project=? AND s.environment=? AND s.environment='preview'
+             AND s.kind='github' AND s.scope='preview-demand' AND p.repository='layho/web-app-init-base-env'
+           ORDER BY e.id DESC LIMIT 100""", (principal.project, principal.environment)
+    ).fetchall()
+    return {"feedback": [dict(row) for row in rows if row["external_id"].isascii() and row["external_id"].isdigit()]}
+
+
 def record(db, job, stage):
     db.execute("INSERT INTO execution_activity (execution, stage, timestamp) VALUES (?, ?, ?)",
                (job, stage, int(time.time())))

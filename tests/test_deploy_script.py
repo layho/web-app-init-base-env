@@ -603,6 +603,13 @@ log() { echo "$*"; }
 record_operation() { echo "$*"; }
 sleep() { :; }
 git() {
+  if test "$1" = config; then
+    case "${*: -1}" in
+      remote.origin.url) echo https://github.com/layho/web-app-init-base-env.git; return 0;;
+      http.proxy) echo http://127.0.0.1:7897; return 0;;
+    esac
+  fi
+  [[ " $* " == *' http.version=HTTP/1.1 '* && " $* " == *' http.proxy=http://127.0.0.1:7897 '* ]] || return 7
   if ! test -e attempted; then
     touch attempted
     echo 'Connection reset secret-example-token' >&2

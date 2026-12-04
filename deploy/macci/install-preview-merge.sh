@@ -13,7 +13,8 @@ plist="$HOME/Library/LaunchAgents/$label.plist"
 launchctl print "$domain" >/dev/null || { echo 'No active Mac GUI login session for LaunchAgent'; exit 1; }
 "$python" -m unittest -v test_merge_preview test_preview_journal
 "$python" merge_preview.py --dry-run
-git ls-remote git@github.com:layho/web-app-init-base-env.git refs/heads/preview >/dev/null
+GIT_SSH_COMMAND="$("$python" -c 'from runner import github_git_ssh; print(github_git_ssh())')" \
+  git ls-remote git@github.com:layho/web-app-init-base-env.git refs/heads/preview >/dev/null
 if launchctl print "$domain/$label" >/dev/null 2>&1; then
     echo 'Coordinator already installed; do not replace a running process.'
     exit 1
@@ -24,10 +25,12 @@ install -m 600 preview_journal.py "$root/preview_journal.py"
 "$python" - "$root" "$python" "$plist" <<'PY'
 import plistlib, sys
 from pathlib import Path
+from runner import github_proxy
 root, python, name = sys.argv[1:]
 job = {"Label": "com.layho.macci-preview-merge", "ProgramArguments": [python, root+"/merge_preview.py"],
        "WorkingDirectory": root, "StartInterval": 60, "RunAtLoad": True,
-       "EnvironmentVariables": {"HOME": str(Path.home()), "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"},
+       "EnvironmentVariables": {"HOME": str(Path.home()), "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                                "BASE_GITHUB_PROXY": github_proxy()},
        "StandardOutPath": root+"/preview-merge.log", "StandardErrorPath": root+"/preview-merge.stderr.log"}
 path=Path(name)
 if path.exists():

@@ -11,7 +11,7 @@ import re
 import time
 from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPSHandler, Request, build_opener, HTTPRedirectHandler
+from urllib.request import HTTPSHandler, Request, build_opener, HTTPRedirectHandler, ProxyHandler
 
 from .github_budget import BudgetDeferred, TrustStoreUnavailable, describe_transport_failure, json_read, trusted_https_context
 
@@ -98,7 +98,7 @@ def github(path, data=None, *, consumer="delivery"):
         raise AcceptanceError(describe_transport_failure(exc)) from None
     for attempt in range(len(delays) + 1):
         try:
-            opener = build_opener(NoRedirect(), handler)
+            opener = build_opener(ProxyHandler({}), NoRedirect(), handler)
             return json_read(request, lambda outbound: opener.open(outbound, timeout=8),
                              consumer=consumer, critical=consumer == "delivery")
         except BudgetDeferred as exc:

@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import subprocess
 from tempfile import TemporaryDirectory, NamedTemporaryFile
-from urllib.request import Request, build_opener
+from urllib.request import Request, build_opener, ProxyHandler
 import merge_preview as base
 import runner
 
@@ -39,7 +39,7 @@ def api(token, repo, path):
                       headers={"Authorization": "Bearer " + token,
                                "Accept": "application/vnd.github+json",
                                "User-Agent": "macci-app-main-merge"})
-    opener = build_opener(base.NoRedirect())
+    opener = build_opener(ProxyHandler({}), base.NoRedirect())
     with base.github_open(request, lambda outbound: opener.open(outbound, timeout=20)) as stream:
         return json.load(stream)
 

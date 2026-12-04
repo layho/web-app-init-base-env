@@ -20,11 +20,15 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 from urllib.error import HTTPError
-from urllib.parse import urlencode
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 SOURCE = Path(__file__).resolve().parents[2]
+if str(SOURCE) not in sys.path:
+    sys.path.insert(0, str(SOURCE))
+from app.github_budget import github_environment, github_proxy_url, github_request_route
+
 REPO_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}"
 DOMAIN_PATTERN = r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}"
 SERVICE_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -37,9 +41,27 @@ def need(condition, message):
 
 def git(path, *args, github_login=False):
     command = ["git", "-C", path]
+    env = None
+    if args[0] in {"clone", "fetch", "ls-remote", "push"}:
+        env = github_environment()
+        command += ["-c", "http.version=HTTP/1.1", "-c", "http.proxy=" + github_proxy_url()]
+        env["GIT_SSH_COMMAND"] = github_ssh_command()
     if github_login:
         command += ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
-    return subprocess.check_output([*command, *args], text=True).strip()
+    return subprocess.check_output([*command, *args], text=True, **({"env": env} if env is not None else {})).strip()
+
+
+def github_ssh_command():
+    proxy = urlsplit(github_proxy_url()).netloc
+    tunnel = f"/usr/bin/nc -X connect -x {proxy} %h %p"
+    return "ssh -o BatchMode=yes -o HostName=ssh.github.com -o Port=443 -o " + shlex.quote("ProxyCommand=" + tunnel)
+
+
+def configure_github_transport(root, remote):
+    git(root, "config", "--local", "http.proxy", github_proxy_url())
+    git(root, "config", "--local", "http.version", "HTTP/1.1")
+    if remote.startswith("git@github.com:"):
+        git(root, "config", "--local", "core.sshCommand", github_ssh_command())
 
 
 def require_github_push(repository, install):
@@ -49,13 +71,13 @@ def require_github_push(repository, install):
     command = ["gh", "api", "--hostname", "github.com", f"repos/{repository}", "--jq", ".permissions.push"]
 
     def can_push():
-        result = subprocess.run(command, capture_output=True, text=True)
+        result = subprocess.run(command, capture_output=True, text=True, env=github_environment())
         return result.returncode == 0 and result.stdout.strip() == "true"
 
     if not can_push():
         print(f"请在浏览器登录对 {repository} 有推送权限的 GitHub 账户。", flush=True)
         subprocess.run(["gh", "auth", "login", "--hostname", "github.com",
-                        "--git-protocol", "https", "--web"], check=True)
+                        "--git-protocol", "https", "--web"], check=True, env=github_environment())
         need(can_push(), f"当前 GitHub 账户无法推送到 {repository}，请确认仓库已经创建且该账号有写权限")
 
 
@@ -92,7 +114,7 @@ def copy_foundation(source, target, repository, title, domain, port, label):
     paths = [
         ".gitignore", "requirements.txt", "app/__init__.py", "app/auth.py", "app/db.py",
         "app/development_tasks.py", "app/foundation_version.py", "app/upgrade_status.py", "app/feedback_progress.py",
-        "app/admin_settings.py", "app/feedback_delivery.py", "app/manual_pr_actions.py",
+        "app/admin_settings.py", "app/feedback_delivery.py", "app/feedback_queue.py", "app/manual_pr_actions.py",
         "app/preview_macci_target.py",
         "app/pr_conflict_controls.py", "app/pr_draft_controls.py", "app/hostops.py", "app/agent_pool.py", "app/agent_service_client.py", "app/host_service_console.py", "app/hostops_tasks.py", "app/integration_diagnostics.py", "app/integration_queue.py", "app/module_sdk.py", "app_modules/__init__.py", "app_modules/registry.py",
         "app/pr_tracking.py", "app/request_limits.py", "app/feedback_attachments.py", "app/release_acceptance.py", "app/github_budget.py", "app/main.py", "app/models.py", "app/operations.py",
@@ -279,7 +301,11 @@ def request(method, url, *, token=None, data=None, headers=None):
     req = Request(url, data=json.dumps(data).encode() if data is not None else None,
                   headers=request_headers, method=method)
     try:
-        with build_opener(NoRedirect()).open(req, timeout=8) as response:
+        handlers = [NoRedirect()]
+        if urlsplit(url).hostname == "api.github.com":
+            github_request_route(req)
+            handlers.append(ProxyHandler({}))
+        with build_opener(*handlers).open(req, timeout=8) as response:
             return json.load(response), response.headers
     except HTTPError as exc:
         raise RuntimeError(f"{method} {url} 返回 HTTP {exc.code}") from None
@@ -798,11 +824,12 @@ def main():
             need(meta.get("repository") == repo_name and meta.get("domain") == domain
                  and meta.get("label") == label and 18000 <= meta.get("port", 0) < 29000, "现有应用配置与输入不一致")
             need(git(root, "remote", "get-url", "origin") == remote, "本地应用仓库不匹配")
+            configure_github_transport(root, remote)
             if args.seed_only:
                 print(f"已生成应用基座：https://github.com/{repo_name}")
             else:
                 if remote == https_remote:
-                    configure_service_git(root, repo_name, token, os.environ.get("APP_INIT_PROXY"))
+                    configure_service_git(root, repo_name, token, github_proxy_url())
                 sync_rollback_test_fix(root)
                 deploy(root, meta, password, username, token, config)
                 enroll_foundation_scheduler(root, meta)

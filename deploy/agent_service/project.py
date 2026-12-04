@@ -32,9 +32,12 @@ def task_branch(task):
 
 
 def git(path, *args):
+    from app.github_budget import github_environment, github_proxy_url
+
     return subprocess.check_output(
-        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-C", str(path), *args],
-        text=True, timeout=120, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "http.proxy=" + github_proxy_url(),
+         "-c", "http.version=HTTP/1.1", "-C", str(path), *args],
+        text=True, timeout=120, env={**github_environment(), "GIT_TERMINAL_PROMPT": "0"},
     ).strip()
 
 

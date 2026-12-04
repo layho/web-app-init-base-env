@@ -7,7 +7,7 @@ import json
 import os
 import re
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, build_opener
+from urllib.request import Request, build_opener, ProxyHandler
 from .github_budget import open_github
 
 from . import release_acceptance
@@ -103,7 +103,7 @@ def mark_ready(node_id, *, token=None):
                                "Content-Type": "application/json",
                                "User-Agent": "base-owner-draft-release"})
     try:
-        opener = build_opener(release_acceptance.NoRedirect())
+        opener = build_opener(ProxyHandler({}), release_acceptance.NoRedirect())
         with open_github(request, lambda outbound: opener.open(outbound, timeout=10),
                          consumer="delivery", critical=True) as response:
             result = json.load(response)

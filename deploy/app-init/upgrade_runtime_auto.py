@@ -13,7 +13,7 @@ import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
 
 import upgrade_pr as upgrade
 import upgrade_scheduler as scheduler
@@ -54,7 +54,7 @@ def candidate_accepted(sha):
                      "Accept": "application/vnd.github+json",
                      "User-Agent": "foundation-runtime-updater"},
         )
-        opener = build_opener(NoRedirect())
+        opener = build_opener(ProxyHandler({}), NoRedirect())
         with upgrade.github_open(req, lambda outbound: opener.open(outbound, timeout=20)) as response:
             rows = json.load(response)
         if not isinstance(rows, list) or len(rows) > 100:
@@ -106,8 +106,9 @@ def run_once():
     # trusted installer. No remote code is executed before acceptance review.
     with TemporaryDirectory(prefix="foundation-runtime-") as folder:
         root = Path(folder) / "source"
-        subprocess.run(["git", "clone", "--quiet", "--single-branch", "--branch", "main",
-                        OFFICIAL, str(root)], check=True, timeout=120)
+        subprocess.run(["git", *upgrade.github_git_config(), "clone", "--quiet", "--single-branch",
+                        "--branch", "main", OFFICIAL, str(root)],
+                       env=upgrade.github_git_env(), check=True, timeout=120)
         observed = upgrade.line(root, "rev-parse", "HEAD")
         if observed != remote or upgrade.line(root, "status", "--porcelain", "--untracked-files=normal"):
             raise ValueError("Foundation main advanced during runtime check")

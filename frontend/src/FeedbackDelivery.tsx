@@ -8,6 +8,7 @@ export type Delivery = {
   release_acceptance?: {decision?:string;at?:string;published_at?:string;issue?:number;candidate_sha?:string}
   developer_agent?: string|null
   developer_actor?: string|null
+  managed_execution?: {id: number | null; state: string | null} | null
   test_failures?: {number:number; head?:string; phase?:string; at?:string}[]
   submission_diagnostic?: 'verified' | 'awaiting_receipt' | 'awaiting_pr_sync' | 'head_mismatch'
   reported_pr?: number | null
@@ -64,8 +65,9 @@ export function FeedbackDelivery({delivery, issueBase}: {delivery?: Delivery; is
       <Descriptions size="small" bordered column={1} items={[
         {key:'owner',label:'当前执行负责人',children:owner},
         {key:'actor',label:'最近可信开发回复账号',children:delivery.executor.reported_actor ?? '尚无记录（不等于实际任务执行人）'},
-        {key:'mode',label:'执行方式',children:delivery.executor.mode === 'unverified'
-          ? '尚未关联定时任务或实时执行回执' : 'GitHub Issue 执行回写（非独立平台心跳）'},
+        {key:'mode',label:'执行方式',children:delivery.executor.mode === 'managed_execution'
+          ? `Agent Service${delivery.managed_execution?.id ? ' · 执行 #' + delivery.managed_execution.id : ''}`
+          : delivery.executor.mode === 'unverified' ? '尚未关联定时任务或实时执行回执' : 'GitHub Issue 执行回写（非独立平台心跳）'},
         {key:'running',label:'是否正在执行',children:delivery.executor.running === null ? '未知（没有执行器心跳）'
           : delivery.executor.running ? '有执行回执' : '当前未执行'},
         {key:'previous',label:'最近一次实际执行',children:date(delivery.executor.last_run_at)},

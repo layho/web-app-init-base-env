@@ -9,7 +9,7 @@ import stat
 import subprocess
 from tempfile import TemporaryDirectory
 from urllib.error import URLError
-from urllib.request import Request, build_opener
+from urllib.request import Request, build_opener, ProxyHandler
 
 import merge_preview as m
 
@@ -134,7 +134,7 @@ def write_api(token, path, method, payload):
                                "Accept": "application/vnd.github+json",
                                "Content-Type": "application/json",
                                "User-Agent": "macci-main-publish"})
-    opener = build_opener(m.NoRedirect())
+    opener = build_opener(ProxyHandler({}), m.NoRedirect())
     with m.github_open(request, lambda outbound: opener.open(outbound, timeout=20)) as stream:
         return json.load(stream)
 

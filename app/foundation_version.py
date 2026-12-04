@@ -9,10 +9,10 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from . import upgrade_status
-from .github_budget import open_github
+from .github_budget import github_request_route, open_github
 
 REPOSITORY = "layho/web-app-init-base-env"
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,12 +43,20 @@ def registered_version():
         return None
 
 
+class GitHubPublicRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        return github_request_route(redirected) if redirected is not None else None
+
+
 def get_json(url):
     request = Request(url, headers={"Accept": "application/vnd.github+json",
                                    "User-Agent": "web-app-foundation-version",
                                    "Cache-Control": "no-cache"})
-    opener = lambda outbound: urlopen(outbound, timeout=5)
-    pending = open_github(request, opener, consumer="upgrade") if url.startswith(API + "/") else opener(request)
+    transport = build_opener(ProxyHandler({}), GitHubPublicRedirect())
+    opener = lambda outbound: transport.open(outbound, timeout=5)
+    pending = (open_github(request, opener, consumer="upgrade") if url.startswith(API + "/")
+               else opener(github_request_route(request)))
     with pending as response:
         raw = response.read(1024 * 1024 + 1)
         if len(raw) > 1024 * 1024:

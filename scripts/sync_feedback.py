@@ -3,9 +3,10 @@ import json, os, urllib.request, urllib.parse, urllib.error
 from datetime import timedelta, timezone
 from sqlalchemy import select
 from app.db import SessionLocal
-from app import feedback_progress, feedback_attachments
+from app import feedback_progress, feedback_attachments, feedback_queue
 from app.github_budget import BudgetDeferred, TrustStoreUnavailable, describe_transport_failure, json_read, trusted_https_context
 from app.models import UserFeedback, utcnow
+from app.release_acceptance import NoRedirect
 
 REPO = "layho/web-app-init-base-env" if os.getenv("APP_PREVIEW_FEEDBACK") == "1" else "example/web-app"
 API = "https://api.github.com"
@@ -26,7 +27,9 @@ def github(method, path, data=None, *, diagnostic=False):
         context = trusted_https_context()
     except TrustStoreUnavailable as exc:
         raise urllib.error.URLError(describe_transport_failure(exc))
-    return json_read(req, lambda outbound: urllib.request.urlopen(outbound, timeout=20, context=context),
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(),
+                                         urllib.request.HTTPSHandler(context=context))
+    return json_read(req, lambda outbound: opener.open(outbound, timeout=20),
                      consumer="feedback", critical=not diagnostic)
 
 
@@ -93,7 +96,10 @@ def main():
         print("GitHub feedback token missing; items remain queued")
         return
     with SessionLocal() as db:
-        items=db.scalars(select(UserFeedback).where(UserFeedback.status=="pending").order_by(UserFeedback.id).limit(15)).all()
+        label = feedback_queue.registered_label(REPO)
+        statuses = ("pending", feedback_queue.PENDING_DEVELOPMENT) if label else ("pending",)
+        items = db.scalars(select(UserFeedback).where(UserFeedback.status.in_(statuses))
+                           .order_by(UserFeedback.id).limit(15)).all()
         for entry in items:
             marker=f"[APP-FEEDBACK #{entry.id}]"
             operation = "lookup"
@@ -101,14 +107,23 @@ def main():
                 exact = find_existing_issue(entry)
                 if exact is None:
                     operation = "create"
-                    result=github("POST",f"/repos/{REPO}/issues",{
-                      "title":f"{marker} {entry.category}",
-                      "body":issue_body(entry, feedback_source())
-                    })
+                    data = {"title": f"{marker} {entry.category}", "body": issue_body(entry, feedback_source())}
+                    if entry.status == feedback_queue.PENDING_DEVELOPMENT:
+                        data["labels"] = [label]
+                    result = github("POST", f"/repos/{REPO}/issues", data)
                 else:
                     result=exact
                 if not matches_issue(result, entry.id, entry.category):
                     raise ValueError("Unverified feedback issue")
+                if (entry.status == feedback_queue.PENDING_DEVELOPMENT and result.get("state") != "closed"
+                        and not any(isinstance(item, dict) and item.get("name") == label
+                                    for item in result.get("labels") or [])):
+                    operation = "route"
+                    labels = github("POST", f"/repos/{REPO}/issues/{result['number']}/labels", {"labels": [label]})
+                    if not isinstance(labels, list) or not any(
+                        isinstance(item, dict) and item.get("name") == label for item in labels
+                    ):
+                        raise ValueError("GitHub did not acknowledge the registered development label")
                 entry.github_issue_number=result["number"]
                 entry.status="synced"
                 entry.synced_at=utcnow()
