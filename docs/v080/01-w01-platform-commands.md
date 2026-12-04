@@ -1,0 +1,67 @@
+# V0.8.0 W01 · 平台命令适配与授权前真实预检（QG01 盘点）
+
+执行任务：#299。父计划 #279。本文件登记外部命令盘点结果与收敛契约；
+机器可执行基线为 tests/fixtures/platform_call_sites.json，由
+tests/test_platform_registry.py 强制：新增未登记的 subprocess/os 调用将失败。
+
+## 1. Soak A 事故复现与根因（真实 Mac mini）
+
+- 宿主：layhos-Mac-mini.local，Apple M4，Darwin 24.6.0（macOS 15.7.4，24G517）。
+- 复现（2026-12-05 实测）：
+
+| 命令 | 退出码 | stderr |
+|---|---|---|
+| `ps axww -o 'user:32=,command='` | **1** | `ps: user:32: keyword not found` |
+| `ps axww -o 'user=,command='` | 0 | — |
+| `ps -p <pid> -o 'uid=' -o 'lstart='` | 0 | — |
+
+- 根因确认：GNU `ps` 的字段宽度修饰符（`user:32=`）不是 BSD 关键字；macOS BSD ps
+  直接以 exit 1 拒绝。前序 launchd 预检通过、`/bin/ps` 失败与假设一致，本表为最小复现证据。
+- 修复：平台适配器 `app/platform_adapter.py` 只允许 BSD 兼容关键字
+  （`[a-z][a-z0-9_]*=?`），GNU 宽度形式在进入进程前以 `CommandFailure(classification="parse")`
+  拒绝；`ps_snapshot/process_identity` 只发出 `-axww -o user=,command=` 等可移植形式。
+  已消费方：`deploy/hostops/preview_observer.py::macos_process`（本包收敛，最小改动）。
+
+## 2. 首批命令盘点结论
+
+| 命令 | 生产调用点 | 结论 |
+|---|---|---|
+| ps | `deploy/hostops/preview_observer.py` | 已收敛到适配器（BSD 形式）；无其它生产 ps 调用点 |
+| pgrep | 无 | 不新增；需要时走适配器 |
+| stat | 无外部调用（均用 `os.stat/lstat/fstat`） | 维持标准库 |
+| sed/grep/find/date/timeout | 无外部调用（标准库/正则实现） | 不引入 |
+| readlink/realpath | 无外部调用（`os.path.realpath`、`Path.readlink`、`os.readlink`） | 维持标准库 |
+| launchctl | 9 处（host_service_console、manual_pr_actions、pr_tracking、agent_service/install、hostops/install、hostops/service_recovery、macci/install-application-main、macmini/release） | 全部固定 argv、Darwin 专用、各自封装超时与错误；已登记，逐步收敛 |
+| chmod +a / chmod -N / ls -lde | agent_service/install、macos_ipc_probe | BSD ACL 专用；已登记 |
+| id -G | macos_ipc_probe | Darwin 专用；已登记 |
+| codesign / sysctl | agent_service/install、preview_observer | Darwin 专用；已登记 |
+
+完整调用点基线：tests/fixtures/platform_call_sites.json（生成自 app/、deploy/、scripts/，
+排除测试文件；键为规范化后的调用行内容而非行号，上游合并的行位移不产生噪音，新增/删除/编辑
+调用行才失败）。每个现有调用点按「已记录、受保护窄范围」处理；新增调用点必须登记并通过
+适配器契约（固定 argv、无 shell、超时、stderr 截断、统一失败分类），否则
+test_platform_registry.py 失败。
+
+## 3. 统一失败分类契约（adapter 输出）
+
+- `os_error`：可执行文件缺失/无法执行（OSError）；
+- `permission`：EACCES/EPERM 或 stderr 含 permission denied / operation not permitted；
+- `timeout`：超时（含部分输出 stderr 截断）；
+- `nonzero`：非零退出码（携带 returncode 与 stderr 尾 400 字节）；
+- `parse`：非法参数（如 GNU ps 宽度）或输出不符合请求字段；
+- `output_drift`：输出行数与字段数不一致。
+禁止 shell=True；禁止把 ps 格式串交给调用方。
+
+## 4. 授权前真实预检（QG02 范围登记）
+
+- W01 交付预检样本：Soak A ps exit 1 复现（§1 证据）；错误参数/权限/超时/非零退出/
+  输出漂移正反例（tests/test_platform_adapter.py）。
+- 受权清单绑定：后续 W09 安装/维护脚本最终版本须绑定精确脚本摘要、依赖摘要、目标、
+  权限、有效期、操作范围、检查点与证据（W09 实施，本包冻结契约字段）。
+- Linux：按 #278 平台矩阵在真实/等价授权环境验证；Docker/mock 不替代 Darwin 实测。
+  本包当前仅收敛 macOS 已证调用点，Linux systemd 调用点（install.py systemctl）已登记待矩阵验证。
+
+## 5. 未验证项
+
+- Linux 真实支持矩阵（发行版/架构）尚未确认，systemctl 路径待对应实机验证；
+- 其余 100+ 已登记调用点未逐行迁移到适配器，属于后续工作包逐步收敛范围（本包不重写维护入口）。

@@ -21,6 +21,8 @@ import sys
 import tempfile
 import time
 
+from app.platform_adapter import process_identity, run as adapter_run
+
 
 CONFIG = Path("/private/etc/basepreview" if sys.platform == "darwin" else "/etc/basepreview")
 STATE = CONFIG / "observer-state" if sys.platform == "darwin" else Path("/run/basepreview-observer")
@@ -182,14 +184,12 @@ def systemd_identity(target):
 
 
 def macos_process(pid):
-    output = subprocess.check_output(
-        ["/bin/ps", "-p", str(pid), "-o", "uid=", "-o", "lstart="],
-        timeout=3, text=True, env=CLEAN_ENV,
-    )
-    uid, started = output.strip().split(maxsplit=1)
-    session = subprocess.check_output(
+    # BSD-safe ps through the platform adapter: GNU width specifiers such as
+    # 'user:32=' fail on macOS ps and are rejected by the adapter up front.
+    uid, started = process_identity(pid)
+    session = adapter_run(
         ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], timeout=3, text=True, env=CLEAN_ENV,
-    ).strip()
+    ).stdout.strip()
     if not re.fullmatch(r"[0-9a-fA-F-]{36}", session):
         raise ValueError("invalid macOS boot session")
     token = hashlib.sha256(f"{session}:{pid}:{started}".encode()).hexdigest()[:32]
