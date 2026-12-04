@@ -29,3 +29,17 @@ test('candidate identity requires full head and base; issue and PR keys differ',
   assert.equal(taskIdentity({number:1,source:'issue'}),'issue-1')
   assert.equal(taskIdentity({number:1,key:'record-1'}),'record-1')
 })
+
+import {visibleTreeExpansion,rowTestState} from './task-tree-view.ts'
+test('search expansion permits explicit collapse without changing remembered state',()=>{
+  assert.deepEqual(visibleTreeExpansion('PR', ['old'],null,['root'],['root','issue','pr']),['root','issue','pr'])
+  assert.deepEqual(visibleTreeExpansion('PR', ['old'],[],['root'],['root','issue','pr']),[])
+  assert.deepEqual(visibleTreeExpansion('', ['old'],[],['root'],['root','issue','pr']),['old'])
+  assert.deepEqual(visibleTreeExpansion('', null,null,['root'],['root','issue','pr']),['root'])
+})
+test('missing PR evidence is not inherited from parent task',()=>{
+  assert.equal(rowTestState('task','success','failure'),'success')
+  assert.equal(rowTestState('pr','success',undefined),null)
+  assert.equal(rowTestState('test','failure','success'),'success')
+  assert.equal(rowTestState('candidate','success','success'),null)
+})

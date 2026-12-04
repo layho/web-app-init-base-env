@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
-import { defaultWidths, minimumWidths, maximumWidth, widthsKey, expandedKey, clampWidth, parseWidths, parseExpanded, versionLabel, compareVersions, candidateKey, taskIdentity } from './task-tree-view'
+import { defaultWidths, minimumWidths, maximumWidth, widthsKey, expandedKey, clampWidth, parseWidths, parseExpanded, versionLabel, compareVersions, candidateKey, taskIdentity, visibleTreeExpansion, rowTestState } from './task-tree-view'
 import { receiptPresentation, historicalPassLabel } from './macciReceiptView'
 import type { ReceiptDiagnostic, PreviousPass } from './macciReceiptView'
 import { AppstoreOutlined, UnorderedListOutlined, ReloadOutlined, UserOutlined, BranchesOutlined, ClockCircleOutlined, RightOutlined, PlusOutlined, ExclamationCircleOutlined, ThunderboltOutlined, MoreOutlined } from '@ant-design/icons'
@@ -308,6 +308,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
   useEffect(()=>{if(taskJump)setTaskSelected(taskJump.key)},[taskJump])
   const [filter, setFilter] = useState('current')
   const [search, setSearch] = useState('')
+  const [searchExpanded,setSearchExpanded]=useState<string[]|null>(null)
   const [order,setOrder]=useState('number_desc')
   const [view,setView]=useState<'board'|'list'>('list')
   const [treeExpanded,setTreeExpanded]=useState<string[]|null>(()=>{try{if(rememberTree===false)return null;const raw=localStorage.getItem(expandedKey);return raw===null?null:parseExpanded(JSON.parse(raw))}catch{return null}})
@@ -390,7 +391,8 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
   const treeRows:TreeRow[]=[...groups].sort(([a],[b])=>compareVersions(a,b)).map(([label,children])=>({key:'version-'+label,kind:'version',title:label+' · '+children.length+' 项任务',task:children[0].task,children}))
   const expandableKeys=(rows:TreeRow[]):string[]=>rows.flatMap(row=>row.children?.length?[row.key,...expandableKeys(row.children)]:[])
   const errorKeys=treeRows.flatMap(group=>{const bad=(group.children??[]).filter(row=>category(row.task)==='blocked');return bad.length?[group.key,...expandableKeys(bad)]:[]})
-  const visibleExpanded=[...new Set([...(treeExpanded??treeRows.map(r=>r.key)),...(search.trim()?expandableKeys(treeRows):[])])]
+  const visibleExpanded=visibleTreeExpansion(search,treeExpanded,searchExpanded,treeRows.map(r=>r.key),expandableKeys(treeRows))
+  function updateExpansion(keys:string[]){if(search.trim())setSearchExpanded(keys);else setTreeExpanded(keys)}
   const recentPRs=[...(data?.pr_tracking?.prs??[])].filter(p=>Number.isFinite(Date.parse(p.test.finished_at??''))).sort((a,b)=>Date.parse(b.test.finished_at!)-Date.parse(a.test.finished_at!))
   const recentWindow=recentPRs.filter(p=>{const age=Date.now()-Date.parse(p.test.finished_at!);return age>=0&&age<=7*24*60*60*1000})
   const tasks = <Flex vertical gap={8} className="task-dashboard">
@@ -431,7 +433,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
       <section className="task-delivery-panel" aria-label="开发与交付">
       <div className="task-section-heading"><strong>开发与交付</strong><Tag>树形工作台</Tag></div>
       <Space wrap className="task-toolbar">
-        <Input.Search allowClear placeholder="搜索任务、PR、负责人、版本或状态" value={search} onChange={e=>setSearch(e.target.value)} className="task-search"/>
+        <Input.Search allowClear placeholder="搜索任务、PR、负责人、版本或状态" value={search} onChange={e=>{setSearch(e.target.value);setSearchExpanded(null)}} className="task-search"/>
         <Select value={filter} onChange={setFilter} style={{width:155}} options={[
           {value:'current',label:'当前任务'},{value:'all',label:'全部任务'},{value:'doing',label:'正在进行'},{value:'todo',label:'待开发'},{value:'active',label:'开发中'},
           {value:'blocked',label:'受阻 / 失败'},{value:'testing',label:'测试中'},{value:'review',label:'待验收 / 发布'},
@@ -471,15 +473,15 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
             </div>
           </section>
         })}
-      </div> : <><Space wrap size={4}><Button size="small" onClick={()=>setTreeExpanded(expandableKeys(treeRows))}>全部展开</Button><Button size="small" onClick={()=>setTreeExpanded([])}>全部折叠</Button><Button size="small" onClick={()=>setTreeExpanded(errorKeys)}>展开异常</Button><Button size="small" onClick={()=>setTreeWidths([...defaultWidths])}>恢复列宽</Button><Typography.Text type="secondary">版本按标题明确标记分组；拖动列宽自动保存</Typography.Text></Space>
+      </div> : <><Space wrap size={4}><Button size="small" onClick={()=>updateExpansion(expandableKeys(treeRows))}>全部展开</Button><Button size="small" onClick={()=>updateExpansion([])}>全部折叠</Button><Button size="small" onClick={()=>updateExpansion(errorKeys)}>展开异常</Button><Button size="small" onClick={()=>setTreeWidths([...defaultWidths])}>恢复列宽</Button><Typography.Text type="secondary">版本按标题明确标记分组；拖动列宽自动保存</Typography.Text></Space>
       <Table<TreeRow> className="task-tree-table" rowKey="key" rowClassName={r=>'task-tree-'+r.kind} size="small" tableLayout="fixed" loading={loading} dataSource={treeRows} scroll={{x:treeWidths.reduce((a,b)=>a+b,0),y:520}} pagination={false}
-        expandable={{expandedRowKeys:visibleExpanded,onExpandedRowsChange:keys=>setTreeExpanded(keys.map(String)),indentSize:14}}
+        expandable={{expandedRowKeys:visibleExpanded,onExpandedRowsChange:keys=>updateExpansion(keys.map(String)),indentSize:14}}
         locale={{emptyText:'暂无匹配任务'}}
         columns={[
           {title:columnTitle('任务 / 交付记录',0),dataIndex:'title',width:treeWidths[0],render:(title:string,r)=> r.kind==='version'?<Typography.Text strong>{title}</Typography.Text>:<Space size={4} className="task-tree-title"><Tag>{r.kind==='task'?(r.task.source==='pr'?'代码':'任务'):r.kind==='pr'||r.kind==='reference'?'PR':r.kind==='candidate'?'候选':'记录'}</Tag><Button type="link" size="small" className="task-tree-title-button" title={title} onClick={()=>r.kind!=='task'&&r.tracked?setPRDetail(r.tracked.number):setTaskSelected(taskKey(r.task))}>{title}</Button></Space>},
           {title:columnTitle('负责人 / 执行者',1),width:treeWidths[1],render:(_,r)=>r.kind==='version'?'—':r.kind==='task'?r.task.owner||'未指定':r.kind==='pr'?r.pr?.owner||'未记录':r.kind==='test'&&r.tracked?.test.progress&&!r.tracked.test.progress.heartbeat_stale?'MacCI（有心跳）':'未记录'},
           {title:columnTitle('当前阶段 / 动作',2),width:treeWidths[2],render:(_,r)=>r.kind==='version'?'—':r.kind==='candidate'?(candidateKey(r.pr?.head,r.pr?.base)?'HEAD / BASE 已记录':'缺少精确候选证据'):r.kind==='task'?<Flex vertical gap={2}><Tag color={statusColors[r.task.status]??'default'}>{r.task.delivery_status??r.task.status}</Tag>{r.task.note&&<Typography.Text type="secondary" ellipsis={{tooltip:r.task.note}}>{r.task.note}</Typography.Text>}</Flex>:r.kind==='test'?(r.tracked?.test.progress?.phase?progressLabels[r.tracked.test.progress.phase]??r.tracked.test.progress.phase:!data?.pr_tracking?.stale&&r.tracked?.test.previous_pass&&r.tracked.test.state==='unknown'?'旧证据失效 · 待重新测试':phaseLabels[r.pr?.test?.phase??'']??'未记录'):r.kind==='merge'?(mergeLabels[r.pr?.merge_state??'']??'未记录'):r.kind==='deploy'?(deployLabels[r.pr?.deployment?.state??'']??'未记录'):(mergeLabels[r.pr?.merge_state??'']??'未记录')},
-          {title:columnTitle('测试',3),width:treeWidths[3],render:(_,r)=>r.kind==='version'||r.kind==='candidate'||r.kind==='reference'||r.kind==='merge'||r.kind==='deploy'?'—':r.tracked?receiptStatus(r.tracked,data?.pr_tracking?.stale??true):r.kind==='task'&&r.task.test_failures?.length?<Tag color="error" style={{whiteSpace:'normal'}}>{!data?.pr_tracking?.stale&&r.task.delivery_status==='测试回执已发 · 等待修复'?'测试回执已发 · 等待修复':'失败'}</Tag>:r.pr?.test?.state||r.task.test_state?ciTag(r.pr?.test?.state??r.task.test_state??'unknown'):'—'},
+          {title:columnTitle('测试',3),width:treeWidths[3],render:(_,r)=>r.kind==='version'||r.kind==='candidate'||r.kind==='reference'||r.kind==='merge'||r.kind==='deploy'?'—':r.tracked?receiptStatus(r.tracked,data?.pr_tracking?.stale??true):r.kind==='task'&&r.task.test_failures?.length?<Tag color="error" style={{whiteSpace:'normal'}}>{!data?.pr_tracking?.stale&&r.task.delivery_status==='测试回执已发 · 等待修复'?'测试回执已发 · 等待修复':'失败'}</Tag>:(()=>{const state=rowTestState(r.kind,r.task.test_state,r.pr?.test?.state);return state?(r.kind!=='task'&&state==='success'?<Tag color="warning">通过记录 · 未核实</Tag>:ciTag(state)):'—'})()},
           {title:columnTitle('交付',4),width:treeWidths[4],render:(_,r)=>r.kind==='version'||r.kind==='candidate'||r.kind==='reference'||r.kind==='test'||r.kind==='merge'?'—':r.kind==='deploy'?deliveryTag(r.pr?.deployment?.state):deliveryTag(r.kind==='task'?r.task.delivery_state:r.pr?.delivery_state)},
           {title:columnTitle('最近活动',5),width:treeWidths[5],render:(_,r)=>r.kind==='version'||r.kind==='candidate'?'—':formatDate(r.kind==='task'?r.task.updated_at:r.kind==='test'?r.pr?.test?.finished_at??r.pr?.test?.started_at??null:r.kind==='deploy'?r.pr?.deployment?.at??null:r.pr?.merged_at??null)},
           {title:columnTitle('操作',6),width:treeWidths[6],render:(_,r)=>r.kind==='version'?'—':<Button type="text" size="small" icon={<MoreOutlined/>} aria-label={'查看 '+r.title+' 详情'} onClick={()=>r.kind!=='task'&&r.tracked?setPRDetail(r.tracked.number):setTaskSelected(taskKey(r.task))}/>},

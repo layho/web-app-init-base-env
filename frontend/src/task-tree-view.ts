@@ -30,3 +30,13 @@ export function candidateKey(head:unknown,base:unknown):string|null{
 export function taskIdentity(task:{key?:string;source?:'issue'|'pr';number:number}):string{
   return task.key??(task.source==='pr'?'pr-':'issue-')+task.number
 }
+// Search expansion is temporary: explicit collapse wins until the query changes.
+export function visibleTreeExpansion(query:string,normal:string[]|null,search:string[]|null,roots:string[],all:string[]):string[]{
+  return [...new Set(query.trim()?(search??all):(normal??roots))]
+}
+// A linked PR must never inherit its parent task's aggregate test result.
+export function rowTestState(kind:string,taskState?:string|null,prState?:string|null):string|null{
+  if(kind==='task')return taskState??null
+  if(kind==='pr'||kind==='test')return prState??null
+  return null
+}
