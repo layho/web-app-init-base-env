@@ -78,7 +78,7 @@ export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,canManage}: {lo
   const unavailable = (title:string, description:string) => <Card title={title}><Alert type="info" showIcon message="功能尚未开放" description={description}/></Card>
   return <Flex vertical gap="middle">
     <Flex align="center" justify="space-between" wrap="wrap" gap={12}>
-      <div className="workspace-page-heading"><Typography.Title level={3}>宿主机管理</Typography.Title><Typography.Text type="secondary">HostOps · 宿主状态与受控运维</Typography.Text></div>
+      <div className="workspace-page-heading"><Typography.Title level={3}>宿主机管理</Typography.Title><Typography.Text type="secondary">查看服务、资源与诊断</Typography.Text></div>
       <Space wrap><Tag color={state.color}>{state.label}</Tag><Button onClick={()=>void refresh()} loading={loading}>刷新状态</Button></Space>
     </Flex>
     {error && <Alert type="warning" showIcon message={error}/>}
@@ -86,10 +86,11 @@ export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,canManage}: {lo
     <Tabs activeKey={tab} onChange={setTab} items={[
       {key:'overview',label:'运行概览',children:<Flex vertical gap="middle">
         {host?.state === 'stale' && <Alert type="warning" showIcon message="心跳已过期，下列数据为历史快照，并非当前运行证据"/>}
-        <div className="hostops-grid">
+        <div className="hostops-grid foundation-host-metrics">
           <Card size="small" title="宿主连接"><Typography.Title level={4}>{host?.host_id ?? '未连接'}</Typography.Title><Tag color={state.color}>{state.label}</Tag><Typography.Paragraph type="secondary" style={{marginTop:8}}>心跳年龄：{host?.age_seconds == null ? '未上报' : host.age_seconds+' 秒'}</Typography.Paragraph></Card>
           <Card size="small" title="系统环境"><Typography.Title level={4}>{snapshot?.system ?? '未上报'}</Typography.Title><Typography.Text type="secondary">{snapshot?.architecture ?? '架构未上报'}</Typography.Text></Card>
           <Card size="small" title="磁盘容量">{disk ? <><Typography.Title level={4}>{disk.free} GiB 可用</Typography.Title><Progress percent={disk.percent}/><Typography.Text type="secondary">总容量 {disk.total} GiB</Typography.Text></> : <Typography.Text type="secondary">未上报</Typography.Text>}</Card>
+          <Card size="small" title="服务在线"><Typography.Title level={4}>{snapshot?.services.length?`${snapshot.services.filter(s=>s.state==='running').length} / ${snapshot.services.length}`:'未上报'}</Typography.Title><Typography.Text type="secondary">按服务回执统计{host?.state==='stale'?' · 历史快照':''}</Typography.Text></Card>
         </div>
         <Card size="small" title="宿主服务" extra={canManage && <Button type="link" onClick={()=>setTab('services')}>查看服务清单、执行与日志</Button>}>{serviceTable}</Card>
         <Card size="small" title="Agent 能力"><Space wrap>{snapshot?.capabilities.length ? snapshot.capabilities.map(c=><Tag key={c}>{c}</Tag>) : '暂无能力上报'}</Space></Card>
