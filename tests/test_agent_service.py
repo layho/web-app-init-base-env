@@ -1127,3 +1127,29 @@ def test_publish_adopts_existing_pr_without_opening_another(tmp_path):
     assert candidate == {"pr": 314, "head": forge.head, "base": forge.base,
                          "merge": "c" * 40, "tree": "d" * 40}
     assert forge.created is False
+
+
+def test_observed_quota_blocks_shared_account_but_not_other_account(service):
+    call, tokens, original = provision_recovery(service)
+    socket = service[4]
+    reset = int(time.time()) + 3600
+    windows = [{"used_percent": 100, "window_minutes": 300, "resets_at": reset}]
+    assert call("execution/quota", token=tokens["first"], windows=windows)["observed"] <= reset
+    assert ipc(socket, "/v1/execution/claim", token=tokens["sibling"], data={})["reason"] == "account_cooldown"
+    with pytest.raises(RequestError):
+        call("execution/quota", token=tokens["first"], windows=[{**windows[0], "used_percent": 101}])
+    with pytest.raises(RequestError):
+        call("execution/quota", windows=windows)
+    fence = {key: original[key] for key in ("id", "generation", "lease")}
+    call("execution/defer", token=tokens["first"], **fence, reason="provider_quota")
+    assert ipc(socket, "/v1/execution/claim", token=tokens["backup"], data={})["assignment"]["id"] == original["id"]
+
+
+def test_codex_quota_normalization_rejects_invalid_values():
+    from deploy.agent_service.codex_quota import normalize
+    window = {"usedPercent": 25, "windowDurationMins": 300, "resetsAt": 1800000000}
+    assert normalize({"rateLimits": {"primary": window}}) == [
+        {"used_percent": 25, "window_minutes": 300, "resets_at": 1800000000}]
+    assert normalize({"rateLimits": {"primary": {**window, "usedPercent": True}}}) == []
+    assert normalize({"rateLimits": {"primary": {**window, "usedPercent": 101}}}) == []
+    assert normalize({"rateLimits": None}) == []
