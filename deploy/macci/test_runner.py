@@ -713,7 +713,9 @@ class ReceiptAvailabilityTests(unittest.TestCase):
 
     def test_missing_deployment_journal_is_not_delivery_success(self):
         with tempfile.TemporaryDirectory() as tmp:
+            # A live pin would select the host evidence journal. Absence is the case under test.
             with patch.object(runner.Path, "home", return_value=Path(tmp)), \
+                 patch.object(runner, "PREVIEW_TARGET_CONFIG", Path(tmp) / "absent-macci-target.json"), \
                  patch.object(runner, "api") as api:
                 self.assertFalse(runner.report_base_deployments("fake"))
                 api.assert_not_called()

@@ -25,7 +25,10 @@ class PublishTests(unittest.TestCase):
         self.assertIsNone(p.parse(issue({**DATA,"extra":"unexpected"})))
 
     def test_local_receipt(self):
-        with TemporaryDirectory() as root, patch.object(p,"RECEIPTS",Path(root)):
+        # The Preview host has a live administrator pin. This case is the
+        # unpinned receipt directory, so it must not consult that pin.
+        with TemporaryDirectory() as root, patch.object(p,"RECEIPTS",Path(root)), \
+             patch.object(p.m,"PREVIEW_TARGET_CONFIG",Path(root)/"absent-macci-target.json"):
             path=Path(root)/(A+".json")
             path.write_text('{"issue":100}')
             path.chmod(0o600)
