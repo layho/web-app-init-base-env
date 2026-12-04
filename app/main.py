@@ -227,7 +227,9 @@ def candidate_update_details(running_sha):
             continue
         result[sha] = {"number": number, "title": str(row.get("title") or "")[:300],
                        "url": f"https://github.com/layho/web-app-init-base-env/pull/{number}",
-                       "test_state": (row.get("test") or {}).get("state")}
+                       "test_state": (row.get("test") or {}).get("state"),
+                       "published_in_main": row.get("published_in_main") is True,
+                       "acceptance_decision": (row.get("acceptance") or {}).get("decision")}
     if release_acceptance.enabled():
         try:
             # The association endpoint may also list unrelated containing PRs.
