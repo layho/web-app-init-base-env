@@ -27,6 +27,56 @@ def valid_sha(value):
     return isinstance(value, str) and SHA.fullmatch(value) is not None
 
 
+VERIFY_FILES = ("app/verify.py", "app/verify_rules_snapshot.json")
+
+
+def verify_ready(checkout, head, base, project, environment):
+    """Trusted Quality Guard gate before Ready (W02).
+
+    The rules snapshot and the verify implementation are both resolved from
+    the approved base commit, so a candidate cannot rewrite the gate it is
+    judged by. Checks run inside the checked workspace against the checked
+    head; local evidence never replaces the formal MacCI receipt.
+    """
+    import importlib.util
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory(prefix="base-verify-") as temp:
+        folder = Path(temp)
+        for name in VERIFY_FILES:
+            (folder / Path(name).name).write_text(git(checkout, "show", f"{base}:{name}"))
+        # VERIFY_ROOT pins the checked workspace before the trusted module is
+        # imported so every child check resolves against the checked head.
+        previous_root = os.environ.get("VERIFY_ROOT")
+        os.environ["VERIFY_ROOT"] = str(checkout)
+        try:
+            spec = importlib.util.spec_from_file_location("verify_trusted", folder / "verify.py")
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = module  # dataclasses resolve their module at instance time
+            spec.loader.exec_module(module)
+            snapshot = module.Snapshot.load(path=folder / "verify_rules_snapshot.json")
+            results = module.run(snapshot)
+        finally:
+            if previous_root is None:
+                os.environ.pop("VERIFY_ROOT", None)
+            else:
+                os.environ["VERIFY_ROOT"] = previous_root
+        blockers = module.necessary_failures(results, snapshot)
+        if blockers:
+            lines = [f"{item.rule}: {item.state} - {item.detail} (repair: {item.repair})"
+                     for item in blockers]
+            raise ProjectError("Quality Guard blocked Ready: " + " | ".join(lines))
+        record = module.evidence(
+            {"host": os.uname().nodename, "project": project, "environment": environment,
+             "head": head, "base": base, "rules_version": snapshot.version},
+            results, rules_digest=snapshot.digest,
+            duration=sum(item.duration for item in results))
+        evidence_root = checkout / ".verify"
+        evidence_root.mkdir(mode=0o700, exist_ok=True)
+        (evidence_root / f"evidence-{head}.json").write_text(json.dumps(record, indent=1))
+        return record
+
+
 def task_branch(task):
     return "agent/" + identifier(task)
 
@@ -277,6 +327,9 @@ class Project:
             self.queue_integration(checkout, job, base)
             return None
         if not adopted:
+            # Quality Guard (W02): trusted rules resolved from the approved
+            # base must pass before the PR is marked Ready.
+            verify_ready(checkout, head, base, self.identity["project"], self.identity["environment"])
             pr = self.forge.ready(pr, branch, head)
         candidate = self.forge.candidate(pr)
         if candidate is not None and candidate["base"] != base:
