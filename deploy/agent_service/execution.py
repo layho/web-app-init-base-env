@@ -597,6 +597,9 @@ def activity(db, principal):
                   e.generation, e.expires, c.head AS checked_head, c.delivered,
                   presence.seen AS heartbeat_at, cooldown.until_epoch AS quota_retry_at
            FROM executions e LEFT JOIN execution_checks c ON c.execution=e.id
+           LEFT JOIN executor_presence presence ON presence.agent=e.agent
+           LEFT JOIN agents a ON a.id=e.agent
+           LEFT JOIN executor_account_cooldowns cooldown ON cooldown.account=a.account
            WHERE e.project=? AND e.environment=? ORDER BY e.id DESC LIMIT 50""",
         (principal.project, principal.environment),
     ).fetchall()
