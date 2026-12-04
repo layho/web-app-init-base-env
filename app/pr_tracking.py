@@ -559,11 +559,11 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
             if (item.get("creator") or {}).get("login") != owner:
                 continue
             if item.get("state") == "pending":
-                if match[2] == "unknown" or match[2] == candidate:
+                if match[2] == "unknown" or not valid_sha(candidate) or match[2] == candidate:
                     exact_statuses.append(item)
-            elif valid_sha(candidate) and match[2] == candidate:
+            elif not valid_sha(candidate) or match[2] == candidate:
                 exact_statuses.append(item)
-        if not exact_statuses:
+        if not exact_statuses and not valid_sha(candidate):
             # Statuses without a creator predate the ownership binding. Keep the
             # historical signal compatible; receipt_diagnostic flags the anomaly.
             exact_statuses = [item for item in statuses
