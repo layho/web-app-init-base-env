@@ -425,6 +425,12 @@ def report_quota(db, principal, windows):
     db.execute("""INSERT INTO executor_account_quota VALUES (?, ?, ?)
                ON CONFLICT(account) DO UPDATE SET observed=excluded.observed, windows=excluded.windows""",
                (config["account"], now, json.dumps(clean)))
+    exhausted_until = max((item["resets_at"] for item in clean
+                           if item["used_percent"] >= 100 and item["resets_at"] > now), default=0)
+    if exhausted_until:
+        db.execute("""INSERT INTO executor_account_cooldowns VALUES (?, ?)
+                   ON CONFLICT(account) DO UPDATE SET until_epoch=MAX(until_epoch, excluded.until_epoch)""",
+                   (config["account"], exhausted_until))
     note_presence(db, principal.agent, now)
     return {"observed": now}
 
