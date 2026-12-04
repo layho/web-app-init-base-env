@@ -103,7 +103,11 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
   latest.current = api
   const [pool, setPool] = useState<Pool | null>(null)
   const [project, setProject] = useState<Project | null>(null)
-  const [command, setCommand] = useState('capacity')
+  const [editor, setEditor] = useState<{command: string; values: Record<string, unknown>; locked: string[]} | null>(null)
+  const command = editor?.command ?? ''
+  const [notice, setNotice] = useState('')
+  const writePending = useRef(false)
+  const revision = useRef(0)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
   const [acting, setActing] = useState(false)
@@ -112,16 +116,18 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
   const [instruction, setInstruction] = useState('')
   const [instructionId, setInstructionId] = useState('')
   const [loaded, setLoaded] = useState(false)
-  const [form] = Form.useForm<Record<string, unknown>>()
   useEffect(() => {
     const stop = new AbortController()
     const refresh = () => {
+      if (writePending.current) return
+      const version = revision.current
+      const fresh = () => !stop.signal.aborted && version === revision.current && !writePending.current
       const current = latest.current
       const pending = 'pool' in current
-        ? current.pool(stop.signal).then(data => { if (!stop.signal.aborted) setPool(data) })
-        : current.project(stop.signal).then(data => { if (!stop.signal.aborted) setProject(data) })
+        ? current.pool(stop.signal).then(data => { if (fresh()) setPool(data) })
+        : current.project(stop.signal).then(data => { if (fresh()) setProject(data) })
       void pending.catch(() => {
-        if (!stop.signal.aborted) { setPool(null); setProject(null) }
+        if (fresh()) { setPool(null); setProject(null) }
       }).finally(() => { if (!stop.signal.aborted) setLoaded(true) })
     }
     refresh()
@@ -129,9 +135,15 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
     return () => { stop.abort(); window.clearInterval(interval) }
   }, [])
 
+  function openEditor(command: string, values: Record<string, unknown> = {}, locked: string[] = []) {
+    if (writePending.current) return
+    setError(''); setNotice('')
+    setEditor({command, values, locked})
+  }
+
   async function save(values: Record<string, unknown>) {
     const current = latest.current
-    if (!('save' in current)) return
+    if (!('save' in current) || !editor || !pool || writePending.current) return
     let change: Change
     if (command === 'agent') {
       change = {action: 'resources', values: {...values, model: values.model || null, effort: values.effort || null,
@@ -143,13 +155,18 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
     } else {
       change = {action: command === 'source' || command === 'github_budget' ? command : 'application', values}
     }
-    setError('')
+    setError(''); setNotice('')
+    writePending.current = true
+    revision.current++
     setSaving(true)
     try {
       setPool(await current.save(change))
+      setNotice('配置已保存，资源池已重新读取。')
+      setEditor(null)
     } catch {
       setError('Agent 配置未保存。请核对登记信息、权限和服务连接。')
     } finally {
+      writePending.current = false
       setSaving(false)
     }
   }
@@ -174,38 +191,52 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
   }
 
   const field = (name: string, label: string) =>
-    <Form.Item name={name} label={label} rules={[{required: true}]}><Input /></Form.Item>
+    <Form.Item name={name} label={label} rules={[{required: true}]}><Input disabled={editor?.locked.includes(name)} /></Form.Item>
   const scope = <>
     {field('project', '应用标识')}
-    <Form.Item name="environment" label="环境" rules={[{required: true}]}><Select options={environments} /></Form.Item>
+    <Form.Item name="environment" label="环境" rules={[{required: true}]}><Select disabled={editor?.locked.includes('environment')} options={environments} /></Form.Item>
   </>
   return <Space direction="vertical" size="middle" style={{width: '100%'}}>
     {!pool && !project && loaded && <Alert type="info" message="当前实例尚未连接已授权的 Agent 服务" />}
-    {pool && <Card title="Agent 资源池">
-      <Space wrap>
-        <Tag>宿主并发 {pool.concurrency}</Tag>
-        {pool.accounts.map(account => <Tag key={account.id}>{account.id} · 并发 {account.concurrency}</Tag>)}
-        {pool.cooldowns.map(account => <Tag color="warning" key={account.account}>{account.account} · 恢复于 {
-          new Date(account.until_epoch * 1000).toLocaleTimeString()}</Tag>)}
-      </Space>
-      <Table<Agent> size="small" rowKey="id" dataSource={pool.agents} pagination={false} columns={[
-        {title: '实例', dataIndex: 'id'}, {title: '提供方', dataIndex: 'vendor'}, {title: '账户', dataIndex: 'account'},
-        {title: '模型', dataIndex: 'model', render: value => value || '默认'},
-        {title: '状态', dataIndex: 'enabled', render: enabled => enabled ? '启用' : '停用'},
-      ]} />
-      <Table<Application> size="small" rowKey={row => row.project + '/' + row.environment}
-        dataSource={pool.applications} pagination={false} columns={[
-          {title: '应用', dataIndex: 'project'}, {title: '仓库', dataIndex: 'repository'}, {title: '环境', dataIndex: 'environment'},
-          {title: '登记', dataIndex: 'enrolled', render: enrolled => enrolled ? '已登记' : '待登记'},
-          {title: '授权实例', render: (_, row) => pool.grants.filter(grant => grant.project === row.project &&
-            grant.environment === row.environment).map(grant => grant.agent).join('、') || '—'},
-        ]} />
-      <Select aria-label="配置操作" value={command} style={{minWidth: 160}} options={Object.entries(commandLabels).map(
-        ([value, label]) => ({value, label}))} onChange={value => {setCommand(value); form.resetFields()}} />
-      <Form key={command} form={form} layout="vertical" onFinish={save} preserve={false} initialValues={{enabled: true}}>
+    {notice && <Alert type="success" showIcon message={notice} closable onClose={()=>setNotice('')}/>}
+    {pool && <>
+      <Card title="宿主与账户并发" size="small" extra={<Button disabled={saving} onClick={()=>openEditor('capacity',{concurrency:pool.concurrency})}>调整宿主并发</Button>}>
+        <Space wrap><Tag>宿主并发 {pool.concurrency}</Tag><Typography.Text type="secondary">账户与宿主并发共同限制任务执行数量。</Typography.Text></Space>
+        <Table<Account> size="small" rowKey="id" scroll={{x:420}} dataSource={pool.accounts} pagination={false} columns={[
+          {title:'账户',dataIndex:'id'}, {title:'最大并发',dataIndex:'concurrency'},
+          {title:'额度冷却',render:(_,row)=>{const cooldown=pool.cooldowns.find(c=>c.account===row.id);return cooldown?<Tag color="warning">恢复于 {new Date(cooldown.until_epoch*1000).toLocaleString()}</Tag>:'未记录冷却'}},
+          {title:'操作',render:(_,row)=><Button size="small" disabled={saving} onClick={()=>openEditor('account',{account:row.id,concurrency:row.concurrency},['account'])}>编辑</Button>},
+        ]}/><Button type="dashed" disabled={saving} onClick={()=>openEditor('account')}>添加账户</Button>
+      </Card>
+      <Card title="Agent 实例" size="small" extra={<Button type="primary" disabled={saving} onClick={()=>openEditor('agent',{enabled:false})}>添加实例</Button>}>
+        <Typography.Paragraph type="secondary">启用仅表示允许调度，不代表 CLI 已登录或模型可用。</Typography.Paragraph>
+        <Table<Agent> size="small" rowKey="id" scroll={{x:780}} dataSource={pool.agents} pagination={false} columns={[
+          {title:'实例',dataIndex:'id'},{title:'提供方',dataIndex:'vendor'},{title:'账户',dataIndex:'account'},
+          {title:'模型',dataIndex:'model',render:value=>value||'默认'}, {title:'推理强度',dataIndex:'effort',render:value=>value||'默认'},
+          {title:'状态',dataIndex:'enabled',render:enabled=><Tag color={enabled?'success':'default'}>{enabled?'启用':'停用'}</Tag>},
+          {title:'操作',render:(_,row)=>{const values={agent:row.id,vendor:row.vendor,account:row.account,model:row.model,effort:row.effort,enabled:Boolean(row.enabled)};return <Space wrap><Button size="small" disabled={saving} onClick={()=>openEditor('agent',values,['agent'])}>编辑</Button><Button size="small" disabled={saving} onClick={()=>openEditor('agent',{...values,enabled:!row.enabled},['agent'])}>{row.enabled?'停用':'启用'}</Button></Space>}},
+        ]}/>
+      </Card>
+      <Card title="应用授权" size="small" extra={<Button disabled={saving} onClick={()=>openEditor('application')}>登记应用</Button>}>
+        <Table<Application> size="small" rowKey={row=>row.project+'/'+row.environment} scroll={{x:740}} dataSource={pool.applications} pagination={false} columns={[
+          {title:'应用',dataIndex:'project'},{title:'仓库',dataIndex:'repository'},{title:'环境',dataIndex:'environment'},{title:'登记',dataIndex:'enrolled',render:v=>v?'已登记':'待登记'},
+          {title:'授权实例',render:(_,row)=><Space wrap>{pool.grants.filter(g=>g.project===row.project&&g.environment===row.environment).map(g=><Tag key={g.agent}>{g.agent} <Button size="small" type="link" danger disabled={saving} onClick={()=>openEditor('authorization',{project:row.project,environment:row.environment,agent:g.agent,enabled:false},['project','environment','agent'])}>撤销</Button></Tag>)}{!pool.grants.some(g=>g.project===row.project&&g.environment===row.environment)&&'未授权'}</Space>},
+          {title:'操作',render:(_,row)=><Button size="small" disabled={saving||!row.enrolled} onClick={()=>openEditor('authorization',{project:row.project,environment:row.environment,enabled:true},['project','environment'])}>授权实例</Button>},
+        ]}/>
+      </Card>
+      <Card title="任务来源" size="small" extra={<Space wrap><Button disabled={saving} onClick={()=>openEditor('github_budget')}>GitHub 额度绑定</Button><Button disabled={saving} onClick={()=>openEditor('source')}>添加来源</Button></Space>}>
+        <Table<Source> size="small" rowKey={row=>[row.project,row.environment,row.id].join('/')} scroll={{x:760}} dataSource={pool.sources} pagination={false} columns={[
+          {title:'应用 / 环境',render:(_,row)=>[row.project,row.environment].join(' / ')},{title:'来源',dataIndex:'id'},{title:'类型',dataIndex:'kind'},{title:'地址',dataIndex:'location'},{title:'领取范围',dataIndex:'scope'},
+          {title:'操作',render:(_,row)=><Button size="small" disabled={saving||!row.project||!row.environment} onClick={()=>openEditor('source',{project:row.project,environment:row.environment,source:row.id,kind:row.kind,location:row.location,scope:row.scope},['project','environment','source'])}>编辑</Button>},
+        ]}/>
+      </Card>
+    </>}
+    <Drawer title={commandLabels[command]??'Agent 配置'} width="min(460px,100vw)" open={Boolean(editor)} onClose={()=>{if(!saving)setEditor(null)}} maskClosable={!saving} keyboard={!saving} closable={!saving}>
+      {!pool&&<Alert type="warning" message="资源池暂不可用，配置不可提交。"/>}
+      {editor && pool && <Form layout="vertical" onFinish={save} preserve={false} initialValues={{enabled:true,...editor.values}} disabled={saving}>
         {command === 'account' && field('account', '账户标识')}
         {(command === 'capacity' || command === 'account') && <Form.Item name="concurrency" label="最大并发"
-          rules={[{required: true}]}><InputNumber min={1} max={256} /></Form.Item>}
+          rules={[{required: true}]}><InputNumber min={1} max={256} precision={0} /></Form.Item>}
         {command === 'agent' && <>
           {field('agent', '实例标识')}{field('vendor', '提供方')}
           <Form.Item name="account" label="共享账户" rules={[{required: true}]}>
@@ -222,7 +253,7 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
         </>}
         {command === 'application' && field('repository', 'GitHub 仓库')}
         {command === 'authorization' && <Form.Item name="agent" label="实例" rules={[{required: true}]}>
-          <Select options={pool.agents.map(agent => ({value: agent.id}))} />
+          <Select disabled={editor.locked.includes('agent')} options={pool.agents.map(agent => ({value: agent.id, label: agent.id + (agent.enabled ? ' · 启用' : ' · 停用')}))} />
         </Form.Item>}
         {command === 'source' && <>
           {field('source', '来源标识')}
@@ -234,9 +265,9 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
         {(command === 'agent' || command === 'authorization') &&
           <Form.Item name="enabled" label={command === 'agent' ? '启用实例' : '授予权限'} valuePropName="checked"><Switch /></Form.Item>}
         {error && <Alert type="error" message={error} />}
-        <Button htmlType="submit" type="primary" loading={saving}>保存配置</Button>
-      </Form>
-    </Card>}
+        <Space><Button htmlType="submit" type="primary" loading={saving}>保存配置</Button><Button disabled={saving} onClick={()=>setEditor(null)}>取消</Button></Space>
+      </Form>}
+    </Drawer>
     {project && <Card title={project.project + ' · ' + project.environment}>
       <Typography.Paragraph>{project.repository}</Typography.Paragraph>
       {project.delivery && <Space wrap>
