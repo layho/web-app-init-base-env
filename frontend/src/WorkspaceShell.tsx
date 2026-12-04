@@ -13,22 +13,24 @@ type WorkspaceShellProps<Key extends string> = {
 export function WorkspaceShell<Key extends string>({
   appName,brandMark,username,activePage,navigation,onNavigate,onLogout,onSettings,onProfile,onHelp,logoutDisabled,headerActions,children,
 }:WorkspaceShellProps<Key>) {
-  const [narrow,setNarrow]=useState(()=>window.matchMedia('(max-width: 900px)').matches)
+  const [narrow,setNarrow]=useState(()=>typeof window!=='undefined'&&window.matchMedia('(max-width: 900px)').matches)
+  const [medium,setMedium]=useState(()=>typeof window!=='undefined'&&window.matchMedia('(max-width: 1200px)').matches)
   const [mobileOpen,setMobileOpen]=useState(false)
   useEffect(()=>{
     const rail=window.matchMedia('(max-width: 900px)')
     const mobile=window.matchMedia('(max-width: 600px)')
-    const update=()=>{setNarrow(rail.matches);if(!mobile.matches)setMobileOpen(false)}
-    rail.addEventListener('change',update);mobile.addEventListener('change',update);update()
-    return()=>{rail.removeEventListener('change',update);mobile.removeEventListener('change',update)}
+    const compact=window.matchMedia('(max-width: 1200px)')
+    const update=()=>{setNarrow(rail.matches);setMedium(compact.matches);if(!mobile.matches)setMobileOpen(false)}
+    rail.addEventListener('change',update);mobile.addEventListener('change',update);compact.addEventListener('change',update);update()
+    return()=>{rail.removeEventListener('change',update);mobile.removeEventListener('change',update);compact.removeEventListener('change',update)}
   },[])
   const pageTitle=navigation.find(item=>item.key===activePage)?.label
   const nav=(collapsed:boolean)=><nav aria-label="主导航"><Menu className="workspace-menu" mode="inline"
     inlineCollapsed={collapsed} selectedKeys={[activePage]}
-    items={navigation.map(item=>({...item,title:item.label}))}
+    items={[{type:"group",label:collapsed?null:"工作空间",children:navigation.filter(item=>!["hostops","network","settings"].includes(item.key)).map(item=>({...item,title:item.label}))},{type:"group",label:collapsed?null:"系统管理",children:navigation.filter(item=>["hostops","network","settings"].includes(item.key)).map(item=>({...item,title:item.label}))}]}
     onClick={({key})=>{const item=navigation.find(page=>page.key===key);if(item){setMobileOpen(false);onNavigate(item.key)}}}/></nav>
   return <Layout className="workspace-shell">
-    <Sider className="workspace-sider" theme="light" width={222} collapsedWidth={66} collapsed={narrow} trigger={null}>
+    <Sider className="workspace-sider" theme="light" width={medium?198:222} collapsedWidth={66} collapsed={narrow} trigger={null}>
       <div className="workspace-brand" aria-label={appName}><span className="workspace-mark" aria-hidden="true">{brandMark}</span><span className="workspace-name">{appName}</span></div>
       {nav(narrow)}
     </Sider>

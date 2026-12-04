@@ -175,3 +175,11 @@ html .workspace-shell .foundation-help-float{position:fixed;right:15px;bottom:22
 html[data-reduce-motion="true"] :is(.workspace-shell,.ant-modal-root,.ant-drawer,.ant-dropdown,.ant-popover,.ant-select-dropdown,.foundation-login),html[data-reduce-motion="true"] :is(.workspace-shell,.ant-modal-root,.ant-drawer,.ant-dropdown,.ant-popover,.ant-select-dropdown,.foundation-login) *{transition-duration:0ms!important;animation-duration:0ms!important;animation-delay:0ms!important;scroll-behavior:auto!important}
 html[data-reduce-motion="true"] .ant-modal[class*="-active"],html[data-reduce-motion="true"] .ant-drawer-content-wrapper[class*="-active"],html[data-reduce-motion="true"] :is(.ant-modal-mask,.ant-drawer-mask)[class*="-active"]{animation-duration:0ms!important;transition-duration:0ms!important}
 @media(max-width:600px){.foundation-setting-row{gap:8px}.foundation-setting-row>div{min-width:0}.foundation-setting-row p{overflow-wrap:anywhere}}
+
+html .workspace-shell{max-width:1920px;margin-inline:auto}
+html .workspace-shell .workspace-sider{position:sticky;top:0;height:100dvh;min-height:0}
+html .workspace-shell .workspace-sider .ant-layout-sider-children{padding:21px 15px 17px 17px}
+html .workspace-shell .workspace-header{background:color-mix(in srgb,var(--app-header) 88%,transparent);backdrop-filter:blur(20px)}
+html .workspace-shell .workspace-menu .ant-menu-item{min-height:42px;line-height:42px;border-radius:11px}
+html .workspace-shell .workspace-menu .ant-menu-item-group-title{font-size:10px;letter-spacing:.11em;color:var(--app-muted);font-weight:600;padding:16px 10px 7px}
+@media(max-width:900px){html .workspace-shell .workspace-sider .ant-layout-sider-children{padding:17px 8px}html .workspace-shell .workspace-sider .ant-menu-item-group-title{display:none}html .workspace-shell .workspace-sider .ant-menu-item{width:100%;margin-inline:0;padding-inline:0!important;justify-content:center}html .workspace-shell .workspace-sider .ant-menu-title-content{display:none}}

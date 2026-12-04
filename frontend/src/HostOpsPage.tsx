@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { DashboardOutlined, DatabaseOutlined, HddOutlined, CheckCircleOutlined, ReloadOutlined } from '@ant-design/icons'
 import { Alert, Button, Card, Empty, Flex, Progress, Space, Table, Tabs, Tag, Typography } from 'antd'
 import { diskView, hostState, serviceState } from './hostops-view.mjs'
 import './hostops.css'
@@ -78,20 +79,23 @@ export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,canManage}: {lo
   const unavailable = (title:string, description:string) => <Card title={title}><Alert type="info" showIcon message="功能尚未开放" description={description}/></Card>
   return <Flex vertical gap="middle">
     <Flex align="center" justify="space-between" wrap="wrap" gap={12}>
-      <div className="workspace-page-heading"><Typography.Title level={3}>宿主机管理</Typography.Title><Typography.Text type="secondary">查看服务、资源与诊断</Typography.Text></div>
-      <Space wrap><Tag color={state.color}>{state.label}</Tag><Button onClick={()=>void refresh()} loading={loading}>刷新状态</Button></Space>
+      <div className="foundation-page-head" style={{marginBottom:0}}><span className="foundation-eyebrow">HOSTOPS / 宿主资源</span><h1>宿主机管理</h1><p>查看服务、资源与诊断，不混淆实际授权。</p></div>
+      <Space wrap><Tag color={state.color}>{state.label}</Tag><Button icon={<ReloadOutlined/>} onClick={()=>void refresh()} loading={loading}>刷新诊断</Button></Space>
     </Flex>
     {error && <Alert type="warning" showIcon message={error}/>}
     {!canManage && <Alert type="info" showIcon message="当前仅可查看宿主状态，受控运维需要宿主管理授权"/>}
     <Tabs activeKey={tab} onChange={setTab} items={[
       {key:'overview',label:'运行概览',children:<Flex vertical gap="middle">
         {host?.state === 'stale' && <Alert type="warning" showIcon message="心跳已过期，下列数据为历史快照，并非当前运行证据"/>}
-        <div className="hostops-grid foundation-host-metrics">
-          <Card size="small" title="宿主连接"><Typography.Title level={4}>{host?.host_id ?? '未连接'}</Typography.Title><Tag color={state.color}>{state.label}</Tag><Typography.Paragraph type="secondary" style={{marginTop:8}}>心跳年龄：{host?.age_seconds == null ? '未上报' : host.age_seconds+' 秒'}</Typography.Paragraph></Card>
-          <Card size="small" title="系统环境"><Typography.Title level={4}>{snapshot?.system ?? '未上报'}</Typography.Title><Typography.Text type="secondary">{snapshot?.architecture ?? '架构未上报'}</Typography.Text></Card>
-          <Card size="small" title="磁盘容量">{disk ? <><Typography.Title level={4}>{disk.free} GiB 可用</Typography.Title><Progress percent={disk.percent}/><Typography.Text type="secondary">总容量 {disk.total} GiB</Typography.Text></> : <Typography.Text type="secondary">未上报</Typography.Text>}</Card>
-          <Card size="small" title="服务在线"><Typography.Title level={4}>{snapshot?.services.length?`${snapshot.services.filter(s=>s.state==='running').length} / ${snapshot.services.length}`:'未上报'}</Typography.Title><Typography.Text type="secondary">按服务回执统计{host?.state==='stale'?' · 历史快照':''}</Typography.Text></Card>
+        <div className="task-kpis foundation-host-metrics">
+          {[
+            {label:'CPU 使用率',value:'未上报',icon:<DashboardOutlined/>,detail:'缺少实时资源回执'},
+            {label:'内存使用',value:'未上报',icon:<DatabaseOutlined/>,detail:'缺少实时资源回执'},
+            {label:'磁盘剩余',value:disk?disk.free+' GiB':'未上报',icon:<HddOutlined/>,detail:disk?'总容量 '+disk.total+' GiB':'未取得磁盘回执'},
+            {label:'服务在线',value:snapshot?.services.length?snapshot.services.filter(s=>s.state==='running').length+' / '+snapshot.services.length:'未上报',icon:<CheckCircleOutlined/>,detail:'按服务回执统计'},
+          ].map(item=><article key={item.label} className="task-kpi task-tone-todo"><span className="task-stat-label"><span>{item.label}</span><span className="task-stat-icon">{item.icon}</span></span><strong>{item.value}</strong><span className="task-stat-detail">{item.detail}{host?.state==='stale'?' · 历史快照':''}</span></article>)}
         </div>
+        <Card size="small" title="宿主连接与系统环境"><Space wrap><Typography.Text strong>{host?.host_id??'未连接'}</Typography.Text><Tag color={state.color}>{state.label}</Tag><Typography.Text>{snapshot?.system??'系统未上报'} · {snapshot?.architecture??'架构未上报'}</Typography.Text><Typography.Text type="secondary">心跳年龄：{host?.age_seconds==null?'未上报':host.age_seconds+' 秒'}</Typography.Text>{disk&&<Progress percent={disk.percent} size="small" style={{width:130}}/>}</Space></Card>
         <Card size="small" title="宿主服务" extra={canManage && <Button type="link" onClick={()=>setTab('services')}>查看服务清单、执行与日志</Button>}>{serviceTable}</Card>
         <Card size="small" title="Agent 能力"><Space wrap>{snapshot?.capabilities.length ? snapshot.capabilities.map(c=><Tag key={c}>{c}</Tag>) : '暂无能力上报'}</Space></Card>
       </Flex>},

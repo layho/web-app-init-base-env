@@ -68,6 +68,9 @@ test('embedded workbench has no duplicate navigation or header', () => {
   assert.ok(html.includes('data-shell="embedded"'))
   assert.equal(html.includes('<nav'), false)
   assert.equal(html.includes('v2-board-top'), false)
+  for(const label of ['工作空间总览','全部任务','正在进行','等待验收','异常 / 受阻','系统健康','近期交付','交付流水线'])assert.ok(html.includes(label),label)
+  assert.equal((html.match(/class="task-kpi task-tone-/g)??[]).length,4)
+  assert.equal(html.includes('查看开发任务'),false)
 })
 
 test('workbench uses the shared task classifier and excludes stale snapshots', async () => {

@@ -7,6 +7,8 @@ import {
   ReadOutlined,
   SyncOutlined,
   ThunderboltOutlined,
+  ClockCircleOutlined,
+  RightOutlined,
 } from '@ant-design/icons'
 import type { ComponentType } from 'react'
 import type { ProjectInfo } from '../../ProjectInfoPage'
@@ -55,6 +57,7 @@ export function WorkbenchPage({
   versions,
   snapshotAt,
   snapshotStale = false,
+  onOpenTasks,
 }: {
   project: ProjectInfo | null
   embedded?: boolean
@@ -68,6 +71,7 @@ export function WorkbenchPage({
   versions?: WorkbenchVersions | null
   snapshotAt?: string | null
   snapshotStale?: boolean
+  onOpenTasks?: () => void
 }) {
   const header = readHeader(project, running)
   const user = typeof username === 'string' && username.trim() ? username.trim() : '未记录'
@@ -76,6 +80,13 @@ export function WorkbenchPage({
   const points = trend?.filter(point => point.label.trim()) ?? []
   const events = activity?.filter(item => item.text.trim()) ?? []
   const chart = chartPath(points)
+  if(embedded)return <div className="foundation-overview" data-shell="embedded">
+    <header className="foundation-page-head foundation-overview-head"><div><span className="foundation-eyebrow">CONTROL CENTER / 概览</span><h1>工作空间总览</h1><p>宿主、Agent 与交付流水线的统一视图。</p></div>{onOpenTasks&&<button type="button" className="foundation-primary-action" onClick={onOpenTasks}>查看开发任务 <RightOutlined/></button>}</header>
+    {snapshotStale&&<div className="foundation-overview-warning" role="status">任务同步异常或已过期，{snapshotAt?'以下为上次成功同步的缓存：'+new Date(snapshotAt).toLocaleString('zh-CN',{hour12:false}):'尚无可用缓存'}。</div>}
+    <section className="task-kpis" aria-label="关键指标">{([{key:'tasks',label:'全部任务',tone:'todo',icon:CodeOutlined,detail:'工作空间 · 同步记录'},{key:'active',label:'正在进行',tone:'active',icon:ThunderboltOutlined,detail:'开发 / 测试'},{key:'review',label:'等待验收',tone:'review',icon:ClockCircleOutlined,detail:'需要业务确认'},{key:'blocked',label:'异常 / 受阻',tone:'blocked',icon:ExclamationCircleOutlined,detail:'需要处理'}] as const).map(item=>{const Icon=item.icon;const value=metricText(metrics,item.key);return <article className={'task-kpi task-tone-'+item.tone} key={item.key}><span className="task-stat-label"><span>{item.label}</span><span className="task-stat-icon"><Icon/></span></span><strong>{value==='未记录'?'—':value.padStart(2,'0')}</strong><span className="task-stat-detail">{item.detail}</span></article>})}</section>
+    <div className="foundation-overview-grid"><section className="foundation-overview-card" aria-label="系统健康"><h2>系统健康</h2><p>依据实际同步与运行回执</p>{(['github','macci','deploy','public'] as const).map(key=>{const row=healthText(health,key);return <div className="foundation-setting-row" key={key}><span>{row.label}</span><span className={'foundation-health-state is-'+row.state}>{row.text}</span></div>})}</section><section className="foundation-overview-card" aria-label="近期交付"><h2>近期交付</h2><p>开发、测试、回执</p>{events.length?events.map((item,i)=><div className="foundation-activity-line" key={i}><span className="foundation-activity-icon"><HistoryOutlined/></span><div><strong title={item.text}>{item.text}</strong><small>{item.at}</small></div></div>):<p className="foundation-overview-empty">未记录</p>}</section></div>
+    <section className="foundation-overview-card" aria-label="交付流水线"><div className="foundation-overview-head"><div><h2>交付流水线</h2><p>点击开发任务查看真实交付记录，不代表阶段已完成。</p></div>{onOpenTasks&&<button type="button" className="foundation-secondary-action" onClick={onOpenTasks}>查看流程 <RightOutlined/></button>}</div><div className="foundation-pipeline">{['需求','开发','测试','合并','部署','验收'].map((item,i)=><span key={item}>{i>0&&<RightOutlined/>}<b>{item}</b></span>)}</div><div className="foundation-version-line"><span>运行版本：{version.running}</span><span>候选版本：{version.candidate}</span><span>上次发布：{version.publishedAt}</span><span>已完成：{metricText(metrics,'done')}</span></div></section>
+  </div>
   return <div className="v2-board" data-shell={embedded ? "embedded" : "unwired"}>
     {!embedded && <header className="v2-board-top">
       <div className="v2-board-brand"><strong>基座验收中心</strong><span>Web App Init Base Env</span></div>
