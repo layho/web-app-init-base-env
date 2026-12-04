@@ -506,6 +506,49 @@ def _save_report(report):
     return path
 
 
+def replay_terminal_status(token, report):
+    """Deliver an ordinary-lane result only while its exact candidate is current."""
+    from datetime import datetime
+    repo, head, base, merge = (report[k] for k in ("repository", "head", "base", "merge"))
+    state, phase = report["state"], report["phase"]
+    if (state, phase) not in {("success", "passed")} and not (
+            state in {"failure", "error"} and phase in REPORT_PHASES - {"passed"}):
+        raise ValueError("Invalid terminal receipt")
+    pr = api(token, f"/repos/{repo}/pulls/{report['pr']}")
+    if not eligible(repo, pr) or pr["head"]["sha"] != head:
+        return
+    branch = pr["base"]["ref"]
+    target = api(token, f"/repos/{repo}/branches/{branch}")["commit"]["sha"]
+    if target != base:
+        return
+    current = current_candidate(token, repo, pr)
+    if current is None:
+        raise ValueError("Exact candidate temporarily unavailable")
+    if current != (head, base, merge):
+        return
+    if pr.get("draft") is not False and report.get("explicit") is not True:
+        return
+    if phase == "ref-changed":
+        return
+    statuses = api(token, f"/repos/{repo}/commits/{head}/statuses?per_page=100")
+    exact = description(base, merge, phase)
+    latest = next((item for item in statuses if item.get("context") == CONTEXT), None)
+    if latest:
+        stamp = latest.get("created_at")
+        if not isinstance(stamp, str):
+            raise ValueError("Missing status time")
+        observed = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+        if observed > report["finished_at"]:
+            return
+        if latest.get("description") == exact and latest.get("state") == state:
+            if not finish_progress(token, repo, head, base, merge, state):
+                raise ValueError("Progress receipt still pending")
+            return
+    status(token, repo, head, base, merge, state, phase)
+    if not finish_progress(token, repo, head, base, merge, state):
+        raise ValueError("Progress receipt still pending")
+
+
 def flush_reports(token):
     folder=ROOT/"report-outbox"
     with outbox_lock():
@@ -534,10 +577,16 @@ def flush_reports(token):
                 if not valid_report(report,path):
                     raise ValueError("Invalid report")
             # No queue lock is held across network operations.
+            if report.get("terminal_pending") is True:
+                replay_terminal_status(token, report)
+            public_report = {key: value for key, value in report.items()
+                             if key not in {"terminal_pending", "explicit"}}
             endpoint=f"/repos/{report['repository']}/issues/{report['pr']}/comments"
-            body=REPORT_MARKER+json.dumps(report,sort_keys=True,separators=(",",":"))
-            found=False
-            for page in range(1,11):
+            body=REPORT_MARKER+json.dumps(public_report,sort_keys=True,separators=(",",":"))
+            found=report.get("state") == "success"
+            for page in (range(1,11) if not found else (1,)):
+                if found:
+                    break
                 comments=api(token,endpoint+f"?per_page=100&page={page}")
                 if any(c.get("body")==body and c.get("author_association")=="OWNER" for c in comments):
                     found=True
@@ -1540,18 +1589,15 @@ def main():
                                 unchanged = False
                             if not unchanged or (state == 'success' and merge != expected_merge):
                                 state, detail = 'error', 'ref-changed'
-                            # Persist failure diagnostics before any remote status write.
-                            if state != "success":
-                                report={"schema":1,"repository":repo,"pr":pr["number"],"head":head,"base":base,"merge":expected_merge,
-                                        "run_id":run_id,"state":state,"phase":detail,"started_at":int(started),
-                                        "finished_at":int(time.time()),"failures":diagnostic if detail!="ref-changed" else []}
-                                save_report(report)
-                            status(token, repo, head, base, expected_merge, state, detail)
-                            finish_progress(token, repo, head, base, expected_merge, state)
+                            # Both successful and failed results survive a lost network response.
+                            report={"schema":1,"repository":repo,"pr":pr["number"],"head":head,"base":base,"merge":expected_merge,
+                                    "run_id":run_id,"state":state,"phase":detail,"started_at":int(started),
+                                    "finished_at":int(time.time()),"failures":diagnostic if detail!="ref-changed" else [],
+                                    "terminal_pending":True,"explicit":bool(explicit or request_matches)}
+                            save_report(report)
+                            deliver_pending_reports(token)
                             if request_matches:
                                 finish_preview_manual_request(request)
-                            if state != "success":
-                                deliver_pending_reports(token)
                     if state == "success" and foundation and latest.get("draft") is False:
                         # Run the installed trusted coordinator immediately, not candidate code.
                         coordinator = Path(__file__).resolve().with_name("merge_preview.py")
