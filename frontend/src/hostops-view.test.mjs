@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {hostState,serviceState,diskView} from './hostops-view.mjs'
+import {capabilityLabel,diskView,hostState,serviceCounts,serviceState} from './hostops-view.mjs'
 test('missing and stale heartbeats never render as online',()=>{
   assert.equal(hostState(undefined).color,'default')
   assert.equal(hostState('stale').color,'warning')
@@ -10,6 +10,24 @@ test('invisible or failed services are not healthy',()=>{
   assert.equal(serviceState('not_visible').color,'default')
   assert.equal(serviceState('last_exit_failed').color,'error')
   assert.equal(serviceState('running').color,'success')
+})
+test('service counts group visible reports by status',()=>{
+  const services = [
+    'running', 'running', 'loaded_idle', 'last_exit_failed',
+    'unknown', 'unsupported', 'future_state', 'not_visible',
+  ].map(state => ({state}))
+  assert.deepEqual(serviceCounts(services), {running:2,idle:1,abnormal:4})
+})
+test('service counts distinguish missing reports from all-invisible reports',()=>{
+  assert.equal(serviceCounts(), null)
+  assert.equal(serviceCounts([]), null)
+  assert.deepEqual(serviceCounts([{state:'not_visible'}]), {running:0,idle:0,abnormal:0})
+})
+test('agent operation identifiers have Chinese display labels',()=>{
+  assert.equal(capabilityLabel('host.health'), '宿主机健康检查')
+  assert.equal(capabilityLabel('service.inventory'), '服务清单')
+  assert.equal(capabilityLabel('agent.snapshot'), 'Agent 状态快照')
+  assert.equal(capabilityLabel('future.operation'), '未知能力')
 })
 test('disk display rejects absent or malformed telemetry',()=>{
   assert.equal(diskView(null),null)
