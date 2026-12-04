@@ -362,7 +362,7 @@ def failure_summary(raw, phase):
                 row = {"file":"frontend/"+match[1],"line":int(match[2]),"column":int(match[3]),"category":match[4]}
             else:
                 # Node test runner reports a file/line independently of TS errors.
-                match = re.fullmatch(r"\\s*(?:location:|at)\\s*['\"]?(?:file://)?(?:[^\\s'\"]*/)?((?:src|tests)/[A-Za-z0-9_./-]{1,160}\\.test\\.mjs):(\\d{1,6}):(\\d{1,6})['\"]?\\s*", line)
+                match = re.fullmatch(r"\s*(?:location:|at)\s*['\"]?(?:file://)?(?:[^\s'\"]*/)?((?:src|tests)/[A-Za-z0-9_./-]{1,160}\.test\.mjs):(\d{1,6}):(\d{1,6})['\"]?\s*", line)
                 if not match or ".." in Path(match[1]).parts:
                     continue
                 row = {"file":"frontend/"+match[1],"line":int(match[2]),"column":int(match[3]),"category":"node_test_failure"}
