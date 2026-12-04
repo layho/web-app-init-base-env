@@ -133,7 +133,7 @@ def pr_stage(pr: dict) -> tuple[str, str]:
         if display_test_state(pr) != "success":
             return "MacCI 回执待核实", "开发中"
         return "测试通过 · 待合并", "待验收"
-    return "等待测试", "开发中"
+    return "等待测试状态回执", "开发中"
 
 
 def delivery_state(pr):
@@ -261,8 +261,11 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
         if pr["number"] in attached:
             continue
         stage, status = pr_stage(pr)
-        if tracking.get("stale") and stage == "测试回执已发 · 等待修复":
-            stage = "测试未通过"
+        if tracking.get("stale"):
+            if stage == "测试回执已发 · 等待修复":
+                stage = "测试未通过"
+            elif pr.get("merge_state") in {"open", "draft"} and not (pr.get("conflict") or {}).get("blocked"):
+                stage = "测试及交付状态同步异常 · 待核实"
         test = pr.get("test") or {}
         deploy = (pr.get("deployment") or {}).get("state") or "unverified"
         result.append({
