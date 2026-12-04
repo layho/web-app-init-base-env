@@ -434,7 +434,8 @@ def failure_report(comments, repo, number, head, base, test):
                     name=item.get("test")
                     if isinstance(name,str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}(?:::[A-Za-z_][A-Za-z0-9_]{0,79})?",name):
                         entries.append({"file":file,"test":name,"category":category})
-                elif re.fullmatch(r"TS\d{4}",category) and re.fullmatch(r"frontend/src/[A-Za-z0-9_/-]{1,120}\.tsx?",file):
+                elif ((re.fullmatch(r"TS\d{4}",category) and re.fullmatch(r"frontend/src/[A-Za-z0-9_/-]{1,120}\.tsx?",file))
+                      or (category == "node_test_failure" and re.fullmatch(r"frontend/(?:src|tests)/[A-Za-z0-9_./-]{1,160}\.test\.mjs",file))):
                     line,col=item.get("line"),item.get("column")
                     if type(line) is int and type(col) is int and 0<line<=999999 and 0<col<=999999:
                         entries.append({"file":file,"category":category,"line":line,"column":col})
