@@ -155,16 +155,34 @@ def tick_app(repo, entry, target, force=False):
                               pr_url=url, reason="invalid_upgrade_branch")
             pending_target = match.group(1)
             if not auto_merge.official_foundation_target(pending_target):
+                # A stale, never-tested scheduler Draft for an older target is
+                # safely replaced so it cannot block the latest version. Any
+                # human commit, in-flight test or Ready transition keeps it.
+                if pending_target != target and auto_merge.safe_replace(
+                        repo, row, app_sha, target, "unknown_or_nonancestor_target"):
+                    # The latest target is planned on the next scheduled tick,
+                    # mirroring the promote-merge path.
+                    return record(repo, mode, target, app_sha, "upgrade_replaced",
+                                  pr_url=url, replaced_target_sha=pending_target)
                 return record(repo, mode, target, app_sha, "upgrade_review_required",
                               pr_url=url, reason="unknown_or_nonancestor_target")
-            # Old source target must not block further versions: safely merge
-            # the exact previously tested candidate and re-check new main on
-            # the next scheduled tick before planning the latest version.
-            if auto_merge.promote(repo, row, app_sha, pending_target):
-                return record(repo, mode, target, app_sha, "upgrade_merged",
-                              pr_url=url, merged_now=True, promoted_target_sha=pending_target)
-            return record(repo, mode, target, app_sha, "upgrade_waiting_verification",
-                          pr_url=url, pending_target_sha=pending_target, reason=auto_merge.last_reason)
+            else:
+                # Old source target must not block further versions: safely merge
+                # the exact previously tested candidate and re-check new main on
+                # the next scheduled tick before planning the latest version.
+                if auto_merge.promote(repo, row, app_sha, pending_target):
+                    return record(repo, mode, target, app_sha, "upgrade_merged",
+                                  pr_url=url, merged_now=True, promoted_target_sha=pending_target)
+                if auto_merge.last_reason == "macci_not_success_or_untrusted":
+                    # Controlled test admission (W05): the fully validated
+                    # scheduler Draft is marked Ready so the normal MacCI lane
+                    # tests it; merging still requires the trusted exact receipt.
+                    if auto_merge.admit(repo, row, app_sha, pending_target):
+                        return record(repo, mode, target, app_sha, "upgrade_admitted",
+                                      pr_url=url, pending_target_sha=pending_target,
+                                      reason="waiting_formal_test")
+                return record(repo, mode, target, app_sha, "upgrade_waiting_verification",
+                              pr_url=url, pending_target_sha=pending_target, reason=auto_merge.last_reason)
         previous = read_json(status_path(repo), {})
         if (not force and previous.get("state") in TERMINAL and previous.get("app_sha") == app_sha
                 and previous.get("target_sha") == target and previous.get("mode") == mode

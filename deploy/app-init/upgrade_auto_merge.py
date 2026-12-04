@@ -24,7 +24,7 @@ def deny(reason):
 
 
 def api(path, *, method="GET", payload=None):
-    if not re.fullmatch(r"/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:pulls/[1-9][0-9]*(?:/files|/merge)?|commits/[0-9a-f]{40}/statuses|git/commits/[0-9a-f]{40}|branches/main|compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40})", path):
+    if not re.fullmatch(r"/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:pulls/[1-9][0-9]*(?:/files|/merge)?|issues/[1-9][0-9]*/comments|commits/[0-9a-f]{40}/statuses|git/commits/[0-9a-f]{40}|branches/main|compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40})", path):
         raise ValueError("Unsupported auto-merge endpoint")
     data = None if payload is None else json.dumps(payload).encode()
     token = upgrade.read_token()
@@ -67,8 +67,15 @@ def official_foundation_target(target_sha):
 
 
 
-def promotion_gate(repo, number, app_sha, foundation_sha):
-    """No writes. Return exact PR head only when all test/scope gates pass."""
+def validated_upgrade(repo, number, app_sha, foundation_sha, *, require_macci):
+    """Shared fail-closed validation for upgrade PR admission and promotion.
+
+    With require_macci=True this is the promotion gate: only trusted MacCI
+    exact-candidate success authorizes a merge. With require_macci=False it is
+    the controlled test-admission gate (W05): a fully validated auto-upgrade
+    Draft may be marked Ready so the normal test lane can run it. Ordinary
+    development Drafts never pass either gate.
+    """
     if repo not in APPROVED_REPOS or not upgrade.SHA.fullmatch(app_sha) or not upgrade.SHA.fullmatch(foundation_sha):
         return deny("scope_or_sha_invalid")
     prefix = "/repos/" + repo
@@ -116,6 +123,8 @@ def promotion_gate(repo, number, app_sha, foundation_sha):
             return deny("file_scope_mismatch")
     except (TypeError, ValueError, KeyError, IndexError):
         return deny("upgrade_report_invalid")
+    if not require_macci:
+        return head["sha"]
     statuses = api(prefix + "/commits/" + head["sha"] + "/statuses")
     if not isinstance(statuses, list):
         return deny("status_response_invalid")
@@ -130,6 +139,114 @@ def promotion_gate(repo, number, app_sha, foundation_sha):
     if [p.get("sha") for p in tested.get("parents", [])] != [app_sha, head["sha"]]:
         return deny("macci_merge_parents_mismatch")
     return head["sha"]
+
+
+def admission_gate(repo, number, app_sha, foundation_sha):
+    """Pre-test admission for auto-upgrade Drafts (W05).
+
+    Same identity/report/file-scope checks as promotion, without requiring a
+    trusted MacCI receipt. Returns the exact head for a controlled Ready
+    transition; every failed check records a deny() reason.
+    """
+    return validated_upgrade(repo, number, app_sha, foundation_sha, require_macci=False)
+
+
+def admit(repo, row, app_sha, target_sha):
+    """Controlled Ready transition for a validated auto-upgrade Draft (W05).
+
+    The Draft hold is removed only after every identity/report/file-scope gate
+    passes and only for the exact scheduler-generated head. MacCI then runs the
+    normal test lane; merge still requires the trusted exact receipt.
+    """
+    deny("not_checked")
+    number = row.get("number")
+    if type(number) is not int or number <= 0:
+        return bool(deny("invalid_pr_number"))
+    head = admission_gate(repo, number, app_sha, target_sha)
+    if head is None:
+        return False
+    preflight = api("/repos/" + repo + "/pulls/" + str(number))
+    if preflight.get("draft") is False:
+        deny("already_ready")
+        return True  # already admitted; the normal lane is responsible
+    if preflight.get("draft") is not True:
+        return bool(deny("invalid_draft_state"))
+    # Re-validate under the exact same gate before the write, like promote().
+    if (api("/repos/" + repo + "/branches/main")["commit"]["sha"] != app_sha
+            or admission_gate(repo, number, app_sha, target_sha) != head):
+        if last_reason == "not_checked":
+            deny("preflight_changed")
+        return False
+    if not graphql_ready(preflight.get("node_id")):
+        if last_reason == "not_checked":
+            deny("graphql_ready_failed")
+        return False
+    deny("admitted")
+    return True
+
+
+def upgrade_statuses(repo, head):
+    """Bounded read of the isolated-tests context for one exact head."""
+    if not upgrade.SHA.fullmatch(head):
+        return None
+    rows = api("/repos/" + repo + "/commits/" + head + "/statuses")
+    if not isinstance(rows, list):
+        return None
+    return [row for row in rows if isinstance(row, dict) and row.get("context") == CONTEXT]
+
+
+def safe_replace(repo, row, app_sha, target_sha, reason):
+    """Close a stale auto-upgrade Draft that was never tested or edited (W05).
+
+    Only the scheduler-generated single commit with no MacCI statuses and an
+    older target may be closed; any in-flight test, human commit or Ready
+    transition keeps the PR for review. The PR body records the replacement.
+    """
+    deny("not_checked")
+    number = row.get("number")
+    if type(number) is not int or number <= 0:
+        return bool(deny("invalid_pr_number"))
+    prefix = "/repos/" + repo
+    pr = api(prefix + "/pulls/" + str(number))
+    if (not isinstance(pr, dict) or pr.get("state") != "open" or pr.get("merged")
+            or pr.get("draft") is not True):
+        return bool(deny("not_replacable_draft"))
+    head = (pr.get("head") or {}).get("sha", "")
+    if not isinstance(head, str) or not upgrade.SHA.fullmatch(head):
+        return bool(deny("invalid_head"))
+    ref = (pr.get("head") or {}).get("ref", "")
+    match = re.fullmatch(r"base-upgrade/([0-9a-f]{40})", ref or "")
+    if (not match or match.group(1) == target_sha
+            or (pr.get("base") or {}).get("sha") != app_sha):
+        return bool(deny("not_a_stale_target"))
+    source = api(prefix + "/git/commits/" + head)
+    if [parent.get("sha") for parent in source.get("parents", [])] != [app_sha]:
+        return bool(deny("human_commit_present"))
+    statuses = upgrade_statuses(repo, head)
+    if statuses is None:
+        return bool(deny("status_response_invalid"))
+    # In-flight or successful attempts are never replaced: pending/unknown
+    # means a test may be running, success belongs to the promote path. Only
+    # terminal failures of an older target are safe to re-plan. A head that
+    # was never tested has no statuses and remains replaceable.
+    if statuses:
+        if any(row.get("state") in {"pending", "success", "unknown"} for row in statuses):
+            return bool(deny("tested_or_in_flight"))
+        if not any(row.get("state") in {"failure", "error"} for row in statuses):
+            return bool(deny("tested_or_in_flight"))
+    comment = ("自动升级对账：该 Draft 目标已过期且从未进入测试、无人工修改，"
+               "由升级调度器安全关闭并重新规划最新目标。关闭原因：" + reason[:120])
+    api(prefix + "/issues/" + str(number) + "/comments", method="POST", payload={"body": comment})
+    closed = api(prefix + "/pulls/" + str(number), method="PATCH", payload={"state": "closed"})
+    if not isinstance(closed, dict) or closed.get("state") != "closed":
+        return bool(deny("close_not_confirmed"))
+    deny("replaced")
+    return True
+
+
+def promotion_gate(repo, number, app_sha, foundation_sha):
+    """No writes. Return exact PR head only when all test/scope gates pass."""
+    return validated_upgrade(repo, number, app_sha, foundation_sha, require_macci=True)
 
 
 def promote(repo, row, app_sha, target_sha):

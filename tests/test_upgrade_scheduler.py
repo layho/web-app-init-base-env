@@ -130,18 +130,78 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(second["state"], "draft_created")
             create.assert_called_once()
 
-    def test_stale_or_nonancestor_remains_paused_without_side_effects(self):
+    def test_stale_untested_draft_is_replaced_and_replanned_next_tick(self):
         panel = "layho/macmini-office-app-panel"
         row = {"number": 22, "url": "https://github.com/" + panel + "/pull/22",
                "headRefName": "base-upgrade/" + "c" * 40}
         with patch.object(s.upgrade, "remote_ref", return_value=A), \
              patch.object(s, "open_upgrades", return_value=[row]), \
              patch.object(s.auto_merge, "official_foundation_target", return_value=False), \
+             patch.object(s.auto_merge, "safe_replace", return_value=True) as replace, \
+             patch.object(s.upgrade, "coordinate") as create:
+            replaced = s.tick_app(panel, {"mode": "create"}, B)
+            self.assertEqual(replaced["state"], "upgrade_replaced")
+            self.assertEqual(replaced["replaced_target_sha"], "c" * 40)
+            replace.assert_called_once()
+            create.assert_not_called()
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value={"state": "draft_created",
+                          "url": "https://github.com/layho/macmini-office-app-panel/pull/23"}):
+            planned = s.tick_app(panel, {"mode": "create"}, B)
+            self.assertEqual(planned["state"], "draft_created")
+
+    def test_stale_draft_with_evidence_requires_review(self):
+        panel = "layho/macmini-office-app-panel"
+        row = {"number": 22, "url": "https://github.com/" + panel + "/pull/22",
+               "headRefName": "base-upgrade/" + "c" * 40}
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[row]), \
+             patch.object(s.auto_merge, "official_foundation_target", return_value=False), \
+             patch.object(s.auto_merge, "safe_replace", return_value=False), \
              patch.object(s.auto_merge, "promote") as promote:
             result = s.tick_app(panel, {"mode": "create"}, B)
             self.assertEqual(result["state"], "upgrade_review_required")
             self.assertEqual(result["reason"], "unknown_or_nonancestor_target")
             promote.assert_not_called()
+
+    def test_valid_draft_without_receipt_is_admitted_for_testing(self):
+        panel = "layho/macmini-office-app-panel"
+        row = {"number": 22, "url": "https://github.com/" + panel + "/pull/22",
+               "headRefName": "base-upgrade/" + B}
+
+        def missing_receipt(*_args):
+            s.auto_merge.deny("macci_not_success_or_untrusted")
+            return False
+
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[row]), \
+             patch.object(s.auto_merge, "official_foundation_target", return_value=True), \
+             patch.object(s.auto_merge, "promote", side_effect=missing_receipt), \
+             patch.object(s.auto_merge, "admit", return_value=True) as admit:
+            result = s.tick_app(panel, {"mode": "create"}, B)
+            self.assertEqual(result["state"], "upgrade_admitted")
+            self.assertEqual(result["reason"], "waiting_formal_test")
+            admit.assert_called_once()
+
+    def test_other_promote_failures_do_not_admit(self):
+        panel = "layho/macmini-office-app-panel"
+        row = {"number": 22, "url": "https://github.com/" + panel + "/pull/22",
+               "headRefName": "base-upgrade/" + B}
+
+        def other_reason(*_args):
+            s.auto_merge.deny("graphql_ready_failed")
+            return False
+
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[row]), \
+             patch.object(s.auto_merge, "official_foundation_target", return_value=True), \
+             patch.object(s.auto_merge, "promote", side_effect=other_reason), \
+             patch.object(s.auto_merge, "admit") as admit:
+            result = s.tick_app(panel, {"mode": "create"}, B)
+            self.assertEqual(result["state"], "upgrade_waiting_verification")
+            self.assertEqual(result["reason"], "graphql_ready_failed")
+            admit.assert_not_called()
 
     def test_ambiguous_upgrades_require_review(self):
         panel = "layho/macmini-office-app-panel"
