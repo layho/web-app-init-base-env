@@ -107,3 +107,7 @@ html .workspace-content .task-delivery-panel .task-toolbar{padding:12px 16px;box
 .task-tree-table .ant-table-cell .ant-btn-icon-only{width:24px}
 @container (max-width:600px){.task-kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}}
 @media(max-width:600px){html .workspace-content .task-page>.ant-card-head .ant-card-head-wrapper{flex-wrap:wrap;align-items:flex-start}.task-heading strong{font-size:23px}.task-kpi{padding:11px}.task-stat-icon{width:27px;height:27px}.task-section-heading{padding-inline:12px}}
+
+html[data-table-density="comfortable"] .task-tree-table .ant-table-tbody>tr>td{height:61px}
+html[data-table-density="comfortable"] .task-tree-table .task-tree-version>td{height:42px}
+html[data-table-density="comfortable"] .task-tree-table :is(.task-tree-pr,.task-tree-candidate,.task-tree-test)>td{height:51px}

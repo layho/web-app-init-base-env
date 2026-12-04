@@ -285,12 +285,13 @@ function PRTrackingPage({data, tasks, onRefresh, cooling, onReleaseDraft, onRequ
   </Flex>
 }
 
-export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequirement, onReleaseDraft, onRequestRepair, failureApi }: {
+export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequirement, rememberTree, onReleaseDraft, onRequestRepair, failureApi }: {
   failureApi: FailureApi
   data: TaskSnapshot | null
   loading: boolean
   onRefresh: () => void
   onNewRequirement: () => void
+  rememberTree?: boolean
   onReleaseDraft: (number: number, head: string) => Promise<void>
   onRequestRepair: (number: number, head: string, base: string) => Promise<{url: string; created: boolean}>
 }) {
@@ -299,11 +300,11 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
   const [search, setSearch] = useState('')
   const [order,setOrder]=useState('number_desc')
   const [view,setView]=useState<'board'|'list'>('list')
-  const [treeExpanded,setTreeExpanded]=useState<string[]|null>(()=>{try{const raw=localStorage.getItem(expandedKey);return raw===null?null:parseExpanded(JSON.parse(raw))}catch{return null}})
+  const [treeExpanded,setTreeExpanded]=useState<string[]|null>(()=>{try{if(rememberTree===false)return null;const raw=localStorage.getItem(expandedKey);return raw===null?null:parseExpanded(JSON.parse(raw))}catch{return null}})
   const [treeWidths,setTreeWidths]=useState<number[]>(()=>{try{return parseWidths(JSON.parse(localStorage.getItem(widthsKey)??'null'))}catch{return [...defaultWidths]}})
   const [version,setVersion]=useState('all')
   useEffect(()=>{try{localStorage.setItem(widthsKey,JSON.stringify(treeWidths))}catch{/* optional preference */}},[treeWidths])
-  useEffect(()=>{try{if(treeExpanded!==null)localStorage.setItem(expandedKey,JSON.stringify(treeExpanded))}catch{/* optional preference */}},[treeExpanded])
+  useEffect(()=>{try{if(rememberTree!==false&&treeExpanded!==null)localStorage.setItem(expandedKey,JSON.stringify(treeExpanded))}catch{/* optional preference */}},[treeExpanded,rememberTree])
   function resizeColumn(index:number,value:number){setTreeWidths(old=>old.map((w,i)=>i===index?clampWidth(index,value):w))}
   function startResize(e:ReactPointerEvent<HTMLSpanElement>,index:number){
     if(e.button!==0)return

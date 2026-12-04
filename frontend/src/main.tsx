@@ -2,7 +2,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { AppstoreOutlined, HistoryOutlined, ProfileOutlined, CloudDownloadOutlined, UnorderedListOutlined, RobotOutlined, ApiOutlined, SettingOutlined, UserOutlined, SunOutlined, CheckOutlined } from '@ant-design/icons'
-import { Alert, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Form, Input, Modal, Popover, Select, Space, Table, Tabs, Tag, Typography, theme } from 'antd'
+import { Alert, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Form, Input, Modal, Popover, Select, Space, Switch, Table, Tabs, Tag, Typography, theme } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import 'antd/dist/reset.css'
 import { ReleasePage, SystemLogPage } from './OperationsPage'
@@ -18,6 +18,7 @@ import { AgentPool, AgentProjectStatus, GitHubBudget } from './AgentPool'
 import { WorkspaceShell } from './WorkspaceShell'
 import { LoginPage } from './LoginPage'
 import { FeedbackDelivery } from './FeedbackDelivery'
+import { widthsKey, expandedKey } from './task-tree-view'
 import { getWorkspaceTheme, parseTheme, resolveTheme, themeStorageKey } from './workspace-theme.ts'
 import type { ThemePreference } from './workspace-theme.ts'
 import './appearance.css'
@@ -113,6 +114,10 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [session, setSession] = useState<Session | null>(null)
   const [branding, setBranding] = useState<AppBranding>({ workspace_name: appName, reference_name: appName })
   const [helpOpen,setHelpOpen]=useState(false)
+  const [density,setDensity]=useState<'compact'|'comfortable'>(()=>{try{return localStorage.getItem('foundation.ui.density')==='comfortable'?'comfortable':'compact'}catch{return 'compact'}})
+  const [rememberTree,setRememberTree]=useState(()=>{try{return localStorage.getItem('foundation.ui.rememberTree')!=='false'}catch{return true}})
+  const [reduceMotion,setReduceMotion]=useState(()=>{try{return localStorage.getItem('foundation.ui.reduceMotion')==='true'}catch{return false}})
+  useEffect(()=>{document.documentElement.dataset.tableDensity=density;document.documentElement.dataset.reduceMotion=String(reduceMotion);try{localStorage.setItem('foundation.ui.density',density);localStorage.setItem('foundation.ui.rememberTree',String(rememberTree));localStorage.setItem('foundation.ui.reduceMotion',String(reduceMotion));if(!rememberTree)localStorage.removeItem(expandedKey)}catch{/* browser preference only */}},[density,rememberTree,reduceMotion])
   const [settingsTab, setSettingsTab] = useState<'branding' | 'password' | 'foundation' | 'appearance'>('appearance')
   const [agentTab, setAgentTab] = useState('overview')
   const [capabilities, setCapabilities] = useState<AgentCapabilities | null>(null)
@@ -418,6 +423,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
     setPage(key)
     if(key==='settings')brandingForm.setFieldsValue(branding)
     else passwordForm.resetFields()
+    setHelpOpen(false)
     setFeedbackOpen(false)
     setSelectedFeedbackId(null)
     setNotice(null)
@@ -487,7 +493,12 @@ function App({preference,onThemeChange}:AppearanceProps) {
             {([{key:'appearance',label:'外观与主题',icon:<SunOutlined/>},{key:'branding',label:'名称设置',icon:<SettingOutlined/>},{key:'password',label:'账户与安全',icon:<UserOutlined/>},{key:'foundation',label:'基座升级',icon:<HistoryOutlined/>}] as const).map(item=><button type="button" key={item.key} className={settingsTab===item.key?'is-selected':''} aria-current={settingsTab===item.key?'page':undefined} onClick={()=>{if(settingsTab==='password'&&item.key!=='password')passwordForm.resetFields();if(item.key==='branding')brandingForm.setFieldsValue(branding);setSettingsTab(item.key);if(item.key==='foundation')void loadOperations('project')}}>{item.icon}{item.label}</button>)}
           </nav>
           <div className="foundation-settings-content">
-        {settingsTab === 'appearance' ? <><Card title="外观主题"><Typography.Paragraph type="secondary">温润的表面、细腻高光与明确的信息层级。</Typography.Paragraph><div className="foundation-theme-previews">{themeOptions.map(option=><button type="button" key={option.value} className={'foundation-theme-option'+(preference===option.value?' is-selected':'')} aria-pressed={preference===option.value} onClick={()=>onThemeChange(option.value as ThemePreference)}><span className={'foundation-mini-ui '+option.value}><i/><span><i/><i/></span></span><span className="foundation-theme-label">{option.label}{preference===option.value&&<CheckOutlined/>}</span></button>)}</div></Card><Card title="显示与交互" style={{marginTop:14}}><Typography.Text type="secondary">主题立即生效，偏好保存在当前浏览器。跟随系统时自动响应系统外观变化。</Typography.Text></Card></> : settingsTab === 'branding' ? <Card title="名称设置"><Form form={brandingForm} layout="vertical" onFinish={saveBranding}>
+        {settingsTab === 'appearance' ? <><Card title="外观主题"><Typography.Paragraph type="secondary">温润的表面、细腻高光与明确的信息层级。</Typography.Paragraph><div className="foundation-theme-previews">{themeOptions.map(option=><button type="button" key={option.value} className={'foundation-theme-option'+(preference===option.value?' is-selected':'')} aria-pressed={preference===option.value} onClick={()=>onThemeChange(option.value as ThemePreference)}><span className={'foundation-mini-ui '+option.value}><i/><span><i/><i/></span></span><span className="foundation-theme-label">{option.label}{preference===option.value&&<CheckOutlined/>}</span></button>)}</div></Card><Card title="显示与交互" style={{marginTop:14}}>
+<div className="foundation-setting-row"><div><strong>表格密度</strong><p>紧凑适合业务表格，舒适适合阅读。</p></div><Space.Compact><Button aria-pressed={density==='compact'} type={density==='compact'?'primary':'default'} onClick={()=>setDensity('compact')}>紧凑</Button><Button aria-pressed={density==='comfortable'} type={density==='comfortable'?'primary':'default'} onClick={()=>setDensity('comfortable')}>舒适</Button></Space.Compact></div>
+<div className="foundation-setting-row"><div><strong>保留展开状态</strong><p>刷新后恢复任务树展开状态。</p></div><Switch aria-label="保留展开状态" checked={rememberTree} onChange={setRememberTree}/></div>
+<div className="foundation-setting-row"><div><strong>减少动效</strong><p>降低界面切换动画。</p></div><Switch aria-label="减少动效" checked={reduceMotion} onChange={setReduceMotion}/></div>
+<div className="foundation-setting-row"><div><strong>恢复表格默认列宽</strong><p>仅重置本地界面偏好。</p></div><Button onClick={()=>{try{localStorage.removeItem(widthsKey);setNotice({type:'success',text:'已恢复任务树默认列宽'})}catch{setNotice({type:'error',text:'浏览器未允许修改本地偏好'})}}}>恢复默认</Button></div>
+</Card></> : settingsTab === 'branding' ? <Card title="名称设置"><Form form={brandingForm} layout="vertical" onFinish={saveBranding}>
           <Form.Item name="workspace_name" label="工作台名称" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Form.Item name="reference_name" label="引用名称（浏览器 Title）" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Button type="primary" htmlType="submit" loading={settingsSaving}>保存</Button>
@@ -511,7 +522,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
         </Space>
       ) : page === 'tasks' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
-        <DevelopmentTasksPage data={developmentTasks} loading={loadingOperations === 'tasks'} onNewRequirement={()=>{navigate('feedback');openFeedbackDraft()}}
+        <DevelopmentTasksPage data={developmentTasks} loading={loadingOperations === 'tasks'} rememberTree={rememberTree} onNewRequirement={()=>{navigate('feedback');openFeedbackDraft()}}
           onRefresh={() => void loadOperations('tasks', true)} failureApi={{
             detail: (number,head,base,signal)=>api('/api/v1/pr-actions/failure-detail?'+new URLSearchParams({number:String(number),head,base}).toString(),{signal}),
             retry: (number,head,base)=>api('/api/v1/pr-actions/retry-receipt',{method:'POST',body:JSON.stringify({number,head,base})},session.csrf_token),

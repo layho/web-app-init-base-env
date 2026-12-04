@@ -168,3 +168,10 @@ html .workspace-shell .foundation-help-float{position:fixed;right:15px;bottom:22
 .foundation-agent-meta>strong{text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
 @media(max-width:1200px){.foundation-agent-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:600px){.foundation-agent-grid{grid-template-columns:1fr}}
+
+.foundation-setting-row{display:flex;align-items:center;justify-content:space-between;gap:15px;padding:15px 0;border-bottom:1px solid var(--app-border)}
+.foundation-setting-row:last-child{border:0;padding-bottom:0}
+.foundation-setting-row p{margin:3px 0 0;color:var(--app-muted);font-size:12px}
+html[data-reduce-motion="true"] :is(.workspace-shell,.ant-modal-root,.ant-drawer,.ant-dropdown,.ant-popover,.ant-select-dropdown,.foundation-login),html[data-reduce-motion="true"] :is(.workspace-shell,.ant-modal-root,.ant-drawer,.ant-dropdown,.ant-popover,.ant-select-dropdown,.foundation-login) *{transition-duration:0ms!important;animation-duration:0ms!important;animation-delay:0ms!important;scroll-behavior:auto!important}
+html[data-reduce-motion="true"] .ant-modal[class*="-active"],html[data-reduce-motion="true"] .ant-drawer-content-wrapper[class*="-active"],html[data-reduce-motion="true"] :is(.ant-modal-mask,.ant-drawer-mask)[class*="-active"]{animation-duration:0ms!important;transition-duration:0ms!important}
+@media(max-width:600px){.foundation-setting-row{gap:8px}.foundation-setting-row>div{min-width:0}.foundation-setting-row p{overflow-wrap:anywhere}}
