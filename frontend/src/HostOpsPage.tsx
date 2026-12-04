@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { DashboardOutlined, DatabaseOutlined, HddOutlined, CheckCircleOutlined, ReloadOutlined } from '@ant-design/icons'
 import { Alert, Button, Card, Descriptions, Drawer, Empty, Flex, Progress, Space, Table, Tabs, Tag, Typography } from 'antd'
-import { diskView, hostState, serviceState } from './hostops-view.mjs'
+import { capabilityLabel, diskView, hostState, serviceCounts, serviceState } from './hostops-view.mjs'
 import './hostops.css'
 import { HostOpsTasks } from './HostOpsTasks'
 import type { TaskApi } from './HostOpsTasks'
@@ -70,6 +70,7 @@ export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,canManage}: {lo
   const state = hostState(host?.state)
   const snapshot = host?.snapshot
   const disk = diskView(snapshot?.disk)
+  const counts = serviceCounts(snapshot?.services)
   const detailHost=hosts.find(h=>h.host_id===selectedService?.hostId)
   const detailService=detailHost?.snapshot?.services.find(s=>s.service_id===selectedService?.serviceId)
   const serviceTable = <Table<Service> size="small" rowKey="service_id" pagination={false}
@@ -97,12 +98,16 @@ export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,canManage}: {lo
             {label:'CPU 使用率',value:'未上报',icon:<DashboardOutlined/>,detail:'缺少实时资源回执'},
             {label:'内存使用',value:'未上报',icon:<DatabaseOutlined/>,detail:'缺少实时资源回执'},
             {label:'磁盘剩余',value:disk?disk.free+' GiB':'未上报',icon:<HddOutlined/>,detail:disk?'总容量 '+disk.total+' GiB':'未取得磁盘回执'},
-            {label:'服务在线',value:snapshot?.services.length?snapshot.services.filter(s=>s.state==='running').length+' / '+snapshot.services.length:'未上报',icon:<CheckCircleOutlined/>,detail:'按服务回执统计'},
-          ].map(item=><article key={item.label} className="task-kpi task-tone-todo"><span className="task-stat-label"><span>{item.label}</span><span className="task-stat-icon">{item.icon}</span></span><strong>{item.value}</strong><span className="task-stat-detail">{item.detail}{host?.state==='stale'?' · 历史快照':''}</span></article>)}
+            {label:'服务状态',value:counts ? <Flex gap={12} wrap="wrap">
+              <div><strong>{counts.running}</strong><span className="task-stat-detail">运行中</span></div>
+              <div><strong>{counts.idle}</strong><span className="task-stat-detail">正常空闲</span></div>
+              <div><strong>{counts.abnormal}</strong><span className="task-stat-detail">异常</span></div>
+            </Flex> : '未上报',icon:<CheckCircleOutlined/>,detail:'按服务回执统计'},
+          ].map(item=><article key={item.label} className="task-kpi task-tone-todo"><span className="task-stat-label"><span>{item.label}</span><span className="task-stat-icon">{item.icon}</span></span>{typeof item.value === 'string' ? <strong>{item.value}</strong> : item.value}<span className="task-stat-detail">{item.detail}{host?.state==='stale'?' · 历史快照':''}</span></article>)}
         </div>
         <Card size="small" title="宿主连接与系统环境"><Space wrap><Typography.Text strong>{host?.host_id??'未连接'}</Typography.Text><Tag color={state.color}>{state.label}</Tag><Typography.Text>{snapshot?.system??'系统未上报'} · {snapshot?.architecture??'架构未上报'}</Typography.Text><Typography.Text type="secondary">心跳年龄：{host?.age_seconds==null?'未上报':host.age_seconds+' 秒'}</Typography.Text>{disk&&<Progress percent={disk.percent} size="small" style={{width:130}}/>}</Space></Card>
         <Card size="small" title="宿主服务" extra={canManage && <Button type="link" onClick={()=>setTab('services')}>查看服务清单、执行与日志</Button>}>{serviceTable}</Card>
-        <Card size="small" title="Agent 能力"><Space wrap>{snapshot?.capabilities.length ? snapshot.capabilities.map(c=><Tag key={c}>{c}</Tag>) : '暂无能力上报'}</Space></Card>
+        <Card size="small" title="Agent 能力"><Space wrap>{snapshot?.capabilities.length ? snapshot.capabilities.map(c=><Tag key={c}>{capabilityLabel(c)}</Tag>) : '暂无能力上报'}</Space></Card>
       </Flex>},
       {key:'terminal',label:'远程终端',children:tab==='terminal'?<HostOpsTasks api={taskApi} host={host?.host_id} online={host?.state==='online'} mode="terminal"/>:null},
       {key:'services',label:'服务管理',children:tab==='services'?<HostServiceConsole api={serviceApi}/>:null},
