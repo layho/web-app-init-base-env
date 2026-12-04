@@ -26,6 +26,10 @@ def setup(monkeypatch, *, draft=False, base=BASE, mergeable=True, status="succes
     monkeypatch.setattr(m.pr_tracking, "target", lambda: (m.REPO, "preview"))
     monkeypatch.setenv("APP_BASE_PREVIEW", "1")
     monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://base.layho.com")
+    # The Preview updater runs this suite as _basepreview, which can see the
+    # live administrator pin. Keep the ordinary coordinator cases on that path.
+    monkeypatch.setattr(m.preview_macci_target, "CONFIG", Path("/no/such/preview-macci-target.json"))
+    monkeypatch.setattr(m.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_name="tester"))
     paths = []
     def github(path):
         paths.append(path)
@@ -465,3 +469,36 @@ def test_dedicated_preview_merge_rejects_missing_or_linked_marker(monkeypatch, t
     with pytest.raises(m.ManualActionError, match="不可用"):
         m.signal_preview_merge()
     assert protected.read_bytes() == b"keep"
+
+
+def test_host_service_account_ordinary_merge_stays_on_launchctl(monkeypatch):
+    monkeypatch.setattr(m.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_name="_basepreview"))
+    monkeypatch.setattr(m.os, "getuid", lambda: 487)
+    setup(monkeypatch)
+    commands = []
+    monkeypatch.setattr(
+        m.subprocess, "run",
+        lambda cmd, **_kwargs: commands.append(cmd) or SimpleNamespace(returncode=0),
+    )
+    result = m.request_merge(71, HEAD, BASE)
+    assert result["accepted"] is True
+    assert commands == [["/bin/launchctl", "kickstart", "gui/487/com.layho.macci-preview-merge"]]
+    assert "已唤醒" in result["message"]
+
+
+def test_host_service_account_ordinary_test_stays_on_runner(monkeypatch, tmp_path):
+    monkeypatch.setattr(m.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_name="_basepreview"))
+    monkeypatch.setattr(m.os, "getuid", lambda: 487)
+    setup(monkeypatch)
+    monkeypatch.setattr(m, "ROOT", tmp_path)
+    monkeypatch.setattr(m, "TEST_RUNNER", tmp_path / "runner.py")
+    write_runner(tmp_path / "runner.py", "LOCK_HANDOFF_PROTOCOL = 1\n")
+    monkeypatch.setattr(m, "trusted_runner", lambda path: None)
+    launched = []
+    monkeypatch.setattr(
+        m.subprocess, "Popen",
+        lambda args, **_kwargs: launched.append(args) or SimpleNamespace(pid=1),
+    )
+    result = m.request_test(71, HEAD, BASE)
+    assert result["accepted"] is True
+    assert launched[0][2:7] == ["--repo", m.REPO, "--pr", "71", "--force"]
