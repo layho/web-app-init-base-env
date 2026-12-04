@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
-import { LogoutOutlined, MenuOutlined, SettingOutlined, UserOutlined } from '@ant-design/icons'
+import { LogoutOutlined, MenuOutlined, SettingOutlined, UserOutlined, QuestionCircleOutlined } from '@ant-design/icons'
 import { Button, Drawer, Dropdown, Layout, Menu, Space } from 'antd'
 import './workspace.css'
 const { Header, Sider, Content } = Layout
@@ -8,10 +8,10 @@ type NavigationItem<Key extends string> = {key:Key;label:string;icon:ReactNode}
 type WorkspaceShellProps<Key extends string> = {
   appName:string;brandMark:string;username:string;activePage:Key;
   navigation:readonly NavigationItem<Key>[];onNavigate:(key:Key)=>void;
-  onLogout:()=>void;onSettings:()=>void;logoutDisabled:boolean;headerActions?:ReactNode;children:ReactNode;
+  onLogout:()=>void;onSettings:()=>void;onProfile:()=>void;onHelp:()=>void;logoutDisabled:boolean;headerActions?:ReactNode;children:ReactNode;
 }
 export function WorkspaceShell<Key extends string>({
-  appName,brandMark,username,activePage,navigation,onNavigate,onLogout,onSettings,logoutDisabled,headerActions,children,
+  appName,brandMark,username,activePage,navigation,onNavigate,onLogout,onSettings,onProfile,onHelp,logoutDisabled,headerActions,children,
 }:WorkspaceShellProps<Key>) {
   const [narrow,setNarrow]=useState(()=>window.matchMedia('(max-width: 900px)').matches)
   const [mobileOpen,setMobileOpen]=useState(false)
@@ -42,16 +42,19 @@ export function WorkspaceShell<Key extends string>({
           {headerActions}
           <Dropdown trigger={['click']} placement="bottomRight" menu={{items:[
             {key:'identity',label:username,disabled:true},
+            {key:'profile',label:'账户与安全',icon:<UserOutlined/>},
             {key:'settings',label:'系统设置',icon:<SettingOutlined/>},
+            {key:'help',label:'使用帮助',icon:<QuestionCircleOutlined/>},
             {type:'divider'},
             {key:'logout',label:'退出登录',icon:<LogoutOutlined/>,danger:true,disabled:logoutDisabled},
-          ],onClick:({key})=>{if(key==='settings')onSettings();if(key==='logout'&&!logoutDisabled)onLogout()}}}>
+          ],onClick:({key})=>{if(key==='settings')onSettings();if(key==='profile')onProfile();if(key==='help')onHelp();if(key==='logout'&&!logoutDisabled)onLogout()}}}>
             <Button className="workspace-profile" icon={<UserOutlined/>} aria-label="用户菜单" aria-haspopup="menu"/>
           </Dropdown>
         </Space>
       </Header>
       <Content><main className="workspace-content workspace-content-responsive" aria-label={pageTitle}>{children}</main></Content>
     </Layout>
+    <Button className="foundation-help-float" icon={<QuestionCircleOutlined/>} aria-label="使用帮助" onClick={onHelp}/>
     <Drawer title={appName} placement="left" width={222} open={mobileOpen} onClose={()=>setMobileOpen(false)} destroyOnHidden>{nav(false)}</Drawer>
   </Layout>
 }

@@ -1,7 +1,7 @@
 /// <reference types="vite/client" />
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { AppstoreOutlined, HistoryOutlined, ProfileOutlined, CloudDownloadOutlined, UnorderedListOutlined, RobotOutlined, ApiOutlined } from '@ant-design/icons'
+import { AppstoreOutlined, HistoryOutlined, ProfileOutlined, CloudDownloadOutlined, UnorderedListOutlined, RobotOutlined, ApiOutlined, SettingOutlined, UserOutlined, SunOutlined, CheckOutlined } from '@ant-design/icons'
 import { Alert, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Form, Input, Modal, Popover, Select, Space, Table, Tabs, Tag, Typography, theme } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import 'antd/dist/reset.css'
@@ -79,6 +79,7 @@ const navigation = [
   { key: 'agents', label: 'Agent 管理', icon: <RobotOutlined /> },
   { key: 'hostops', label: '宿主机管理', icon: <CloudDownloadOutlined /> },
   { key: 'network', label: '网络管理', icon: <ApiOutlined /> },
+  { key: 'settings', label: '系统设置', icon: <SettingOutlined /> },
 ] as const
 
 type Page = (typeof navigation)[number]['key'] | 'feedback'
@@ -111,8 +112,8 @@ function ThemeSelect({preference,onThemeChange}:AppearanceProps) {
 function App({preference,onThemeChange}:AppearanceProps) {
   const [session, setSession] = useState<Session | null>(null)
   const [branding, setBranding] = useState<AppBranding>({ workspace_name: appName, reference_name: appName })
-  const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsTab, setSettingsTab] = useState<'branding' | 'password' | 'foundation' | 'appearance'>('branding')
+  const [helpOpen,setHelpOpen]=useState(false)
+  const [settingsTab, setSettingsTab] = useState<'branding' | 'password' | 'foundation' | 'appearance'>('appearance')
   const [agentTab, setAgentTab] = useState('overview')
   const [capabilities, setCapabilities] = useState<AgentCapabilities | null>(null)
   const [settingsSaving, setSettingsSaving] = useState(false)
@@ -235,6 +236,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
 
   function showError(error: unknown) {
     if (error instanceof ApiError && error.status === 401 && session) {
+      setHelpOpen(false)
       setSession(null)
       setRunningVersion(null)
       setVersionUnavailable(false)
@@ -268,7 +270,6 @@ function App({preference,onThemeChange}:AppearanceProps) {
       const result = await api<AppBranding>('/api/v1/account/settings',
         {method:'POST', body:JSON.stringify(values)}, session.csrf_token)
       setBranding(result)
-      setSettingsOpen(false)
       setNotice({type:'success',text:'工作台和引用名称已保存'})
     } catch(error) { showError(error) }
     finally { setSettingsSaving(false) }
@@ -282,7 +283,6 @@ function App({preference,onThemeChange}:AppearanceProps) {
         current_password:values.current_password,new_password:values.new_password
       })},session.csrf_token)
       passwordForm.resetFields()
-      setSettingsOpen(false)
       setSession(null)
       setNotice({type:'success',text:'密码已修改，所有会话均已失效，请用新密码重新登录'})
     } catch(error) { showError(error) }
@@ -416,6 +416,8 @@ function App({preference,onThemeChange}:AppearanceProps) {
       window.history.replaceState(null, '', '/' + window.location.search)
     }
     setPage(key)
+    if(key==='settings')brandingForm.setFieldsValue(branding)
+    else passwordForm.resetFields()
     setFeedbackOpen(false)
     setSelectedFeedbackId(null)
     setNotice(null)
@@ -437,7 +439,9 @@ function App({preference,onThemeChange}:AppearanceProps) {
       onNavigate={navigate}
       onLogout={logout}
       logoutDisabled={busy}
-      onSettings={() => { brandingForm.setFieldsValue(branding); setSettingsTab('branding'); setSettingsOpen(true) }}
+      onSettings={() => { setSettingsTab('appearance');navigate('settings') }}
+      onProfile={() => { setSettingsTab('password');navigate('settings') }}
+      onHelp={()=>{setHelpOpen(true);void loadOperations('project')}}
       headerActions={<>
         <ThemeSelect preference={preference} onThemeChange={onThemeChange}/>
         {deployStatus && <Popover trigger={['click']} title="更新及部署详情" content={deployStatus.event ? <Space direction="vertical" size={0}>
@@ -469,18 +473,25 @@ function App({preference,onThemeChange}:AppearanceProps) {
       {taskReadError&&<Alert type="error" showIcon message="开发任务数据读取失败 · 已保留上次记录" description="系统将自动重试；当前记录可能不是最新。" style={{marginBottom:12}}/>}
       {page!=='tasks'&&developmentTasks?.active_refresh_status?.state==='failed'&&<Alert type="error" showIcon message="活跃任务同步失败" description={developmentTasks.active_refresh_status.reason??'原因未记录'} action={<Button size="small" onClick={()=>navigate('tasks')}>查看任务诊断</Button>} style={{marginBottom:12}}/>}
       {page!=='tasks'&&['failed','interrupted'].includes(developmentTasks?.refresh_status?.state??'')&&<Alert type="error" showIcon message="历史任务同步失败" description={developmentTasks?.refresh_status?.reason??'同步中断'} action={<Button size="small" onClick={()=>navigate('tasks')}>查看任务诊断</Button>} style={{marginBottom:12}}/>}
-      <Modal title="系统设置" width={settingsTab === 'foundation' ? 760 : 520} open={settingsOpen} footer={null} onCancel={() => setSettingsOpen(false)} destroyOnHidden>
-        <Space wrap style={{marginBottom:16}}>
-          <Button type={settingsTab === 'branding' ? 'primary' : 'default'} onClick={() => setSettingsTab('branding')}>名称设置</Button>
-          <Button type={settingsTab === 'appearance' ? 'primary' : 'default'} onClick={()=>setSettingsTab('appearance')}>外观设置</Button>
-          <Button type={settingsTab === 'password' ? 'primary' : 'default'} onClick={() => setSettingsTab('password')}>修改密码</Button>
-          <Button type={settingsTab === 'foundation' ? 'primary' : 'default'} onClick={() => {setSettingsTab('foundation');void loadOperations('project')}}>基座升级</Button>
+
+      <Drawer title="使用帮助" placement="right" width="min(460px,100vw)" open={helpOpen} onClose={()=>setHelpOpen(false)}>
+        <Space direction="vertical" size="middle" style={{width:'100%'}}>
+          <Typography.Text type="secondary">运行版本：{versionUnavailable?'未核实':runningVersion?.version??'未核实'} · SHA {versionUnavailable?'未核实':runningVersion?.running_sha?.slice(0,10)??'未核实'}</Typography.Text>
+          {projectInfo?.operating_guide ? <><Typography.Title level={4}>{projectInfo.operating_guide.title}</Typography.Title><Typography.Paragraph>{projectInfo.operating_guide.summary}</Typography.Paragraph>{projectInfo.operating_guide.cautions.map((c,i)=><Alert key={i} type="warning" message={c}/>)}{projectInfo.operating_guide.sections.map(section=><section key={section.id}><Typography.Title level={5}>{section.title}</Typography.Title><Typography.Paragraph>{section.summary}</Typography.Paragraph>{section.steps.map((step,i)=><div key={i}><Typography.Text strong>{i+1}. {step.title}</Typography.Text><Typography.Paragraph>{step.detail}</Typography.Paragraph>{step.check&&<Typography.Paragraph type="secondary">验收依据：{step.check}</Typography.Paragraph>}{step.caution&&<Alert type="warning" message={step.caution}/>}</div>)}</section>)}</>:<Alert type="info" message={loadingOperations==='project'?'正在读取使用帮助':'未取得运行应用的帮助内容'} description="不使用示例指南冒充当前版本文档。" action={<Button size="small" onClick={()=>void loadOperations('project',true)}>重试</Button>}/>}
         </Space>
-        {settingsTab === 'appearance' ? <Space direction="vertical" size="middle" style={{width:'100%'}}><Typography.Text strong>界面主题</Typography.Text><ThemeSelect preference={preference} onThemeChange={onThemeChange}/><Typography.Text type="secondary">主题切换立即生效，偏好保存在当前浏览器。跟随系统时自动响应系统外观变化。</Typography.Text></Space> : settingsTab === 'branding' ? <Form form={brandingForm} layout="vertical" onFinish={saveBranding}>
+      </Drawer>
+      {page === 'settings' ? (<section className="foundation-settings-page" aria-label="系统设置">
+        <header className="foundation-page-head"><div><span className="foundation-eyebrow">PREFERENCES / 系统配置</span><h1>系统设置</h1><p>统一管理外观、账号和基座升级。</p></div></header>
+        <div className="foundation-settings-grid">
+          <nav className="foundation-settings-nav" aria-label="设置导航">
+            {([{key:'appearance',label:'外观与主题',icon:<SunOutlined/>},{key:'branding',label:'名称设置',icon:<SettingOutlined/>},{key:'password',label:'账户与安全',icon:<UserOutlined/>},{key:'foundation',label:'基座升级',icon:<HistoryOutlined/>}] as const).map(item=><button type="button" key={item.key} className={settingsTab===item.key?'is-selected':''} aria-current={settingsTab===item.key?'page':undefined} onClick={()=>{if(settingsTab==='password'&&item.key!=='password')passwordForm.resetFields();if(item.key==='branding')brandingForm.setFieldsValue(branding);setSettingsTab(item.key);if(item.key==='foundation')void loadOperations('project')}}>{item.icon}{item.label}</button>)}
+          </nav>
+          <div className="foundation-settings-content">
+        {settingsTab === 'appearance' ? <><Card title="外观主题"><Typography.Paragraph type="secondary">温润的表面、细腻高光与明确的信息层级。</Typography.Paragraph><div className="foundation-theme-previews">{themeOptions.map(option=><button type="button" key={option.value} className={'foundation-theme-option'+(preference===option.value?' is-selected':'')} aria-pressed={preference===option.value} onClick={()=>onThemeChange(option.value as ThemePreference)}><span className={'foundation-mini-ui '+option.value}><i/><span><i/><i/></span></span><span className="foundation-theme-label">{option.label}{preference===option.value&&<CheckOutlined/>}</span></button>)}</div></Card><Card title="显示与交互" style={{marginTop:14}}><Typography.Text type="secondary">主题立即生效，偏好保存在当前浏览器。跟随系统时自动响应系统外观变化。</Typography.Text></Card></> : settingsTab === 'branding' ? <Card title="名称设置"><Form form={brandingForm} layout="vertical" onFinish={saveBranding}>
           <Form.Item name="workspace_name" label="工作台名称" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Form.Item name="reference_name" label="引用名称（浏览器 Title）" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Button type="primary" htmlType="submit" loading={settingsSaving}>保存</Button>
-        </Form> : settingsTab === 'foundation' ? <FoundationVersionPanel info={projectInfo?.foundation_version} loading={loadingOperations === 'project'} onRefresh={() => void loadOperations('project', true)} /> : <Form form={passwordForm} layout="vertical" onFinish={changePassword}>
+        </Form></Card> : settingsTab === 'foundation' ? <FoundationVersionPanel info={projectInfo?.foundation_version} loading={loadingOperations === 'project'} onRefresh={() => void loadOperations('project', true)} /> : <Card title="账户与安全"><Form form={passwordForm} layout="vertical" onFinish={changePassword}>
           <Form.Item name="current_password" label="当前密码" rules={[{required:true}]}><Input.Password autoComplete="current-password"/></Form.Item>
           <Form.Item name="new_password" label="新密码（至少12位）" rules={[{required:true,min:12,max:256}]}><Input.Password autoComplete="new-password"/></Form.Item>
           <Form.Item name="confirm_password" label="确认新密码" dependencies={['new_password']}
@@ -489,9 +500,11 @@ function App({preference,onThemeChange}:AppearanceProps) {
             }})]}><Input.Password autoComplete="new-password"/></Form.Item>
           <Alert type="warning" showIcon message="修改成功后，所有设备需要重新登录" style={{marginBottom:12}}/>
           <Button type="primary" htmlType="submit" loading={settingsSaving}>确认修改密码</Button>
-        </Form>}
-      </Modal>
-      {page === 'workspace' ? (
+        </Form></Card>}
+
+          </div>
+        </div>
+      </section>) : page === 'workspace' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
           <WorkbenchPage embedded {...overviewEvidence(developmentTasks,deployStatus,systemLogs?.events ?? null)} metrics={workbenchMetrics(developmentTasks)} snapshotAt={developmentTasks?.synced_at} snapshotStale={developmentTasks?.stale ?? true} project={projectInfo} running={versionUnavailable ? null : runningVersion} versions={{running: versionUnavailable ? null : runningVersion?.version}} />
           <Space wrap><Button onClick={() => void loadOperations('tasks', true)} loading={loadingOperations === 'tasks'} disabled={Boolean(developmentTasks?.github_retry_at && developmentTasks.github_retry_at * 1000 > Date.now())}>刷新任务数据</Button><Button type="primary" onClick={() => navigate('tasks')}>开发任务</Button><Button onClick={() => {navigate('feedback');openFeedbackDraft()}}>提交需求</Button><Button onClick={() => navigate('releases')}>更新记录</Button><Button onClick={() => navigate('logs')}>运行诊断</Button></Space>
