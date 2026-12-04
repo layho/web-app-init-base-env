@@ -1,0 +1,591 @@
+"""Protected host maintenance service with a one-time authorization (W09 P0).
+
+A root LaunchDaemon executes ONLY the fixed whitelist below, after validating
+the caller identity (Unix-socket peer UID), the one-time authorization policy,
+the trusted material digests, the transaction id and its expiry (anti-replay
+via the private ledger). Daily agent development, MacCI and authorized
+maintenance never need sudo timestamps or cached credentials; anything outside
+the whitelist, any expanded scope or any policy change still requires a real
+administrator action.
+
+Reuses the reviewed fixed installer (deploy/agent_service/install.py) for
+runtime activation, rollback and health verification. Never a shell, never
+arbitrary paths, never user-writable scripts, never stored passwords.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import socket
+import sqlite3
+import stat
+import struct
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+try:
+    from deploy.agent_service import install as agent_install
+    from deploy.agent_service.install import artifact as _artifact
+except ImportError:  # pragma: no cover - the daemon runs from the staged runtime
+    agent_install = None
+    _artifact = None
+
+STATE_ROOT = Path("/private/var/db/base-maintenance")
+SOCKET_PATH = Path("/private/var/run/base-maintenance.sock")
+MAINTENANCE_ROOT = Path("/usr/local/libexec/base-maintenance")
+SERVICE_LABEL = "com.layho.base-maintenance"
+PLIST_SOURCE = Path("deploy/app-init/service/" + SERVICE_LABEL + ".plist")
+AGENT_RUNTIME_ROOT = Path("/usr/local/libexec/base-agent")
+POLICY_SCHEMA = 1
+MAX_REQUEST_BYTES = 8192
+MAX_RESPONSE_BYTES = 4096
+
+# Fixed system-domain service registry: component -> launchd label.
+SYSTEM_SERVICES = {
+    "agent": "com.layho.base-agent",
+    "codex-executor": "com.layho.base-agent.executor.codex",
+    "macci": "com.layho.macci",
+    "preview-merge": "com.layho.macci-preview-merge",
+    "main-publish": "com.layho.macci-main-publish",
+    "receipts": "com.layho.macci-receipt-delivery",
+    "hostops": "com.layho.hostops.agent",
+}
+RESTARTABLE = frozenset(SYSTEM_SERVICES)
+COMPONENTS = ("agent-runtime", "agent-socket", "host-services")
+ACTIONS = ("diagnostics", "service_restart", "agent_runtime_switch", "agent_runtime_rollback",
+           "health_check", "permission_repair")
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+SHA = re.compile(r"[0-9a-f]{64}\Z")
+
+# Reviewed generation of the maintenance runtime's imported trusted modules.
+# maintenance.py itself is repo-reviewed, staged root-only and recorded in the
+# policy at authorize time; the digest never covers the file holding the pin.
+MAINTENANCE_FILES = (
+    "deploy/agent_service/install.py",
+    "deploy/agent_service/macos_executor.py",
+)
+MAINTENANCE_DIGEST = "eae24d880b0e47248fb26e1b47f623569e68f9f2afb7310a87f51c413dd3ee6a"
+PLIST_DIGEST = "b02ddb47cda9f22f46f9ca6bd2f49b66ebd3c5b57834e9869533197eb758b2a0"
+
+
+class MaintenanceError(RuntimeError):
+    pass
+
+
+def _root_ok():
+    """Production state requires root ownership; MAINTENANCE_TEST relaxes it
+    for the isolated unit-test state roots (documented test-only escape)."""
+    return bool(os.environ.get("MAINTENANCE_TEST")) or os.geteuid() == 0
+
+
+def maintenance_digest(source):
+    if _artifact is None:
+        raise MaintenanceError("artifact helper unavailable")
+    digest, _ = _artifact(source, MAINTENANCE_FILES)
+    return digest
+
+
+def policy_path(root=STATE_ROOT):
+    return root / "policy.json"
+
+
+def ledger_path(root=STATE_ROOT):
+    return root / "ledger.sqlite3"
+
+
+def default_policy(authorized_uids, admin_uid):
+    return {
+        "schema": POLICY_SCHEMA, "version": 1,
+        "authorized_uids": sorted({int(uid) for uid in authorized_uids} | {int(admin_uid), 0}),
+        # uid 0 is the administrator identity and stays authorized.
+        "actions": list(ACTIONS),
+        "components": list(COMPONENTS),
+        "max_request_ttl": 300,
+        "trusted_digests": {},
+        "created_at": int(time.time()),
+    }
+
+
+def read_policy(root=STATE_ROOT):
+    path = policy_path(root)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        raise MaintenanceError(f"maintenance policy unreadable: {error}") from None
+    with os.fdopen(fd, "r", encoding="utf-8") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or (not _root_ok() and info.st_uid != 0)
+                or info.st_mode & 0o077 or info.st_size > 16384):
+            raise MaintenanceError("unsafe maintenance policy file")
+        data = json.load(stream)
+    required = {"schema", "version", "authorized_uids", "actions", "components",
+                "max_request_ttl", "trusted_digests", "created_at"}
+    if (not isinstance(data, dict) or set(data) != required or data["schema"] != POLICY_SCHEMA
+            or type(data["version"]) is not int or not 0 < data["version"] < 2**31
+            or not isinstance(data["authorized_uids"], list) or not data["authorized_uids"]
+            or not all(isinstance(uid, int) and 0 <= uid < 2**32 for uid in data["authorized_uids"])
+            or not isinstance(data["actions"], list) or not set(data["actions"]) <= set(ACTIONS)
+            or not isinstance(data["components"], list) or not set(data["components"]) <= set(COMPONENTS)
+            or type(data["max_request_ttl"]) is not int or not 0 < data["max_request_ttl"] <= 3600
+            or not isinstance(data["trusted_digests"], dict)
+            or not set(data["trusted_digests"]) <= {"agent-runtime", "maintenance", "maintenance-entry"}
+            or not all(SHA.fullmatch(str(value)) for value in data["trusted_digests"].values())
+            or type(data["created_at"]) is not int):
+        raise MaintenanceError("invalid maintenance policy")
+    return data
+
+
+def open_ledger(root=STATE_ROOT):
+    path = ledger_path(root)
+    try:
+        info = path.lstat()
+    except OSError as error:
+        raise MaintenanceError("maintenance ledger missing") from None
+    if (not stat.S_ISREG(info.st_mode) or (not _root_ok() and info.st_uid != 0)
+            or info.st_mode & 0o077):
+        raise MaintenanceError("unsafe maintenance ledger")
+    db = sqlite3.connect(str(path))
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA busy_timeout=5000")
+    return db
+
+
+def bootstrap_state(root, policy):
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = root.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or (not _root_ok() and info.st_uid != 0)
+            or info.st_mode & 0o077):
+        raise MaintenanceError("unsafe maintenance state root")
+    os.chmod(root, 0o700)
+    for path in (policy_path(root), ledger_path(root)):
+        if path.exists():
+            raise MaintenanceError(f"maintenance state already initialized: {path.name}")
+    staged = root / ".policy.staging"
+    staged.write_text(json.dumps(policy, sort_keys=True))
+    os.chmod(staged, 0o600)
+    os.replace(staged, policy_path(root))
+    db = sqlite3.connect(str(ledger_path(root)))
+    db.execute("""CREATE TABLE transactions (
+        id TEXT PRIMARY KEY, action TEXT NOT NULL, component TEXT NOT NULL,
+        created INTEGER NOT NULL, expires INTEGER NOT NULL, peer_uid INTEGER NOT NULL,
+        status TEXT NOT NULL)""")
+    db.execute("""CREATE TABLE audits (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
+        action TEXT NOT NULL, component TEXT NOT NULL, status TEXT NOT NULL,
+        detail TEXT NOT NULL DEFAULT '')""")
+    db.commit()
+    db.close()
+    os.chmod(ledger_path(root), 0o600)
+
+
+def peer_uid(connection):
+    """Peer credential: Linux SO_PEERCRED via getpeereid, Darwin via xucred."""
+    if hasattr(connection, "getpeereid"):
+        return int(connection.getpeereid()[0])
+    if hasattr(socket, "LOCAL_PEERCRED"):
+        data = connection.getsockopt(0, socket.LOCAL_PEERCRED, 76)
+        if len(data) >= 8:
+            return int(struct.unpack("<i", data[4:8])[0])
+    raise MaintenanceError("peer identity unavailable")
+
+
+def _bounded_launchctl_print(label, timeout=4):
+    """Fixed-argv read-only launchctl print; never environment or raw args."""
+    try:
+        result = subprocess.run(["/bin/launchctl", "print", f"system/{label}"],
+                                capture_output=True, text=True, timeout=timeout,
+                                stdin=subprocess.DEVNULL, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return {"label": label, "state": "unknown"}
+    tail = (result.stdout or "")[-800:]
+    return {"label": label, "state": "loaded" if result.returncode == 0 else "not_loaded",
+            "exit_code": result.returncode, "summary": tail}
+
+
+def _restart_service(component):
+    if component not in RESTARTABLE:
+        raise MaintenanceError("component is not in the restart whitelist")
+    label = SYSTEM_SERVICES[component]
+    try:
+        result = subprocess.run(["/bin/launchctl", "kickstart", "-k", f"system/{label}"],
+                                capture_output=True, text=True, timeout=30,
+                                stdin=subprocess.DEVNULL, check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise MaintenanceError(f"restart refused by launchd: {type(error).__name__}") from None
+    return {"label": label, "kickstart_exit": result.returncode,
+            "state": "restarted" if result.returncode == 0 else "refused",
+            "detail": (result.stderr or "")[-200:]}
+
+
+def _runtime_digest_check(policy):
+    if agent_install is None or _artifact is None:
+        raise MaintenanceError("trusted agent installer unavailable")
+    observed = _artifact(AGENT_RUNTIME_ROOT)[0]
+    expected = policy["trusted_digests"].get("agent-runtime")
+    if not expected or observed != expected:
+        raise MaintenanceError("agent runtime digest does not match the authorized policy")
+    return observed
+
+
+def _runtime_switch(policy, version, rollback=False):
+    if agent_install is None:
+        raise MaintenanceError("trusted agent installer unavailable")
+    observed = _runtime_digest_check(policy)
+    current = AGENT_RUNTIME_ROOT / "current"
+    if rollback:
+        known = AGENT_RUNTIME_ROOT / "known-good"
+        if not known.is_symlink():
+            raise MaintenanceError("no known-good generation to roll back to")
+        previous = str(known.readlink())
+        if previous == observed:
+            raise MaintenanceError("runtime already at the known-good generation")
+        agent_install.activate(AGENT_RUNTIME_ROOT, previous,
+                               agent_install.reload_launchd_service("system/" + agent_install.LABEL),
+                               lambda digest: agent_install.verify_health(agent_install.SOCK, digest))
+        return {"generation": previous, "rollback": True}
+    if not SHA.fullmatch(str(version)):
+        raise MaintenanceError("invalid runtime digest")
+    if version == observed:
+        raise MaintenanceError("runtime already at the requested generation")
+    agent_install.activate(AGENT_RUNTIME_ROOT, version,
+                           agent_install.reload_launchd_service("system/" + agent_install.LABEL),
+                           lambda digest: agent_install.verify_health(agent_install.SOCK, digest))
+    return {"generation": version, "rollback": False}
+
+
+def _permission_repair(component):
+    """Re-apply only the reviewed measured permission plan for the agent socket."""
+    if component != "agent-socket":
+        raise MaintenanceError("component has no authorized permission repair")
+    from deploy.agent_service.macos_executor import (
+        add_user_search, measure_directory_model, plan, require_migrated_definition,
+    )
+    require_migrated_definition()
+    measured = measure_directory_model(Path("/private/var/db/base-agent"))
+    step, reason = plan(measured["model"], set(), measured, 498, 499)
+    if step == "use":
+        return {"step": step, "detail": reason}
+    if step == "add-search" and callable(add_user_search):
+        add_user_search("/private/var/db/base-agent")
+        return {"step": step, "detail": reason}
+    raise MaintenanceError(f"unapproved permission step: {step}")
+
+
+def execute(action, component, policy, *, root=STATE_ROOT):
+    """Dispatch one fixed action; every step stays inside the whitelist."""
+    if action == "diagnostics":
+        return {"services": [_bounded_launchctl_print(label) for label in SYSTEM_SERVICES.values()]}
+    if action == "health_check":
+        services = {name: _bounded_launchctl_print(label) for name, label in SYSTEM_SERVICES.items()}
+        health = None
+        if policy["trusted_digests"].get("agent-runtime") and agent_install is not None:
+            health = agent_install.verify_health(agent_install.SOCK,
+                                                 policy["trusted_digests"]["agent-runtime"])
+        return {"services": services, "agent_health": health}
+    if action == "service_restart":
+        return _restart_service(component)
+    if action == "agent_runtime_switch":
+        version = policy["trusted_digests"].get("agent-runtime")
+        if not version:
+            raise MaintenanceError("no authorized agent runtime digest in policy")
+        return _runtime_switch(policy, version, rollback=False)
+    if action == "agent_runtime_rollback":
+        return _runtime_switch(policy, "", rollback=True)
+    if action == "permission_repair":
+        return _permission_repair(component)
+    raise MaintenanceError(f"action not implemented: {action}")
+
+
+def validate_request(request, peer_uid, policy, now=None):
+    """Fail closed on identity, scope, freshness; replay is ledger-enforced."""
+    now = int(time.time()) if now is None else int(now)
+    required = {"schema", "transaction_id", "action", "component", "created_at",
+                "expires_at", "policy_version", "nonce"}
+    if not isinstance(request, dict) or set(request) != required or request["schema"] != 1:
+        raise MaintenanceError("invalid request shape")
+    if peer_uid not in policy["authorized_uids"]:
+        raise MaintenanceError("requesting identity is not authorized")
+    if request["policy_version"] != policy["version"]:
+        raise MaintenanceError("policy version mismatch")
+    action, component = request["action"], request["component"]
+    if action not in policy["actions"] or action not in ACTIONS:
+        raise MaintenanceError("action is not authorized")
+    if component not in policy["components"] or component not in COMPONENTS:
+        raise MaintenanceError("component is not authorized")
+    if not UUID.fullmatch(str(request["transaction_id"])):
+        raise MaintenanceError("invalid transaction id")
+    if not isinstance(request["nonce"], str) or not 8 <= len(request["nonce"]) <= 64:
+        raise MaintenanceError("invalid nonce")
+    created, expires = request["created_at"], request["expires_at"]
+    if (type(created) is not int or type(expires) is not int
+            or expires - created > policy["max_request_ttl"]
+            or created > now + 30 or expires <= now or expires <= created):
+        raise MaintenanceError("request window is invalid or expired")
+    if action == "service_restart" and component not in RESTARTABLE:
+        raise MaintenanceError("component is not restartable")
+    if action in {"agent_runtime_switch", "agent_runtime_rollback"} and component != "agent-runtime":
+        raise MaintenanceError("runtime actions target agent-runtime only")
+    if action == "permission_repair" and component != "agent-socket":
+        raise MaintenanceError("permission repair targets agent-socket only")
+    if action in {"diagnostics", "health_check"} and component != "host-services":
+        raise MaintenanceError("diagnostics target host-services only")
+    return action, component
+
+
+def serve_request(request, peer_uid, *, root=STATE_ROOT):
+    """Validate, execute once and audit. Duplicate ids are rejected atomically."""
+    policy = read_policy(root)
+    action, component = validate_request(request, peer_uid, policy)
+    db = open_ledger(root)
+    try:
+        db.execute(
+            "INSERT INTO transactions (id, action, component, created, expires, peer_uid, status)"
+            " VALUES (?, ?, ?, ?, ?, ?, 'pending')",
+            (request["transaction_id"], action, component, request["created_at"],
+             request["expires_at"], peer_uid))
+        db.commit()
+    except sqlite3.IntegrityError:
+        db.close()
+        raise MaintenanceError("transaction id was already used")
+    try:
+        result = execute(action, component, policy, root=root)
+        status, detail = "completed", ""
+    except MaintenanceError as error:
+        result, status, detail = None, "refused", str(error)
+    except Exception as error:  # a crash is never a success
+        result, status, detail = None, "failed", f"{type(error).__name__}: {error}"
+    db.execute("UPDATE transactions SET status=? WHERE id=?", (status, request["transaction_id"]))
+    db.execute("INSERT INTO audits (at, action, component, status, detail) VALUES (?, ?, ?, ?, ?)",
+               (int(time.time()), action, component, status, detail[:400]))
+    db.commit()
+    db.close()
+    response = {"accepted": status == "completed", "action": action, "status": status, "result": result}
+    if detail:
+        response["detail"] = detail
+    return response
+
+
+def audit_denial(peer_uid, detail, *, root=STATE_ROOT):
+    """Best-effort denial audit; failures here never crash the socket loop."""
+    try:
+        db = open_ledger(root)
+        db.execute("INSERT INTO audits (at, action, component, status, detail) VALUES (?, ?, ?, ?, ?)",
+                   (int(time.time()), "denied", "", "refused", f"uid={peer_uid} {detail}"[:400]))
+        db.commit()
+        db.close()
+    except (MaintenanceError, sqlite3.Error, OSError):
+        pass
+
+
+def serve(root=STATE_ROOT, socket_path=SOCKET_PATH):
+    """Root-only socket loop; the socket is transport only, every request is
+    re-validated by peer identity, policy and the replay ledger. A lifetime
+    lock guarantees at most one daemon instance per state root."""
+    if os.geteuid() != 0 and not os.environ.get("MAINTENANCE_TEST"):
+        raise MaintenanceError("maintenance service requires root")
+    if not root.is_dir():
+        raise MaintenanceError("maintenance state root is missing")
+    lock_fd = os.open(root / ".serve.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        import fcntl
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(lock_fd)
+        raise MaintenanceError("another maintenance service instance holds the state root")
+    if os.path.lexists(socket_path):
+        try:
+            info = socket_path.lstat()
+            if not stat.S_ISSOCK(info.st_mode):
+                raise MaintenanceError("maintenance socket path is not a socket")
+            socket_path.unlink()
+        except FileNotFoundError:
+            pass
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(socket_path))
+    os.chmod(socket_path, 0o666)
+    server.listen(8)
+    try:
+        while True:
+            connection, _ = server.accept()
+            uid = None
+            try:
+                connection.settimeout(10)
+                payload = connection.recv(MAX_REQUEST_BYTES + 1)
+                if len(payload) > MAX_REQUEST_BYTES:
+                    raise MaintenanceError("request too large")
+                request = json.loads(payload.decode("utf-8"))
+                uid = peer_uid(connection)
+                response = serve_request(request, uid, root=root)
+            except (MaintenanceError, ValueError, UnicodeDecodeError, OSError, sqlite3.Error) as error:
+                audit_denial(uid if uid is not None else -1, str(error), root=root)
+                response = {"accepted": False, "status": "refused", "detail": str(error)[:200]}
+            try:
+                connection.sendall(json.dumps(response, sort_keys=True).encode("utf-8")[:MAX_RESPONSE_BYTES])
+            except OSError:
+                pass
+            finally:
+                connection.close()
+    finally:
+        server.close()
+        os.close(lock_fd)
+        try:
+            socket_path.unlink()
+        except OSError:
+            pass
+
+
+def request(action, component, *, socket_path=SOCKET_PATH, timeout=15,
+            policy_version=None, nonce=None, ttl=120):
+    """Client helper for authorized identities."""
+    policy_version = policy_version or read_policy()["version"]
+    nonce = nonce or os.urandom(16).hex()
+    payload = {"schema": 1,
+               "transaction_id": "%08x-%04x-%04x-%04x-%012x" % (
+                   int(time.time()) & 0xFFFFFFFF, os.getpid() & 0xFFFF, os.getuid() & 0xFFFF,
+                   0, int(nonce, 16) & 0xFFFFFFFFFFFF),
+               "action": action, "component": component,
+               "created_at": int(time.time()), "expires_at": int(time.time()) + ttl,
+               "policy_version": policy_version, "nonce": nonce}
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(timeout)
+    try:
+        client.connect(str(socket_path))
+        client.sendall(json.dumps(payload, sort_keys=True).encode("utf-8"))
+        data = client.recv(MAX_RESPONSE_BYTES)
+    finally:
+        client.close()
+    return json.loads(data.decode("utf-8"))
+
+
+def stage_maintenance(source, digest):
+    """Copy the pinned maintenance files into the trusted runtime root."""
+    if _artifact is None:
+        raise MaintenanceError("artifact helper unavailable")
+    observed, files = _artifact(source, MAINTENANCE_FILES)
+    if digest != MAINTENANCE_DIGEST or observed != MAINTENANCE_DIGEST:
+        raise MaintenanceError("maintenance source digest does not match the reviewed pin")
+    MAINTENANCE_ROOT.mkdir(mode=0o755, parents=True, exist_ok=True)
+    for relative, content in files.items():
+        target = MAINTENANCE_ROOT / relative
+        target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+        os.chmod(target, 0o644)
+    return observed
+
+
+def install_service_definition(source=Path(".")):
+    """Copy the reviewed LaunchDaemon definition and bootstrap the service.
+    Idempotent: an already-bootstrapped service is kicked instead of failing."""
+    raw = (source / PLIST_SOURCE).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != PLIST_DIGEST:
+        raise MaintenanceError("maintenance service definition digest mismatch")
+    target = Path("/Library/LaunchDaemons") / (SERVICE_LABEL + ".plist")
+    staged = Path("/private/var/db") / (".maintenance-plist." + os.urandom(8).hex())
+    staged.write_bytes(raw)
+    os.chmod(staged, 0o644)
+    os.replace(staged, target)
+    bootstrapped = subprocess.run(["/bin/launchctl", "bootstrap", "system", str(target)],
+                                  capture_output=True, text=True, timeout=30, check=False,
+                                  stdin=subprocess.DEVNULL)
+    if bootstrapped.returncode not in (0, 37):  # 37: service already bootstrapped
+        raise MaintenanceError("launchd refused the maintenance service bootstrap")
+    subprocess.run(["/bin/launchctl", "kickstart", f"system/{SERVICE_LABEL}"],
+                   capture_output=True, text=True, timeout=30, check=True,
+                   stdin=subprocess.DEVNULL)
+
+
+def authorize(authorized_uids, admin_uid, source=Path(".")):
+    """One-time administrator authorization: verify pins, stage the trusted
+    runtime, register the LaunchDaemon, bootstrap policy/ledger and verify
+    health through the real socket. Requires the administrator identity."""
+    if os.geteuid() != 0:
+        raise MaintenanceError("authorization requires the administrator identity")
+    if agent_install is None or _artifact is None:
+        raise MaintenanceError("trusted agent installer unavailable")
+    agent_digest = _artifact(AGENT_RUNTIME_ROOT)[0]
+    stage_maintenance(source, maintenance_digest(source))
+    install_service_definition(source)
+    policy = default_policy(authorized_uids, admin_uid)
+    policy["trusted_digests"] = {
+        "agent-runtime": agent_digest,
+        "maintenance": MAINTENANCE_DIGEST,
+        "maintenance-entry": hashlib.sha256(
+            (source / "deploy/app-init/maintenance.py").read_bytes()).hexdigest(),
+    }
+    if policy_path(STATE_ROOT).exists():
+        # Partial-failure resume: an existing state must match what this
+        # authorization would write; anything else needs the administrator.
+        existing = read_policy()
+        if existing["authorized_uids"] != policy["authorized_uids"] \
+                or existing["trusted_digests"] != policy["trusted_digests"]:
+            raise MaintenanceError("existing maintenance policy differs; administrator review required")
+    else:
+        bootstrap_state(STATE_ROOT, policy)
+    for _ in range(40):
+        try:
+            response = request("health_check", "host-services", ttl=60)
+            if response.get("accepted"):
+                return {"policy_version": policy["version"], "state_root": str(STATE_ROOT),
+                        "authorized_uids": policy["authorized_uids"],
+                        "agent_runtime": agent_digest, "maintenance": MAINTENANCE_DIGEST}
+        except (OSError, ValueError, MaintenanceError):
+            pass
+        time.sleep(0.25)
+    raise MaintenanceError("maintenance service did not become healthy after bootstrap")
+
+
+def reconcile():
+    """Expected vs installed vs running generation and health (read-only)."""
+    policy = read_policy()
+    rows = {"policy_version": policy["version"]}
+    if agent_install is not None:
+        expected = policy["trusted_digests"].get("agent-runtime")
+        try:
+            current = AGENT_RUNTIME_ROOT / "current"
+            observed = str(current.readlink()) if current.is_symlink() else None
+            healthy = agent_install.verify_health(agent_install.SOCK, observed) if observed else False
+        except (OSError, ValueError):
+            observed, healthy = None, False
+        rows.update({"expected_agent_runtime": expected, "installed_agent_runtime": observed,
+                     "runtime_healthy": bool(healthy),
+                     "drift": None if expected is None else (expected != observed)})
+    rows["services"] = {name: _bounded_launchctl_print(label) for name, label in SYSTEM_SERVICES.items()}
+    return rows
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="base-maintenance")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("serve")
+    a = sub.add_parser("authorize")
+    a.add_argument("--uid", type=int, action="append", default=[], required=True)
+    a.add_argument("--admin-uid", type=int, required=True)
+    sub.add_parser("status")
+    sub.add_parser("reconcile")
+    args = parser.parse_args()
+    if args.command == "serve":
+        serve()
+        return 0
+    if args.command == "authorize":
+        print(json.dumps(authorize(args.uid, args.admin_uid), sort_keys=True))
+        return 0
+    if args.command == "status":
+        print(json.dumps({"policy_version": read_policy()["version"],
+                          "state_root": str(STATE_ROOT), "socket": str(SOCKET_PATH)}, sort_keys=True))
+        return 0
+    if args.command == "reconcile":
+        print(json.dumps(reconcile(), sort_keys=True))
+        return 0
+    parser.error("unknown command")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
