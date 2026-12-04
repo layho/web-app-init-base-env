@@ -3,7 +3,7 @@ import { Alert, Button, Card, Descriptions, Drawer, Empty, Flex, Input, List, Mo
 
 type Operation = { at: string; code: string; sha: string; detail?: string }
 type ReleaseNote = { version: string; title: string; changes: string[]; validation?: string; date?: string; summary?: string; acceptance_required?: boolean; acceptance_status?: string; validation_steps?: string[]; validation_note?: string; reference_url?: string }
-type CandidateUpdate = {number:number;title:string;url:string;body?:string;test_state?:string|null}
+type CandidateUpdate = {number:number;title:string;url:string;body?:string;test_state?:string|null;published_in_main?:boolean;acceptance_decision?:string|null;version?:string}
 export type ReleaseHistory = {
   candidate_mode?:boolean
   candidate_updates?:Record<string,CandidateUpdate>
@@ -181,7 +181,7 @@ export function releaseListRows(data:ReleaseHistory|null):ReleaseListRow[] {
     if(!valid(sha)||rows.some(row=>row.sha===sha))return
     const records=(data.deployments??[]).filter(row=>row.sha===sha&&['update_ok','install_ok','rollback','update_test_build_failed','update_restart_failed','rollback_failed'].includes(row.code)).sort((a,b)=>Date.parse(b.at)-Date.parse(a.at))
     const update=data.candidate_updates?.[sha]
-    rows.push({key:sha,sha,state,current,version:current?data.version:undefined,note:current&&!data.candidate_mode?currentNote:undefined,update,title:update?.title||(current?(data.candidate_mode?'当前运行提交':currentNote?.title??'当前运行版本'):state==='candidate'?'最新 Preview 候选':state==='published'?'Main 正式发布':'部署记录'),at:records[0]?.at})
+    rows.push({key:sha,sha,state:state==='deployed'&&update?.published_in_main?'published':state,current,version:current?data.version:update?.version,note:current&&!data.candidate_mode?currentNote:undefined,update,title:update?.title||(current?(data.candidate_mode?'当前运行提交':currentNote?.title??'当前运行版本'):state==='candidate'?'最新 Preview 候选':state==='published'?'Main 正式发布':'部署记录'),at:records[0]?.at})
   }
   add(evidence.running,evidence.running===evidence.main?'published':'current',true)
   add(evidence.preview,'candidate')
@@ -191,8 +191,8 @@ export function releaseListRows(data:ReleaseHistory|null):ReleaseListRow[] {
     if(['update_ok','install_ok'].includes(event.code))add(event.sha,'deployed')
     else if(['rollback','update_test_build_failed','update_restart_failed','rollback_failed'].includes(event.code))add(event.sha,'failed')
   }
-  data.releases.forEach((note,i)=>{if(note===currentNote&&rows.some(r=>r.current)&&!data.candidate_mode)return;rows.push({key:'note-'+i+'-'+note.version,version:note.version,title:note.title,state:'history',note})})
-  return rows
+  data.releases.forEach((note,i)=>{if(note===currentNote&&rows.some(r=>r.current))return;rows.push({key:'note-'+i+'-'+note.version,version:note.version,title:note.title,state:'history',note})})
+  return rows.sort((a,b)=>Number(Boolean(b.current))-Number(Boolean(a.current)) || (Date.parse(b.at??'')||0)-(Date.parse(a.at??'')||0))
 }
 
 export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: RefreshProps & { data: ReleaseHistory | null; onAccept: (sha: string, version: string) => Promise<void>; onReject:(sha:string,version:string,reason:string,screenshots:string[])=>Promise<void> }) {
@@ -249,7 +249,7 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
   const selected = selectedRow?.note
   const visibleReleases = rows.filter(row=>(releaseFilter==='all'||row.state===releaseFilter)&&[row.version,row.title,row.sha,row.state,row.note?.summary,row.update?.number,row.update?.body,...(row.note?.changes??[])].some(value=>String(value??'').toLowerCase().includes(releaseQuery.trim().toLowerCase())))
   const stateLabels:Record<string,string>={current:'当前运行',candidate:'待部署候选',published:'正式版本',deployed:'历史部署',failed:'部署失败',history:'历史版本'}
-  const statusTag=(row:ReleaseListRow)=>row.current&&acceptance?.enabled?<Tag color={acceptance.state==='rejected'||acceptance.state==='blocked'?'error':acceptance.state==='published'?'success':'warning'}>{acceptance.state==='published'?'验收通过 · 已发布 main':acceptance.state==='queued'?'验收已提交':acceptance.state==='rejected'?'验收不通过':acceptance.state==='blocked'?'发布受阻':acceptance.is_published?'已发布 · 待补验收':canAccept?'待验收':'待核验'}</Tag>:<Tag>{row.note?.acceptance_required?'需验收（历史结果未核实）':'未核实'}</Tag>
+  const statusTag=(row:ReleaseListRow)=>row.current&&acceptance?.enabled?<Tag color={acceptance.state==='rejected'||acceptance.state==='blocked'?'error':acceptance.state==='published'?'success':'warning'}>{acceptance.state==='published'?'验收通过 · 已发布 main':acceptance.state==='queued'?'验收已提交':acceptance.state==='rejected'?'验收不通过':acceptance.state==='blocked'?'发布受阻':acceptance.is_published?'已发布 · 待补验收':canAccept?'待验收':'待核验'}</Tag>:row.update?.acceptance_decision==='accepted'?<Tag color="success">验收通过</Tag>:row.update?.acceptance_decision==='rejected'?<Tag color="error">验收不通过</Tag>:<Tag>{row.state==='published'?'已发布 · 验收未核实':row.note?'历史说明 · 非验收记录':'未取得验收记录'}</Tag>
   return <Flex vertical gap={10}>
     <Flex align="center" justify="space-between"><Typography.Title level={3} style={{margin:0}}>更新记录</Typography.Title><Button onClick={onRefresh} loading={loading}>刷新</Button></Flex>
     <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(min(230px,100%),1fr))',gap:8}}>
