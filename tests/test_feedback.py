@@ -56,6 +56,52 @@ def test_feedback_requires_login_and_csrf(client):
     assert client.get("/api/v1/feedback").status_code==401
 
 
+def test_foundation_only_routes_new_explicit_submissions(client, monkeypatch):
+    from app import feedback_queue
+    from sqlalchemy import select
+    from app.models import UserFeedback
+
+    monkeypatch.setattr(sync_feedback, "TOKEN", "local-test-only")
+    origin = {"Origin": "https://app.example.com"}
+    login = client.post("/api/login", headers=origin, json={
+        "username": "admin", "password": "secure-password-for-tests-123",
+    })
+    headers = {**origin, "X-CSRF-Token": login.json()["csrf_token"]}
+    payload = {"category": "suggestion", "message": "Valid suggestion for the queue"}
+    assert client.post("/api/v1/feedback", headers=headers, json=payload).json()["status"] == "pending"
+    monkeypatch.setenv("APP_PREVIEW_FEEDBACK", "1")
+    monkeypatch.setattr(sync_feedback, "REPO", feedback_queue.FOUNDATION_REPOSITORY)
+    monkeypatch.setattr(feedback_queue.pr_tracking, "target", lambda: (sync_feedback.REPO, "preview"))
+    draft = client.post("/api/v1/feedback/drafts", headers=headers, json=payload).json()
+    admitted = client.post(f"/api/v1/feedback/drafts/{draft['id']}/submit", headers=headers, json=payload)
+    assert admitted.json()["status"] == feedback_queue.PENDING_DEVELOPMENT
+    untouched = client.post("/api/v1/feedback/drafts", headers=headers, json=payload).json()["id"]
+    labels = []
+
+    def github(method, path, data=None):
+        if method == "GET":
+            return []
+        labels.append(data.get("labels"))
+        return {**data, "number": 120 + len(labels), "author_association": "OWNER",
+                "labels": [{"name": name} for name in data.get("labels", [])], "state": "open"}
+
+    monkeypatch.setattr(sync_feedback, "github", github)
+    monkeypatch.setattr(feedback_queue.agent_pool, "call", lambda *_: {
+        "repository": sync_feedback.REPO, "environment": "main",
+    })
+    assert sync_feedback.main() == 0
+    assert labels == [None]
+    monkeypatch.setattr(feedback_queue.agent_pool, "call", lambda _, route: {
+        "identity": {"repository": sync_feedback.REPO, "environment": "preview"},
+        "sources": {"sources": [{"kind": "github", "location": sync_feedback.REPO, "scope": "preview-demand"}]},
+    }[route])
+    assert sync_feedback.main() == sync_feedback.main() == 0
+    assert labels == [None, ["preview-demand"]]
+    with sync_feedback.SessionLocal() as db:
+        saved = db.scalars(select(UserFeedback).where(UserFeedback.id == untouched)).one()
+        assert saved.status == "draft" and saved.github_issue_number is None
+
+
 def test_feedback_worker_retries_and_reuses_existing_issue(client, monkeypatch):
     from urllib.error import URLError
     from urllib.parse import parse_qs, urlsplit

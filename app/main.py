@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from . import admin_settings, auth, development_tasks, feedback_progress, feedback_delivery, foundation_version, operations, pr_tracking, pr_conflict_controls, manual_pr_actions, release_acceptance, pr_draft_controls
 from .github_budget import core_retry_at
 from .db import get_db
-from . import feedback_attachments
+from . import feedback_attachments, feedback_queue
 from .models import UserFeedback
 from .request_limits import RequestBodyLimits
 
@@ -117,7 +117,8 @@ class FeedbackIn(BaseModel):
 
 @app.post("/api/v1/feedback", dependencies=[Depends(authorize)])
 def submit_feedback(req: FeedbackIn, db: Session = Depends(get_db)):
-    row = UserFeedback(category=req.category, message=req.message.strip(), status="pending")
+    row = UserFeedback(category=req.category, message=req.message.strip(),
+                       status=feedback_queue.submission_status(req.category))
     if len(row.message) < 5:
         raise HTTPException(422, "Feedback too short")
     try:
@@ -164,13 +165,14 @@ def submit_feedback_draft(feedback_id: int, req: FeedbackDraftIn, db: Session = 
     message = req.message.strip()
     if len(message) < 5:
         raise HTTPException(422, "Feedback too short")
+    status = feedback_queue.submission_status(req.category)
     result = db.execute(update(UserFeedback).where(UserFeedback.id == feedback_id,
         UserFeedback.status == "draft", UserFeedback.github_issue_number.is_(None))
-        .values(category=req.category, message=message, status="pending"))
+        .values(category=req.category, message=message, status=status))
     if result.rowcount != 1:
         raise HTTPException(409, "Draft already submitted or unavailable")
     db.commit()
-    return {"id": feedback_id, "status": "pending"}
+    return {"id": feedback_id, "status": status}
 
 
 @app.get("/api/v1/attachments/{scope}/{key}/{attachment_id}", dependencies=[Depends(authorize)])
@@ -188,12 +190,13 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
     progress = feedback_progress.load_cache()
     pr_cache = pr_tracking.snapshot() if pr_tracking.enabled() else {"prs": []}
     prs = pr_cache.get("prs", []) if not pr_cache.get("stale") else []
-    return [{"delivery": feedback_delivery.timeline({
+    execution = feedback_queue.execution_evidence()
+    return [{"delivery": feedback_delivery.timeline(feedback_delivery.with_execution({
                  "created_at": x.created_at.isoformat() if x.created_at else None,
                  "synced_at": x.synced_at.isoformat() if x.synced_at else None,
                  "github_issue_number": x.github_issue_number,
                  **feedback_progress.feedback_details(progress, x.id, x.github_issue_number)
-             }, prs),
+             }, execution.get(str(x.github_issue_number))), prs),
              "id": x.id, "category": x.category, "message": x.message, "status": x.status,
              "attachments": feedback_attachments.listing("feedback", x.id),
              "github_issue_number": x.github_issue_number,

@@ -24,6 +24,24 @@ def test_all_stages_are_evidence_only():
     assert row["evidence"]["pr"] is None
 
 
+def test_managed_execution_requires_matching_head_and_merge_for_timeline():
+    feedback = delivery.with_execution(BASE, {
+        "execution": 10, "agent": "codex-main", "state": "completed", "claimed_at": 1800000000,
+        "pr": 324, "head": "1" * 40, "merge": "2" * 40,
+    })
+    pr = {"number": 324, "head": "1" * 40, "merge_sha": "3" * 40}
+    stale = delivery.timeline(feedback, [pr])
+    assert stale["evidence"]["pr"] is None
+    pr.update(merge_sha="2" * 40, merge_state="merged",
+              deployment={"state": "running", "at": "2026-12-04T14:00:00+00:00"})
+    actual = delivery.timeline(feedback, [pr])
+    assert actual["evidence"]["pr"] == 324
+    assert actual["developer_agent"] == "codex-main"
+    assert actual["managed_execution"] == {"id": 10, "state": "completed"}
+    assert actual["steps"][7]["state"] == "complete"
+    assert actual["steps"][8]["state"] == "pending"
+
+
 def test_verified_macci_merge_and_deployment_are_distinct():
     pr = {"number": 19, "head": SHA, "test": {
         "state": "success", "finished_at": "2026-11-23T01:10:00+00:00"},

@@ -20,6 +20,28 @@ def valid_sha(value):
     return isinstance(value, str) and SHA.fullmatch(value) is not None
 
 
+def observed_time(value):
+    if type(value) is not int or not 0 < value < 253402300800:
+        return None
+    return datetime.fromtimestamp(value, timezone.utc).isoformat()
+
+
+def with_execution(feedback, execution):
+    if not execution:
+        return feedback
+    result = dict(feedback)
+    for field in ("developer_agent", "developer_actor"):
+        result[field] = execution.get("agent") or result.get(field)
+    result["claimed_at"] = observed_time(execution.get("claimed_at")) or result.get("claimed_at")
+    # The host currently records claim and checked events. Keep the actual
+    # coding-start timestamp empty when there is no matching receipt.
+    if type(execution.get("pr")) is int and valid_sha(execution.get("head")) and valid_sha(execution.get("merge")):
+        result.update(developer_pr=execution["pr"], delivered_sha=execution["head"],
+                      managed_merge=execution["merge"])
+    result["managed_execution"] = {"id": execution.get("execution"), "state": execution.get("state")}
+    return result
+
+
 def timeline(feedback, prs=None):
     """Return stages with grounded event times and conservative statuses."""
     prs = prs or []
@@ -35,7 +57,8 @@ def timeline(feedback, prs=None):
                      key=lambda row: row["number"])
     linked = next((row for row in related if primary_number == row.get("number")
                    and valid_sha(feedback.get("delivered_sha"))
-                   and row.get("head") == feedback["delivered_sha"]), None)
+                   and row.get("head") == feedback["delivered_sha"]
+                   and (not feedback.get("managed_merge") or row.get("merge_sha") == feedback["managed_merge"])), None)
     primary = next((row for row in related if row.get("number") == primary_number), None)
     has_receipt = type(primary_number) is int and primary_number > 0 and valid_sha(feedback.get("delivered_sha"))
     if linked:
@@ -121,6 +144,10 @@ def timeline(feedback, prs=None):
                      last_run_at=at if state in ("started", "finished", "failed") else None,
                      next_run_at=receipt.get("next_run_at"),
                      schedule_source="GitHub Issue OWNER execution receipt")
+    managed = feedback.get("managed_execution")
+    if isinstance(managed, dict) and feedback.get("developer_agent"):
+        actor.update(name=feedback["developer_agent"], mode="managed_execution",
+                     running=None, schedule_source=None)
     return {
         "steps": steps, "current_stage": phase,
         "developer_agent": feedback.get("developer_agent"), "developer_actor": feedback.get("developer_actor"),
@@ -141,4 +168,5 @@ def timeline(feedback, prs=None):
                      "merge_sha": linked.get("merge_sha") if linked else None},
         "last_verified_at": feedback.get("progress_synced_at"),
         "stale": bool(feedback.get("progress_stale")),
+        "managed_execution": managed,
     }

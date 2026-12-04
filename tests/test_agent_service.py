@@ -768,6 +768,27 @@ def test_web_pool_actions_and_exact_acceptance_use_scoped_service_tokens(service
     assert client.get("/api/hostops/v1/hosts").status_code == 403
 
 
+def test_feedback_activity_returns_only_the_registered_preview_issue_and_candidate(service):
+    call, provision, *_ = service
+    repo = "layho/web-app-init-base-env"
+    binding = {"project": "base", "environment": "preview"}
+    app = provision("base", "preview", repo)
+    main = provision("base", "main", repo)
+    other = provision("other", "preview", "example/other")
+    call("source", **binding, source="feedback-issues", kind="github", location=repo, scope="preview-demand")
+    call("source", **binding, source="unrelated", kind="github", location=repo, scope="other-tasks")
+    event = call("events", token=app, source="feedback-issues", external_id="323", event_id="feedback", payload={})
+    call("events", token=app, source="unrelated", external_id="999", event_id="other", payload={})
+    exact = dict(pr=324, head="a" * 40, base="b" * 40, merge="c" * 40, tree="d" * 40)
+    call("macci/candidate", **binding, **exact, repository=repo, task=event["task"])
+    reports = call("execution/feedback", token=app)["feedback"]
+    assert len(reports) == 1
+    assert (reports[0]["external_id"], reports[0]["pr"], reports[0]["head"], reports[0]["merge"]) == (
+        "323", 324, exact["head"], exact["merge"],
+    )
+    assert call("execution/feedback", token=main) == call("execution/feedback", token=other) == {"feedback": []}
+
+
 def test_pending_followup_uses_backup_when_original_agent_is_unavailable(service):
     call, tokens, original = provision_recovery(service)
     socket = service[4]
