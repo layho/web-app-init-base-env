@@ -14,6 +14,7 @@ import time
 
 from .client import RequestError, ServiceUnavailable, request
 from .codex import ENV_PATH, TurnError, invoke
+from .codex_quota import read_limits
 from .execution import fence_path, hold_guard
 from .github import read_token
 from .grok import invoke as invoke_grok
@@ -282,8 +283,17 @@ def main():
         else:
             token = read_token(args.token_file)
         wait = 5
+        next_quota = 0
         while True:
             try:
+                if args.vendor == "codex" and time.monotonic() >= next_quota:
+                    next_quota = time.monotonic() + 300
+                    windows = read_limits(args.binary, args.home, args.codex_home, args.provider_proxy)
+                    try:
+                        request(args.socket, "/v1/execution/quota", token=token, data={"windows": windows})
+                    except (RequestError, ServiceUnavailable):
+                        # Older controller generations and telemetry failures must not stop work.
+                        print("agent executor: quota observation unavailable", flush=True)
                 result = run_once(
                     args.socket, token, workspace_root=args.workspace_root,
                     binary=args.binary, home=args.home, vendor=args.vendor,
