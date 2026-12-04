@@ -6,6 +6,7 @@ type ReleaseNote = { version: string; title: string; changes: string[]; validati
 type CandidateUpdate = {number:number;title:string;url:string;body?:string;test_state?:string|null;published_in_main?:boolean;acceptance_decision?:string|null;version?:string}
 export type ReleaseHistory = {
   candidate_mode?:boolean
+  versions_by_sha?:Record<string,string>
   candidate_updates?:Record<string,CandidateUpdate>
   version: string
   running_sha: string
@@ -181,7 +182,7 @@ export function releaseListRows(data:ReleaseHistory|null):ReleaseListRow[] {
     if(!valid(sha)||rows.some(row=>row.sha===sha))return
     const records=(data.deployments??[]).filter(row=>row.sha===sha&&['update_ok','install_ok','rollback','update_test_build_failed','update_restart_failed','rollback_failed'].includes(row.code)).sort((a,b)=>Date.parse(b.at)-Date.parse(a.at))
     const update=data.candidate_updates?.[sha]
-    rows.push({key:sha,sha,state:state==='deployed'&&update?.published_in_main?'published':state,current,version:current?data.version:update?.version,note:current&&!data.candidate_mode?currentNote:undefined,update,title:update?.title||(current?(data.candidate_mode?'当前运行提交':currentNote?.title??'当前运行版本'):state==='candidate'?'最新 Preview 候选':state==='published'?'Main 正式发布':'部署记录'),at:records[0]?.at})
+    rows.push({key:sha,sha,state:state==='deployed'&&update?.published_in_main?'published':state,current,version:current?data.version:data.versions_by_sha?.[sha]??update?.version,note:current&&!data.candidate_mode?currentNote:undefined,update,title:update?.title||(current?(data.candidate_mode?'当前运行提交':currentNote?.title??'当前运行版本'):state==='candidate'?'最新 Preview 候选':state==='published'?'Main 正式发布':'部署记录'),at:records[0]?.at})
   }
   add(evidence.running,evidence.running===evidence.main?'published':'current',true)
   add(evidence.preview,'candidate')
@@ -254,7 +255,7 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
     <Flex align="center" justify="space-between"><Typography.Title level={3} style={{margin:0}}>更新记录</Typography.Title><Button onClick={onRefresh} loading={loading}>刷新</Button></Flex>
     <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(min(230px,100%),1fr))',gap:8}}>
       <Card size="small"><Typography.Text type="secondary">当前运行版本</Typography.Text><Flex align="center" gap={8}><Typography.Title level={4} style={{margin:'4px 0'}}>v{data?.version??'未记录'}</Typography.Title><Tag color="blue">运行 SHA</Tag></Flex><Typography.Text code copyable={evidence.running!=='未记录'}>{evidence.running}</Typography.Text></Card>
-      <Card size="small"><Typography.Text type="secondary">Main 正式发布</Typography.Text><Typography.Title level={4} style={{margin:'4px 0'}}>{evidence.main===evidence.running&&data?'v'+data.version:'正式 SHA'}</Typography.Title><Typography.Text code copyable={evidence.main!=='未记录'}>{evidence.main}</Typography.Text></Card>
+      <Card size="small"><Typography.Text type="secondary">Main 正式发布</Typography.Text><Typography.Title level={4} style={{margin:'4px 0'}}>{evidence.main===evidence.running&&data?'v'+data.version:data?.versions_by_sha?.[evidence.main]?'v'+data.versions_by_sha[evidence.main]:'正式 SHA'}</Typography.Title><Typography.Text code copyable={evidence.main!=='未记录'}>{evidence.main}</Typography.Text></Card>
     </div>
     {gateWarning&&<Alert type="warning" showIcon message={'当前页面暂不可验收：'+(acceptance?.reason||'正在核对运行候选，请刷新')} />}
     <Modal title="提交验收不通过" open={rejectTarget!==null} onCancel={()=>{if(!rejecting)setRejectTarget(null)}} confirmLoading={rejecting} okText="提交不通过" cancelText="取消"
