@@ -87,3 +87,31 @@ def test_agent_only_proxies_never_return_500(plain_client):
         if response.status_code >= 400:
             detail = response.json().get("detail")
             assert isinstance(detail, str) and detail
+
+
+def test_agent_that_lacks_the_api_degrades_to_unavailable(plain_client, monkeypatch):
+    """A reachable agent without the sessions/notifications API must degrade
+    honestly (available:false) instead of leaking 'unknown endpoint'."""
+    from app.agent_service_client import RequestError
+    import app.agent_pool as pool
+
+    class AgentWithoutApi:
+        @staticmethod
+        def scope_available(scope):
+            return True
+
+        @staticmethod
+        def call(scope, endpoint, data=None, **kwargs):
+            raise RequestError(404, "unknown endpoint")
+
+    monkeypatch.setattr(pool, "scope_available", AgentWithoutApi.scope_available)
+    monkeypatch.setattr(pool, "call", AgentWithoutApi.call)
+    sessions = plain_client.get("/api/sessions")
+    assert sessions.status_code == 200
+    body = sessions.json()
+    assert body["available"] is False and body["sessions"] == [] and body["reason"] == "RequestError"
+    notifications = plain_client.get("/api/notifications")
+    assert notifications.status_code == 200
+    payload = notifications.json()
+    assert payload["available"] is False and payload["messages"] == []
+    assert payload["reason"] == "RequestError"
