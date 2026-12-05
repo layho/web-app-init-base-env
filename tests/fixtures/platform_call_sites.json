@@ -27,6 +27,9 @@
  "app/pr_tracking.py": [
   "result = subprocess.run([\"/bin/launchctl\", \"kickstart\", f\"gui/{os.getuid()}/com.layho.macci-receipt-delivery\"],"
  ],
+ "app/release_acceptance.py": [
+  "subprocess.run([\"/bin/chmod\", \"+a\", f\"user:{name} allow read\", str(path)],"
+ ],
  "app/verify.py": [
   "completed = subprocess.run("
  ],

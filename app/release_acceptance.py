@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 import time
 from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError, URLError
@@ -216,6 +218,39 @@ def load_receipt(sha):
         raise AcceptanceError("本机验收记录读取失败") from None
 
 
+def reader_acl_uid():
+    """The MacCI target declares the publisher's reader uid; None when absent.
+
+    Reading /private/etc/basepreview/macci-target.json is best-effort and
+    bounded; a malformed file simply leaves receipts unshared (fail closed).
+    """
+    try:
+        target = Path("/private/etc/basepreview/macci-target.json")
+        data = json.loads(target.read_text(encoding="utf-8"))
+        reader = data.get("reader_uid")
+        return reader if isinstance(reader, int) and 0 <= reader < 2**32 else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def grant_receipt_reader(path, reader_uid):
+    """Grant the pinned reader read access to one receipt file (Darwin ACL)."""
+    if reader_uid is None or reader_uid == os.getuid():
+        return
+    if sys.platform != "darwin":
+        return
+    try:
+        import pwd
+        name = pwd.getpwuid(reader_uid).pw_name
+        subprocess.run(["/bin/chmod", "+a", f"user:{name} allow read", str(path)],
+                       capture_output=True, text=True, timeout=10, check=True,
+                       stdin=subprocess.DEVNULL)
+    except (OSError, KeyError, subprocess.SubprocessError):
+        # The publisher then reports a missing receipt honestly; never fake
+        # readability and never widen permissions.
+        return
+
+
 def save_receipt(sha, data):
     path = receipt_path(sha)
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=RECEIPTS, delete=False) as temp:
@@ -223,6 +258,7 @@ def save_receipt(sha, data):
             json.dump(data, temp, ensure_ascii=False)
             temp.close()
             os.replace(temp.name, path)
+            grant_receipt_reader(path, reader_acl_uid())
         finally:
             if os.path.exists(temp.name):
                 os.unlink(temp.name)
