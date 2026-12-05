@@ -269,3 +269,34 @@ def test_outbox_survives_a_simulated_restart(db, monkeypatch):
     row = database.execute("SELECT state, delivered_at FROM notification_outbox").fetchone()
     assert row["state"] == "delivered" and row["delivered_at"] is not None
     assert c.process_outbox(database, Path(os.environ["NOTIFY_STATE_DIR"])) == []
+
+
+def test_disabled_channel_is_not_delivered(db, monkeypatch):
+    import time as time_module
+    database, web, other = db
+    c.ensure_schema(database)
+    n.set_subscription(database, web, "macci_failed", enabled=True)
+    n.record(database, "web", "preview", "macci_failed", "t", "b", "run:disabled", now=int(time_module.time()))
+    c.register(database, web, "wecom", "群", {"recipients": ["layho"]}, enabled=True)
+    c.write_secret(Path(os.environ["NOTIFY_STATE_DIR"]), "web", "preview", "wecom", "k", db=database)
+    c.enqueue(database, 1)
+    # Revocation before the send pass must win: the row stays pending.
+    c.register(database, web, "wecom", "群", {"recipients": ["layho"]}, enabled=False)
+    called = []
+    monkeypatch.setattr(c, "wecom_send", lambda *a, **k: called.append(1))
+    assert c.process_outbox(database, Path(os.environ["NOTIFY_STATE_DIR"])) == []
+    assert called == []
+
+
+def test_second_claim_of_the_same_row_gets_nothing(db):
+    import time as time_module
+    database, web, other = db
+    c.ensure_schema(database)
+    n.set_subscription(database, web, "macci_failed", enabled=True)
+    n.record(database, "web", "preview", "macci_failed", "t", "b", "run:race", now=int(time_module.time()))
+    c.register(database, web, "wecom", "群", {"recipients": ["layho"]})
+    c.enqueue(database, 1)
+    now = int(time_module.time())
+    first = c.claim_rows(database, now)
+    second = c.claim_rows(database, now)
+    assert len(first) == 1 and second == []
