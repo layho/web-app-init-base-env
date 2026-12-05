@@ -104,6 +104,41 @@ def network_retest(response: Response):
     return network_center.snapshot()
 
 
+@app.get("/api/notifications", dependencies=[Depends(authorize)])
+def notifications_list(response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        return {"available": False, "messages": [], "subscriptions": []}
+    messages = agent_pool.call("application", "notifications")
+    subscriptions = agent_pool.call("application", "notifications/subscriptions")
+    return {"available": True, "messages": messages, "subscriptions": subscriptions}
+
+
+@app.post("/api/notifications/read", dependencies=[Depends(authorize)])
+def notifications_read(sequence: int, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    return agent_pool.call("application", "notifications/read", {"sequence": sequence})
+
+
+@app.put("/api/notifications/subscriptions", dependencies=[Depends(authorize)])
+def notifications_subscription(event: str, enabled: bool, quiet_start: int = 0, quiet_end: int = 0,
+                               digest: bool = False, response: Response = None):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    return agent_pool.call("application", "notifications/subscriptions", {
+        "event": event, "enabled": enabled, "quiet_start": quiet_start,
+        "quiet_end": quiet_end, "digest": digest})
+
+
+
+
+
 @app.get("/api/v1/account/settings", dependencies=[Depends(authorize)])
 def account_settings(response: Response):
     response.headers["Cache-Control"] = "no-store"
