@@ -181,3 +181,28 @@ def test_checkpoint_fields_are_bounded(db):
     s.checkpoint(database, 1, "claimed", "x" * 5000, next_action="y" * 5000)
     row = database.execute("SELECT next_action FROM session_checkpoints").fetchone()
     assert len(row["next_action"]) == s.MAX_SUMMARY
+
+
+def test_takeover_verify_reports_lease_head_and_receipt(db):
+    database = db
+    s.upsert_session(database, 1, "sess-v", "agent-1", head="a" * 40)
+    s.checkpoint(database, 1, "turn_started", "第一轮")
+    now = int(time.time())
+    database.execute("UPDATE executions SET state='leased', expires=?, generation=2 WHERE id=1",
+                     (now + 600,))
+    database.commit()
+    result = s.takeover_verify(database, Principal(), 1, current_head="a" * 40)
+    assert result["ready"] is False and "active lease" in result["reason"]
+    assert result["lease"]["active"] is True
+    assert result["session"] == "sess-v"
+    # Stopped lease, same head: takeover may proceed.
+    database.execute("UPDATE executions SET state='stopped', expires=NULL WHERE id=1")
+    database.commit()
+    result = s.takeover_verify(database, Principal(), 1, current_head="a" * 40)
+    assert result["ready"] is True and result["reason"] == ""
+    assert result["drift"] is False
+    # Head drift blocks the takeover.
+    result = s.takeover_verify(database, Principal(), 1, current_head="b" * 40)
+    assert result["ready"] is False and "differs" in result["reason"] and result["drift"] is True
+    with pytest.raises(s.SessionsError):
+        s.takeover_verify(database, Principal(), 1, current_head="not-a-sha")
