@@ -98,3 +98,22 @@ def test_tampered_registry_is_rejected(test_vault):
 def test_verify_without_stored_credential_refuses(test_vault):
     with pytest.raises(c.CredentialError, match="no stored credential"):
         c.verify("web_pat", [])
+
+
+def test_notification_slots_are_not_probed_against_github(test_vault):
+    c.store("notify_wecom", "wecom-key-value-123", 0, "test")
+    import json
+    calls = []
+    class Recorder:
+        def open(self, request, timeout):
+            calls.append(request.full_url)
+            raise AssertionError("network probe must not run for notification slots")
+    import urllib.request
+    original = urllib.request.build_opener
+    urllib.request.build_opener = lambda *a, **k: Recorder()
+    try:
+        result = c.verify("notify_wecom", [])
+    finally:
+        urllib.request.build_opener = original
+    assert result["verified"] == "stored"
+    assert calls == []
