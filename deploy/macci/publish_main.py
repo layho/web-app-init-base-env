@@ -150,6 +150,21 @@ def acknowledge(token, number, candidate, main):
     write_api(token, f"/issues/{number}", "PATCH", {"state": "closed", "state_reason": "completed"})
 
 
+def supersede(token, number, candidate, main):
+    """Close a baseline-changed acceptance so the site can authorize again.
+
+    The marker is the only record the web trusts to re-enable acceptance for
+    the same running candidate; never close silently."""
+    marker = "[BASE_SUPERSEDED] "
+    message = marker + json.dumps({"candidate_sha": candidate, "main_sha": main,
+                                   "executor": "macci-main-publish"}, sort_keys=True)
+    comments = m.all_pages(token, f"/issues/{number}/comments")
+    if not any(c.get("author_association") == "OWNER" and c.get("user", {}).get("login") == m.OWNER
+               and c.get("body") == message for c in comments):
+        write_api(token, f"/issues/{number}/comments", "POST", {"body": message})
+    write_api(token, f"/issues/{number}", "PATCH", {"state": "closed", "state_reason": "not_planned"})
+
+
 def publish_one(token, number, dry_run=False):
     data = accepted(token, number)
     if data is None:
@@ -174,6 +189,9 @@ def publish_one(token, number, dry_run=False):
             return False
         if current != expected or not ancestor(folder, expected, candidate):
             print(f"Acceptance #{number}: main baseline changed; no release", flush=True)
+            # The stale authorization must not silently block the site from a
+            # fresh acceptance of the same running candidate.
+            supersede(token, number, candidate, current)
             return False
         if not evidence(token, data):
             print(f"Acceptance #{number}: test/PR evidence missing or stale", flush=True)

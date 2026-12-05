@@ -88,25 +88,32 @@ class PublishTests(unittest.TestCase):
             if name=="main" and any(c[0]=="push" for c in git_calls): return A
             return refs[name]
         def ancestor(folder,older,newer): return (older,newer) != (A,main)
-        with patch.object(p,"accepted",side_effect=[DATA,None if changed else DATA]), \
+        accepted_values = iter([DATA, None] if changed else [DATA, DATA])
+        with patch.object(p,"accepted",side_effect=lambda *a: next(accepted_values)), \
              patch.object(p,"ref",side_effect=ref),patch.object(p,"ancestor",side_effect=ancestor), \
              patch.object(p,"evidence",return_value=evidence),patch.object(p.m,"git",side_effect=git), \
-             patch.object(p,"acknowledge") as ack:
+             patch.object(p,"acknowledge") as ack, \
+             patch.object(p,"supersede") as supersede:
             result=p.publish_one("fake",100,dry)
-            return result,[c for c in git_calls if c[0]=="push"],ack.call_count
+            return result,[c for c in git_calls if c[0]=="push"],ack.call_count,supersede.call_count
 
     def test_exact_accepted_sha_even_when_preview_newer(self):
-        result,pushes,acks=self.run_scenario()
+        result,pushes,acks,supersedes=self.run_scenario()
         self.assertTrue(result)
         self.assertEqual(pushes,[("push","--porcelain",p.m.REMOTE,A+":refs/heads/main")])
         self.assertEqual(acks,1)
+        self.assertEqual(supersedes,0)
 
     def test_blocked_or_dry_run_never_pushes(self):
         for kwargs in [{"main":H},{"dry":True},{"evidence":False},{"changed":True}]:
-            result,pushes,acks=self.run_scenario(**kwargs)
+            result,pushes,acks,supersedes=self.run_scenario(**kwargs)
             self.assertFalse(result)
             self.assertEqual(pushes,[])
             self.assertEqual(acks,0)
+        # The baseline-changed case supersedes the stale acceptance so the
+        # site can authorize the same running candidate again.
+        result,pushes,acks,supersedes=self.run_scenario(main=H)
+        self.assertEqual(supersedes,1)
 
     @patch.object(p.m,"api")
     @patch.object(p.m,"all_pages")
@@ -123,3 +130,35 @@ class PublishTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+    def test_supersede_writes_marker_and_closes_not_planned(self):
+        calls = []
+        with patch.object(p, "m") as m:
+            m.all_pages.return_value = []
+            m.OWNER = "layho"
+
+            def write(token, path, method, payload):
+                calls.append((path, method, payload))
+
+            with patch.object(p, "write_api", side_effect=write):
+                p.supersede("token", 335, A, B)
+        comment, close = [item for item in calls if item[1] in ("POST", "PATCH")]
+        self.assertEqual(comment[0], "/issues/335/comments")
+        self.assertTrue(comment[2]["body"].startswith("[BASE_SUPERSEDED] "))
+        self.assertEqual(close[0], "/issues/335")
+        self.assertEqual(close[2], {"state": "closed", "state_reason": "not_planned"})
+
+    def test_supersede_does_not_duplicate_the_existing_marker(self):
+        existing = [{"author_association": "OWNER", "user": {"login": "layho"},
+                     "body": "[BASE_SUPERSEDED] " + json.dumps({"candidate_sha": A, "main_sha": B}, sort_keys=True)}]
+        calls = []
+        with patch.object(p, "m") as m:
+            m.all_pages.return_value = existing
+            m.OWNER = "layho"
+
+            def write(token, path, method, payload):
+                calls.append((path, method, payload))
+
+            with patch.object(p, "write_api", side_effect=write):
+                p.supersede("token", 335, A, B)
+        self.assertEqual([item for item in calls if item[1] == "POST"], [])
