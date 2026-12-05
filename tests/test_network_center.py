@@ -82,3 +82,43 @@ def test_probe_results_never_contain_credentials(monkeypatch):
     nc.HISTORY = Path(tempfile.mkdtemp()) / "h.json"
     snapshot = nc.snapshot()
     assert "secret" not in json.dumps(snapshot.get("history"))
+
+
+def test_consumer_probe_classifies_real_tool_exit_codes(monkeypatch):
+    class Result:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+    monkeypatch.setattr(nc.subprocess, "run", lambda *a, **k: Result())
+    outcome = nc.consumer_probe("git", ["git", "ls-remote", "x", "HEAD"], None)
+    assert outcome["state"] == "ok" and outcome["code"] == 0
+    Result.returncode = 128
+    outcome = nc.consumer_probe("git", ["git", "ls-remote", "x", "HEAD"], None)
+    assert outcome["state"] == "failed" and outcome["code"] == 128
+
+
+def test_consumer_probe_timeout_and_env_modes(monkeypatch):
+    import subprocess as sp
+    seen = {}
+    def fake_run(argv, capture_output, text, timeout, stdin, env, check):
+        seen["env"] = env
+        raise sp.TimeoutExpired(argv, timeout)
+    monkeypatch.setattr(nc.subprocess, "run", fake_run)
+    outcome = nc.consumer_probe("npm", ["npm", "ping"], "http://127.0.0.1:7897")
+    assert outcome["state"] == "timeout"
+    assert seen["env"]["https_proxy"] == "http://127.0.0.1:7897"
+    nc.consumer_probe("npm", ["npm", "ping"], None)
+    assert "https_proxy" not in seen["env"]
+
+
+def test_probe_all_carries_both_modes_per_consumer(monkeypatch):
+    monkeypatch.setattr(nc, "probe_all", lambda proxy=None: {
+        "observed_at": 1, "proxy": None,
+        "targets": {"git-direct": {"state": "ok", "mode": "direct"},
+                    "git-proxy": {"state": "failed", "mode": "proxy"},
+                    "npm-direct": {"state": "ok", "mode": "direct"},
+                    "npm-proxy": {"state": "ok", "mode": "proxy"}}})
+    monkeypatch.setattr(nc, "record_probe", lambda result: [])
+    snapshot = nc.snapshot()
+    assert "git-direct" in snapshot["latest"]["targets"]
+    assert "npm-proxy" in snapshot["latest"]["targets"]

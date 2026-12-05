@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import ssl
+import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -25,10 +28,16 @@ PROBE_BYTES = 4096
 
 TARGETS = {
     "github-api": {"url": "https://api.github.com/rate_limit", "consumer": "github"},
-    "github-git": {"url": "https://github.com", "consumer": "git"},
-    "pypi": {"url": "https://pypi.org/simple/", "consumer": "pip"},
-    "npm": {"url": "https://registry.npmjs.org/", "consumer": "npm"},
     "base-origin": {"url": "https://base.layho.com/", "consumer": "web"},
+}
+# Real consumer probes: the actual tools the platform drives, both network
+# modes. Each invocation is fixed-argv, timeout-bounded and side-effect-free
+# for the application (pip downloads into a throwaway directory).
+CONSUMER_PROBES = {
+    "git": ("git", ["ls-remote", "https://github.com/layho/web-app-init-base-env.git", "HEAD"]),
+    "npm": ("npm", ["ping", "--registry", "https://registry.npmjs.org/"]),
+    "pip": ("pip", ["download", "--no-deps", "--no-cache-dir", "--dest", None,
+                    "--timeout", "8", "--retries", "0", "six==1.16.0"]),
 }
 CLASSES = ("ok", "tls", "timeout", "http", "dns", "refused", "unknown")
 
@@ -83,12 +92,51 @@ def _probe(url, proxy, timeout=TIMEOUT):
                 "latency_ms": round((time.monotonic() - started) * 1000)}
 
 
+def consumer_probe(tool, argv, proxy, timeout=15):
+    """Run one real consumer command; classify by exit code, never by text."""
+    started = time.monotonic()
+    if tool == "pip":
+        directory = tempfile.mkdtemp(prefix="base-net-probe-")
+        argv = [argument if argument is not None else directory for argument in argv]
+    else:
+        directory = None
+    environment = dict(os.environ)
+    if proxy:
+        environment["http_proxy"] = environment["https_proxy"] = proxy
+    else:
+        environment.pop("http_proxy", None)
+        environment.pop("https_proxy", None)
+    environment["NO_PROXY"] = environment["no_proxy"] = ""
+    try:
+        result = subprocess.run(
+            argv, capture_output=True, text=True, timeout=timeout,
+            stdin=subprocess.DEVNULL, env=environment, check=False)
+        code = result.returncode
+        state = "ok" if code == 0 else "failed"
+        return {"state": state, "code": code,
+                "latency_ms": round((time.monotonic() - started) * 1000)}
+    except subprocess.TimeoutExpired:
+        return {"state": "timeout", "code": None,
+                "latency_ms": round((time.monotonic() - started) * 1000)}
+    except (OSError, subprocess.SubprocessError) as error:
+        return {"state": "unavailable", "code": None, "detail": type(error).__name__,
+                "latency_ms": round((time.monotonic() - started) * 1000)}
+    finally:
+        if directory is not None:
+            shutil.rmtree(directory, ignore_errors=True)
+
+
 def probe_all(proxy=None):
     proxy = proxy if proxy is not None else proxy_url()
     results = {}
     for name, target in TARGETS.items():
         results[name] = {**target, "proxy": bool(proxy), "mode": "proxy" if proxy else "direct",
                          **_probe(target["url"], proxy)}
+    for name, (tool, argv) in CONSUMER_PROBES.items():
+        for mode, mode_proxy in (("direct", None), ("proxy", proxy)):
+            outcome = consumer_probe(tool, argv, mode_proxy)
+            results[f"{name}-{mode}"] = {"consumer": name, "proxy": bool(mode_proxy),
+                                         "mode": mode, "tool": tool, **outcome}
     return {"schema": 1, "observed_at": int(time.time()),
             "proxy": proxy, "targets": results}
 
