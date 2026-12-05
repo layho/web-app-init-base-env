@@ -46,7 +46,8 @@ def upsert_session(db, execution, session, agent, head=None):
         """INSERT INTO session_index (execution, session, started, outcome, agent, head)
            VALUES (?, ?, ?, NULL, ?, ?)
            ON CONFLICT(execution) DO UPDATE SET session=excluded.session,
-           agent=excluded.agent, head=excluded.head""",
+           agent=excluded.agent, head=excluded.head,
+           ended=NULL, outcome=NULL, summary=NULL, checkpoint=NULL""",
         (execution, session, now, agent, head),
     )
     return {"execution": execution, "session": session}
