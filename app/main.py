@@ -100,7 +100,10 @@ def sessions_activity(response: Response):
     response.headers["Cache-Control"] = "no-store"
     if not agent_pool.scope_available("application"):
         return {"available": False, "sessions": []}
-    return {"available": True, "sessions": agent_pool.call("application", "execution/sessions")}
+    rows = agent_pool.call("application", "execution/sessions", allow_list=True)
+    if not isinstance(rows, list):
+        raise HTTPException(503, "会话记录格式未知")
+    return {"available": True, "sessions": rows}
 
 
 @app.post("/api/sessions/takeover", dependencies=[Depends(authorize)])
@@ -109,7 +112,10 @@ def sessions_takeover(execution: int, response: Response):
     response.headers["Cache-Control"] = "no-store"
     if not agent_pool.scope_available("application"):
         raise HTTPException(503, "当前实例未配置 Agent 服务权限")
-    return agent_pool.call("application", "execution/sessions/takeover", {"execution": execution})
+    body = agent_pool.call("application", "execution/sessions/takeover", {"execution": execution})
+    if not isinstance(body, dict):
+        raise HTTPException(503, "接管摘要格式未知")
+    return body
 
 
 class NetworkRetestIn(BaseModel):
@@ -165,10 +171,28 @@ def notifications_list(response: Response):
     from . import agent_pool
     response.headers["Cache-Control"] = "no-store"
     if not agent_pool.scope_available("application"):
-        return {"available": False, "messages": [], "subscriptions": []}
-    messages = agent_pool.call("application", "notifications")
-    subscriptions = agent_pool.call("application", "notifications/subscriptions")
-    return {"available": True, "messages": messages, "subscriptions": subscriptions}
+        return {"available": False, "messages": [], "subscriptions": [],
+                "subscription_updates": "unsupported"}
+    messages = agent_pool.call("application", "notifications", allow_list=True)
+    subscriptions = agent_pool.call("application", "notifications/subscriptions", allow_list=True)
+    if not isinstance(messages, list) or not isinstance(subscriptions, list):
+        raise HTTPException(503, "通知记录格式未知")
+    return {"available": True, "messages": messages, "subscriptions": subscriptions,
+            "subscription_updates": "unsupported"}
+
+
+@app.get("/api/notifications/channels", dependencies=[Depends(authorize)])
+def notification_channels(response: Response):
+    from . import agent_pool
+    from .notification_view import public_channels
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        return {"available": False, "channels": []}
+    try:
+        rows = public_channels(agent_pool.call("application", "notifications/channels"))
+    except ValueError:
+        raise HTTPException(503, "通知渠道状态格式未知") from None
+    return {"available": True, "channels": rows}
 
 
 @app.post("/api/notifications/read", dependencies=[Depends(authorize)])
@@ -183,13 +207,10 @@ def notifications_read(sequence: int, response: Response):
 @app.put("/api/notifications/subscriptions", dependencies=[Depends(authorize)])
 def notifications_subscription(event: str, enabled: bool, quiet_start: int = 0, quiet_end: int = 0,
                                digest: bool = False, response: Response = None):
-    from . import agent_pool
+    # This origin must not forward the write.
+    del event, enabled, quiet_start, quiet_end, digest
     response.headers["Cache-Control"] = "no-store"
-    if not agent_pool.scope_available("application"):
-        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
-    return agent_pool.call("application", "notifications/subscriptions", {
-        "event": event, "enabled": enabled, "quiet_start": quiet_start,
-        "quiet_end": quiet_end, "digest": digest})
+    raise HTTPException(501, "订阅变更未接通：公共通知服务尚未提供当前传输可调用的写入接口")
 
 
 
