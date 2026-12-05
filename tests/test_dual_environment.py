@@ -65,3 +65,14 @@ def test_inventory_existing_lists_only_reviewable_fields(tmp_path):
     listing = d.inventory_existing(path)
     assert listing["metadata"]["domain"] == "panel.layho.com"
     assert listing["environments"] is None
+
+
+def test_migration_plan_is_data_only_and_scoped():
+    plan = d.migration_plan(META)
+    assert plan["provision"]["component"] == "app-environments"
+    assert all(path.startswith("/private/var/db/app-environments/panel/")
+               for path in plan["provision"]["paths"])
+    assert len(plan["provision"]["paths"]) == 2
+    assert plan["backup_existing"]["paths"] == [
+        "/private/var/db/app-environments/panel/panel-main"]
+    assert plan["plan"]["environments"]["preview"]["workspace"] == "panel-preview"

@@ -223,3 +223,63 @@ def test_request_field_mutations_are_rejected_property():
 
     globals()["_policy_root"] = _policy_root
     pc.check(prop, (pc.integers(0, 5), pc.integers(0, 6)), seed=21, cases=120)
+
+
+def _environment_request(root, action, **extra):
+    now = int(time.time())
+    request = {"schema": 1, "transaction_id": "%08x-%04x-%04x-%04x-%012x" % (7, 8, 9, 10, 11),
+               "action": action, "component": "app-environments",
+               "created_at": now - 10, "expires_at": now + 60,
+               "policy_version": 1, "nonce": "n" * 16}
+    request.update(extra)
+    return request
+
+
+def test_environment_provision_and_backup(tmp_path, monkeypatch):
+    root = tmp_path / "state"
+    policy = m.default_policy([501], 501)
+    policy["actions"] = sorted(set(policy["actions"]) | {"environment_provision", "environment_backup"})
+    m.bootstrap_state(root, policy)
+    policy = m.read_policy(root)
+    now = int(time.time())
+    monkeypatch.setattr(m, "ENVIRONMENT_ROOT", tmp_path / "environments")
+    provision = _environment_request(root, "environment_provision",
+                                     label="panel", environment="both",
+                                     paths=[f"{tmp_path}/environments/panel/panel-preview"])
+    action, component, fields = m.validate_request(provision, 501, policy, now=now)
+    assert action == "environment_provision"
+    result = m._environment_provision(fields)
+    assert (tmp_path / "environments/panel/panel-preview").is_dir()
+    assert (tmp_path / "environments/panel/environment-plan-both.json").is_file()
+    backup = _environment_request(root, "environment_backup",
+                                  label="panel", environment="main",
+                                  paths=[f"{tmp_path}/environments/panel/panel-preview"])
+    _, _, fields = m.validate_request(backup, 501, policy, now=now)
+    result = m._environment_backup(fields)
+    assert len(result["backups"]) == 1 and ".backup-" in result["backups"][0]
+
+
+def test_environment_validation_rejects_escapes(tmp_path):
+    root = tmp_path / "state"
+    policy = m.default_policy([501], 501)
+    policy["actions"] = sorted(set(policy["actions"]) | {"environment_provision"})
+    m.bootstrap_state(root, policy)
+    policy = m.read_policy(root)
+    now = int(time.time())
+    with pytest.raises(m.MaintenanceError, match="escapes"):
+        m.validate_request(_environment_request(
+            root, "environment_provision", label="panel", environment="preview",
+            paths=["/etc/passwd"]), 501, policy, now=now)
+    with pytest.raises(m.MaintenanceError, match="escapes"):
+        m.validate_request(_environment_request(
+            root, "environment_provision", label="panel", environment="preview",
+            paths=["/private/var/db/app-environments/panel/../evil"]), 501, policy, now=now)
+    with pytest.raises(m.MaintenanceError, match="invalid application label"):
+        m.validate_request(_environment_request(
+            root, "environment_provision", label="../x", environment="preview",
+            paths=["/private/var/db/app-environments/panel/x"]), 501, policy, now=now)
+    with pytest.raises(m.MaintenanceError, match="target app-environments"):
+        m.validate_request(_environment_request(
+            root, "environment_provision", label="panel", environment="preview",
+            paths=["/private/var/db/app-environments/panel/x"]) | {"component": "host-services"},
+            501, policy, now=now)

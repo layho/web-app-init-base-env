@@ -74,7 +74,7 @@ RESERVED_SHA256 = {
     "deploy/app-init/upgrade_auto_merge.py": "70973a398c632c4637352b5b084c35686f1eae02acd63678566330be556d62af",
     "deploy/app-init/upgrade_runtime_auto.py": "8f91cce655b4d53019a6a4369634f1daa63899235ce266cf59cf37a0c71039e0",
     # Reviewed W09-A protected maintenance service entry point.
-    "deploy/app-init/maintenance.py": "31f1ed50ca6a8991614e6e0d1667a3b8fac6fa3657aef5c9690ec00be1be2d67",
+    "deploy/app-init/maintenance.py": "1491bf911c193cf0c4e0f0e51e75e660919485b68dc2963d2b11e76ce883c46f",
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
     "app/foundation_version.py": "b5f98906b51bad9bc4de9756c9f7c3378ea6dec0ee74675135578ba1a713e697",
     "app/auth.py": "4ebd6b43e360bdbf7c8c2ea4aecd8c4ec3050b388acd8bcd88ea9ffe82075d9e",
@@ -91,6 +91,7 @@ INIT_NAMES = [
     "bootstrap.sh",
     "control_lifecycle_adapter.py",
     "credentials.py",
+    "dual_environment.py",
     "install-upgrade-scheduler.py",
     "install-upgrade-scheduler.sh",
     "legacy_isolation.py",

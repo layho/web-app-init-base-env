@@ -113,3 +113,31 @@ def inventory_existing(app_init_path):
         "environments": meta.get("environments") or None,
     }
     return entries
+
+
+def migration_plan(meta):
+    """Request payloads for the W09 maintenance service: provision workspaces
+    first, back up existing directories before any migration. Data only."""
+    plan = environment_plan(meta)
+    label = meta["label"]
+    environments = plan["environments"]
+    provision_paths = []
+    for name in ("main", "preview"):
+        provision_paths.append(f"/private/var/db/app-environments/{label}/{environments[name]['workspace']}")
+    now = int(__import__("time").time())
+    return {
+        "schema": 1,
+        "label": label,
+        "provision": {
+            "action": "environment_provision", "component": "app-environments",
+            "label": label, "environment": "both",
+            "paths": provision_paths,
+        },
+        "backup_existing": {
+            "action": "environment_backup", "component": "app-environments",
+            "label": label, "environment": "main",
+            "paths": [f"/private/var/db/app-environments/{label}/{environments['main']['workspace']}"],
+        },
+        "plan": plan,
+        "generated_at": now,
+    }

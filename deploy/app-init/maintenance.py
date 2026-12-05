@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import re
 import socket
 import sqlite3
@@ -57,16 +58,23 @@ SYSTEM_SERVICES = {
     "hostops": "com.layho.hostops.agent",
 }
 RESTARTABLE = frozenset(SYSTEM_SERVICES)
-COMPONENTS = ("agent-runtime", "agent-socket", "host-services", "credentials")
+COMPONENTS = ("agent-runtime", "agent-socket", "host-services", "credentials", "app-environments")
 ACTIONS = ("diagnostics", "service_restart", "agent_runtime_switch", "agent_runtime_rollback",
            "health_check", "permission_repair",
-           "credential_status", "credential_store", "credential_verify", "credential_disable")
+           "credential_status", "credential_store", "credential_verify", "credential_disable",
+           "environment_provision", "environment_backup")
 CREDENTIAL_FIELDS = {
     "credential_status": ("slot",),
     "credential_verify": ("slot",),
     "credential_disable": ("slot", "reason"),
     "credential_store": ("slot", "value", "expected_generation", "source"),
 }
+ENVIRONMENT_FIELDS = {
+    "environment_provision": ("label", "environment", "paths"),
+    "environment_backup": ("label", "environment", "paths"),
+}
+APP_LABEL = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\Z")
+ENVIRONMENT_ROOT = Path("/private/var/db/app-environments")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -314,6 +322,10 @@ def execute(action, component, policy, *, root=STATE_ROOT, fields=None):
         return _runtime_switch(policy, "", rollback=True)
     if action == "permission_repair":
         return _permission_repair(component)
+    if action == "environment_provision":
+        return _environment_provision(fields)
+    if action == "environment_backup":
+        return _environment_backup(fields)
     if action in CREDENTIAL_FIELDS:
         import credentials as credential_vault  # staged beside this module
         if action == "credential_status":
@@ -339,7 +351,7 @@ def validate_request(request, peer_uid, policy, now=None):
     component = request["component"]
     if not isinstance(action, str) or not isinstance(component, str):
         raise MaintenanceError("invalid request shape")
-    extras = tuple(CREDENTIAL_FIELDS.get(action, ()))
+    extras = tuple(CREDENTIAL_FIELDS.get(action, ()) or ENVIRONMENT_FIELDS.get(action, ()))
     if set(request) != base | set(extras):
         raise MaintenanceError("invalid request shape")
     if peer_uid not in policy["authorized_uids"]:
@@ -391,8 +403,31 @@ def validate_request(request, peer_uid, policy, now=None):
             if not isinstance(reason, str) or not reason or len(reason) > 120:
                 raise MaintenanceError("invalid disable reason")
             fields["reason"] = reason
-    elif any(key in request for key in ("slot", "value", "expected_generation", "source", "reason")):
-        raise MaintenanceError("credential fields are not allowed for this action")
+    elif action in ENVIRONMENT_FIELDS:
+        if component != "app-environments":
+            raise MaintenanceError("environment actions target app-environments only")
+        label = request.get("label")
+        if not isinstance(label, str) or not APP_LABEL.fullmatch(label):
+            raise MaintenanceError("invalid application label")
+        environment = request.get("environment")
+        if environment not in ("main", "preview", "both"):
+            raise MaintenanceError("invalid environment name")
+        paths = request.get("paths")
+        if not isinstance(paths, list) or not 1 <= len(paths) <= 20:
+            raise MaintenanceError("invalid environment paths")
+        root_prefix = str(ENVIRONMENT_ROOT / label) + "/"
+        root_depth = len((ENVIRONMENT_ROOT / label).parts)
+        for path in paths:
+            if not isinstance(path, str) or not path:
+                raise MaintenanceError("invalid environment path")
+            parts = Path(path).parts
+            if not path.startswith(root_prefix) \
+                    or any(part in {"", ".", ".."} for part in parts[root_depth:]):
+                raise MaintenanceError("environment path escapes the application root")
+        fields.update({"label": label, "environment": environment, "paths": paths})
+    elif any(key in request for key in ("slot", "value", "expected_generation", "source", "reason",
+                                        "label", "environment", "paths")):
+        raise MaintenanceError("action-specific fields are not allowed for this action")
     return action, component, fields
 
 
@@ -650,3 +685,64 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+MAX_BACKUP_FILES = 100_000
+MAX_BACKUP_BYTES = 2 * 1024 ** 3
+
+
+def _environment_provision(fields):
+    """Create the isolated environment directories; records the plan, never
+    touches databases or services. Every path is label-scoped and verified
+    after creation; a symlink or foreign owner fails closed."""
+    created = []
+    for path in fields["paths"]:
+        target = Path(path)
+        try:
+            target.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as error:
+            raise MaintenanceError(f"workspace creation failed: {type(error).__name__}") from None
+        info = target.lstat()
+        required_uid = os.getuid() if os.environ.get("MAINTENANCE_TEST") else 0
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != required_uid or target.resolve() != target:
+            raise MaintenanceError("workspace path is not a root-owned directory")
+        created.append(path)
+    plan = {"schema": 1, "label": fields["label"], "environment": fields["environment"],
+            "paths": created, "provisioned_at": int(time.time())}
+    plan_path = ENVIRONMENT_ROOT / fields["label"] / f"environment-plan-{fields['environment']}.json"
+    staged = plan_path.with_name(plan_path.name + ".staging")
+    staged.write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n")
+    os.chmod(staged, 0o600)
+    staged.replace(plan_path)
+    return {"created": created, "plan": str(plan_path)}
+
+
+def _environment_backup(fields):
+    """Timestamped copy of existing environment directories with hard bounds."""
+    backups = []
+    for path in fields["paths"]:
+        source = Path(path)
+        if not source.is_dir():
+            continue
+        destination = source.with_name(source.name + f".backup-{int(time.time())}")
+        files = 0
+        bytes_total = 0
+
+        def _copy(source_dir, target_dir):
+            nonlocal files, bytes_total
+            target_dir.mkdir(mode=0o700, exist_ok=True)
+            for entry in source_dir.iterdir():
+                if entry.is_symlink():
+                    raise MaintenanceError("refusing to back up a symlink tree")
+                stat = entry.lstat()
+                if entry.is_dir():
+                    _copy(entry, target_dir / entry.name)
+                elif stat.S_ISREG(stat.st_mode):
+                    files += 1
+                    bytes_total += stat.st_size
+                    if files > MAX_BACKUP_FILES or bytes_total > MAX_BACKUP_BYTES:
+                        raise MaintenanceError("backup exceeds bounds; review required")
+                    shutil.copy2(entry, target_dir / entry.name)
+        _copy(source, destination)
+        backups.append(str(destination))
+    return {"backups": backups}
