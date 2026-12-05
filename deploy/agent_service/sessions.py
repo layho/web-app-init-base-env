@@ -9,8 +9,10 @@ never credentials, private messages or provider internals.
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
+from pathlib import Path
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS session_index (
@@ -23,8 +25,12 @@ CREATE TABLE IF NOT EXISTS session_messages (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
     execution INTEGER NOT NULL REFERENCES executions(id),
     at INTEGER NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL,
-    summary TEXT NOT NULL
+    summary TEXT NOT NULL,
+    event_id TEXT,
+    head TEXT, pull INTEGER, receipt TEXT
 );
+CREATE UNIQUE INDEX IF NOT EXISTS session_messages_event_unique
+    ON session_messages(execution, event_id) WHERE event_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS session_checkpoints (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
     execution INTEGER NOT NULL REFERENCES executions(id),
@@ -33,6 +39,9 @@ CREATE TABLE IF NOT EXISTS session_checkpoints (
 );
 """
 STAGES = ("claimed", "turn_started", "self_check", "repair", "ready", "finished")
+HEAD = re.compile(r"[0-9a-f]{40}\Z")
+MAX_EVENTS_PER_EXECUTION = 5000
+EVENT_RETENTION_SECONDS = 30 * 24 * 3600
 MAX_SUMMARY = 2000
 MESSAGE_ROLES = ("agent", "system", "tool")
 MESSAGE_KINDS = ("reply", "prompt", "action", "result", "note")
@@ -78,15 +87,29 @@ def upsert_session(db, execution, session, agent, head=None):
     return {"execution": execution, "session": session}
 
 
-def message(db, execution, role, kind, summary):
-    """One public message/reply/tool-action summary with a monotonic cursor."""
+def message(db, execution, role, kind, summary, *, event_id=None, head=None, pull=None, receipt=None):
+    """One append-only public event with a monotonic cursor.
+
+    ``event_id`` makes retries idempotent: a duplicate key inserts nothing and
+    the current cursor is returned."""
     if not isinstance(execution, int) or execution <= 0:
         raise SessionsError("invalid execution id")
     if role not in MESSAGE_ROLES or kind not in MESSAGE_KINDS:
         raise SessionsError("unknown message role or kind")
+    if event_id is not None and (not isinstance(event_id, str) or not event_id or len(event_id) > 120):
+        raise SessionsError("invalid event id")
+    if head is not None and (not isinstance(head, str) or not HEAD.fullmatch(head)):
+        raise SessionsError("invalid event head")
+    if pull is not None and (type(pull) is not int or pull <= 0):
+        raise SessionsError("invalid event pull")
+    if receipt is not None and (not isinstance(receipt, str) or len(receipt) > 120):
+        raise SessionsError("invalid event receipt")
     db.execute(
-        "INSERT INTO session_messages (execution, at, role, kind, summary) VALUES (?, ?, ?, ?, ?)",
-        (execution, int(time.time()), role, kind, redact(summary)),
+        "INSERT OR IGNORE INTO session_messages"
+        " (execution, at, role, kind, summary, event_id, head, pull, receipt)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (execution, int(time.time()), role, kind, redact(summary),
+         event_id, head, pull, receipt),
     )
     row = db.execute("SELECT MAX(sequence) AS cursor FROM session_messages WHERE execution=?",
                      (execution,)).fetchone()
@@ -97,7 +120,8 @@ def messages(db, execution, after=0, limit=50):
     after = int(after or 0)
     limit = max(1, min(int(limit or 50), 200))
     rows = db.execute(
-        """SELECT sequence, at, role, kind, summary FROM session_messages
+        """SELECT sequence, at, role, kind, summary, event_id, head, pull, receipt
+           FROM session_messages
            WHERE execution=? AND sequence>? ORDER BY sequence LIMIT ?""",
         (execution, after, limit)).fetchall()
     return {"messages": [dict(row) for row in rows],
@@ -194,3 +218,58 @@ def messages_remote(db, principal, execution, after, limit):
 def finish_remote(db, principal, job, generation, lease, outcome, summary):
     _active()(db, principal, job, generation, lease)
     return finish_session(db, job, outcome if outcome in ("completed", "failed", "stopped", "stop_loss") else "failed", summary)
+
+
+def purge_events(db, *, now=None, retention=EVENT_RETENTION_SECONDS, per_execution=MAX_EVENTS_PER_EXECUTION):
+    """Bound event capacity: age-based retention plus a per-execution cap."""
+    now = int(now if now is not None else time.time())
+    db.execute("DELETE FROM session_messages WHERE at < ?", (now - retention,))
+    db.execute(
+        """DELETE FROM session_messages WHERE sequence IN (
+             SELECT sequence FROM session_messages m2
+             WHERE m2.execution = session_messages.execution
+             ORDER BY sequence DESC LIMIT -1 OFFSET ?)""",
+        (per_execution,))
+    db.commit()
+    return {"purged": True}
+
+
+def event_spool_path(directory, execution):
+    """Persistent buffer for events that could not reach the service."""
+    safe = "".join(ch for ch in str(execution) if ch.isdigit()) or "0"
+    return Path(directory) / f"session-events-{safe}.spool"
+
+
+def spool_event(directory, execution, payload, *, limit=200):
+    """Append one failed event to a bounded local spool (never grows forever)."""
+    path = event_spool_path(directory, execution)
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+    except OSError:
+        lines = []
+    lines.append(json.dumps(payload, sort_keys=True, ensure_ascii=False))
+    path.write_text("\n".join(lines[-limit:]) + "\n", encoding="utf-8")
+    os.chmod(path, 0o600)
+    return path
+
+
+def take_spooled_events(directory, execution):
+    """Read and clear the spool atomically enough for one retry pass."""
+    path = event_spool_path(directory, execution)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    events = []
+    for line in raw.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events

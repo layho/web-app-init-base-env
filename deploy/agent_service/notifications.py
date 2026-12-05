@@ -79,6 +79,27 @@ def severity_of(event):
     return EVENTS[event]["severity"]
 
 
+def quiet_now(now=None):
+    """Local minutes-of-day for quiet windows (0..1439).
+
+    Windows are configured in minutes of the operator's local day and are
+    evaluated in local time, so cross-midnight windows (22:00-07:00) work
+    regardless of the UTC epoch used for storage.
+    """
+    stamp = now if now is not None else utc_now()
+    local = time.localtime(stamp)
+    return local.tm_hour * 60 + local.tm_min
+
+
+def in_quiet_window(start, end, minutes):
+    """Half-open minute window; a start greater than end wraps midnight."""
+    if not start or not end or start == end:
+        return False
+    if start < end:
+        return start <= minutes < end
+    return minutes >= start or minutes < end
+
+
 def enabled(db, project, environment, event, now=None):
     row = db.execute(
         """SELECT enabled, quiet_start, quiet_end, digest FROM notification_subscriptions
@@ -91,12 +112,9 @@ def enabled(db, project, environment, event, now=None):
         return event in MAX_TITLES
     if not row["enabled"]:
         return False
-    now = now or utc_now()
-    if row["quiet_start"] and row["quiet_end"] and row["quiet_start"] != row["quiet_end"]:
-        start, end = row["quiet_start"], row["quiet_end"]
-        inside = (start <= now < end) if start < end else (now >= start or now < end)
-        if inside:
-            return False
+    start, end = int(row["quiet_start"] or 0), int(row["quiet_end"] or 0)
+    if 0 <= start <= 1_440 and 0 <= end <= 1_440 and in_quiet_window(start, end, quiet_now(now)):
+        return False
     return True
 
 
