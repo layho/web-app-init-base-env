@@ -81,3 +81,15 @@ def test_remote_record_requires_valid_fence(db):
     database = db
     with pytest.raises(ValueError):
         s.record_remote(database, Principal(), 1, 0, "bad-lease", "sess")
+
+
+def test_re_registration_resets_terminal_lifecycle_fields(db):
+    database = db
+    s.upsert_session(database, 1, "sess-a", "agent-1")
+    s.finish_session(database, 1, "failed", "died")
+    row = database.execute("SELECT ended, outcome FROM session_index WHERE execution=1").fetchone()
+    assert row["ended"] is not None and row["outcome"] == "failed"
+    s.upsert_session(database, 1, "sess-b", "agent-1")
+    row = database.execute("SELECT ended, outcome, checkpoint, summary FROM session_index WHERE execution=1").fetchone()
+    assert row["ended"] is None and row["outcome"] is None and row["checkpoint"] is None and row["summary"] is None
+    assert database.execute("SELECT session FROM session_index WHERE execution=1").fetchone()["session"] == "sess-b"
