@@ -49,7 +49,7 @@ HOST_ROUTES = {
     ("POST", "/v1/execution/request"): ("application", execution.request_development, ("sequence",)),
     ("POST", "/v1/execution/claim"): ("executor", execution.claim, ()),
     ("POST", "/v1/execution/sessions/record"): ("executor", sessions.record_remote, ("id", "generation", "lease", "session")),
-    ("POST", "/v1/execution/sessions/checkpoint"): ("executor", sessions.checkpoint_remote, ("id", "generation", "lease", "stage", "summary")),
+    ("POST", "/v1/execution/sessions/checkpoint"): ("executor", sessions.checkpoint_remote, ("id", "generation", "lease", "stage", "summary", "workspace", "next_action", "external_wait", "side_effects", "acceptance")),
     ("POST", "/v1/execution/sessions/finish"): ("executor", sessions.finish_remote, ("id", "generation", "lease", "outcome", "summary")),
     ("POST", "/v1/execution/sessions/message"): ("executor", sessions.message_remote, ("id", "generation", "lease", "role", "kind", "summary")),
     ("POST", "/v1/execution/sessions/messages"): ("application", sessions.messages_remote, ("execution", "after", "limit")),
