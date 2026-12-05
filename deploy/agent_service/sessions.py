@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS session_messages (
     at INTEGER NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL,
     summary TEXT NOT NULL,
     event_id TEXT,
-    head TEXT, pull INTEGER, receipt TEXT
+    head TEXT, pull INTEGER, receipt TEXT,
+    project TEXT, environment TEXT, task TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS session_messages_event_unique
     ON session_messages(execution, event_id) WHERE event_id IS NOT NULL;
@@ -105,12 +106,16 @@ def message(db, execution, role, kind, summary, *, event_id=None, head=None, pul
         raise SessionsError("invalid event pull")
     if receipt is not None and (not isinstance(receipt, str) or len(receipt) > 120):
         raise SessionsError("invalid event receipt")
+    owner = db.execute("SELECT project, environment, task FROM executions WHERE id=?",
+                       (execution,)).fetchone()
+    project, environment, task = ((owner["project"], owner["environment"], owner["task"])
+                                  if owner else (None, None, None))
     db.execute(
         "INSERT OR IGNORE INTO session_messages"
-        " (execution, at, role, kind, summary, event_id, head, pull, receipt)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " (execution, at, role, kind, summary, event_id, head, pull, receipt,"
+        " project, environment, task) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (execution, int(time.time()), role, kind, redact(summary),
-         event_id, head, pull, receipt),
+         event_id, head, pull, receipt, project, environment, task),
     )
     row = db.execute("SELECT MAX(sequence) AS cursor FROM session_messages WHERE execution=?",
                      (execution,)).fetchone()
@@ -121,7 +126,8 @@ def messages(db, execution, after=0, limit=50):
     after = int(after or 0)
     limit = max(1, min(int(limit or 50), 200))
     rows = db.execute(
-        """SELECT sequence, at, role, kind, summary, event_id, head, pull, receipt
+        """SELECT sequence, at, role, kind, summary, event_id, head, pull, receipt,
+                  project, environment, task
            FROM session_messages
            WHERE execution=? AND sequence>? ORDER BY sequence LIMIT ?""",
         (execution, after, limit)).fetchall()
@@ -129,6 +135,11 @@ def messages(db, execution, after=0, limit=50):
             "cursor": max((row["sequence"] for row in rows), default=after)}
 
 
+MESSAGE_ALTERS = (
+    "ALTER TABLE session_messages ADD COLUMN project TEXT",
+    "ALTER TABLE session_messages ADD COLUMN environment TEXT",
+    "ALTER TABLE session_messages ADD COLUMN task TEXT",
+)
 CHECKPOINT_ALTERS = (
     "ALTER TABLE session_checkpoints ADD COLUMN workspace TEXT",
     "ALTER TABLE session_checkpoints ADD COLUMN next_action TEXT",
@@ -143,7 +154,7 @@ def ensure_schema(db):
     global _SCHEMA_READY
     if _SCHEMA_READY:
         return
-    for statement in CHECKPOINT_ALTERS:
+    for statement in MESSAGE_ALTERS + CHECKPOINT_ALTERS:
         try:
             db.execute(statement)
         except Exception:
