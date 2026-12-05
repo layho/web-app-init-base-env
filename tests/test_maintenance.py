@@ -3,6 +3,8 @@ import json
 import os
 import sqlite3
 import sys
+import tempfile
+import uuid
 import threading
 import time
 from pathlib import Path
@@ -127,7 +129,10 @@ def test_dispatch_uses_fixed_registry_only(tmp_path, monkeypatch):
 def test_socket_roundtrip_identity_and_policy(tmp_path, monkeypatch):
     root = tmp_path / "state"
     make_policy(root, uids=[os.getuid()])
-    socket_path = tmp_path / "maint.sock"
+    # Unix socket paths are limited to ~104 bytes; deep pytest tmp dirs break
+    # the bind, so use a short per-process path under TMPDIR.
+    short = Path(tempfile.gettempdir()) / f"ba-maint-{os.getpid()}-{uuid.uuid4().hex[:6]}.sock"
+    socket_path = short
     thread = threading.Thread(target=m.serve, kwargs={"root": root, "socket_path": socket_path}, daemon=True)
     thread.start()
     deadline = time.monotonic() + 10
