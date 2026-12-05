@@ -24,7 +24,7 @@ def deny(reason):
 
 
 def api(path, *, method="GET", payload=None):
-    if not re.fullmatch(r"/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:pulls/[1-9][0-9]*(?:/files|/merge)?|issues/[1-9][0-9]*/comments|commits/[0-9a-f]{40}/statuses|git/commits/[0-9a-f]{40}|branches/main|compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40})", path):
+    if not re.fullmatch(r"/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:pulls/[1-9][0-9]*(?:/files|/merge)?|issues/[1-9][0-9]*/comments|commits/[0-9a-f]{40}/statuses|git/commits/[0-9a-f]{40}|branches/main|compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40}(?:\?per_page=[1-9][0-9]?)?)", path):
         raise ValueError("Unsupported auto-merge endpoint")
     data = None if payload is None else json.dumps(payload).encode()
     token = upgrade.read_token()
@@ -60,7 +60,12 @@ def official_foundation_target(target_sha):
         return True
     if not isinstance(latest, str) or not upgrade.SHA.fullmatch(latest):
         return False
-    comparison = api("/repos/" + upgrade.FOUNDATION + "/compare/" + target_sha + "..." + latest)
+    # The compare response includes every commit/file between the two refs and
+    # can exceed the bounded API response limit for an old pending target; the
+    # ancestry facts we need (status and merge base) do not, so keep the commit
+    # list truncated.
+    comparison = api("/repos/" + upgrade.FOUNDATION + "/compare/" + target_sha
+                     + "..." + latest + "?per_page=1")
     return (isinstance(comparison, dict)
             and comparison.get("status") == "ahead"
             and (comparison.get("merge_base_commit") or {}).get("sha") == target_sha)
