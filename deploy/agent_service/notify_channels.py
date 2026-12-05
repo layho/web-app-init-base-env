@@ -31,10 +31,42 @@ CREATE TABLE IF NOT EXISTS notification_channels (
     project TEXT NOT NULL, environment TEXT NOT NULL, channel TEXT NOT NULL,
     name TEXT NOT NULL, config TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0,
     verified TEXT NOT NULL DEFAULT 'unverified',
+    config_generation INTEGER NOT NULL DEFAULT 1,
+    secret_generation INTEGER NOT NULL DEFAULT 0,
+    verified_config_generation INTEGER NOT NULL DEFAULT 0,
+    verified_secret_generation INTEGER NOT NULL DEFAULT 0,
+    test_sent_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (project, environment, channel),
     FOREIGN KEY (project, environment) REFERENCES applications(project, environment)
 );
 """
+MIGRATION_ALTERS = (
+    "ALTER TABLE notification_channels ADD COLUMN config_generation INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE notification_channels ADD COLUMN secret_generation INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE notification_channels ADD COLUMN verified_config_generation INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE notification_channels ADD COLUMN verified_secret_generation INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE notification_channels ADD COLUMN test_sent_at INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE notification_outbox ADD COLUMN claimed_until INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE notification_outbox ADD COLUMN delivered_at INTEGER",
+    "ALTER TABLE notification_outbox ADD COLUMN unknown_at INTEGER",
+    "ALTER TABLE notification_outbox ADD COLUMN idempotency TEXT",
+)
+TEST_SEND_INTERVAL = 5
+CLAIM_TTL = 300
+STATES = ("pending", "claimed", "delivered", "retry", "unknown", "failed", "cancelled")
+
+
+def ensure_schema(db):
+    """Idempotent column additions for state databases created before W11-B."""
+    for statement in MIGRATION_ALTERS:
+        try:
+            db.execute(statement)
+        except Exception:
+            pass
+    db.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS notification_outbox_unique"
+        " ON notification_outbox(message, channel)")
+    db.commit()
 CHANNELS = ("smtp", "wecom", "webhook")
 URL = re.compile(r"https://[A-Za-z0-9.-]+(:\d{1,5})?(/[A-Za-z0-9._~!$&'()*+,;=:@%/-]{0,300})?\Z")
 MAX_BODY = 2048
@@ -114,7 +146,9 @@ def read_secret(state, project, environment, channel):
         return stream.read().strip()
 
 
-def write_secret(state, project, environment, channel, value):
+def write_secret(state, project, environment, channel, value, db=None):
+    """Store one private secret; with a db handle the generation is bumped and
+    the channel's verification is invalidated immediately."""
     value = str(value).strip()
     if not 1 <= len(value) <= 2048:
         raise ChannelError("invalid credential length")
@@ -125,6 +159,12 @@ def write_secret(state, project, environment, channel, value):
     staged.write_text(value)
     os.chmod(staged, 0o600)
     os.replace(staged, path)
+    if db is not None:
+        db.execute(
+            "UPDATE notification_channels SET secret_generation=secret_generation+1,"
+            " verified='unverified' WHERE project=? AND environment=? AND channel=?",
+            (project, environment, channel))
+        db.commit()
 
 
 def validate_config(channel, config):
@@ -162,14 +202,24 @@ def register(db, principal, channel, name, config, enabled=True):
     config = validate_config(channel, config)
     if not isinstance(name, str) or not 1 <= len(name) <= 80:
         raise ChannelError("invalid channel name")
+    encoded = json.dumps(config, sort_keys=True)
+    existing = db.execute(
+        "SELECT config, enabled FROM notification_channels WHERE project=? AND environment=? AND channel=?",
+        (principal.project, principal.environment, channel),
+    ).fetchone()
+    changed = existing is None or existing["config"] != encoded or bool(existing["enabled"]) != bool(enabled)
     db.execute(
-        """INSERT INTO notification_channels VALUES (?, ?, ?, ?, ?, ?, 'unverified')
+        """INSERT INTO notification_channels
+           (project, environment, channel, name, config, enabled)
+           VALUES (?, ?, ?, ?, ?, ?)
            ON CONFLICT(project, environment, channel) DO UPDATE SET
            name=excluded.name, config=excluded.config, enabled=excluded.enabled,
+           config_generation=config_generation + ?,
            verified='unverified'""",
-        (principal.project, principal.environment, channel, name,
-         json.dumps(config, sort_keys=True), int(bool(enabled))),
+        (principal.project, principal.environment, channel, name, encoded,
+         int(bool(enabled)), 1 if changed else 0),
     )
+    db.commit()
     return status(db, principal, channel)
 
 
@@ -194,14 +244,40 @@ def status(db, principal, channel=None):
     return result if channel is None else result.get(channel, {})
 
 
+class AmbiguousDelivery(ChannelError):
+    """The request may have reached the provider; the result is unknown."""
+
+
+def smtp_message(sender, recipients, subject, body):
+    from email.message import EmailMessage
+    message = EmailMessage()
+    message["From"] = sender
+    message["To"] = ", ".join(recipients)
+    message["Subject"] = subject
+    message.set_content(body)
+    return message
+
+
 def smtp_send(host, port, username, password, sender, recipients, subject, body):
-    with smtplib.SMTP(host, port, timeout=30) as server:
-        context = ssl.create_default_context()
-        server.starttls(context=context)
+    message = smtp_message(sender, recipients, subject, body)
+    server = smtplib.SMTP(host, port, timeout=30)
+    try:
+        server.starttls(context=ssl.create_default_context())
         server.login(username, password)
-        message = (f"From: {sender}\r\nTo: {', '.join(recipients)}\r\n"
-                   f"Subject: {subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}")
-        server.sendmail(sender, list(recipients), message.encode("utf-8"))
+    except Exception:
+        server.close()
+        raise
+    try:
+        server.sendmail(sender, list(recipients), message.as_bytes())
+    except (ConnectionError, TimeoutError, OSError) as error:
+        raise AmbiguousDelivery(f"smtp result unknown: {type(error).__name__}") from error
+    except Exception as error:
+        raise ChannelError(f"smtp rejected the message: {type(error).__name__}") from error
+    finally:
+        try:
+            server.quit()
+        except Exception:
+            pass
 
 
 def wecom_send(key, recipients, title, body):
@@ -211,8 +287,18 @@ def wecom_send(key, recipients, title, body):
         "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=" + urllib.parse.quote(key),
         data=payload, headers={"Content-Type": "application/json"},
         method="POST")
-    with urllib.request.urlopen(request, timeout=20) as response:
-        data = json.loads(response.read(2049))
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            data = json.loads(response.read(2049))
+    except (TimeoutError, ConnectionError) as error:
+        raise AmbiguousDelivery(f"wecom result unknown: {type(error).__name__}") from error
+    except urllib.error.HTTPError as error:
+        raise ChannelError(f"wecom http {error.code}") from error
+    except urllib.error.URLError as error:
+        reason = getattr(error, "reason", None)
+        if isinstance(reason, (TimeoutError, ConnectionResetError)):
+            raise AmbiguousDelivery("wecom result unknown") from error
+        raise ChannelError("wecom unreachable") from error
     if not isinstance(data, dict) or data.get("errcode") != 0:
         raise ChannelError("wecom rejected the delivery")
 
@@ -222,47 +308,83 @@ def webhook_send(url, title, body):
     request = urllib.request.Request(url, data=payload,
                                      headers={"Content-Type": "application/json"}, method="POST")
     opener = urllib.request.build_opener(_GuardedRedirect())
-    with opener.open(request, timeout=20) as response:
-        response.read(2049)
+    try:
+        with opener.open(request, timeout=20) as response:
+            response.read(2049)
+    except (TimeoutError, ConnectionResetError) as error:
+        raise AmbiguousDelivery(f"webhook result unknown: {type(error).__name__}") from error
+    except urllib.error.HTTPError as error:
+        raise ChannelError(f"webhook http {error.code}") from error
+    except urllib.error.URLError as error:
+        reason = getattr(error, "reason", None)
+        if isinstance(reason, (TimeoutError, ConnectionResetError)):
+            raise AmbiguousDelivery("webhook result unknown") from error
+        raise ChannelError("webhook unreachable") from error
+    except ChannelError:
+        raise
+
+
+def _attempt_delivery(state, row):
+    """Transport I/O only; classification lives here, persistence stays out."""
+    channel, config = row["channel"], json.loads(row["config"])
+    title, body = row["title"], row["body"]
+    if channel == "smtp":
+        password = read_secret(state, row["project"], row["environment"], "smtp")
+        smtp_send(config["host"], config["port"], config["username"], password,
+                  config["from"], config["recipients"], title, body)
+    elif channel == "wecom":
+        key = read_secret(state, row["project"], row["environment"], "wecom")
+        wecom_send(key, config["recipients"], title, body)
+    elif channel == "webhook":
+        if not _permitted_webhook(config["url"]):
+            raise ChannelError("webhook destination is no longer permitted")
+        webhook_send(config["url"], title, body)
+    else:
+        raise ChannelError("unknown channel")
+
+
+def _settle(db, sequence, state, attempts, *, detail="", now=None):
+    now = now or int(time.time())
+    if state == "delivered":
+        db.execute(
+            "UPDATE notification_outbox SET state='delivered', delivered_at=?, attempts=?, claimed_until=0"
+            " WHERE sequence=? AND state='claimed'", (now, attempts, sequence))
+    elif state == "unknown":
+        db.execute(
+            "UPDATE notification_outbox SET state='unknown', unknown_at=?, attempts=?, claimed_until=0"
+            " WHERE sequence=? AND state='claimed'", (now, attempts, sequence))
+    elif state == "failed":
+        db.execute(
+            "UPDATE notification_outbox SET state='failed', attempts=?, claimed_until=0"
+            " WHERE sequence=? AND state='claimed'", (attempts, sequence))
+    else:  # retry
+        delay = RETRY_DELAYS[min(attempts - 1, len(RETRY_DELAYS) - 1)]
+        db.execute(
+            "UPDATE notification_outbox SET state='retry', attempts=?, next_attempt=?, claimed_until=0"
+            " WHERE sequence=? AND state='claimed'", (attempts, now + delay, sequence))
+    db.commit()
 
 
 def deliver_one(db, state, row, *, now=None):
-    """One bounded delivery attempt; failures reschedule, never raise."""
-    channel, config = row["channel"], json.loads(row["config"])
-    title, body = row["title"], row["body"]
-    try:
-        if channel == "smtp":
-            password = read_secret(state, row["project"], row["environment"], "smtp")
-            smtp_send(config["host"], config["port"], config["username"], password,
-                      config["from"], config["recipients"], title, body)
-        elif channel == "wecom":
-            key = read_secret(state, row["project"], row["environment"], "wecom")
-            wecom_send(key, config["recipients"], title, body)
-        elif channel == "webhook":
-            if not _permitted_webhook(config["url"]):
-                raise ChannelError("webhook destination is no longer permitted")
-            webhook_send(config["url"], title, body)
-        else:
-            raise ChannelError("unknown channel")
-        db.execute(
-            "UPDATE notification_outbox SET state='sent', attempts=? WHERE sequence=?",
-            (int(row["attempts"] or 0) + 1, row["sequence"]))
-        return "delivered"
-    except Exception as error:
-        attempts = int(row["attempts"] or 0) + 1
-        delay = RETRY_DELAYS[min(attempts - 1, len(RETRY_DELAYS) - 1)]
-        db.execute(
-            "UPDATE notification_outbox SET attempts=?, next_attempt=?, state=? WHERE sequence=?",
-            (attempts, int(time.time()) + delay,
-             "failed" if attempts >= len(RETRY_DELAYS) + 1 else "retry",
-             row["sequence"]))
-        return f"retry_{type(error).__name__}"
-
-
-def process_outbox(db, state, *, now=None, limit=8, channel=None):
-    """Deliver a bounded batch of pending outbox entries per channel."""
+    """Claimed row: transport outside the write transaction, then CAS settle."""
     now = now or int(time.time())
-    rows = db.execute(
+    attempts = int(row["attempts"] or 0) + 1
+    try:
+        _attempt_delivery(state, row)
+    except AmbiguousDelivery:
+        _settle(db, row["sequence"], "unknown", attempts, now=now)
+        return "unknown"
+    except Exception as error:
+        terminal = attempts >= len(RETRY_DELAYS) + 1
+        _settle(db, row["sequence"], "failed" if terminal else "retry", attempts, now=now)
+        return f"{'failed' if terminal else 'retry'}_{type(error).__name__}"
+    _settle(db, row["sequence"], "delivered", attempts, now=now)
+    return "delivered"
+
+
+def claim_rows(db, now, limit=8, channel=None):
+    """Transactional claim: exactly one sender owns a row until the lease ends."""
+    candidates = db.execute(
         """SELECT o.sequence, o.attempts, m.project, m.environment, m.title, m.body,
                   o.channel, c.config
            FROM notification_outbox o
@@ -272,26 +394,56 @@ def process_outbox(db, state, *, now=None, limit=8, channel=None):
            WHERE o.state IN ('pending', 'retry') AND o.next_attempt <= ?
              AND c.enabled = 1 AND (? IS NULL OR o.channel = ?)
            ORDER BY o.sequence LIMIT ?""",
-        (now, channel, channel, limit),
+        (now, channel, channel, limit * 2),
     ).fetchall()
+    claimed = []
+    for row in candidates:
+        cursor = db.execute(
+            "UPDATE notification_outbox SET state='claimed', claimed_until=?"
+            " WHERE sequence=? AND state IN ('pending','retry')", (now + CLAIM_TTL, row["sequence"]))
+        if cursor.rowcount == 1:
+            claimed.append(row)
+        if len(claimed) >= limit:
+            break
+    db.commit()
+    return claimed
+
+
+def reap_expired_claims(db, now):
+    """A crashed sender's claim returns to retry; never a silent loss."""
+    cursor = db.execute(
+        "UPDATE notification_outbox SET state='retry', claimed_until=0"
+        " WHERE state='claimed' AND claimed_until <= ?", (now,))
+    db.commit()
+    return cursor.rowcount
+
+
+def process_outbox(db, state, *, now=None, limit=8, channel=None):
+    """Claim → deliver (no open write transaction) → CAS settle."""
+    now = now or int(time.time())
+    ensure_schema(db)
+    reap_expired_claims(db, now)
     results = []
-    for row in rows:
+    for row in claim_rows(db, now, limit=limit, channel=channel):
         results.append((row["sequence"], deliver_one(db, state, row, now=now)))
     return results
 
 
 def test_send(db, principal, channel):
-    """Manual test delivery: exactly one message, never a business payload."""
+    """Manual test delivery: exactly one fixed message, rate-limited."""
     state = os.environ.get("NOTIFY_STATE_DIR")
     if not state:
         raise ChannelError("notification state directory is not configured")
-    """Manual test delivery: exactly one message, never a business payload."""
+    ensure_schema(db)
     row = db.execute(
-        """SELECT enabled FROM notification_channels WHERE project=? AND environment=? AND channel=?""",
+        """SELECT enabled, test_sent_at FROM notification_channels
+           WHERE project=? AND environment=? AND channel=?""",
         (principal.project, principal.environment, channel),
     ).fetchone()
     if row is None:
         return {"channel": channel, "result": "not_configured", "verified": "unverified"}
+    if int(time.time()) - int(row["test_sent_at"] or 0) < TEST_SEND_INTERVAL:
+        raise ChannelError("test delivery is rate limited")
     config = json.loads(db.execute(
         "SELECT config FROM notification_channels WHERE project=? AND environment=? AND channel=?",
         (principal.project, principal.environment, channel)).fetchone()["config"])
@@ -305,8 +457,18 @@ def test_send(db, principal, channel):
         wecom_send(key, config["recipients"], "基座通知测试", "这是一条手动测试通知。")
     elif channel == "webhook":
         webhook_send(config["url"], "基座通知测试", "这是一条手动测试通知。")
-    db.execute("UPDATE notification_channels SET verified='verified' WHERE project=? AND environment=? AND channel=?",
-               (principal.project, principal.environment, channel))
+    now = int(time.time())
+    current = db.execute(
+        """SELECT config_generation, secret_generation FROM notification_channels
+           WHERE project=? AND environment=? AND channel=?""",
+        (principal.project, principal.environment, channel)).fetchone()
+    db.execute(
+        """UPDATE notification_channels SET verified='verified', test_sent_at=?,
+           verified_config_generation=?, verified_secret_generation=?
+           WHERE project=? AND environment=? AND channel=?""",
+        (now, current["config_generation"], current["secret_generation"],
+         principal.project, principal.environment, channel))
+    db.commit()
     return {"channel": channel, "result": "sent", "verified": "verified"}
 
 
@@ -320,7 +482,9 @@ def enqueue(db, message_sequence):
     ).fetchall()
     for row in channels:
         db.execute(
-            "INSERT OR IGNORE INTO notification_outbox (message, channel) VALUES (?, ?)",
-            (message_sequence, row["channel"]),
+            "INSERT OR IGNORE INTO notification_outbox (message, channel, idempotency)"
+            " VALUES (?, ?, ?)",
+            (message_sequence, row["channel"], f"{message_sequence}:{row['channel']}"),
         )
+    db.commit()
     return len(channels)

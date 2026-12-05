@@ -141,8 +141,8 @@ def test_delivered_outbox_rows_are_terminal(db, monkeypatch):
     first = c.process_outbox(database, Path(os.environ["NOTIFY_STATE_DIR"]))
     assert first and first[0][1] == "delivered"
     assert sent == [["ops@example.com"]]
-    row = database.execute("SELECT state, attempts FROM notification_outbox").fetchone()
-    assert row["state"] == "sent" and row["attempts"] == 1
+    row = database.execute("SELECT state, attempts, delivered_at FROM notification_outbox").fetchone()
+    assert row["state"] == "delivered" and row["attempts"] == 1 and row["delivered_at"] is not None
     second = c.process_outbox(database, Path(os.environ["NOTIFY_STATE_DIR"]))
     assert second == []  # terminal rows are never picked up again
 
@@ -182,3 +182,65 @@ def test_webhook_dns_redirect_and_private_ip_guards(db, monkeypatch):
         pytest.fail("public redirect must not be refused")
     except Exception:
         pass  # the standard handler needs a real Request; the guard already passed
+
+
+def test_ambiguous_delivery_is_unknown_not_retried(db, monkeypatch):
+    """A lost provider response is terminal unknown, never an infinite resend."""
+    database, web, other = db
+    c.ensure_schema(database)
+    n.set_subscription(database, web, "macci_failed", enabled=True)
+    n.record(database, "web", "preview", "macci_failed", "t", "b", "run:u", now=int(time.time()))
+    monkeypatch.setattr(c.socket, "getaddrinfo", lambda *a, **k: [(2, 1, 6, "", ("93.184.216.34", 0))])
+    c.register(database, web, "webhook", "hooks", {"url": "https://hooks.example.com/a"})
+    c.write_secret(Path(os.environ["NOTIFY_STATE_DIR"]), "web", "preview", "webhook", "tok", db=database)
+    n.set_subscription(database, web, "macci_failed", enabled=True)
+    c.enqueue(database, 1)
+    def ambiguous(*a, **k):
+        raise c.AmbiguousDelivery("timeout after send")
+    monkeypatch.setattr(c, "webhook_send", ambiguous)
+    results = c.process_outbox(database, Path(os.environ["NOTIFY_STATE_DIR"]))
+    assert results and results[0][1] == "unknown"
+    row = database.execute("SELECT state, unknown_at FROM notification_outbox WHERE channel='webhook'").fetchone()
+    assert row["state"] == "unknown" and row["unknown_at"] is not None
+    assert c.process_outbox(database, Path(os.environ["NOTIFY_STATE_DIR"])) == []
+
+
+def test_crashed_claim_is_reaped_back_to_retry(db):
+    database, web, other = db
+    c.ensure_schema(database)
+    n.set_subscription(database, web, "macci_failed", enabled=True)
+    n.record(database, "web", "preview", "macci_failed", "t", "b", "run:r", now=int(time.time()))
+    c.register(database, web, "wecom", "群", {"recipients": ["layho"]})
+    c.enqueue(database, 1)
+    database.execute("UPDATE notification_outbox SET state='claimed', claimed_until=1000")
+    database.commit()
+    reaped = c.reap_expired_claims(database, int(time.time()))
+    assert reaped == 1
+    assert database.execute("SELECT state FROM notification_outbox").fetchone()["state"] == "retry"
+
+
+def test_channel_generations_and_verification_binding(db, monkeypatch):
+    database, web, other = db
+    c.ensure_schema(database)
+    c.register(database, web, "wecom", "群", {"recipients": ["layho"]})
+    c.write_secret(Path(os.environ["NOTIFY_STATE_DIR"]), "web", "preview", "wecom", "key-1", db=database)
+    monkeypatch.setattr(c, "wecom_send", lambda *a, **k: None)
+    c.test_send(database, web, "wecom")
+    row = database.execute(
+        "SELECT verified, config_generation, secret_generation, verified_config_generation, verified_secret_generation, test_sent_at"
+        " FROM notification_channels WHERE channel='wecom'").fetchone()
+    assert row["verified"] == "verified"
+    assert row["verified_config_generation"] == row["config_generation"]
+    assert row["verified_secret_generation"] == row["secret_generation"]
+    # Secret rotation invalidates verification immediately.
+    c.write_secret(Path(os.environ["NOTIFY_STATE_DIR"]), "web", "preview", "wecom", "key-2", db=database)
+    assert c.status(database, web)["wecom"]["verified"] == "unverified"
+    with pytest.raises(c.ChannelError, match="rate limited"):
+        c.test_send(database, web, "wecom")  # test_sent_at was just set
+
+
+def test_smtp_message_uses_mime_encoding():
+    message = c.smtp_message("notify@example.com", ["ops@example.com"], "基座通知测试", "中文正文")
+    raw = message.as_bytes()
+    assert b"Content-Type: text/plain; charset=" in raw
+    assert b"=?utf-8?" in raw or b"Content-Transfer-Encoding" in raw
