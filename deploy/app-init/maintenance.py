@@ -63,7 +63,7 @@ COMPONENTS = ("agent-runtime", "agent-socket", "host-services", "credentials", "
 ACTIONS = ("diagnostics", "service_restart", "agent_runtime_switch", "agent_runtime_rollback",
            "health_check", "permission_repair", "policy_status",
            "credential_status", "credential_store", "credential_verify", "credential_disable",
-           "environment_provision", "environment_backup")
+           "environment_provision", "environment_backup", "environment_restore")
 CREDENTIAL_FIELDS = {
     "credential_status": ("slot",),
     "credential_verify": ("slot",),
@@ -73,6 +73,7 @@ CREDENTIAL_FIELDS = {
 ENVIRONMENT_FIELDS = {
     "environment_provision": ("label", "environment", "paths"),
     "environment_backup": ("label", "environment", "paths"),
+    "environment_restore": ("label", "environment", "paths", "backup"),
 }
 APP_LABEL = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\Z")
 ENVIRONMENT_ROOT = Path("/private/var/db/app-environments")
@@ -343,6 +344,8 @@ def execute(action, component, policy, *, root=STATE_ROOT, fields=None):
         return _environment_provision(fields)
     if action == "environment_backup":
         return _environment_backup(fields)
+    if action == "environment_restore":
+        return _environment_restore(fields)
     if action in CREDENTIAL_FIELDS:
         import credentials as credential_vault  # staged beside this module
         if action == "credential_status":
@@ -441,7 +444,15 @@ def validate_request(request, peer_uid, policy, now=None):
             if not path.startswith(root_prefix) \
                     or any(part in {"", ".", ".."} for part in parts[root_depth:]):
                 raise MaintenanceError("environment path escapes the application root")
-        fields.update({"label": label, "environment": environment, "paths": paths})
+        if action == "environment_restore":
+            backup = request.get("backup")
+            if not isinstance(backup, str) or not backup.startswith(root_prefix) \
+                    or any(part in {"", ".", ".."} for part in Path(backup).parts[root_depth:]):
+                raise MaintenanceError("restore source escapes the application root")
+            fields.update({"label": label, "environment": environment, "paths": paths,
+                           "backup": backup})
+        else:
+            fields.update({"label": label, "environment": environment, "paths": paths})
     elif any(key in request for key in ("slot", "value", "expected_generation", "source", "reason",
                                         "label", "environment", "paths")):
         raise MaintenanceError("action-specific fields are not allowed for this action")
@@ -791,15 +802,54 @@ def _environment_backup(fields):
             for entry in source_dir.iterdir():
                 if entry.is_symlink():
                     raise MaintenanceError("refusing to back up a symlink tree")
-                stat = entry.lstat()
+                info = entry.lstat()
                 if entry.is_dir():
                     _copy(entry, target_dir / entry.name)
-                elif stat.S_ISREG(stat.st_mode):
+                elif stat.S_ISREG(info.st_mode):
                     files += 1
-                    bytes_total += stat.st_size
+                    bytes_total += info.st_size
                     if files > MAX_BACKUP_FILES or bytes_total > MAX_BACKUP_BYTES:
                         raise MaintenanceError("backup exceeds bounds; review required")
                     shutil.copy2(entry, target_dir / entry.name)
         _copy(source, destination)
         backups.append(str(destination))
     return {"backups": backups}
+
+
+def _bounded_copy(source_dir, target_dir, *, replace=False):
+    """Bounded regular-file copy; symlinks are refused on both sides."""
+    files = 0
+    bytes_total = 0
+
+    def _copy(source, target):
+        nonlocal files, bytes_total
+        if replace and target.is_dir():
+            shutil.rmtree(target)
+        target.mkdir(mode=0o700, exist_ok=True)
+        for entry in source.iterdir():
+            if entry.is_symlink():
+                raise MaintenanceError("refusing to copy a symlink tree")
+            info = entry.lstat()
+            if entry.is_dir():
+                _copy(entry, target / entry.name)
+            elif stat.S_ISREG(info.st_mode):
+                files += 1
+                bytes_total += info.st_size
+                if files > MAX_BACKUP_FILES or bytes_total > MAX_BACKUP_BYTES:
+                    raise MaintenanceError("copy exceeds bounds; review required")
+                shutil.copy2(entry, target / entry.name)
+
+    _copy(source_dir, target_dir)
+
+
+def _environment_restore(fields):
+    """Restore one workspace from a recorded backup and verify the byte count."""
+    source = Path(fields["backup"])
+    if not source.is_dir() or source.is_symlink():
+        raise MaintenanceError("restore source is missing or unsafe")
+    restored = []
+    for path in fields["paths"]:
+        target = Path(path)
+        _bounded_copy(source, target, replace=True)
+        restored.append(str(target))
+    return {"restored": restored, "source": str(source)}

@@ -26,7 +26,11 @@
       "necessity": "required",
       "cost": "medium",
       "timeout": 180,
-      "args": {"selection": ["tests/test_platform_adapter.py"]}
+      "args": {
+        "selection": [
+          "tests/test_platform_adapter.py"
+        ]
+      }
     },
     {
       "id": "R-QG-HIST-SYNC",
@@ -35,7 +39,12 @@
       "necessity": "required",
       "cost": "medium",
       "timeout": 180,
-      "args": {"selection": ["tests/test_pr_tracking.py", "tests/test_development_tasks.py"]}
+      "args": {
+        "selection": [
+          "tests/test_pr_tracking.py",
+          "tests/test_development_tasks.py"
+        ]
+      }
     },
     {
       "id": "R-QG-ENV",
@@ -60,6 +69,33 @@
       "category": "evidence",
       "check": "noop",
       "necessity": "observation",
+      "cost": "cheap",
+      "timeout": 10,
+      "args": {}
+    },
+    {
+      "id": "R-QG-RT-MAINT",
+      "category": "runtime",
+      "check": "runtime_maintenance",
+      "necessity": "required",
+      "cost": "cheap",
+      "timeout": 10,
+      "args": {}
+    },
+    {
+      "id": "R-QG-RT-AGENT",
+      "category": "runtime",
+      "check": "runtime_agent_digest",
+      "necessity": "required",
+      "cost": "cheap",
+      "timeout": 10,
+      "args": {}
+    },
+    {
+      "id": "R-QG-RT-PERMS",
+      "category": "runtime",
+      "check": "runtime_permissions",
+      "necessity": "required",
       "cost": "cheap",
       "timeout": 10,
       "args": {}
