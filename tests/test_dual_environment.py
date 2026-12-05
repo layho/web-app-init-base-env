@@ -112,3 +112,22 @@ def test_apply_plan_idempotent_with_privileged_callable(tmp_path):
     import json
     data = json.loads(open(journal).read())
     assert data["completed"] and data["compensation"]
+
+
+def test_plan_never_writes_backwards_to_production(tmp_path):
+    """Preview data/configuration is only projected; production files are untouched."""
+    path = tmp_path / ".app-init.json"
+    path.write_text(json.dumps(META))
+    before = path.read_text()
+    plan = d.environment_plan(META)
+    registered = d.register_plan(path, plan)
+    after = path.read_text()
+    # Only the environments block is added to the app's own metadata.
+    original = json.loads(before)
+    updated = json.loads(after)
+    for key, value in original.items():
+        assert updated[key] == value
+    assert set(updated) - set(original) == {"environments"}
+    assert registered["environments"]["main"]["port"] == META["port"]
+    # The plan is a pure projection: repeated calls never mutate inputs.
+    assert d.environment_plan(META)["environments"]["preview"]["port"] == 19080
