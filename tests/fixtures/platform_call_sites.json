@@ -17,6 +17,9 @@
   "subprocess.Popen(command, stdout=out, stderr=out, **spawn_options)",
   "subprocess.run([\"/bin/launchctl\", \"kickstart\","
  ],
+ "app/network_center.py": [
+  "result = subprocess.run("
+ ],
  "app/operations.py": [
   "result = subprocess.run(",
   "subprocess.run("
