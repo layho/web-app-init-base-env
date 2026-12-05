@@ -1153,3 +1153,26 @@ def test_codex_quota_normalization_rejects_invalid_values():
     assert normalize({"rateLimits": {"primary": {**window, "usedPercent": True}}}) == []
     assert normalize({"rateLimits": {"primary": {**window, "usedPercent": 101}}}) == []
     assert normalize({"rateLimits": None}) == []
+
+
+def test_token_roles_cannot_cross_scopes(service):
+    """A token issued for one role is rejected by routes of another role."""
+    call, provision, _, _, socket, _ = service
+    from app.agent_service_client import RequestError
+    app = provision("scoped", "preview", "example/scoped")
+    call("resources", account="acct-scope", concurrency=1)
+    call("resources", agent="codex", vendor="codex", account="acct-scope",
+         model=None, effort=None, enabled=True)
+    worker = call("execution/credential", agent="codex", enabled=True)["token"]
+    # Application token cannot claim/execute an execution.
+    with pytest.raises(RequestError) as claim_error:
+        call("execution/claim", token=app, **{})
+    assert claim_error.value.status in {401, 403, 404}
+    # Executor token cannot drive controller-only configuration.
+    with pytest.raises(RequestError) as config_error:
+        call("agent", token=worker, id="x", vendor="codex", account="acct", concurrency=1, enabled=True)
+    assert config_error.value.status in {401, 403, 404}
+    # Executor token cannot read application-scoped aggregated data.
+    with pytest.raises(RequestError) as read_error:
+        call("sessions", token=worker, after=0, limit=1)
+    assert read_error.value.status in {401, 403, 404}

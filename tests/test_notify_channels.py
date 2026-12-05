@@ -244,3 +244,28 @@ def test_smtp_message_uses_mime_encoding():
     raw = message.as_bytes()
     assert b"Content-Type: text/plain; charset=" in raw
     assert b"=?utf-8?" in raw or b"Content-Transfer-Encoding" in raw
+
+
+def test_outbox_survives_a_simulated_restart(db, monkeypatch):
+    """Claimed rows left by a crashed sender recover and deliver after restart."""
+    import time as time_module
+    database, web, other = db
+    c.ensure_schema(database)
+    n.set_subscription(database, web, "macci_failed", enabled=True)
+    n.record(database, "web", "preview", "macci_failed", "t", "b", "run:restart", now=int(time_module.time()))
+    c.register(database, web, "wecom", "群", {"recipients": ["layho"]})
+    c.write_secret(Path(os.environ["NOTIFY_STATE_DIR"]), "web", "preview", "wecom", "key-r", db=database)
+    c.enqueue(database, 1)
+    # Sender A claims the row, then "crashes" before the transport settles.
+    database.execute("UPDATE notification_outbox SET state='claimed', claimed_until=?", 
+                     (int(time_module.time()) - 1,))
+    database.commit()
+    delivered = []
+    monkeypatch.setattr(c, "wecom_send", lambda key, recipients, title, body: delivered.append(title))
+    # A fresh process resumes: the expired claim is reaped, then delivered once.
+    results = c.process_outbox(database, Path(os.environ["NOTIFY_STATE_DIR"]))
+    assert results and results[0][1] == "delivered"
+    assert delivered == ["t"]
+    row = database.execute("SELECT state, delivered_at FROM notification_outbox").fetchone()
+    assert row["state"] == "delivered" and row["delivered_at"] is not None
+    assert c.process_outbox(database, Path(os.environ["NOTIFY_STATE_DIR"])) == []
