@@ -230,7 +230,26 @@ class MergeTests(unittest.TestCase):
                          {"parents":[{"sha":B},{"sha":H}]},[success()],{"commit":{"sha":B}}]
         self.assertEqual(m.authorization("fake",7),(H,B,C,B))
         api.side_effect=[candidate,{"commit":{"sha":B}},{"parents":[{"sha":D},{"sha":H}]}]
-        self.assertIsNone(m.authorization("fake",7))
+        with patch("runner.refresh_candidate_merge", return_value=None):
+            self.assertIsNone(m.authorization("fake",7))
+
+    @patch.object(m,"all_pages",return_value=[comment()])
+    @patch.object(m,"api")
+    def test_stale_merge_ref_requires_the_refreshed_receipt(self, api, pages):
+        refreshed = "e"*40
+        candidate = pr()
+        exact = {"context":m.CONTEXT,"creator":{"login":m.OWNER},"state":"success",
+                 "description":f"base={B} merge={refreshed} passed"}
+        ancestor = {"context":m.CONTEXT,"creator":{"login":m.OWNER},"state":"success",
+                    "description":f"base={D} merge={C} passed"}
+        with patch("runner.refresh_candidate_merge", return_value=refreshed):
+            api.side_effect=[candidate,{"commit":{"sha":B}},{"parents":[{"sha":D},{"sha":H}]},[ancestor]]
+            with patch.object(m, "gate_block", return_value=None) as blocked:
+                self.assertIsNone(m.authorization("fake", 7))
+                blocked.assert_called_once_with(7, "test_receipt_candidate_mismatch")
+            api.side_effect=[candidate,{"commit":{"sha":B}},{"parents":[{"sha":D},{"sha":H}]},
+                             [exact],{"commit":{"sha":B}}]
+            self.assertEqual(m.authorization("fake", 7), (H, B, refreshed, B))
 
     @patch.object(m,"preview_frozen",return_value=False)
     @patch.object(m,"git")
