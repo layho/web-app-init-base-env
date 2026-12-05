@@ -383,3 +383,65 @@ def test_missing_candidate_metadata_does_not_block_acceptance_page(github, monke
     assert result["acceptance"]["state"] == "not_requested"
     assert result["acceptance"]["ready"] is True
     assert result["acceptance"]["preview_sha"] == RUNNING
+
+
+def test_superseded_acceptance_reopens_submission(monkeypatch, github):
+    """A publisher-superseded baseline record allows one fresh authorization."""
+    closed = {"number": 91, "author_association": acceptance.OWNER,
+              "state": "closed", "title": f"[BASE-ACCEPTANCE {RUNNING}]"}
+    comments = [{"author_association": "OWNER", "user": {"login": acceptance.OWNER},
+                 "body": acceptance.SUPERSEDED_MARKER + json.dumps({"candidate_sha": RUNNING,
+                                                                   "main_sha": MAIN}, sort_keys=True)}]
+    issues = [closed]
+    original = acceptance.api
+
+    def api(path, data=None):
+        if path == "/issues/91":
+            return closed
+        if path == "/issues/91/comments":
+            return comments
+        if path.startswith("/issues?"):
+            return issues
+        if path == "/issues":
+            raise AssertionError("superseded flow must not create a second identical issue here")
+        return original(path, data=data)
+
+    monkeypatch.setattr(acceptance, "api", api)
+    monkeypatch.setenv("APP_RUNNING_SHA", RUNNING)
+    from datetime import datetime
+    import os
+    (acceptance.RECEIPTS).mkdir(parents=True, exist_ok=True)
+    acceptance.save_receipt(RUNNING, {"issue": 91, "decision": "accepted",
+                                      "at": datetime.now().isoformat(), "test_head": HEAD})
+    assert acceptance.superseded(91) is True
+    assert acceptance.state(RUNNING)["state"] == "not_requested"
+    found = acceptance.find_issue(f"[BASE-ACCEPTANCE {RUNNING}]",
+                                  "[BASE_ACCEPTANCE] " + json.dumps({"candidate_sha": RUNNING,
+                                                                     "expected_main_sha": MAIN,
+                                                                     "schema": 1, "version": "0.7.0",
+                                                                     "test_head": HEAD, "test_base": BASE,
+                                                                     "tested_merge": MERGE, "tree": TREE},
+                                                                    sort_keys=True, separators=(",", ":")))
+    assert found is None  # allows the fresh authorization instead of raising
+
+
+def test_silent_close_never_reopens_submission(monkeypatch, github):
+    """A closed acceptance without the exact marker stays blocked."""
+    closed = {"number": 91, "author_association": acceptance.OWNER,
+              "state": "closed", "title": f"[BASE-ACCEPTANCE {RUNNING}]"}
+    original = acceptance.api
+
+    def api(path, data=None):
+        if path == "/issues/91":
+            return closed
+        if path == "/issues/91/comments":
+            return []
+        return original(path, data=data)
+
+    monkeypatch.setattr(acceptance, "api", api)
+    from datetime import datetime
+    (acceptance.RECEIPTS).mkdir(parents=True, exist_ok=True)
+    acceptance.save_receipt(RUNNING, {"issue": 91, "decision": "accepted",
+                                      "at": datetime.now().isoformat(), "test_head": HEAD})
+    assert acceptance.superseded(91) is False
+    assert acceptance.state(RUNNING)["state"] == "blocked"

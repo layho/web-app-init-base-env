@@ -177,6 +177,30 @@ def contains(ancestor, descendant):
     return comparison.get("status") in {"ahead", "identical"}
 
 
+SUPERSEDED_MARKER = "[BASE_SUPERSEDED] "
+
+
+def superseded(issue_number):
+    """True when the publisher closed this acceptance as baseline-changed.
+
+    Only an owner comment carrying the exact marker counts; a silent close or
+    a foreign comment never re-opens acceptance.
+    """
+    if type(issue_number) is not int or issue_number <= 0:
+        return False
+    try:
+        current = api(f"/issues/{issue_number}")
+        if current.get("state") != "closed":
+            return False
+        comments = api(f"/issues/{issue_number}/comments")
+        return any(c.get("author_association") == "OWNER"
+                   and (c.get("user") or {}).get("login") == OWNER
+                   and (c.get("body") or "").startswith(SUPERSEDED_MARKER)
+                   for c in comments if isinstance(c, dict))
+    except (AcceptanceError, KeyError, TypeError, OSError):
+        return False
+
+
 def receipt_path(sha):
     if not valid_sha(sha):
         raise AcceptanceError("无效候选 SHA")
@@ -221,6 +245,8 @@ def state(sha):
             return {"enabled": True, "state": "published", "issue": issue, **publication}
         if type(issue) is int and issue > 0:
             current = api(f"/issues/{issue}")
+            if current.get("state") == "closed" and superseded(issue):
+                return {"enabled": True, "state": "not_requested", **publication}
             return {"enabled": True, "state": "blocked" if current.get("state") == "closed" else "queued", "issue": issue, **publication}
         return {"enabled": True, "state": "blocked", **publication}
     except (AcceptanceError, KeyError, TypeError, OSError):
@@ -255,6 +281,11 @@ def find_issue(title, payload):
                 if issue.get("author_association") != "OWNER":
                     continue
                 if issue.get("body") != payload:
+                    # A publisher-superseded baseline record no longer holds the
+                    # candidate; a fresh authorization for the new baseline is
+                    # allowed. Any other divergence stays an operator error.
+                    if issue.get("state") == "closed" and superseded(issue.get("number")):
+                        continue
                     raise AcceptanceError("该候选已有不同发布基线的验收记录，请联系开发人员")
                 return issue
         if len(items) < 100:
@@ -272,7 +303,14 @@ def submit(sha, version, deployed):
         fcntl.flock(lock, fcntl.LOCK_EX)
         existing = load_receipt(sha)
         if existing:
-            return state(sha)
+            current = state(sha)
+            # A publisher-superseded baseline record permits one fresh
+            # authorization for the same running candidate; everything else
+            # keeps the original single-release semantics.
+            if not (current.get("state") == "not_requested"
+                    and isinstance(existing.get("issue"), int)
+                    and superseded(existing["issue"])):
+                return current
         if ref("preview") != sha:
             raise AcceptanceError("preview 已有新候选，请检查更新并重新验收")
         main = ref("main")
