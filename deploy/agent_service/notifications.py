@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS notification_messages (
     project TEXT NOT NULL, environment TEXT NOT NULL, event TEXT NOT NULL,
     severity TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
     dedupe_key TEXT NOT NULL, created INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0,
+    task TEXT, candidate INTEGER, transition TEXT,
     UNIQUE (project, environment, dedupe_key),
     FOREIGN KEY (project, environment) REFERENCES applications(project, environment)
 );
@@ -123,7 +124,9 @@ def dedupe_key(event, identity):
     return f"{event}:{identity}"
 
 
-def record(db, project, environment, event, title, body, identity, *, now=None):
+def record(db, project, environment, event, title, body, identity, *, now=None,
+           task=None, candidate=None, transition=None):
+    """Record one notification; task/candidate/transition bind the event id."""
     """Insert one notification, merging the same root cause within the window."""
     if event not in EVENTS:
         raise ValueError("unknown notification event")
@@ -143,11 +146,16 @@ def record(db, project, environment, event, title, body, identity, *, now=None):
         # A merge never creates a new message; idempotent projection accounts
         # only for newly inserted rows.
         return None
+    if candidate is not None and (type(candidate) is not int or candidate <= 0):
+        raise ValueError("invalid notification candidate")
     cursor = db.execute(
         """INSERT INTO notification_messages
-           (project, environment, event, severity, title, body, dedupe_key, created)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-        (project, environment, event, severity_of(event), title[:200], body[:2000], key, now),
+           (project, environment, event, severity, title, body, dedupe_key, created,
+            task, candidate, transition)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (project, environment, event, severity_of(event), title[:200], body[:2000], key, now,
+         (str(task)[:120] if task else None), candidate,
+         (str(transition)[:40] if transition else None)),
     )
     try:
         try:
@@ -180,17 +188,20 @@ def projection(db, project, environment, *, now=None):
                 recorded += bool(record(db, project, environment, "task_claimed",
                                         f"任务 {row['task']} 已领取",
                                         f"Agent {row['agent']} 开始执行任务 {row['task']}",
-                                        f"task:{row['task']}:{row['agent']}", now=now)) or 0
+                                        f"task:{row['task']}:{row['agent']}", now=now,
+                                        task=row["task"], transition="claimed")) or 0
             elif state == "completed":
                 recorded += bool(record(db, project, environment, "task_completed",
                                         f"任务 {row['task']} 完成",
                                         f"任务 {row['task']} 已完成交付",
-                                        f"task:{row['task']}:completed", now=now)) or 0
+                                        f"task:{row['task']}:completed", now=now,
+                                        task=row["task"], transition="completed")) or 0
             elif state == "failed" and row["reason"] == "stop_loss_same_root_cause":
                 recorded += bool(record(db, project, environment, "service_anomaly",
                                         f"任务 {row['task']} 触发同根因止损",
                                         "连续同根因失败已停止机械重试，需根因诊断",
-                                        f"task:{row['task']}:stop-loss", now=now)) or 0
+                                        f"task:{row['task']}:stop-loss", now=now,
+                                        task=row["task"], transition="stop-loss")) or 0
         results = db.execute(
             """SELECT r.document, c.task FROM macci_results r
                JOIN macci_candidates c ON c.sequence = r.candidate
@@ -210,7 +221,8 @@ def projection(db, project, environment, *, now=None):
                 recorded += bool(record(db, project, environment, "macci_passed",
                                         f"任务 {task} 正式测试通过",
                                         "MacCI 精确候选测试通过，等待自动合并与部署",
-                                        f"run:{run_id}:passed", now=now)) or 0
+                                        f"run:{run_id}:passed", now=now,
+                                        task=task, transition="passed")) or 0
             elif state in {"failure", "error"}:
                 failures = document.get("failures") or []
                 signature = ",".join(sorted(f"{f.get('file','')}::{f.get('test','')}"
@@ -218,7 +230,8 @@ def projection(db, project, environment, *, now=None):
                 recorded += bool(record(db, project, environment, "macci_failed",
                                         f"任务 {task} 正式测试失败",
                                         f"MacCI 失败，将由责任 Agent 修复（{signature or '未解析'}）",
-                                        f"run:{run_id}:{signature}", now=now)) or 0
+                                        f"run:{run_id}:{signature}", now=now,
+                                        task=task, transition="failed")) or 0
         slots = db.execute(
             """SELECT d.state, c.task FROM macci_delivery_slots d
                JOIN macci_candidates c ON c.sequence = d.candidate

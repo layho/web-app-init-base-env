@@ -139,3 +139,38 @@ def test_quiet_now_returns_minutes_of_day():
     n = __import__("deploy.agent_service.notifications", fromlist=["x"])
     minutes = n.quiet_now()
     assert 0 <= minutes < 1_440
+
+
+def test_events_bind_task_candidate_and_transition(tmp_path):
+    import time as time_module
+    now = int(time_module.time())
+    db = make_db(tmp_path)
+    n.record(db, "web", "preview", "macci_failed", "t", "b", "run:x1", now=now,
+             task="t1", candidate=42, transition="failed")
+    row = db.execute(
+        "SELECT task, candidate, transition FROM notification_messages WHERE event='macci_failed'"
+    ).fetchone()
+    assert row["task"] == "t1" and row["candidate"] == 42 and row["transition"] == "failed"
+    with pytest.raises(ValueError, match="candidate"):
+        n.record(db, "web", "preview", "macci_failed", "t", "b", "run:x2", now=now,
+                 candidate="not-an-int")
+
+
+def test_projection_binds_transitions_without_duplicates(tmp_path):
+    import time as time_module
+    now = int(time_module.time())
+    db = make_db(tmp_path)
+    db.execute("INSERT INTO tasks (project, id) VALUES ('web', 't9')")
+    db.execute("INSERT INTO events (project, environment, source, event_id, task, document)"
+               " VALUES ('web', 'preview', 'issues', 'closed', 't9', '{}')")
+    sequence = db.execute("SELECT sequence FROM events WHERE task='t9'").fetchone()["sequence"]
+    db.execute("""INSERT INTO executions (project, environment, task, source_sequence, trigger,
+                  agent, state) VALUES ('web', 'preview', 't9', ?, 'open', 'agent-1', 'completed')""",
+               (sequence,))
+    db.commit()
+    first = n.projection(db, "web", "preview", now=now)
+    second = n.projection(db, "web", "preview", now=now)
+    assert first >= 1 and second == 0
+    row = db.execute("""SELECT transition FROM notification_messages
+                        WHERE event='task_completed'""").fetchone()
+    assert row is not None and row["transition"] == "completed"
