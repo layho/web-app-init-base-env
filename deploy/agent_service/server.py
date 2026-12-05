@@ -14,7 +14,7 @@ import stat
 import subprocess
 import sys
 
-from . import budget, execution, macci, notifications
+from . import budget, execution, macci, notifications, notify_channels
 from .polling import load_sources, start_polling
 from .store import PROTOCOL, ServiceError, Store
 
@@ -68,6 +68,9 @@ HOST_ROUTES = {
     ("POST", "/v1/macci/results"): ("macci", macci.result, None),
     ("GET", "/v1/macci/results"): ("application", macci.pending, ()),
     ("GET", "/v1/notifications"): ("application", notifications.list_messages, ()),
+    ("GET", "/v1/notifications/channels"): ("application", notify_channels.status, ()),
+    ("PUT", "/v1/notifications/channels"): ("application", notify_channels.register, ("channel", "name", "config", "enabled")),
+    ("POST", "/v1/notifications/channels/test"): ("application", notify_channels.test_send, ("channel",)),
     ("POST", "/v1/notifications/read"): ("application", notifications.mark_read, ("sequence",)),
     ("GET", "/v1/notifications/subscriptions"): ("application", notifications.list_subscriptions, ()),
     ("PUT", "/v1/notifications/subscriptions"): ("application", notifications.set_subscription, ("event", "enabled", "quiet_start", "quiet_end", "digest")),
@@ -321,7 +324,7 @@ def serve(socket_path, state, host, token_path=None, source_config=None, guard_r
                         or token_stat.st_mode & 0o077 or token_stat.st_size > 80):
                     raise RuntimeError("unsafe controller credential file")
                 token = token_path.read_text(encoding="ascii").strip()
-            store.initialize(host, token, extensions=macci.SCHEMA + execution.SCHEMA + budget.SCHEMA + notifications.SCHEMA)
+            store.initialize(host, token, extensions=macci.SCHEMA + execution.SCHEMA + budget.SCHEMA + notifications.SCHEMA + notify_channels.SCHEMA)
             try:
                 socket_stat = socket_path.lstat()
             except FileNotFoundError:
@@ -332,6 +335,7 @@ def serve(socket_path, state, host, token_path=None, source_config=None, guard_r
                 socket_path.unlink()
             for writer in dict.fromkeys(socket_writers):
                 grant_directory_search(socket_path.parent, writer)
+            os.environ["NOTIFY_STATE_DIR"] = str(state)
             with Server(socket_path, store, guard_root) as server:
                 stop = Event()
                 notification_stop = Event()
@@ -343,6 +347,7 @@ def serve(socket_path, state, host, token_path=None, source_config=None, guard_r
                         try:
                             with store.transaction() as db:
                                 notifications.sync(db)
+                                notify_channels.process_outbox(db, state)
                         except (OSError, ValueError):
                             continue
 
