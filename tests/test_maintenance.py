@@ -192,3 +192,34 @@ def test_peer_uid_linux_so_peercred_fallback(monkeypatch):
     assert m.peer_uid(FakeSocket(cred)) == 501
     with pytest.raises(m.MaintenanceError, match="peer identity unavailable"):
         m.peer_uid(FakeSocket(b"x"))
+
+
+def test_request_field_mutations_are_rejected_property():
+    from app import property_check as pc
+    now = int(time.time())
+
+    def make_request():
+        return {"schema": 1, "transaction_id": "%08x-%04x-%04x-%04x-%012x" % (1, 2, 3, 4, 5),
+                "action": "diagnostics", "component": "host-services",
+                "created_at": now - 10, "expires_at": now + 60,
+                "policy_version": 1, "nonce": "n" * 16}
+
+    def prop(field_index, mutation_index):
+        fields = ("action", "component", "transaction_id", "expires_at", "nonce")
+        mutations = ("", "evil", 9999999999, None, {"x": 1}, "x" * 200)
+        request = make_request()
+        request[fields[field_index % len(fields)]] = mutations[mutation_index % len(mutations)]
+        with pytest.raises(m.MaintenanceError):
+            m.validate_request(request, 501, m.read_policy(_policy_root()), now=now)
+
+    import tempfile
+    from pathlib import Path
+    root = Path(tempfile.mkdtemp()) / "state"
+    m.bootstrap_state(root, m.default_policy([501], 501))
+    import tests.test_maintenance as self_module
+
+    def _policy_root():
+        return root
+
+    globals()["_policy_root"] = _policy_root
+    pc.check(prop, (pc.integers(0, 5), pc.integers(0, 6)), seed=21, cases=120)

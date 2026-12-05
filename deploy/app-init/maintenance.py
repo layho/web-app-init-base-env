@@ -336,6 +336,9 @@ def validate_request(request, peer_uid, policy, now=None):
     if not isinstance(request, dict) or not set(request).issuperset(base) or request.get("schema") != 1:
         raise MaintenanceError("invalid request shape")
     action = request["action"]
+    component = request["component"]
+    if not isinstance(action, str) or not isinstance(component, str):
+        raise MaintenanceError("invalid request shape")
     extras = tuple(CREDENTIAL_FIELDS.get(action, ()))
     if set(request) != base | set(extras):
         raise MaintenanceError("invalid request shape")
@@ -343,7 +346,6 @@ def validate_request(request, peer_uid, policy, now=None):
         raise MaintenanceError("requesting identity is not authorized")
     if request["policy_version"] != policy["version"]:
         raise MaintenanceError("policy version mismatch")
-    component = request["component"]
     if action not in policy["actions"] or action not in ACTIONS:
         raise MaintenanceError("action is not authorized")
     if component not in policy["components"] or component not in COMPONENTS:
