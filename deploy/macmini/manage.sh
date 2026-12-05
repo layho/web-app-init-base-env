@@ -275,10 +275,31 @@ for line in raw.splitlines():
 ' "$output" > "$output.safe" || { rm -f "$output" "$output.safe"; return 1; }
   if test "$rc" != 0; then
     local identity
+    local -i identities=0
     while IFS= read -r identity; do
       record_operation host_test_case_failed "$sha" "$identity"
+      identities+=1
     done < "$output.safe"
-    log "Host pytest failed (exit $rc); see structured test identities"
+    if test "$identities" = 0; then
+      # A run that dies without a parseable test identity (killed, OOM,
+      # usage/internal error) must still yield a diagnosable reason instead of
+      # an empty failures list. The class is derived from the exit status only.
+      local class=unknown
+      case "$rc" in
+        1) class=usage ;;
+        2) class=interrupt ;;
+        3) class=internal ;;
+        4) class=usage ;;
+        124|125) class=timeout ;;
+        126|127) class=launch ;;
+        137) class=killed ;;
+        *) test "$rc" -gt 128 && class=signal || true ;;
+      esac
+      record_operation host_test_runner_failed "$sha" "$class"
+      log "Host pytest runner failed (exit $rc, class $class); no test identity was produced"
+    else
+      log "Host pytest failed (exit $rc); see structured test identities"
+    fi
   fi
   rm -f "$output" "$output.safe"
   test "$rc" = 0 || return "$rc"
