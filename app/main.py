@@ -118,6 +118,22 @@ def sessions_takeover(execution: int, response: Response):
     return body
 
 
+@app.get("/api/modules", dependencies=[Depends(authorize)])
+def module_registry(response: Response):
+    """Sealed startup inventory. This route cannot register or replace a module."""
+    response.headers["Cache-Control"] = "no-store"
+    inventory = getattr(app.state, "module_sdk_inventory", None)
+    if not isinstance(inventory, tuple):
+        raise HTTPException(503, "模块登记格式未知")
+    rows = []
+    for item in inventory:
+        if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                or not isinstance(item.get("version"), str) or type(item.get("sdk_version")) is not int):
+            raise HTTPException(503, "模块登记格式未知")
+        rows.append({"id": item["id"], "version": item["version"], "sdk_version": item["sdk_version"]})
+    return {"registration": "sealed", "modules": rows}
+
+
 class NetworkRetestIn(BaseModel):
     target: str | None = None
     mode: str | None = None
