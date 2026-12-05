@@ -21,6 +21,7 @@ import argparse
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -33,10 +34,11 @@ from pathlib import Path
 # the repository that contains this module.
 ROOT = Path(os.environ.get("VERIFY_ROOT") or Path(__file__).resolve().parents[1])
 SNAPSHOT_PATH = ROOT / "app" / "verify_rules_snapshot.json"
-SNAPSHOT_DIGEST = "7a6cdeff67d784e4bf7479ac682d07f91395b4b937b8996d4b0eb0288558c7c5"
+SNAPSHOT_DIGEST = "c91603b163d45ff7e969896c93d48967e59792de7678b3b2ab1b4d46bb660991"
 CATEGORIES = (
     "platform", "environment", "interface", "exception",
     "full_chain", "history_regression", "security_recovery", "evidence",
+    "runtime",
 )
 
 
@@ -116,6 +118,54 @@ def _pytest(selection, timeout):
     return "pass", (completed.stdout or "").strip()[-120:], ""
 
 
+def _runtime_present(state_root=Path("/private/var/db/base-maintenance")):
+    """Runtime rules only assert on hosts where the runtime is installed; on
+    other hosts they skip explicitly instead of pretending a pass."""
+    return Path(state_root).is_dir()
+
+
+def _runtime_maintenance():
+    socket_path = Path("/private/var/run/base-maintenance.sock")
+    if not _runtime_present():
+        return "skip", "maintenance runtime is not installed on this host", ""
+    info = socket_path.lstat() if socket_path.exists() else None
+    if info is None or not stat.S_ISSOCK(info.st_mode):
+        return "fail", "maintenance socket is missing or not a socket", "re-run the authorized installation"
+    if info.st_uid != 0:
+        return "fail", "maintenance socket is not root-owned", "restore the authorized installation"
+    return "pass", f"socket mode={oct(info.st_mode & 0o777)}", ""
+
+
+def _runtime_agent_digest():
+    if not _runtime_present():
+        return "skip", "maintenance runtime is not installed on this host", ""
+    policy = Path("/private/var/db/base-maintenance/policy.json")
+    try:
+        data = json.loads(policy.read_text(encoding="utf-8"))
+        expected = (data.get("trusted_digests") or {}).get("agent-runtime")
+    except (OSError, ValueError, TypeError):
+        return "fail", "maintenance policy is unreadable", "re-run the authorized installation"
+    if not isinstance(expected, str) or not expected:
+        return "skip", "no agent runtime digest is pinned yet", ""
+    current = Path("/usr/local/libexec/base-agent/current")
+    observed = str(current.readlink()) if current.is_symlink() else None
+    if observed != expected:
+        return "fail", "installed agent runtime does not match the pinned digest", "authorize the intended generation"
+    return "pass", "agent runtime matches the pinned digest", ""
+
+
+def _runtime_permissions(state_root=None):
+    state_root = Path(state_root or "/private/var/db/base-maintenance")
+    if not _runtime_present(state_root):
+        return "skip", "maintenance runtime is not installed on this host", ""
+    info = state_root.stat()
+    if info.st_uid != 0:
+        return "fail", "maintenance state root is not root-owned", "restore the authorized installation"
+    if info.st_mode & 0o077:
+        return "fail", "maintenance state root is group/world accessible", "chmod 700 the state root"
+    return "pass", f"state root mode={oct(info.st_mode & 0o777)}", ""
+
+
 def run_check(rule, workspace=None):
     """Execute one rule against the workspace and return a RuleResult."""
     start = time.monotonic()
@@ -138,6 +188,18 @@ def run_check(rule, workspace=None):
             state, detail, repair = _pytest(("tests/test_platform_registry.py",), rule.timeout)
             result.state, result.detail, result.repair = state, detail, repair
             result.localization = "tests/test_platform_registry.py"
+        elif rule.check == "runtime_maintenance":
+            state, detail, repair = _runtime_maintenance()
+            result.state, result.detail, result.repair = state, detail, repair
+            result.localization = "deploy/app-init/maintenance.py"
+        elif rule.check == "runtime_agent_digest":
+            state, detail, repair = _runtime_agent_digest()
+            result.state, result.detail, result.repair = state, detail, repair
+            result.localization = "deploy/agent_service/macos_executor.py"
+        elif rule.check == "runtime_permissions":
+            state, detail, repair = _runtime_permissions()
+            result.state, result.detail, result.repair = state, detail, repair
+            result.localization = "deploy/app-init/maintenance.py"
         elif rule.check == "noop":
             result.state = "pass"
             result.detail = "observation rule; no blocking assertion"
