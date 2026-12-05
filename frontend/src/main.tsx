@@ -90,6 +90,9 @@ const navigation = [
 ] as const
 
 type Page = (typeof navigation)[number]['key'] | 'feedback'
+type NetworkProbe = {url:string;consumer:string;proxy:boolean;mode:string;state:string;code?:number;detail?:string;latency_ms:number}
+type NetworkHistoryEntry = {at:number;proxy:string|null;summary:Record<string,string>}
+type NetworkSnapshot = {latest:{observed_at:number;proxy:string|null;targets:Record<string,NetworkProbe>};history:NetworkHistoryEntry[]}
 const githubIssues = basePreview ? 'https://github.com/layho/web-app-init-base-env/issues' : 'https://github.com/example/web-app/issues'
 
 class ApiError extends Error {
@@ -165,7 +168,9 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [systemLogs, setSystemLogs] = useState<SystemLogs | null>(null)
   const [notifications, setNotifications] = useState<NotificationsPayload | null>(null)
   const [notificationsLoading, setNotificationsLoading] = useState(false)
-  const [loadingOperations, setLoadingOperations] = useState<'releases' | 'logs' | 'tasks' | 'notifications' | 'project' | null>(null)
+  const [networkSnapshot, setNetworkSnapshot] = useState<NetworkSnapshot | null>(null)
+  const [networkLoading, setNetworkLoading] = useState(false)
+  const [loadingOperations, setLoadingOperations] = useState<'releases' | 'logs' | 'tasks' | 'notifications' | 'network' | 'project' | null>(null)
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
   const [form] = Form.useForm<FeedbackInput>()
 
@@ -424,13 +429,14 @@ function App({preference,onThemeChange}:AppearanceProps) {
     return () => { active = false; window.clearInterval(timer) }
   }, [signedIn, page])
 
-  async function loadOperations(key: 'releases' | 'logs' | 'tasks' | 'notifications' | 'project', refresh = false) {
+  async function loadOperations(key: 'releases' | 'logs' | 'tasks' | 'notifications' | 'network' | 'project', refresh = false) {
     setLoadingOperations(key)
     setNotice(null)
     try {
       if (key === 'releases') setReleaseHistory(await api<ReleaseHistory>('/api/release-notes'))
       else if (key === 'logs') setSystemLogs(await api<SystemLogs>('/api/v1/system-logs'))
       else if (key === 'notifications') setNotifications(await api<NotificationsPayload>('/api/notifications'))
+      else if (key === 'network') setNetworkSnapshot(await api<NetworkSnapshot>('/api/network/status'))
       else if (key === 'tasks') {
         if (refresh && session && !(developmentTasks?.github_retry_at && developmentTasks.github_retry_at * 1000 > Date.now())) {
           await api('/api/v1/development-tasks/active-refresh',{method:'POST'},session.csrf_token)
@@ -449,6 +455,17 @@ function App({preference,onThemeChange}:AppearanceProps) {
     }
   }
 
+  const retestNetwork = async () => {
+    if (!session) return
+    setNetworkLoading(true)
+    try {
+      setNetworkSnapshot(await api<NetworkSnapshot>('/api/network/retest', {method:'POST'}, session.csrf_token))
+    } catch (error) {
+      showError(error)
+    } finally {
+      setNetworkLoading(false)
+    }
+  }
   function navigate(key: Page) {
     if ((key === 'hostops' && !showHostOps) || (key === 'network' && !showGitHubBudget)) key = 'workspace'
     if (key !== 'hostops' && (window.location.hash === '#hostops' || /^\/hostops\/?$/.test(window.location.pathname))) {
@@ -463,7 +480,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
     setSelectedFeedbackId(null)
     setNotice(null)
     if (key === 'feedback') void loadFeedback()
-    if (key === 'releases' || key === 'logs' || key === 'tasks' || key === 'notifications') void loadOperations(key)
+    if (key === 'releases' || key === 'logs' || key === 'tasks' || key === 'notifications' || key === 'network') void loadOperations(key)
   }
   const markNotificationRead = async (sequence:number) => {
     if (!session) return
@@ -639,6 +656,24 @@ function App({preference,onThemeChange}:AppearanceProps) {
           <Card title="GitHub API">{(capabilities?.application_agent || capabilities?.host_management) && <GitHubBudget
           key={capabilities.host_management ? 'controller' : 'application'}
           load={signal => api('/api/hostops/v1/agent-pool/github-budget', {signal})}/>}</Card>
+          <Card title="真实探测矩阵" extra={<Space wrap>
+            <Typography.Text type="secondary">{networkSnapshot ? `代理 ${networkSnapshot.latest.proxy ?? '未配置'} · ${new Date(networkSnapshot.latest.observed_at*1000).toLocaleString('zh-CN',{hour12:false})}` : ''}</Typography.Text>
+            <Button size="small" loading={networkLoading} onClick={()=>void retestNetwork()}>复测</Button>
+          </Space>}>
+            {!networkSnapshot ? <Empty description="暂无探测数据，点击复测" image={Empty.PRESENTED_IMAGE_SIMPLE}/>
+            : <Table size="small" pagination={false} dataSource={Object.entries(networkSnapshot.latest.targets).map(([name, probe]) => ({key:name, name, ...probe}))}
+              columns={[
+                {title:'目标', dataIndex:'name', width:140},
+                {title:'消费方', dataIndex:'consumer', width:90},
+                {title:'模式', dataIndex:'mode', width:90, render:(mode:string)=><Tag>{mode==='proxy'?'代理':'直连'}</Tag>},
+                {title:'状态', dataIndex:'state', width:100, render:(state:string)=><Tag color={{ok:'success',tls:'error',timeout:'warning',http:'warning',dns:'error',refused:'error',unknown:'default'}[state] ?? 'default'}>{state}</Tag>},
+                {title:'延迟 ms', dataIndex:'latency_ms', width:100},
+                {title:'证据', render:(_, probe)=><Typography.Text type="secondary">{probe.code !== undefined ? `HTTP ${probe.code}` : (probe.detail ?? '')}</Typography.Text>},
+              ]}/>}
+            {networkSnapshot && networkSnapshot.history.length > 1 && <Typography.Paragraph type="secondary" style={{marginTop:12, marginBottom:0}}>
+              近 {networkSnapshot.history.length} 次摘要：{networkSnapshot.history.slice(-8).map(entry => `${new Date(entry.at*1000).toLocaleTimeString('zh-CN',{hour12:false})}·${Object.values(entry.summary).filter(state => state !== 'ok').length}异常`).join(' → ')}
+            </Typography.Paragraph>}
+          </Card>
         </Space>
       ) : page === 'hostops' ? (
         <HostOpsPage canManage={capabilities?.host_management === true} load={signal => api('/api/hostops/v1/hosts', {signal})} serviceApi={{
