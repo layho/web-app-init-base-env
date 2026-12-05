@@ -216,3 +216,12 @@ def test_prompt_and_reply_both_persist_as_public_events(db):
     page = s.messages(database, 1)
     kinds = [(item["role"], item["kind"]) for item in page["messages"]]
     assert kinds == [("system", "prompt"), ("agent", "reply")]
+
+
+def test_events_carry_project_environment_and_task(db):
+    database = db
+    s.upsert_session(database, 1, "sess-sd", "agent-1")
+    s.message(database, 1, "agent", "reply", "done", event_id="sd-1")
+    row = s.messages(database, 1)["messages"][0]
+    assert row["project"] == "web" and row["environment"] == "preview"
+    assert row["task"] == "t1"
