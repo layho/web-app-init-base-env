@@ -90,7 +90,7 @@ const navigation = [
 ] as const
 
 type Page = (typeof navigation)[number]['key'] | 'feedback'
-type NetworkProbe = {url:string;consumer:string;proxy:boolean;mode:string;state:string;code?:number;detail?:string;latency_ms:number}
+type NetworkProbe = {url?:string;tool?:string;consumer:string;proxy:boolean;mode:string;state:string;code?:number;detail?:string;latency_ms:number}
 type NetworkHistoryEntry = {at:number;proxy:string|null;summary:Record<string,string>}
 type NetworkSnapshot = {latest:{observed_at:number;proxy:string|null;targets:Record<string,NetworkProbe>};history:NetworkHistoryEntry[]}
 const githubIssues = basePreview ? 'https://github.com/layho/web-app-init-base-env/issues' : 'https://github.com/example/web-app/issues'
