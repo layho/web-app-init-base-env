@@ -35,7 +35,8 @@ CREATE TABLE IF NOT EXISTS session_checkpoints (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
     execution INTEGER NOT NULL REFERENCES executions(id),
     at INTEGER NOT NULL, stage TEXT NOT NULL, summary TEXT NOT NULL,
-    head TEXT
+    head TEXT, workspace TEXT, next_action TEXT, external_wait TEXT,
+    side_effects TEXT, acceptance TEXT
 );
 """
 STAGES = ("claimed", "turn_started", "self_check", "repair", "ready", "finished")
@@ -128,13 +129,43 @@ def messages(db, execution, after=0, limit=50):
             "cursor": max((row["sequence"] for row in rows), default=after)}
 
 
-def checkpoint(db, execution, stage, summary, head=None):
+CHECKPOINT_ALTERS = (
+    "ALTER TABLE session_checkpoints ADD COLUMN workspace TEXT",
+    "ALTER TABLE session_checkpoints ADD COLUMN next_action TEXT",
+    "ALTER TABLE session_checkpoints ADD COLUMN external_wait TEXT",
+    "ALTER TABLE session_checkpoints ADD COLUMN side_effects TEXT",
+    "ALTER TABLE session_checkpoints ADD COLUMN acceptance TEXT",
+)
+_SCHEMA_READY = False
+
+
+def ensure_schema(db):
+    global _SCHEMA_READY
+    if _SCHEMA_READY:
+        return
+    for statement in CHECKPOINT_ALTERS:
+        try:
+            db.execute(statement)
+        except Exception:
+            pass
+    db.commit()
+    _SCHEMA_READY = True
+
+
+def checkpoint(db, execution, stage, summary, head=None, *, workspace=None,
+               next_action=None, external_wait=None, side_effects=None, acceptance=None):
     if stage not in STAGES:
         raise SessionsError("unknown checkpoint stage")
+    ensure_schema(db)
     summary = str(summary or "")[:MAX_SUMMARY]
+    bounded = lambda value, limit=MAX_SUMMARY: (None if value is None else str(value)[:limit])
     db.execute(
-        "INSERT INTO session_checkpoints (execution, at, stage, summary, head) VALUES (?, ?, ?, ?, ?)",
-        (execution, int(time.time()), stage, summary, head),
+        "INSERT INTO session_checkpoints"
+        " (execution, at, stage, summary, head, workspace, next_action, external_wait,"
+        " side_effects, acceptance) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (execution, int(time.time()), stage, summary, head,
+         bounded(workspace), bounded(next_action), bounded(external_wait),
+         bounded(side_effects), bounded(acceptance)),
     )
     db.execute("UPDATE session_index SET checkpoint=? WHERE execution=?", (stage, execution))
     return {"execution": execution, "stage": stage, "at": int(time.time())}
@@ -161,7 +192,8 @@ def activity(db, principal):
     result = []
     for row in rows:
         checkpoints = db.execute(
-            """SELECT at, stage, summary, head FROM session_checkpoints
+            """SELECT at, stage, summary, head, workspace, next_action, external_wait,
+                      side_effects, acceptance FROM session_checkpoints
                WHERE execution=? ORDER BY sequence""", (row["execution"],),
         ).fetchall()
         result.append({**dict(row), "checkpoints": [dict(item) for item in checkpoints]})
@@ -179,7 +211,8 @@ def takeover_summary(db, principal, execution):
     if row is None:
         raise SessionsError("session not found in this project")
     checkpoints = db.execute(
-        """SELECT at, stage, summary, head FROM session_checkpoints
+        """SELECT at, stage, summary, head, workspace, next_action, external_wait,
+                  side_effects, acceptance FROM session_checkpoints
            WHERE execution=? ORDER BY sequence DESC LIMIT 5""", (execution,),
     ).fetchall()
     recent = messages(db, execution, after=0, limit=8)
@@ -201,9 +234,13 @@ def record_remote(db, principal, job, generation, lease, session):
     return upsert_session(db, job, session, principal.agent)
 
 
-def checkpoint_remote(db, principal, job, generation, lease, stage, summary):
+def checkpoint_remote(db, principal, job, generation, lease, stage, summary,
+                      workspace=None, next_action=None, external_wait=None,
+                      side_effects=None, acceptance=None):
     _active()(db, principal, job, generation, lease)
-    return checkpoint(db, job, stage, summary)
+    return checkpoint(db, job, stage, summary, workspace=workspace,
+                      next_action=next_action, external_wait=external_wait,
+                      side_effects=side_effects, acceptance=acceptance)
 
 
 def message_remote(db, principal, job, generation, lease, role, kind, summary):

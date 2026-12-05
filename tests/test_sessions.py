@@ -155,3 +155,29 @@ def test_event_spool_roundtrip_and_bounds(tmp_path):
     events = s.take_spooled_events(tmp_path, 7)
     assert len(events) == 3 and events[0]["summary"] == "buffered"
     assert s.take_spooled_events(tmp_path, 7) == []
+
+
+def test_checkpoint_records_workspace_sha_and_next_action(db):
+    database = db
+    s.upsert_session(database, 1, "sess-cp", "agent-1")
+    head = "c" * 40
+    s.checkpoint(database, 1, "turn_started", "第一轮完成",
+                 head=head, workspace="/tmp/ws/t1", next_action="run macci",
+                 external_wait="macci", side_effects="commit "+head, acceptance="exact receipt")
+    row = database.execute(
+        "SELECT workspace, next_action, external_wait, side_effects, acceptance, head"
+        " FROM session_checkpoints").fetchone()
+    assert row["workspace"] == "/tmp/ws/t1"
+    assert row["next_action"] == "run macci"
+    assert row["external_wait"] == "macci"
+    assert row["head"] == head
+    summary = s.takeover_summary(database, Principal(), 1)
+    assert summary["recent_checkpoints"][-1]["next_action"] == "run macci"
+
+
+def test_checkpoint_fields_are_bounded(db):
+    database = db
+    s.upsert_session(database, 1, "sess-cp2", "agent-1")
+    s.checkpoint(database, 1, "claimed", "x" * 5000, next_action="y" * 5000)
+    row = database.execute("SELECT next_action FROM session_checkpoints").fetchone()
+    assert len(row["next_action"]) == s.MAX_SUMMARY

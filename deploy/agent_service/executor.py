@@ -217,7 +217,10 @@ def execute_job(call, job, workspace_root, binary, home, vendor, provider_home, 
         turn = run_turn(binary, checkout, home, provider_home, task_prompt(job, integration),
                         model=job["model"], effort=job["effort"], session=job["session"],
                         provider_proxy=provider_proxy, cancelled=lost, on_session=renew_now, **guard_options)
-        call("sessions/checkpoint", {**fence, "stage": "turn_started", "summary": "模型回合完成，进入提交核对"})
+        call("sessions/checkpoint", {
+            **fence, "stage": "turn_started", "summary": "模型回合完成，进入提交核对",
+            "workspace": str(checkout), "next_action": "run the project regression and commit",
+            "external_wait": "", "side_effects": "workspace changes", "acceptance": ""})
         if lost.is_set():
             raise TurnError("completed turn could not be fenced", turn.session)
         if check_command:
@@ -241,7 +244,10 @@ def execute_job(call, job, workspace_root, binary, home, vendor, provider_home, 
         for attempt in range(2):
             try:
                 if deferral:
-                    call("sessions/checkpoint", {**fence, "stage": "repair", "summary": "本轮失败进入回派：" + str(deferral)[:400]})
+                    call("sessions/checkpoint", {
+                        **fence, "stage": "repair", "summary": "本轮失败进入回派：" + str(deferral)[:400],
+                        "workspace": str(checkout), "next_action": "requeue for repair",
+                        "external_wait": "", "side_effects": "", "acceptance": ""})
                     deferred = call("defer", {**fence, "reason": deferral})["state"]
                     outcome = "deferred" if deferred == "pending" else deferred
                 elif checked_head:
