@@ -67,7 +67,7 @@ RESERVED_SHA256 = {
     "deploy/app-init/bootstrap.sh": "4a5838c709c72c868daae8123b9066539380f4319dc3649d680b1269da1feb5b",
     # Reviewed W07/W11 host preflight, isolated adapter, and generated helper files.
     # Host service console and its regression tests are included in generated apps.
-    "deploy/app-init/app_init.py": "df2d22fbb26a5c5ddec444e557655db5c08180c1ec8e3f01666ff8137159c274",
+    "deploy/app-init/app_init.py": "985b98bd4dbe0660b7139157bf8c229a23a5ec146877cfe49fb0c9846b7051a6",
     "deploy/app-init/upgrade_plan.py": "6f228711c2e0e317ded455ec51ae487f1d2ff45a2dd7f3a29111b23d09fa6765",
     "deploy/app-init/upgrade_pr.py": "45795ff245d4c814a5dd01f3db8258834f7ad2aedb47ead5108f5a98efcca7f6",
     "deploy/app-init/upgrade_scheduler.py": "5efe3ee7701b6d820d7a056834e4c9cddbe026c35425d3a62312de166c27003d",
