@@ -77,7 +77,8 @@ RESERVED_SHA256 = {
     "deploy/app-init/maintenance.py": "b91ba0ebc55c7051a9aaa15bb6ace97bcd49c609d733737142c0b928aa5013f7",
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
     "app/foundation_version.py": "b5f98906b51bad9bc4de9756c9f7c3378ea6dec0ee74675135578ba1a713e697",
-    "app/auth.py": "4ebd6b43e360bdbf7c8c2ea4aecd8c4ec3050b388acd8bcd88ea9ffe82075d9e",
+    # Login calls effective_password_hash() so only the 09:25:42 override can retire.
+    "app/auth.py": "b5f61258e1c87223126025d971caf69432fd0efada154368edda46e0108fc1c3",
     # #236 adds an allowlisted TypeScript diagnostic event; W09 isolation assertions still apply.
     "app/operations.py": "274590b6cbaf02553d414d25de897a76247bc85575bb71543d149a0b780881b6",
 }
