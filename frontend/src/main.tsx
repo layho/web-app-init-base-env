@@ -90,9 +90,24 @@ const navigation = [
 ] as const
 
 type Page = (typeof navigation)[number]['key'] | 'feedback'
-type NetworkProbe = {url?:string;tool?:string;consumer:string;proxy:boolean;mode:string;state:string;code?:number;detail?:string;latency_ms:number}
+type NetworkProbe = {url?:string;tool?:string;consumer?:string;proxy?:boolean;mode?:string;state:string;code?:number|null;detail?:string;latency_ms?:number;classification?:string;diagnosis?:boolean}
 type NetworkHistoryEntry = {at:number;proxy:string|null;summary:Record<string,string>}
-type NetworkSnapshot = {latest:{observed_at:number;proxy:string|null;targets:Record<string,NetworkProbe>};history:NetworkHistoryEntry[]}
+type NetworkAction = {id:string;enabled:boolean;reason:string}
+type NetworkAlert = {at:number;target:string;mode:string;classification:string;reason:string;notification:string}
+type NetworkTicket = {id:string;kind:string;target?:string|null;mode?:string|null;started:boolean;automatic?:boolean}
+type NetworkSnapshot = {
+  latest:{observed_at:number|null;proxy:string|null;targets:Record<string,NetworkProbe>;registry_generation?:string}|null
+  history:NetworkHistoryEntry[]
+  freshness?:string
+  registry?:{id:string;kind:string;consumer:string;modes:string[];direct?:string;source?:string}[]
+  queue?:{pending:number;running:boolean;tickets:NetworkTicket[];limit:number;workers:number}
+  alerts?:NetworkAlert[]
+  actions?:NetworkAction[]
+  clash?:{operable:boolean;owner:string;state?:string;reason:string}
+  notification?:string
+  accepted?:boolean
+  ticket?:string
+}
 const githubIssues = basePreview ? 'https://github.com/layho/web-app-init-base-env/issues' : 'https://github.com/example/web-app/issues'
 
 class ApiError extends Error {
@@ -170,6 +185,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [notificationsLoading, setNotificationsLoading] = useState(false)
   const [networkSnapshot, setNetworkSnapshot] = useState<NetworkSnapshot | null>(null)
   const [networkLoading, setNetworkLoading] = useState(false)
+  const networkPolls = useRef(0)
   const [loadingOperations, setLoadingOperations] = useState<'releases' | 'logs' | 'tasks' | 'notifications' | 'network' | 'project' | null>(null)
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
   const [form] = Form.useForm<FeedbackInput>()
@@ -455,17 +471,43 @@ function App({preference,onThemeChange}:AppearanceProps) {
     }
   }
 
-  const retestNetwork = async () => {
+  const retestNetwork = async (body?: {target:string; mode:string; diagnosis?:boolean}) => {
     if (!session) return
     setNetworkLoading(true)
+    networkPolls.current = 0
     try {
-      setNetworkSnapshot(await api<NetworkSnapshot>('/api/network/retest', {method:'POST'}, session.csrf_token))
+      setNetworkSnapshot(await api<NetworkSnapshot>('/api/network/retest', {method:'POST', body: body ? JSON.stringify(body) : undefined}, session.csrf_token))
     } catch (error) {
       showError(error)
     } finally {
       setNetworkLoading(false)
     }
   }
+  const rollbackNetwork = async (ticket: string) => {
+    if (!session) return
+    setNetworkLoading(true)
+    try {
+      setNetworkSnapshot(await api<NetworkSnapshot>('/api/network/rollback?ticket=' + encodeURIComponent(ticket), {method:'POST'}, session.csrf_token))
+    } catch (error) {
+      showError(error)
+    } finally {
+      setNetworkLoading(false)
+    }
+  }
+  useEffect(() => {
+    if (page !== 'network' || !session) return
+    const active = Boolean(networkSnapshot?.queue?.running || networkSnapshot?.queue?.pending)
+    if (!active) {
+      networkPolls.current = 0
+      return
+    }
+    const timer = window.setInterval(() => {
+      if (networkPolls.current >= 30) return
+      networkPolls.current += 1
+      void loadOperations('network')
+    }, 3000)
+    return () => window.clearInterval(timer)
+  }, [page, session, networkSnapshot?.queue?.pending, networkSnapshot?.queue?.running])
   function navigate(key: Page) {
     if ((key === 'hostops' && !showHostOps) || (key === 'network' && !showGitHubBudget)) key = 'workspace'
     if (key !== 'hostops' && (window.location.hash === '#hostops' || /^\/hostops\/?$/.test(window.location.pathname))) {
@@ -656,24 +698,43 @@ function App({preference,onThemeChange}:AppearanceProps) {
           <Card title="GitHub API">{(capabilities?.application_agent || capabilities?.host_management) && <GitHubBudget
           key={capabilities.host_management ? 'controller' : 'application'}
           load={signal => api('/api/hostops/v1/agent-pool/github-budget', {signal})}/>}</Card>
+          {networkSnapshot?.clash && <Alert type="info" showIcon message="节点切换不在本页" description={`${networkSnapshot.clash.reason} 当前监听：${networkSnapshot.clash.state ?? '未知'}。`} />}
           <Card title="真实探测矩阵" extra={<Space wrap>
-            <Typography.Text type="secondary">{networkSnapshot ? `代理 ${networkSnapshot.latest.proxy ?? '未配置'} · ${new Date(networkSnapshot.latest.observed_at*1000).toLocaleString('zh-CN',{hour12:false})}` : ''}</Typography.Text>
+            <Typography.Text type="secondary">{networkSnapshot?.latest?.observed_at ? `代理 ${networkSnapshot.latest.proxy ?? '未配置'} · ${new Date(networkSnapshot.latest.observed_at*1000).toLocaleString('zh-CN',{hour12:false})}` : '尚无完整快照'}</Typography.Text>
+            {networkSnapshot?.freshness === 'fresh' && <Tag color="success">快照有效</Tag>}
+            {networkSnapshot?.freshness === 'expired' && <Tag color="warning">快照已过期</Tag>}
+            {(networkSnapshot?.queue?.running || networkSnapshot?.queue?.pending) ? <Tag>复测队列 {networkSnapshot.queue?.pending ?? 0}</Tag> : null}
+            <Button size="small" onClick={()=>void loadOperations('network')}>刷新</Button>
             <Button size="small" loading={networkLoading} onClick={()=>void retestNetwork()}>复测</Button>
+            <Button size="small" onClick={()=>void retestNetwork({target:'git', mode:'direct', diagnosis:true})}>Git 只读直连</Button>
+            {networkSnapshot?.queue?.tickets?.some(ticket => !ticket.started && ticket.kind === 'retest' && !ticket.automatic) && <Button size="small" onClick={()=>void rollbackNetwork(networkSnapshot.queue!.tickets.find(ticket => !ticket.started && ticket.kind === 'retest' && !ticket.automatic)!.id)}>撤回未开始的复测</Button>}
           </Space>}>
-            {!networkSnapshot ? <Empty description="暂无探测数据，点击复测" image={Empty.PRESENTED_IMAGE_SIMPLE}/>
+            {!networkSnapshot?.latest ? <Empty description="尚无快照。刷新只读取上次结果，复测会入队。" image={Empty.PRESENTED_IMAGE_SIMPLE}/>
             : <Table size="small" pagination={false} dataSource={Object.entries(networkSnapshot.latest.targets).map(([name, probe]) => ({key:name, name, ...probe}))}
               columns={[
-                {title:'目标', dataIndex:'name', width:140},
-                {title:'消费方', dataIndex:'consumer', width:90},
-                {title:'模式', dataIndex:'mode', width:90, render:(mode:string)=><Tag>{mode==='proxy'?'代理':'直连'}</Tag>},
-                {title:'状态', dataIndex:'state', width:100, render:(state:string)=><Tag color={{ok:'success',tls:'error',timeout:'warning',http:'warning',dns:'error',refused:'error',unknown:'default'}[state] ?? 'default'}>{state}</Tag>},
-                {title:'延迟 ms', dataIndex:'latency_ms', width:100},
-                {title:'证据', render:(_, probe)=><Typography.Text type="secondary">{probe.tool ? (probe.code !== undefined && probe.code !== null ? `exit ${probe.code}` : (probe.detail ?? '')) : (probe.code !== undefined ? `HTTP ${probe.code}` : (probe.detail ?? ''))}</Typography.Text>},
+                {title:'目标', dataIndex:'name', width:150},
+                {title:'消费方', dataIndex:'consumer', width:100},
+                {title:'模式', dataIndex:'mode', width:90, render:(mode:string)=><Tag>{mode==='proxy'?'代理':mode==='direct'?'直连':mode==='observe'?'观察':'未知'}</Tag>},
+                {title:'状态', dataIndex:'state', width:110, render:(state:string)=><Tag color={{ok:'success',tls:'error',timeout:'warning',http:'warning',dns:'error',refused:'error',failed:'error',unavailable:'default',unknown:'default'}[state] ?? 'default'}>{state}</Tag>},
+                {title:'分类', dataIndex:'classification', width:110, render:(value?:string)=><Tag>{value ?? '未知'}</Tag>},
+                {title:'延迟 ms', dataIndex:'latency_ms', width:90},
+                {title:'证据', render:(_, probe)=><Typography.Text type="secondary">{probe.diagnosis ? '只读诊断 · ' : ''}{probe.tool ? (probe.code !== undefined && probe.code !== null ? `exit ${probe.code}` : (probe.detail ?? '')) : (probe.code !== undefined && probe.code !== null ? `HTTP ${probe.code}` : (probe.detail ?? ''))}</Typography.Text>},
               ]}/>}
             {networkSnapshot && networkSnapshot.history.length > 1 && <Typography.Paragraph type="secondary" style={{marginTop:12, marginBottom:0}}>
               近 {networkSnapshot.history.length} 次摘要：{networkSnapshot.history.slice(-8).map(entry => `${new Date(entry.at*1000).toLocaleTimeString('zh-CN',{hour12:false})}·${Object.values(entry.summary).filter(state => state !== 'ok').length}异常`).join(' → ')}
             </Typography.Paragraph>}
+            {networkSnapshot?.alerts && networkSnapshot.alerts.length > 0 && <Typography.Paragraph type="secondary" style={{marginTop:8, marginBottom:0}}>
+              最近告警：{networkSnapshot.alerts.slice(-5).map(item => `${item.target}·${item.reason}`).join('，')}。通知渠道未接通。
+            </Typography.Paragraph>}
+            {networkSnapshot?.actions?.filter(action => !action.enabled).map(action => <Typography.Paragraph key={action.id} type="secondary" style={{marginTop:4, marginBottom:0}}>{action.reason}</Typography.Paragraph>)}
           </Card>
+          {networkSnapshot?.registry && <Card title="探测注册表" size="small"><Table size="small" pagination={false} rowKey="id" dataSource={networkSnapshot.registry} columns={[
+            {title:'目标', dataIndex:'id', width:140},
+            {title:'种类', dataIndex:'kind', width:120},
+            {title:'消费方', dataIndex:'consumer', width:120},
+            {title:'模式', dataIndex:'modes', render:(modes:string[])=>modes.map(mode => mode==='proxy'?'代理':mode==='direct'?'直连':'观察').join(' / ')},
+            {title:'直连', dataIndex:'direct', render:(value?:string)=>value==='diagnosis'?'仅显式只读诊断':'—'},
+          ]}/></Card>}
         </Space>
       ) : page === 'hostops' ? (
         <HostOpsPage canManage={capabilities?.host_management === true} load={signal => api('/api/hostops/v1/hosts', {signal})} serviceApi={{
