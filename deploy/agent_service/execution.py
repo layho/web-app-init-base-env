@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS executions (
     repair TEXT, candidate INTEGER REFERENCES macci_candidates(sequence), preferred_agent TEXT REFERENCES agents(id), agent TEXT REFERENCES agents(id),
     state TEXT NOT NULL DEFAULT 'pending', generation INTEGER NOT NULL DEFAULT 0,
     lease TEXT, expires INTEGER, session TEXT, reason TEXT,
+    ownership_generation INTEGER NOT NULL DEFAULT 0,
     UNIQUE(project, environment, task, trigger),
     FOREIGN KEY (project, task) REFERENCES tasks(project, id)
 );
@@ -454,7 +455,24 @@ def report_quota(db, principal, windows):
     return {"observed": now}
 
 
+_SCHEMA_READY = False
+
+
+def ensure_schema(db):
+    """Guarded in-place column addition for state databases from before W15-C."""
+    global _SCHEMA_READY
+    if _SCHEMA_READY:
+        return
+    try:
+        db.execute("ALTER TABLE executions ADD COLUMN ownership_generation INTEGER NOT NULL DEFAULT 0")
+    except Exception:
+        pass
+    db.commit()
+    _SCHEMA_READY = True
+
+
 def claim(db, principal, guard_root=None):
+    ensure_schema(db)
     now = int(time.time())
     if guard_root is not None:
         recover_expired(db, guard_root, now)
@@ -509,6 +527,11 @@ def claim(db, principal, guard_root=None):
     if fenced is False:
         return {"assignment": None,
                 "reason": "host_identity_required" if host_id is None else "fenced_to_other_host"}
+    ownership = db.execute(
+        "SELECT ownership_generation FROM host_projects WHERE project=? AND environment=?",
+        (row["project"], row["environment"]),
+    ).fetchone()
+    ownership_generation = int(ownership["ownership_generation"]) if ownership else 0
     token = secrets.token_urlsafe(32)
     expires = now + LEASE_SECONDS
     generation = row["generation"] + 1
@@ -525,8 +548,9 @@ def claim(db, principal, guard_root=None):
     ).fetchone()
     session = previous["session"] if previous else None
     db.execute(
-        """UPDATE executions SET agent=?, lease=?, expires=?, generation=?, session=?, state='leased' WHERE id=?""",
-        (agent, digest(token), expires, generation, session, row["id"]),
+        """UPDATE executions SET agent=?, lease=?, expires=?, generation=?, session=?,
+           ownership_generation=?, state='leased' WHERE id=?""",
+        (agent, digest(token), expires, generation, session, ownership_generation, row["id"]),
     )
     db.execute(
         """INSERT INTO executor_project_turns (project, environment, turn)
@@ -584,6 +608,13 @@ def active(db, principal, job, generation, token):
         ).fetchone()
         if registered is None or not registered["enabled"] or registered["lease_expires"] <= int(time.time()):
             raise ServiceError(409, "host lease is expired or revoked")
+        current = db.execute(
+            "SELECT ownership_generation FROM host_projects WHERE project=? AND environment=?",
+            (row["project"], row["environment"]),
+        ).fetchone()
+        bound = int(row["ownership_generation"] or 0)
+        if current is None or int(current["ownership_generation"]) != bound:
+            raise ServiceError(409, "ownership generation changed after the lease")
     return row
 
 

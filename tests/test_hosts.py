@@ -120,7 +120,9 @@ def test_claim_respects_host_fence(db, monkeypatch):
     database.execute("INSERT INTO tasks (project, id) VALUES ('web', 't1')")
     database.execute("INSERT INTO executions (project, environment, task, source_sequence, trigger, agent, state) VALUES ('web', 'preview', 't1', 1, 'open', NULL, 'pending')")
     database.commit()
-    h.register(database, principal, "host-b", "0.8.0", ["agent"], {"web": "preview"})
+    h.register(database, principal, "host-a", "0.8.0", ["agent"], {})
+    h.register(database, principal, "host-b", "0.8.0", ["agent"], {})
+    h.transfer(database, principal, "web", "preview", "host-b")
     monkeypatch.setenv("BASE_HOST_ID", "host-a")
     result = execution.claim(database, principal)
     assert result["assignment"] is None and result["reason"] == "fenced_to_other_host"
@@ -128,8 +130,7 @@ def test_claim_respects_host_fence(db, monkeypatch):
     result = execution.claim(database, principal)
     assert result["assignment"] is None and result["reason"] == "host_identity_required"
     # Ownership transfer (controller-only in production) then owner claim.
-    database.execute("DELETE FROM host_projects WHERE project='web'")
-    h.register(database, principal, "host-a", "0.8.0", ["agent"], {"web": "preview"})
+    h.transfer(database, principal, "web", "preview", "host-a")
     monkeypatch.setenv("BASE_HOST_ID", "host-a")
     result = execution.claim(database, principal)
     assert result.get("assignment") and result["assignment"]["id"] == 1
@@ -147,18 +148,42 @@ def test_lifecycle_fence_covers_heartbeat_and_finish(db, monkeypatch):
     database.execute("INSERT INTO executions (project, environment, task, source_sequence, trigger, agent, state) VALUES ('web', 'preview', 't1', 1, 'open', NULL, 'pending')")
     database.commit()
     h.register(database, principal, "host-a", "0.8.0", ["agent"], {"web": "preview"})
+    h.register(database, principal, "host-b", "0.8.0", ["agent"], {})
     monkeypatch.setenv("BASE_HOST_ID", "host-a")
     assignment = execution.claim(database, principal)["assignment"]
     fence = {"job": assignment["id"], "generation": assignment["generation"], "lease": assignment["lease"]}
-    # Ownership transfers away while the execution is leased.
-    database.execute("DELETE FROM host_projects WHERE project='web'")
-    h.register(database, principal, "host-b", "0.8.0", ["agent"], {"web": "preview"})
+    # Ownership transfers away while the execution is leased (authorized path).
+    h.transfer(database, principal, "web", "preview", "host-b")
     with pytest.raises(Exception, match="fenced to another host"):
         execution.heartbeat(database, principal, fence["job"], fence["generation"], fence["lease"], None)
     with pytest.raises(Exception, match="fenced to another host"):
         execution.finish(database, principal, fence["job"], fence["generation"], fence["lease"], "completed")
-    # Transfer back: the original lease becomes valid again for lifecycle ops.
-    database.execute("DELETE FROM host_projects WHERE project='web'")
+    # Transfer back: the generation advanced, so the old lease stays invalid.
+    h.transfer(database, principal, "web", "preview", "host-a")
+    with pytest.raises(Exception, match="ownership generation"):
+        execution.finish(database, principal, fence["job"], fence["generation"], fence["lease"], "completed")
+
+
+def test_ownership_generation_is_bound_to_the_lease(db, monkeypatch):
+    """A generation bump (transfer away and back) invalidates the old lease."""
+    database, principal = db
+    from deploy.agent_service import execution
+    principal.agent = "agent-1"
+    database.execute("INSERT INTO agents (id, vendor, account, enabled) VALUES ('agent-1', 'codex', 'a', 1)")
+    database.execute("INSERT INTO executor_grants (agent, project, environment) VALUES ('agent-1', 'web', 'preview')")
+    database.execute("INSERT INTO events (project, environment, source, event_id, task, document) VALUES ('web', 'preview', 'issues', 'open', 't1', '{}')")
+    database.execute("INSERT INTO tasks (project, id) VALUES ('web', 't1')")
+    database.execute("INSERT INTO executions (project, environment, task, source_sequence, trigger, agent, state) VALUES ('web', 'preview', 't1', 1, 'open', NULL, 'pending')")
+    database.commit()
     h.register(database, principal, "host-a", "0.8.0", ["agent"], {"web": "preview"})
-    result = execution.finish(database, principal, fence["job"], fence["generation"], fence["lease"], "completed")
-    assert result["state"] == "completed"
+    h.register(database, principal, "host-b", "0.8.0", ["agent"], {})
+    monkeypatch.setenv("BASE_HOST_ID", "host-a")
+    assignment = execution.claim(database, principal)["assignment"]
+    fence = {"job": assignment["id"], "generation": assignment["generation"], "lease": assignment["lease"]}
+    # Transfer away and back: same host name, newer ownership generation.
+    h.transfer(database, principal, "web", "preview", "host-b")
+    h.transfer(database, principal, "web", "preview", "host-a")
+    with pytest.raises(Exception, match="ownership generation"):
+        execution.heartbeat(database, principal, fence["job"], fence["generation"], fence["lease"], None)
+    with pytest.raises(Exception, match="ownership generation"):
+        execution.finish(database, principal, fence["job"], fence["generation"], fence["lease"], "completed")
