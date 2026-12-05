@@ -98,6 +98,7 @@ INIT_NAMES = [
     "maintenance.py",
     "module_migration.py",
     "ownership_preflight.py",
+    "port_reservation.py",
     "service",
     "upgrade_auto_merge.py",
     "upgrade_plan.py",
