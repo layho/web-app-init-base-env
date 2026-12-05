@@ -322,3 +322,25 @@ def test_non_root_request_requires_explicit_policy_version(monkeypatch):
     monkeypatch.setattr(m.os, "geteuid", lambda: 501)
     with pytest.raises(m.MaintenanceError, match="policy_version"):
         m.request("diagnostics", "host-services")
+
+
+def test_authorize_prepares_state_before_the_service_boots(tmp_path, monkeypatch):
+    """The LaunchDaemon starts on bootstrap and needs its state root first."""
+    calls = []
+    monkeypatch.setattr(m, "stage_maintenance", lambda *a, **k: calls.append("stage"))
+    monkeypatch.setattr(m, "bootstrap_state", lambda root, policy: calls.append("bootstrap"))
+    monkeypatch.setattr(m, "install_service_definition", lambda source: calls.append("service"))
+    monkeypatch.setattr(m, "policy_path", lambda root: tmp_path / "missing-policy")
+    monkeypatch.setattr(m, "read_policy", lambda root: {})
+    monkeypatch.setattr(m, "STATE_ROOT", tmp_path / "state")
+    monkeypatch.setattr(m, "_artifact", lambda root, files=None: ("a" * 64, None))
+    monkeypatch.setattr(m, "agent_install", object())
+    def fake_health(*a, **k):
+        calls.append("health")
+        return {"accepted": True}
+    monkeypatch.setattr(m, "request", fake_health)
+    monkeypatch.setattr(m.os, "geteuid", lambda: 0)
+    digest = m.authorize([501], 501)
+    assert calls[:3] == ["stage", "bootstrap", "service"]
+    assert calls.index("service") < calls.index("health")
+    assert digest["authorized_uids"][:2] == [0, 501] or 501 in digest["authorized_uids"]
