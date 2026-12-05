@@ -98,9 +98,16 @@ def test_subscription_policy_and_quiet_hours(tmp_path):
     # Default: optional nodes off until configured.
     assert n.enabled(db, "web", "preview", "task_claimed", now=now) is False
     assert n.enabled(db, "web", "preview", "macci_failed", now=now) is True
+    import time as _time
+    local = _time.localtime(now)
+    minutes = local.tm_hour * 60 + local.tm_min
     n.set_subscription(db, Principal("web", "preview"), "macci_failed", enabled=True,
-                       quiet_start=now - 3600, quiet_end=now + 3600)
+                       quiet_start=(minutes - 30) % 1_440, quiet_end=(minutes + 30) % 1_440)
     assert n.enabled(db, "web", "preview", "macci_failed", now=now) is False
+    # A window that does not contain the current local minute stays enabled.
+    n.set_subscription(db, Principal("web", "preview"), "macci_failed", enabled=True,
+                       quiet_start=(minutes + 60) % 1_440, quiet_end=(minutes + 120) % 1_440)
+    assert n.enabled(db, "web", "preview", "macci_failed", now=now) is True
     n.set_subscription(db, Principal("web", "preview"), "macci_failed", enabled=False)
     assert n.enabled(db, "web", "preview", "macci_failed", now=now) is False
     subs = n.list_subscriptions(db, Principal("web", "preview"))
@@ -116,3 +123,19 @@ def test_mark_read_scoped_and_missing_refused(tmp_path):
         n.mark_read(db, Principal("other", "preview"), sequence)
     with pytest.raises(ValueError):
         n.mark_read(db, Principal("web", "preview"), 9999)
+
+
+def test_quiet_windows_use_local_minutes_and_wrap_midnight():
+    import time as time_module
+    n = __import__("deploy.agent_service.notifications", fromlist=["x"])
+    assert n.in_quiet_window(22 * 60, 7 * 60, 23 * 60) is True
+    assert n.in_quiet_window(22 * 60, 7 * 60, 3 * 60) is True
+    assert n.in_quiet_window(22 * 60, 7 * 60, 8 * 60) is False
+    assert n.in_quiet_window(9 * 60, 18 * 60, 10 * 60) is True
+    assert n.in_quiet_window(0, 0, 10 * 60) is False
+
+
+def test_quiet_now_returns_minutes_of_day():
+    n = __import__("deploy.agent_service.notifications", fromlist=["x"])
+    minutes = n.quiet_now()
+    assert 0 <= minutes < 1_440
