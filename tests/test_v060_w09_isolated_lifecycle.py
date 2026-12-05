@@ -96,6 +96,7 @@ INIT_NAMES = [
     "install-upgrade-scheduler.sh",
     "legacy_isolation.py",
     "maintenance.py",
+    "module_migration.py",
     "ownership_preflight.py",
     "service",
     "upgrade_auto_merge.py",
