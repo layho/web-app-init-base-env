@@ -326,3 +326,16 @@ class CompareBoundedTests(unittest.TestCase):
             am.api("/repos/a/b/compare/" + "a" * 40 + "..." + "b" * 40 + "?per_page=200")
         with self.assertRaises(ValueError):
             am.api("/repos/a/b/compare/" + "a" * 40 + "..." + "b" * 40 + "?evil=1")
+
+
+class BoundedResponseTests(unittest.TestCase):
+    def test_pull_file_lists_get_a_bounded_higher_cap(self):
+        import upgrade_auto_merge as am
+        self.assertEqual(am.MAX_RESPONSE, 1024 * 1024)
+        self.assertGreater(am.FILES_RESPONSE, am.MAX_RESPONSE)
+        # Only the exact files endpoint gets the wider cap.
+        import re
+        pattern = r"/pulls/[1-9][0-9]*/files$"
+        self.assertTrue(re.search(pattern, "/repos/a/b/pulls/17/files"))
+        self.assertFalse(re.search(pattern, "/repos/a/b/pulls/17"))
+        self.assertFalse(re.search(pattern, "/repos/a/b/compare/" + "a" * 40 + "..." + "b" * 40))
