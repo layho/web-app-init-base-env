@@ -77,7 +77,25 @@ def public_branding(response: Response):
         raise HTTPException(503, "应用名称暂不可用") from None
 
 
-@app.get("/api/network/status", dependencies=[Depends(authorize)])
+@app.get("/api/sessions", dependencies=[Depends(authorize)])
+def sessions_activity(response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        return {"available": False, "sessions": []}
+    return {"available": True, "sessions": agent_pool.call("application", "execution/sessions")}
+
+
+@app.post("/api/sessions/takeover", dependencies=[Depends(authorize)])
+def sessions_takeover(execution: int, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    return agent_pool.call("application", "execution/sessions/takeover", {"execution": execution})
+
+
+@app.get("/api/notifications", dependencies=[Depends(authorize)])
 def network_status(response: Response):
     from . import network_center
     response.headers["Cache-Control"] = "no-store"

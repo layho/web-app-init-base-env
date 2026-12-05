@@ -1,4 +1,4 @@
-"""W08-A notification proxy: graceful unavailable and auth-gated routes."""
+"""W08 notification and session proxies: graceful unavailable, auth-gated routes."""
 from pathlib import Path
 
 import pytest
@@ -47,6 +47,7 @@ def login(client):
                        headers={"Origin": "https://webapp.example"})
 
 
+<<<<<<< HEAD
 def test_notifications_proxy_unavailable_without_agent_service(client):
     login(client)
     response = client.get("/api/notifications")
@@ -61,3 +62,18 @@ def test_notifications_routes_require_session(client):
     assert client.post("/api/notifications/read?sequence=1").status_code == 401
     assert client.put("/api/notifications/subscriptions", json={
         "event": "macci_failed", "enabled": True}).status_code == 401
+=======
+
+
+def test_sessions_proxy_unavailable_without_agent_service(client):
+    login(client)
+    response = client.get("/api/sessions")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["available"] is False and data["sessions"] == []
+
+
+def test_sessions_routes_require_session(client):
+    assert client.get("/api/sessions").status_code == 401
+    assert client.post("/api/sessions/takeover?execution=1").status_code == 401
+
