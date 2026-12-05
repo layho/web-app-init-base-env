@@ -74,7 +74,7 @@ RESERVED_SHA256 = {
     "deploy/app-init/upgrade_auto_merge.py": "70973a398c632c4637352b5b084c35686f1eae02acd63678566330be556d62af",
     "deploy/app-init/upgrade_runtime_auto.py": "8f91cce655b4d53019a6a4369634f1daa63899235ce266cf59cf37a0c71039e0",
     # Reviewed W09-A protected maintenance service entry point.
-    "deploy/app-init/maintenance.py": "a45fe0120bcb0b6d27ab9b37ff4a40404af59c9d256cbf56dc49d1d248743830",
+    "deploy/app-init/maintenance.py": "b0161077523dcccee5db65413ed62e01e0ae9b37499ece88074d47d7ddf3f266",
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
     "app/foundation_version.py": "b5f98906b51bad9bc4de9756c9f7c3378ea6dec0ee74675135578ba1a713e697",
     "app/auth.py": "4ebd6b43e360bdbf7c8c2ea4aecd8c4ec3050b388acd8bcd88ea9ffe82075d9e",

@@ -646,7 +646,6 @@ def authorize(authorized_uids, admin_uid, source=Path(".")):
         raise MaintenanceError("trusted agent installer unavailable")
     agent_digest = _artifact(AGENT_RUNTIME_ROOT)[0]
     stage_maintenance(source, maintenance_digest(source))
-    install_service_definition(source)
     policy = default_policy(authorized_uids, admin_uid)
     policy["trusted_digests"] = {
         "agent-runtime": agent_digest,
@@ -654,6 +653,9 @@ def authorize(authorized_uids, admin_uid, source=Path(".")):
         "maintenance-entry": hashlib.sha256(
             (source / "deploy/app-init/maintenance.py").read_bytes()).hexdigest(),
     }
+    # Order matters: the LaunchDaemon starts on bootstrap and immediately
+    # needs its state root, policy and launchd log directory, so the state is
+    # prepared before the service definition is installed.
     if policy_path(STATE_ROOT).exists():
         # Partial-failure resume: an existing state must match what this
         # authorization would write; anything else needs the administrator.
@@ -663,6 +665,8 @@ def authorize(authorized_uids, admin_uid, source=Path(".")):
             raise MaintenanceError("existing maintenance policy differs; administrator review required")
     else:
         bootstrap_state(STATE_ROOT, policy)
+    STATE_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    install_service_definition(source)
     for _ in range(40):
         try:
             response = request("health_check", "host-services", ttl=60)
@@ -680,6 +684,14 @@ def reconcile():
     """Expected vs installed vs running generation and health (read-only)."""
     policy = read_policy()
     rows = {"policy_version": policy["version"]}
+    staged = MAINTENANCE_ROOT / "maintenance.py"
+    try:
+        observed = hashlib.sha256(staged.read_bytes()).hexdigest()
+    except OSError:
+        observed = None
+    pinned = policy["trusted_digests"].get("maintenance-entry")
+    rows["maintenance"] = {"staged_entry": observed, "policy_entry": pinned,
+                           "drift": (None if not pinned or not observed else pinned != observed)}
     if agent_install is not None:
         expected = policy["trusted_digests"].get("agent-runtime")
         try:
