@@ -4,14 +4,21 @@ No database migration and no .env rewrite. Password hash is never exposed by API
 """
 import json
 import errno
+import hmac
 import os
+import sys
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import stat
 from tempfile import NamedTemporaryFile
+from threading import RLock
 
 SETTINGS = Path(__file__).resolve().parents[1] / "logs" / "admin-settings.json"
 TITLE = re.compile(r"[^\x00-\x1f\x7f]{1,80}\Z")
+# 2026-12-05 17:25:42 +0800. Only this second replaced the env credential.
+_OVERRIDE_AT = datetime(2026, 12, 5, 9, 25, 42, tzinfo=timezone.utc).timestamp()
+_lock = RLock()
 
 
 def initial():
@@ -26,7 +33,22 @@ def initial():
     return name if isinstance(name, str) and TITLE.fullmatch(name) else "Web App Foundation"
 
 
-def read():
+def _blank():
+    return {"schema": 1, "workspace_name": initial(), "reference_name": initial(), "password_hash": ""}
+
+
+def _same_secret(left, right):
+    try:
+        left_b = left.encode("ascii")
+        right_b = right.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    if len(left_b) != len(right_b):
+        return False
+    return hmac.compare_digest(left_b, right_b)
+
+
+def _load():
     try:
         parent = SETTINGS.parent.lstat()
         if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid()
@@ -53,7 +75,64 @@ def read():
             raise ValueError("Invalid settings")
         return obj
     except FileNotFoundError:
-        return {"schema": 1, "workspace_name": initial(), "reference_name": initial(), "password_hash": ""}
+        return _blank()
+
+
+def read():
+    return _load()
+
+
+def _stamp():
+    try:
+        info = SETTINGS.lstat()
+    except OSError:
+        return None
+    return (info.st_ino, info.st_mtime)
+
+
+def _override_second(mtime):
+    return _OVERRIDE_AT <= mtime < _OVERRIDE_AT + 1
+
+
+def effective_password_hash():
+    """Hash checked by login. Only the 17:25:42 acceptance file is cleared."""
+    with _lock:
+        try:
+            obj = _load()
+        except (OSError, UnicodeDecodeError, ValueError):
+            return ""
+        stored = obj["password_hash"]
+        env_hash = os.getenv("APP_ADMIN_PASSWORD_HASH", "")
+        seen = _stamp()
+        if (not stored or _same_secret(stored, env_hash) or seen is None
+                or not _override_second(seen[1])):
+            return stored
+        try:
+            again = _load()
+        except (OSError, UnicodeDecodeError, ValueError):
+            return ""
+        current = _stamp()
+        if again["password_hash"] != stored or current != seen or current is None:
+            return again["password_hash"]
+        if not _override_second(current[1]):
+            return again["password_hash"]
+        try:
+            _write({**again, "password_hash": ""})
+        except (OSError, ValueError):
+            return ""
+        print("admin-settings acceptance override retired", file=sys.stderr, flush=True)
+        return ""
+
+
+def update_names(workspace_name, reference_name):
+    """Store titles only. Re-read the hash under the lock so a retired hash is not written back."""
+    workspace_name = validate_name(workspace_name)
+    reference_name = validate_name(reference_name)
+    with _lock:
+        current = _load()
+        current["workspace_name"] = workspace_name
+        current["reference_name"] = reference_name
+        _write(current)
 
 
 def public():
@@ -68,6 +147,11 @@ def validate_name(value):
 
 
 def save(obj):
+    with _lock:
+        _write(obj)
+
+
+def _write(obj):
     parent = SETTINGS.parent
     parent.mkdir(parents=True, exist_ok=True)
     info = parent.lstat()

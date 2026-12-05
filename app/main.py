@@ -211,8 +211,7 @@ def rename_workspace(req: RenameWorkspaceIn, request: Request, response: Respons
     try:
         names = {"workspace_name": admin_settings.validate_name(req.workspace_name),
                  "reference_name": admin_settings.validate_name(req.reference_name)}
-        obj = admin_settings.read()
-        admin_settings.save({**obj, **names})
+        admin_settings.update_names(names["workspace_name"], names["reference_name"])
         return names
     except (OSError, ValueError) as exc:
         raise HTTPException(422 if isinstance(exc, ValueError) else 503,

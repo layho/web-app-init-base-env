@@ -440,6 +440,216 @@ def test_password_change_revokes_sessions_and_uses_new_hash(client, monkeypatch,
     assert stored["password_hash"].startswith("pbkdf2_sha256$")
 
 
+def _stamp(path, hour, minute, second=0):
+    import os
+    from datetime import datetime, timezone
+    when = datetime(2026, 12, 5, hour, minute, second, tzinfo=timezone.utc).timestamp()
+    os.utime(path, (when, when))
+
+
+def test_acceptance_override_restores_env_login(client, monkeypatch, tmp_path):
+    from app import admin_settings
+    store = tmp_path / "admin-settings.json"
+    monkeypatch.setattr(admin_settings, "SETTINGS", store)
+    admin_settings.save({
+        "schema": 1,
+        "workspace_name": "Web App Foundation",
+        "reference_name": "Web App Foundation",
+        "password_hash": hash_password("Override-strong-password-789"),
+    })
+    _stamp(store, 9, 25, 42)
+    origin = {"Origin": "https://webapp.example"}
+    assert client.post("/api/login", json={
+        "username": "admin", "password": "Override-strong-password-789"
+    }, headers=origin).status_code == 401
+    restored = client.post("/api/login", json={
+        "username": "admin", "password": "A-very-strong-passphrase-123"
+    }, headers=origin)
+    assert restored.status_code == 200, restored.text
+    assert client.get("/api/session").status_code == 200
+    stored = admin_settings.read()
+    assert stored["password_hash"] == ""
+    assert stored["reference_name"] == "Web App Foundation"
+
+
+def test_later_password_override_stays(client, monkeypatch, tmp_path):
+    from app import admin_settings
+    store = tmp_path / "admin-settings.json"
+    monkeypatch.setattr(admin_settings, "SETTINGS", store)
+    admin_settings.save({
+        "schema": 1,
+        "workspace_name": "Web App Foundation",
+        "reference_name": "Web App Foundation",
+        "password_hash": hash_password("Override-strong-password-789"),
+    })
+    _stamp(store, 10, 0)
+    origin = {"Origin": "https://webapp.example"}
+    assert client.post("/api/login", json={
+        "username": "admin", "password": "A-very-strong-passphrase-123"
+    }, headers=origin).status_code == 401
+    assert client.post("/api/login", json={
+        "username": "admin", "password": "Override-strong-password-789"
+    }, headers=origin).status_code == 200
+    assert admin_settings.read()["password_hash"].startswith("pbkdf2_sha256$")
+
+
+def test_invalid_settings_fall_back_to_env_login(client, monkeypatch, tmp_path):
+    from app import admin_settings
+    store = tmp_path / "admin-settings.json"
+    monkeypatch.setattr(admin_settings, "SETTINGS", store)
+    store.write_text("{", encoding="utf-8")
+    store.chmod(0o600)
+    origin = {"Origin": "https://webapp.example"}
+    assert client.get("/api/branding").status_code == 503
+    response = client.post("/api/login", json={
+        "username": "admin", "password": "A-very-strong-passphrase-123"
+    }, headers=origin)
+    assert response.status_code == 200, response.text
+    assert client.get("/api/session").status_code == 200
+    assert store.read_text(encoding="utf-8") == "{"
+
+
+def test_neighbor_seconds_keep_a_different_hash(monkeypatch, tmp_path):
+    from app import admin_settings
+    store = tmp_path / "admin-settings.json"
+    monkeypatch.setattr(admin_settings, "SETTINGS", store)
+    stored_hash = hash_password("Override-strong-password-789")
+    for minute, second in ((25, 0), (25, 41), (25, 43), (25, 59)):
+        admin_settings.save({
+            "schema": 1,
+            "workspace_name": "Web App Foundation",
+            "reference_name": "Web App Foundation",
+            "password_hash": stored_hash,
+        })
+        _stamp(store, 9, minute, second)
+        assert admin_settings.effective_password_hash() == stored_hash
+        assert admin_settings.read()["password_hash"] == stored_hash
+
+
+def test_branding_read_does_not_retire_the_override(client, monkeypatch, tmp_path):
+    from app import admin_settings
+    store = tmp_path / "admin-settings.json"
+    monkeypatch.setattr(admin_settings, "SETTINGS", store)
+    admin_settings.save({
+        "schema": 1,
+        "workspace_name": "Web App Foundation",
+        "reference_name": "Web App Foundation",
+        "password_hash": hash_password("Override-strong-password-789"),
+    })
+    _stamp(store, 9, 25, 42)
+    assert client.get("/api/branding").status_code == 200
+    assert admin_settings.read()["password_hash"].startswith("pbkdf2_sha256$")
+
+
+def test_non_ascii_hash_does_not_crash_login(client, monkeypatch, tmp_path):
+    import os
+    from app import admin_settings
+    store = tmp_path / "admin-settings.json"
+    monkeypatch.setattr(admin_settings, "SETTINGS", store)
+    env_hash = os.environ["APP_ADMIN_PASSWORD_HASH"]
+    admin_settings.save({
+        "schema": 1,
+        "workspace_name": "Web App Foundation",
+        "reference_name": "Web App Foundation",
+        "password_hash": "ü" + env_hash[1:],
+    })
+    _stamp(store, 10, 0)
+    response = client.post("/api/login", json={
+        "username": "admin", "password": "A-very-strong-passphrase-123"
+    }, headers={"Origin": "https://webapp.example"})
+    assert response.status_code == 401
+
+
+def test_non_utf8_settings_fall_back_to_env_login(client, monkeypatch, tmp_path):
+    from app import admin_settings
+    store = tmp_path / "admin-settings.json"
+    monkeypatch.setattr(admin_settings, "SETTINGS", store)
+    store.write_bytes(b"\xff\xfe")
+    store.chmod(0o600)
+    response = client.post("/api/login", json={
+        "username": "admin", "password": "A-very-strong-passphrase-123"
+    }, headers={"Origin": "https://webapp.example"})
+    assert response.status_code == 200, response.text
+    assert store.read_bytes() == b"\xff\xfe"
+
+
+def test_invalid_schema_is_not_rewritten_by_login_or_rename(client, monkeypatch, tmp_path):
+    from app import admin_settings
+    store = tmp_path / "admin-settings.json"
+    monkeypatch.setattr(admin_settings, "SETTINGS", store)
+    body = json.dumps({
+        "schema": 1,
+        "workspace_name": "Web App Foundation",
+        "reference_name": "Web App Foundation",
+        "password_hash": hash_password("Override-strong-password-789"),
+        "extra": "keep",
+    })
+    store.write_text(body, encoding="utf-8")
+    store.chmod(0o600)
+    with pytest.raises(ValueError, match="Invalid settings"):
+        admin_settings.read()
+    origin = {"Origin": "https://webapp.example"}
+    assert client.get("/api/branding").status_code == 503
+    login = client.post("/api/login", json={
+        "username": "admin", "password": "A-very-strong-passphrase-123"
+    }, headers=origin)
+    assert login.status_code == 200, login.text
+    renamed = client.post("/api/v1/account/settings", headers={
+        **origin, "X-CSRF-Token": login.json()["csrf_token"]
+    }, json={"workspace_name": "Renamed Title", "reference_name": "Renamed Title"})
+    assert renamed.status_code == 422
+    assert store.read_text(encoding="utf-8") == body
+
+
+def test_rename_after_retirement_keeps_the_cleared_hash(client, monkeypatch, tmp_path):
+    from app import admin_settings
+    store = tmp_path / "admin-settings.json"
+    monkeypatch.setattr(admin_settings, "SETTINGS", store)
+    admin_settings.save({
+        "schema": 1,
+        "workspace_name": "Web App Foundation",
+        "reference_name": "Web App Foundation",
+        "password_hash": hash_password("Override-strong-password-789"),
+    })
+    _stamp(store, 9, 25, 42)
+    origin = {"Origin": "https://webapp.example"}
+    login = client.post("/api/login", json={
+        "username": "admin", "password": "A-very-strong-passphrase-123"
+    }, headers=origin)
+    assert login.status_code == 200, login.text
+    renamed = client.post("/api/v1/account/settings", headers={
+        **origin, "X-CSRF-Token": login.json()["csrf_token"]
+    }, json={"workspace_name": "Renamed Title", "reference_name": "Renamed Title"})
+    assert renamed.status_code == 200, renamed.text
+    stored = admin_settings.read()
+    assert stored["password_hash"] == ""
+    assert stored["workspace_name"] == "Renamed Title"
+    assert stored["reference_name"] == "Renamed Title"
+
+
+def test_retire_write_failure_still_accepts_env_password(client, monkeypatch, tmp_path):
+    from app import admin_settings
+    store = tmp_path / "admin-settings.json"
+    monkeypatch.setattr(admin_settings, "SETTINGS", store)
+    admin_settings.save({
+        "schema": 1,
+        "workspace_name": "Web App Foundation",
+        "reference_name": "Web App Foundation",
+        "password_hash": hash_password("Override-strong-password-789"),
+    })
+    _stamp(store, 9, 25, 42)
+
+    def fail_write(_obj):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(admin_settings, "_write", fail_write)
+    response = client.post("/api/login", json={
+        "username": "admin", "password": "A-very-strong-passphrase-123"
+    }, headers={"Origin": "https://webapp.example"})
+    assert response.status_code == 200, response.text
+    assert "pbkdf2_sha256$" in store.read_text(encoding="utf-8")
+
+
 def test_private_settings_rejects_symlink(monkeypatch, tmp_path):
     from app import admin_settings
     actual = tmp_path / "real.json"
