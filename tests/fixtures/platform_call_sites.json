@@ -194,6 +194,9 @@
   "result = subprocess.check_output(",
   "result = subprocess.check_output([\"gh\", *args], text=True, env=github_environment())"
  ],
+ "scripts/recover_context.py": [
+  "return subprocess.check_output("
+ ],
  "scripts/sync_development_tasks.py": [
   "subprocess.Popen([sys.executable, \"-m\", \"scripts.sync_development_tasks\", \"--active\", str(fd)],",
   "subprocess.Popen([sys.executable, \"-m\", \"scripts.sync_development_tasks\", \"--force\" if full else \"--now\"],"

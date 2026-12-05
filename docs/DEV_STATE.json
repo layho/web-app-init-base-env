@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "generated_at": "2026-12-05T00:40:00+08:00",
+  "version": "V0.8.0",
+  "current_task": "W04-A 会话持久化与恢复索引",
+  "branches": {
+    "main": "17a4daf1c72d3e05abf088bb7010b2678a42e836",
+    "preview": "b3f8f516897a188aa5dafbf50bef6b3c1af16839"
+  },
+  "open_prs": [
+    {
+      "number": 334,
+      "head": "2a2264d9cb19",
+      "package": "W09-A/B",
+      "state": "macci_queue"
+    }
+  ],
+  "next_steps": [
+    "W09-A/B MacCI 通过并合并",
+    "现场验收：预览候选 4eca4b25 健康就绪后浏览器验收并核对发布器发布 main",
+    "W04-A 交付后按依赖继续 W06/W07/W08/W10/W11/W12/W13/W15/W16"
+  ],
+  "blockers": [],
+  "acceptance": {
+    "base_acceptance_issues": [
+      325,
+      328,
+      335
+    ],
+    "state": "chain_publishing",
+    "evidence": "issues/325/328/335 与发布器日志"
+  },
+  "evidence_links": {
+    "master_plan": "https://github.com/layho/web-app-init-base-env/issues/279",
+    "release_plan": "docs/RELEASE_PLAN.md",
+    "w00_reconciliation": "docs/v080/00-w00-reconciliation.md",
+    "checkpoints": "issue comments on #298/#299/#300/#301/#302/#306"
+  }
+}
