@@ -60,7 +60,7 @@ def require_origin(request: Request):
 def login(request: Request, response: Response, db: Session, username: str, password: str):
     require_origin(request)
     expected_user = os.getenv("APP_ADMIN_USERNAME", "admin")
-    encoded = admin_settings.read()["password_hash"] or os.getenv("APP_ADMIN_PASSWORD_HASH", "")
+    encoded = admin_settings.effective_password_hash() or os.getenv("APP_ADMIN_PASSWORD_HASH", "")
     if not encoded:
         raise HTTPException(503, "Admin password hash not configured")
     # The ASGI server determines the client using its trusted proxy settings.
