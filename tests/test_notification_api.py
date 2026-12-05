@@ -160,7 +160,9 @@ def test_takeover_forwards_only_the_project_summary(client, monkeypatch):
     assert refused.status_code == 200
     assert seen == {"scope": "application", "endpoint": "execution/sessions/takeover",
                     "data": {"execution": 4}, "allow_list": False}
-    assert client.post("/api/sessions/messages", headers=headers).status_code == 404
+    # /api/sessions/messages is a read-only (GET) history endpoint; a POST
+    # is refused by the method check (404 on older routers, 405 now).
+    assert client.post("/api/sessions/messages", headers=headers).status_code in (404, 405)
     monkeypatch.setattr("app.agent_pool.call", lambda *args, **kwargs: ["not-an-object"])
     assert client.post("/api/sessions/takeover?execution=4", headers=headers).status_code == 503
 
