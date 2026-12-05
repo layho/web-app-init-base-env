@@ -76,3 +76,39 @@ def test_migration_plan_is_data_only_and_scoped():
     assert plan["backup_existing"]["paths"] == [
         "/private/var/db/app-environments/panel/panel-main"]
     assert plan["plan"]["environments"]["preview"]["workspace"] == "panel-preview"
+
+
+def test_apply_plan_dry_run_blocks_and_journal(tmp_path):
+    import json as _json
+    plan = d.apply_plan(META, tmp_path / "root", dry_run=True)
+    assert plan["dry_run"] is True
+    assert plan["blocked"]  # database/domain/service steps are honestly blocked
+    assert all(step["status"] == "planned" for step in plan["applied"])
+    # A real apply without the privileged callable must refuse, never pretend.
+    with pytest.raises(d.PlanError, match="privileged"):
+        d.apply_plan(META, tmp_path / "root", dry_run=False)
+
+
+def test_apply_plan_idempotent_with_privileged_callable(tmp_path):
+    root = tmp_path / "root"
+    calls = []
+    def provision(paths):
+        calls.append(paths)
+        for path in paths:
+            from pathlib import Path
+            Path(path).mkdir(parents=True, exist_ok=True)
+    base = tmp_path / "environments"
+    first = d.apply_plan(META, root, dry_run=False, provision_directories=provision,
+                         environment_base=base)
+    assert first["blocked"]  # database/domain/service stay honestly blocked
+    assert any("database" in item for item in first["blocked"])
+    assert first["dry_run"] is False
+    assert len(calls) == 2
+    journal = first["journal"]
+    second = d.apply_plan(META, root, dry_run=False, provision_directories=provision,
+                          environment_base=base)
+    assert second["applied"] == []  # every completed step is skipped
+    assert len(calls) == 2
+    import json
+    data = json.loads(open(journal).read())
+    assert data["completed"] and data["compensation"]

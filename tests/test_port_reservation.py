@@ -1,0 +1,60 @@
+"""W10-C port reservation tests: atomic reserve, conflict, release, inventory."""
+import stat
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy" / "app-init"))
+import port_reservation as p
+
+
+def free_port():
+    import socket
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def test_reserve_conflict_and_release(tmp_path):
+    port = free_port()
+    reserved = p.reserve(tmp_path, port, "panel", "preview")
+    assert reserved["port"] == port and reserved["app"] == "panel"
+    assert p.reservation(tmp_path, port)["environment"] == "preview"
+    # idempotent for the same owner
+    assert p.reserve(tmp_path, port, "panel", "preview") == reserved
+    # other applications are refused
+    with pytest.raises(p.PortError, match="reserved by panel"):
+        p.reserve(tmp_path, port, "other", "preview")
+    with pytest.raises(p.PortError, match="another application"):
+        p.release(tmp_path, port, "other")
+    assert p.release(tmp_path, port, "panel") is True
+    assert p.reservation(tmp_path, port) is None
+
+
+def test_listening_port_is_refused(tmp_path):
+    import socket
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        with pytest.raises(p.PortError, match="already listening"):
+            p.reserve(tmp_path, port, "panel", "main")
+
+
+def test_reservation_file_is_private(tmp_path):
+    port = free_port()
+    p.reserve(tmp_path, port, "panel", "preview", now=100)
+    entry = tmp_path / "port-reservations" / f"{port}.json"
+    assert stat.S_IMODE(entry.stat().st_mode) == 0o600
+    items = p.inventory(tmp_path)
+    assert items and items[0]["port"] == port and items[0]["listening"] is False
+
+
+def test_invalid_inputs(tmp_path):
+    with pytest.raises(p.PortError, match="range"):
+        p.reserve(tmp_path, 80, "panel", "preview")
+    with pytest.raises(p.PortError, match="label"):
+        p.reserve(tmp_path, free_port(), "", "preview")
+    with pytest.raises(p.PortError, match="environment"):
+        p.reserve(tmp_path, free_port(), "panel", "staging")

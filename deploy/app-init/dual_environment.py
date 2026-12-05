@@ -12,12 +12,14 @@ a projection of the production domain into a separate pre- namespace.
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
 DOMAIN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?){1,}\Z")
 LABEL = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\Z")
 SCHEMA = 1
+ENVIRONMENT_BASE = Path("/private/var/db/app-environments")
 PORT_GAP = 1000
 
 
@@ -141,3 +143,83 @@ def migration_plan(meta):
         "plan": plan,
         "generated_at": now,
     }
+
+
+def inventory_existing_state(meta, root, environment_base=None):
+    """Read-only actual-state inventory for the apply gate: never claims what
+    it cannot observe, and blocks on real facts (occupied ports, missing dirs)."""
+    base = Path(environment_base or ENVIRONMENT_BASE)
+    plan = environment_plan(meta)
+    import port_reservation  # staged beside this module
+    entries = {"plan": plan, "workspaces": {}, "ports": {}, "blocked": []}
+    for name in ("main", "preview"):
+        environment = plan["environments"][name]
+        workspace = base / plan["repository"].split("/")[-1] / environment["workspace"]
+        entries["workspaces"][name] = {"path": str(workspace), "exists": workspace.is_dir()}
+        reserved = port_reservation.reservation(root, environment["port"])
+        entries["ports"][name] = {"port": environment["port"], "reserved": reserved is not None,
+                                  "listening": port_reservation.occupied(environment["port"])}
+        if reserved is None and port_reservation.occupied(environment["port"]):
+            entries["blocked"].append(f"{name} port {environment['port']} is already listening")
+        if reserved is not None and reserved.get("app") != meta["label"]:
+            entries["blocked"].append(
+                f"{name} port {environment['port']} is reserved by {reserved.get('app')}")
+    return entries
+
+
+def apply_plan(meta, root, *, dry_run=True, provision_directories=None, environment_base=None):
+    """Journaled apply: filesystem steps execute through an injected callable
+    (the maintenance service in production); database/role, domain and service
+    steps are reported as blocked instead of being pretended. Every completed
+    step is journaled with its compensation."""
+    base = Path(environment_base or ENVIRONMENT_BASE)
+    plan = environment_plan(meta)
+    inventory = inventory_existing_state(meta, root, environment_base=base)
+    if inventory["blocked"]:
+        return {"schema": 1, "applied": [], "blocked": inventory["blocked"], "dry_run": dry_run}
+    journal_path = Path(root) / "apply-journal.json"
+    try:
+        journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        journal = {"schema": 1, "label": meta["label"], "completed": {}, "compensation": []}
+    applied = []
+    for name in ("main", "preview"):
+        environment = plan["environments"][name]
+        step = f"workspace:{environment['workspace']}"
+        if journal["completed"].get(step) == "done":
+            continue
+        if dry_run:
+            applied.append({"step": step, "status": "planned"})
+            continue
+        if provision_directories is None:
+            raise PlanError("apply requires the privileged provision callable")
+        paths = [str(base / plan['repository'].split('/')[-1] / environment['workspace'])]
+        provision_directories(paths)
+        journal["completed"][step] = "done"
+        journal["compensation"].append({"step": step, "action": "remove_directories", "paths": paths})
+        applied.append({"step": step, "status": "done"})
+    for name in ("main", "preview"):
+        environment = plan["environments"][name]
+        reserve_step = f"port:{environment['port']}"
+        if journal["completed"].get(reserve_step) == "done":
+            continue
+        if dry_run:
+            applied.append({"step": reserve_step, "status": "planned"})
+            continue
+        import port_reservation
+        port_reservation.reserve(root, environment["port"], meta["label"], name)
+        journal["completed"][reserve_step] = "done"
+        journal["compensation"].append({"step": reserve_step, "action": "release_port", "port": environment["port"]})
+        applied.append({"step": reserve_step, "status": "done"})
+    Path(root).mkdir(mode=0o700, parents=True, exist_ok=True)
+    staged = journal_path.with_name(journal_path.name + ".staging")
+    staged.write_text(json.dumps(journal, ensure_ascii=False, indent=2) + "\n")
+    os.chmod(staged, 0o600)
+    staged.replace(journal_path)
+    blocked = [
+        "database/role provisioning requires the authorized host window",
+        "domain authorization requires explicit approval",
+        "service installation requires the authorized host window",
+    ]
+    return {"schema": 1, "applied": applied, "blocked": blocked, "dry_run": dry_run,
+            "journal": str(journal_path)}
