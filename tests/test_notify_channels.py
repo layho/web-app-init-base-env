@@ -337,3 +337,38 @@ def test_rows_of_disabled_channels_are_cancelled_not_pending(db):
     assert row["state"] == "cancelled"
     # A cancelled row is never picked up again.
     assert c.process_outbox(database, Path(os.environ["NOTIFY_STATE_DIR"])) == []
+
+
+def test_vault_deployed_secret_is_the_channel_credential(db, tmp_path, monkeypatch):
+    """End to end: the vault deploys the secret to the channel's consumer path
+    and the delivery path reads exactly that file (no second copy)."""
+    import time as time_module
+    import sys
+    from pathlib import Path as P
+    sys.path.insert(0, str(P(__file__).resolve().parents[1] / "deploy" / "app-init"))
+    import credentials
+    database, web, other = db
+    c.ensure_schema(database)
+    state = Path(os.environ["NOTIFY_STATE_DIR"])
+    consumer = c.secret_path(state, "web", "preview", "wecom")
+    consumer.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    monkeypatch.setenv("CREDENTIAL_TEST", "1")
+    monkeypatch.setattr(credentials, "SLOT_ROOT", tmp_path / "vault")
+    credentials.initialize({"notify_wecom": [{
+        "kind": "token_file", "path": str(consumer), "activate": "atomic_replace",
+        "owner_uid": os.getuid()}]})
+    credentials.store("notify_wecom", "wecom-end-to-end-key", 0, "trusted-entry")
+    assert c.read_secret(state, "web", "preview", "wecom") == "wecom-end-to-end-key"
+    n.set_subscription(database, web, "macci_failed", enabled=True)
+    n.record(database, "web", "preview", "macci_failed", "t", "b", "run:vault", now=int(time_module.time()))
+    c.register(database, web, "wecom", "群", {"recipients": ["layho"]})
+    c.enqueue(database, 1)
+    seen = {}
+    monkeypatch.setattr(c, "wecom_send",
+                        lambda key, recipients, title, body: seen.update(key=key, recipients=recipients))
+    results = c.process_outbox(database, state)
+    assert results and results[0][1] == "delivered"
+    assert seen["key"] == "wecom-end-to-end-key"
+    # Only the vault-owned consumer file exists; the vault keeps the single copy.
+    secrets_dir = state / "notification-secrets"
+    assert [item.name for item in secrets_dir.iterdir()] == [consumer.name]
