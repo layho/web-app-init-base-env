@@ -57,9 +57,16 @@ SYSTEM_SERVICES = {
     "hostops": "com.layho.hostops.agent",
 }
 RESTARTABLE = frozenset(SYSTEM_SERVICES)
-COMPONENTS = ("agent-runtime", "agent-socket", "host-services")
+COMPONENTS = ("agent-runtime", "agent-socket", "host-services", "credentials")
 ACTIONS = ("diagnostics", "service_restart", "agent_runtime_switch", "agent_runtime_rollback",
-           "health_check", "permission_repair")
+           "health_check", "permission_repair",
+           "credential_status", "credential_store", "credential_verify", "credential_disable")
+CREDENTIAL_FIELDS = {
+    "credential_status": ("slot",),
+    "credential_verify": ("slot",),
+    "credential_disable": ("slot", "reason"),
+    "credential_store": ("slot", "value", "expected_generation", "source"),
+}
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -69,8 +76,9 @@ SHA = re.compile(r"[0-9a-f]{64}\Z")
 MAINTENANCE_FILES = (
     "deploy/agent_service/install.py",
     "deploy/agent_service/macos_executor.py",
+    "deploy/app-init/credentials.py",
 )
-MAINTENANCE_DIGEST = "eae24d880b0e47248fb26e1b47f623569e68f9f2afb7310a87f51c413dd3ee6a"
+MAINTENANCE_DIGEST = "268cb9334da6ebbf2ee1025bf2f47a42e104c3e770e15bdc800d4829fd73ed34"
 PLIST_DIGEST = "b02ddb47cda9f22f46f9ca6bd2f49b66ebd3c5b57834e9869533197eb758b2a0"
 
 
@@ -277,8 +285,9 @@ def _permission_repair(component):
     raise MaintenanceError(f"unapproved permission step: {step}")
 
 
-def execute(action, component, policy, *, root=STATE_ROOT):
+def execute(action, component, policy, *, root=STATE_ROOT, fields=None):
     """Dispatch one fixed action; every step stays inside the whitelist."""
+    fields = fields or {}
     if action == "diagnostics":
         return {"services": [_bounded_launchctl_print(label) for label in SYSTEM_SERVICES.values()]}
     if action == "health_check":
@@ -299,21 +308,36 @@ def execute(action, component, policy, *, root=STATE_ROOT):
         return _runtime_switch(policy, "", rollback=True)
     if action == "permission_repair":
         return _permission_repair(component)
+    if action in CREDENTIAL_FIELDS:
+        import credentials as credential_vault  # staged beside this module
+        if action == "credential_status":
+            return credential_vault.status(fields.get("slot"))
+        if action == "credential_store":
+            return credential_vault.store(fields["slot"], fields["value"],
+                                          fields["expected_generation"], fields["source"])
+        if action == "credential_verify":
+            return credential_vault.verify(fields["slot"], [])
+        if action == "credential_disable":
+            return credential_vault.disable(fields["slot"], fields["reason"])
     raise MaintenanceError(f"action not implemented: {action}")
 
 
 def validate_request(request, peer_uid, policy, now=None):
     """Fail closed on identity, scope, freshness; replay is ledger-enforced."""
     now = int(time.time()) if now is None else int(now)
-    required = {"schema", "transaction_id", "action", "component", "created_at",
-                "expires_at", "policy_version", "nonce"}
-    if not isinstance(request, dict) or set(request) != required or request["schema"] != 1:
+    base = {"schema", "transaction_id", "action", "component", "created_at",
+            "expires_at", "policy_version", "nonce"}
+    if not isinstance(request, dict) or not set(request).issuperset(base) or request.get("schema") != 1:
+        raise MaintenanceError("invalid request shape")
+    action = request["action"]
+    extras = tuple(CREDENTIAL_FIELDS.get(action, ()))
+    if set(request) != base | set(extras):
         raise MaintenanceError("invalid request shape")
     if peer_uid not in policy["authorized_uids"]:
         raise MaintenanceError("requesting identity is not authorized")
     if request["policy_version"] != policy["version"]:
         raise MaintenanceError("policy version mismatch")
-    action, component = request["action"], request["component"]
+    component = request["component"]
     if action not in policy["actions"] or action not in ACTIONS:
         raise MaintenanceError("action is not authorized")
     if component not in policy["components"] or component not in COMPONENTS:
@@ -335,13 +359,39 @@ def validate_request(request, peer_uid, policy, now=None):
         raise MaintenanceError("permission repair targets agent-socket only")
     if action in {"diagnostics", "health_check"} and component != "host-services":
         raise MaintenanceError("diagnostics target host-services only")
-    return action, component
+    fields = {}
+    if action in CREDENTIAL_FIELDS:
+        if component != "credentials":
+            raise MaintenanceError("credential actions target credentials only")
+        slot = request.get("slot")
+        if slot not in ("web_pat", "forge_pat", "macci_pat"):
+            raise MaintenanceError("unknown credential slot")
+        fields["slot"] = slot
+        if action == "credential_store":
+            value = request.get("value")
+            if not isinstance(value, str) or not 20 <= len(value) <= 300:
+                raise MaintenanceError("invalid credential value")
+            expected = request.get("expected_generation")
+            if expected is not None and (type(expected) is not int or expected < 0):
+                raise MaintenanceError("invalid expected generation")
+            source = request.get("source")
+            if not isinstance(source, str) or not source or len(source) > 120:
+                raise MaintenanceError("invalid credential source")
+            fields.update({"value": value, "expected_generation": expected, "source": source})
+        if action == "credential_disable":
+            reason = request.get("reason")
+            if not isinstance(reason, str) or not reason or len(reason) > 120:
+                raise MaintenanceError("invalid disable reason")
+            fields["reason"] = reason
+    elif any(key in request for key in ("slot", "value", "expected_generation", "source", "reason")):
+        raise MaintenanceError("credential fields are not allowed for this action")
+    return action, component, fields
 
 
 def serve_request(request, peer_uid, *, root=STATE_ROOT):
     """Validate, execute once and audit. Duplicate ids are rejected atomically."""
     policy = read_policy(root)
-    action, component = validate_request(request, peer_uid, policy)
+    action, component, fields = validate_request(request, peer_uid, policy)
     db = open_ledger(root)
     try:
         db.execute(
@@ -354,7 +404,7 @@ def serve_request(request, peer_uid, *, root=STATE_ROOT):
         db.close()
         raise MaintenanceError("transaction id was already used")
     try:
-        result = execute(action, component, policy, root=root)
+        result = execute(action, component, policy, root=root, fields=fields)
         status, detail = "completed", ""
     except MaintenanceError as error:
         result, status, detail = None, "refused", str(error)
@@ -470,8 +520,11 @@ def stage_maintenance(source, digest):
     observed, files = _artifact(source, MAINTENANCE_FILES)
     if digest != MAINTENANCE_DIGEST or observed != MAINTENANCE_DIGEST:
         raise MaintenanceError("maintenance source digest does not match the reviewed pin")
+    entries = dict(files)
+    entries["maintenance.py"] = (source / "deploy/app-init/maintenance.py").read_bytes()
+    entries["credentials.py"] = (source / "deploy/app-init/credentials.py").read_bytes()
     MAINTENANCE_ROOT.mkdir(mode=0o755, parents=True, exist_ok=True)
-    for relative, content in files.items():
+    for relative, content in entries.items():
         target = MAINTENANCE_ROOT / relative
         target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)

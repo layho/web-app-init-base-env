@@ -24,9 +24,13 @@ def make_policy(root, uids=()):
     return policy
 
 
+_TID = [0]
+
+
 def make_request(**overrides):
+    _TID[0] += 1
     payload = {"schema": 1,
-               "transaction_id": "%08x-%04x-%04x-%04x-%012x" % (123, 456, 789, 0, 1),
+               "transaction_id": "%08x-%04x-%04x-%04x-%012x" % (123, 456, 789, 0, _TID[0]),
                "action": "diagnostics", "component": "host-services",
                "created_at": int(time.time()) - 10, "expires_at": int(time.time()) + 60,
                "policy_version": 1, "nonce": "n" * 16}
@@ -82,10 +86,11 @@ def test_serve_request_executes_once_and_blocks_replay(tmp_path, monkeypatch):
     make_policy(root, uids=[501])
     calls = []
     monkeypatch.setattr(m, "execute", lambda action, component, policy, **kw: calls.append(action) or {"ok": True})
-    first = m.serve_request(make_request(), 501, root=root)
+    fixed_id = "%08x-%04x-%04x-%04x-%012x" % (1, 2, 3, 4, 5)
+    first = m.serve_request(make_request(transaction_id=fixed_id), 501, root=root)
     assert first["accepted"] is True and first["status"] == "completed"
     with pytest.raises(m.MaintenanceError, match="already used"):
-        m.serve_request(make_request(), 501, root=root)
+        m.serve_request(make_request(transaction_id=fixed_id), 501, root=root)
     db = sqlite3.connect(str(m.ledger_path(root)))
     assert db.execute("SELECT status FROM transactions").fetchone()[0] == "completed"
     assert db.execute("SELECT COUNT(*) FROM audits").fetchone()[0] == 1
@@ -144,3 +149,28 @@ def test_runtime_switch_refuses_without_authorized_digest(tmp_path):
     policy = m.read_policy(root)
     with pytest.raises(m.MaintenanceError, match="no authorized agent runtime digest"):
         m.execute("agent_runtime_switch", "agent-runtime", policy, root=root)
+
+
+def test_credential_store_through_daemon_roundtrip(tmp_path, monkeypatch):
+    import credentials as vault
+    monkeypatch.setenv("CREDENTIAL_TEST", "1")
+    monkeypatch.setattr(vault, "SLOT_ROOT", tmp_path / "vault")
+    consumer = tmp_path / "web.token"
+    vault.initialize({"web_pat": [{"path": str(consumer), "owner_uid": os.getuid(),
+                                   "kind": "token_file", "activate": "atomic_replace"}]})
+    root = tmp_path / "state"
+    make_policy(root, uids=[501])
+    token = "github_pat_" + "A" * 82
+    stored = m.serve_request(make_request(
+        action="credential_store", component="credentials", slot="web_pat",
+        value=token, expected_generation=None, source="trusted-entry"), 501, root=root)
+    assert stored["accepted"] is True, stored
+    assert consumer.read_text() == token
+    status = m.serve_request(make_request(
+        action="credential_status", component="credentials", slot="web_pat"), 501, root=root)
+    assert status["accepted"] is True
+    assert status["result"]["web_pat"]["generation"] == 1
+    # A credential action outside the credentials component is refused.
+    with pytest.raises(m.MaintenanceError, match="target credentials only"):
+        m.validate_request(make_request(action="credential_status", component="host-services",
+                                        slot="web_pat"), 501, m.read_policy(root))

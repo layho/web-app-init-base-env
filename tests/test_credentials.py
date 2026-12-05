@@ -1,0 +1,100 @@
+"""W09-B1 credential vault tests: CAS generations, consumers, rollback, revocation."""
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy" / "app-init"))
+import credentials as c
+
+TOKEN = "github_pat_" + "A" * 82  # matches the fine-grained PAT format
+
+
+@pytest.fixture(autouse=True)
+def test_vault(monkeypatch, tmp_path):
+    monkeypatch.setenv("CREDENTIAL_TEST", "1")
+    monkeypatch.setattr(c, "SLOT_ROOT", tmp_path / "vault")
+    c.initialize({})
+    yield tmp_path
+    monkeypatch.undo()
+
+
+def test_initialize_and_status_projection(test_vault):
+    for slot in c.EXTERNAL_SLOTS:
+        assert c.status(slot)[slot]["generation"] == 0
+        assert c.status(slot)[slot]["verified"] == "unknown"
+    assert set(c.status()) == set(c.EXTERNAL_SLOTS)
+    assert "value" not in str(c.status())
+
+
+def test_store_first_generation_and_unchanged_digest(test_vault):
+    result = c.store("web_pat", TOKEN, None, "trusted-entry")
+    assert result["status"] == "stored" and result["generation"] == 1
+    assert c.status("web_pat")["web_pat"]["generation"] == 1
+    same = c.store("web_pat", TOKEN, 1, "trusted-entry")
+    assert same["status"] == "unchanged"
+    with pytest.raises(c.CredentialError, match="generation mismatch"):
+        c.store("web_pat", TOKEN, 0, "trusted-entry")
+    with pytest.raises(c.CredentialError, match="format"):
+        c.store("forge_pat", "not-a-token", None, "trusted-entry")
+
+
+def test_store_deploys_consumers_and_rolls_back_on_failure(test_vault, monkeypatch):
+    first = test_vault / "consumer1.token"
+    broken = test_vault / "consumer2.token"
+    entry = c.read_registry()
+    entry["slots"]["macci_pat"]["consumers"] = [
+        {"path": str(first), "owner_uid": os.getuid(), "kind": "token_file", "activate": "atomic_replace"},
+        {"path": str(broken), "owner_uid": os.getuid(), "kind": "token_file", "activate": "atomic_replace"},
+    ]
+    c.write_registry(entry)
+    # Make the second consumer path un-deployable: it is a directory.
+    broken.mkdir()
+    with pytest.raises(c.CredentialError, match="activation failed"):
+        c.store("macci_pat", TOKEN, None, "trusted-entry")
+    assert not first.exists()  # first store failure removes partial deployments
+    assert c.status("macci_pat")["macci_pat"]["generation"] == 0
+
+
+def test_store_second_generation_keeps_previous_and_replaces_consumer(test_vault):
+    consumer = test_vault / "web.token"
+    entry = c.read_registry()
+    entry["slots"]["web_pat"]["consumers"] = [
+        {"path": str(consumer), "owner_uid": os.getuid(), "kind": "token_file", "activate": "atomic_replace"}]
+    c.write_registry(entry)
+    assert c.store("web_pat", TOKEN, None, "trusted-entry")["status"] == "stored"
+    assert consumer.read_text() == TOKEN
+    second = "github_pat_" + "B" * 82
+    assert c.store("web_pat", second, 1, "trusted-entry")["generation"] == 2
+    assert consumer.read_text() == second
+    assert c.status("web_pat")["web_pat"]["generation"] == 2
+
+
+def test_disable_removes_consumers_and_blocks_store(test_vault):
+    consumer = test_vault / "forge.token"
+    entry = c.read_registry()
+    entry["slots"]["forge_pat"]["consumers"] = [
+        {"path": str(consumer), "owner_uid": os.getuid(), "kind": "token_file", "activate": "atomic_replace"}]
+    c.write_registry(entry)
+    c.store("forge_pat", TOKEN, None, "trusted-entry")
+    assert consumer.exists()
+    result = c.disable("forge_pat", "operator revocation")
+    assert result["status"] == "disabled" and not consumer.exists()
+    assert c.status("forge_pat")["forge_pat"]["disabled"] is True
+    with pytest.raises(c.CredentialError, match="disabled"):
+        c.store("forge_pat", "github_pat_" + "C" * 82, None, "trusted-entry")
+    assert c.disable("forge_pat", "again")["status"] == "already_disabled"
+
+
+def test_tampered_registry_is_rejected(test_vault):
+    path = c.registry_path()
+    data = path.read_text().replace('"generation": 0', '"generation": "zero"')
+    path.write_text(data)
+    with pytest.raises(c.CredentialError, match="invalid credential"):
+        c.read_registry()
+
+
+def test_verify_without_stored_credential_refuses(test_vault):
+    with pytest.raises(c.CredentialError, match="no stored credential"):
+        c.verify("web_pat", [])
