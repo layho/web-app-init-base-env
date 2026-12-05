@@ -344,3 +344,38 @@ def test_authorize_prepares_state_before_the_service_boots(tmp_path, monkeypatch
     assert calls[:3] == ["stage", "bootstrap", "service"]
     assert calls.index("service") < calls.index("health")
     assert digest["authorized_uids"][:2] == [0, 501] or 501 in digest["authorized_uids"]
+
+
+def test_environment_backup_and_restore_drill(tmp_path, monkeypatch):
+    """Backup -> mutate -> restore -> verify is the recorded recovery drill."""
+    root = tmp_path / "state"
+    policy = m.default_policy([501], 501)
+    policy["actions"] = sorted(set(policy["actions"]) | {"environment_backup", "environment_restore"})
+    m.bootstrap_state(root, policy)
+    policy = m.read_policy(root)
+    now = int(time.time())
+    monkeypatch.setattr(m, "ENVIRONMENT_ROOT", tmp_path / "environments")
+    workspace = tmp_path / "environments/panel/panel-main"
+    workspace.mkdir(parents=True)
+    (workspace / "app.txt").write_text("original")
+    backup_request = _environment_request(root, "environment_backup", label="panel",
+                                          environment="main", paths=[str(workspace)])
+    _, _, fields = m.validate_request(backup_request, 501, policy, now=now)
+    backup = m._environment_backup(fields)["backups"][0]
+    assert Path(backup).is_dir()
+    # Mutate the workspace, then restore the verified backup.
+    (workspace / "app.txt").write_text("mutated")
+    (workspace / "stray.txt").write_text("x")
+    restore_request = _environment_request(root, "environment_restore", label="panel",
+                                           environment="main", paths=[str(workspace)],
+                                           backup=backup)
+    _, _, fields = m.validate_request(restore_request, 501, policy, now=now)
+    result = m._environment_restore(fields)
+    assert (workspace / "app.txt").read_text() == "original"
+    assert not (workspace / "stray.txt").exists()
+    assert result["restored"] == [str(workspace)]
+    # A restore source outside the application root is refused.
+    with pytest.raises(m.MaintenanceError, match="escapes"):
+        m.validate_request(_environment_request(root, "environment_restore", label="panel",
+                                                environment="main", paths=[str(workspace)],
+                                                backup="/etc"), 501, policy, now=now)
