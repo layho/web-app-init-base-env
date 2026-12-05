@@ -224,7 +224,8 @@ def store(slot, value, expected_generation, source):
 
 
 def verify(slot, consumers):
-    """Real read-only probe against api.github.com/user; never a fake scope."""
+    """Real read-only probe for GitHub PAT slots; notification secrets are
+    verified by their channel test delivery, never by a GitHub probe."""
     if slot not in EXTERNAL_SLOTS:
         raise CredentialError("slot is not an external PAT slot")
     data = read_registry()
@@ -232,6 +233,12 @@ def verify(slot, consumers):
     if not entry["generation"]:
         raise CredentialError("slot has no stored credential")
     secret = secret_path(slot, entry["generation"]).read_text().strip()
+    if slot not in GITHUB_SLOTS:
+        # The channel test delivery is the authoritative verification; a
+        # GitHub probe against an SMTP password would be a false signal.
+        entry["verified"] = "stored"
+        write_registry(data)
+        return {"slot": slot, "generation": entry["generation"], "verified": "stored"}
     request = Request("https://api.github.com/user",
                       headers={"Authorization": "Bearer " + secret,
                                "Accept": "application/vnd.github+json",
