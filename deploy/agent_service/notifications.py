@@ -127,6 +127,14 @@ def record(db, project, environment, event, title, body, identity, *, now=None):
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
         (project, environment, event, severity_of(event), title[:200], body[:2000], key, now),
     )
+    try:
+        try:
+            from .notify_channels import enqueue
+        except ImportError:  # top-level import in isolated tests
+            from notify_channels import enqueue
+        enqueue(db, cursor.lastrowid)
+    except Exception:
+        pass  # channel enrollment is best-effort; the in-app store is unaffected
     return cursor.lastrowid
 
 
