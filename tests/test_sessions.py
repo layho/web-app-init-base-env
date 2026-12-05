@@ -1,5 +1,6 @@
 """W04-B session index tests: record, checkpoints, takeover summary, isolation."""
 import sqlite3
+import time
 import sys
 from pathlib import Path
 
@@ -119,3 +120,38 @@ def test_takeover_summary_includes_recent_public_messages(db):
     summary = s.takeover_summary(database, Principal(), 1)
     assert summary["recent_messages"][-1]["kind"] == "reply"
     assert summary["cursor"] >= 1
+
+
+def test_events_are_idempotent_with_associations(db):
+    database = db
+    s.upsert_session(database, 1, "sess-e", "agent-1")
+    head = "a" * 40
+    first = s.message(database, 1, "agent", "reply", "完成", event_id="ev-1", head=head, pull=42, receipt="macci-ok")
+    duplicate = s.message(database, 1, "agent", "reply", "完成", event_id="ev-1", head=head, pull=42, receipt="macci-ok")
+    assert first["cursor"] == duplicate["cursor"]
+    rows = s.messages(database, 1)["messages"]
+    assert len(rows) == 1
+    assert rows[0]["head"] == head and rows[0]["pull"] == 42 and rows[0]["receipt"] == "macci-ok"
+    with pytest.raises(s.SessionsError):
+        s.message(database, 1, "agent", "reply", "x", head="not-a-sha")
+    with pytest.raises(s.SessionsError):
+        s.message(database, 1, "agent", "reply", "x", event_id="")
+
+
+def test_event_purge_bounds_capacity(db):
+    database = db
+    s.upsert_session(database, 1, "sess-p", "agent-1")
+    for index in range(5):
+        s.message(database, 1, "agent", "reply", f"m{index}")
+    s.purge_events(database, now=int(time.time()) + 10 * 24 * 3600,
+                   retention=s.EVENT_RETENTION_SECONDS, per_execution=3)
+    assert len(s.messages(database, 1, limit=100)["messages"]) == 3
+
+
+def test_event_spool_roundtrip_and_bounds(tmp_path):
+    payload = {"role": "agent", "kind": "reply", "summary": "buffered"}
+    for index in range(5):
+        s.spool_event(tmp_path, 7, payload, limit=3)
+    events = s.take_spooled_events(tmp_path, 7)
+    assert len(events) == 3 and events[0]["summary"] == "buffered"
+    assert s.take_spooled_events(tmp_path, 7) == []

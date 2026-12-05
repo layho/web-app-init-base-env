@@ -16,7 +16,13 @@ from .client import RequestError, ServiceUnavailable, request
 from .codex import ENV_PATH, TurnError, invoke
 from .codex_quota import read_limits
 from .execution import fence_path, hold_guard
-from .sessions import checkpoint as session_checkpoint, finish_session, upsert_session
+from .sessions import (
+    checkpoint as session_checkpoint,
+    finish_session,
+    spool_event,
+    take_spooled_events,
+    upsert_session,
+)
 from .github import read_token
 from .grok import invoke as invoke_grok
 from .project import ancestor, integration_ref, task_branch
