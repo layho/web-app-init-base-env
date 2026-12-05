@@ -91,6 +91,7 @@ INIT_NAMES = [
     "bootstrap.sh",
     "control_lifecycle_adapter.py",
     "credentials.py",
+    "dual_environment.py",
     "install-upgrade-scheduler.py",
     "install-upgrade-scheduler.sh",
     "legacy_isolation.py",
