@@ -193,9 +193,15 @@ def bootstrap_state(root, policy):
 
 
 def peer_uid(connection):
-    """Peer credential: Linux SO_PEERCRED via getpeereid, Darwin via xucred."""
+    """Peer credential: getpeereid, then Linux SO_PEERCRED (struct ucred),
+    then Darwin LOCAL_PEERCRED (xucred). Fail closed when none is available."""
     if hasattr(connection, "getpeereid"):
         return int(connection.getpeereid()[0])
+    if hasattr(socket, "SO_PEERCRED"):
+        # struct ucred: pid, uid, gid (three native ints); uid at offset 4.
+        data = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        if len(data) >= 8:
+            return int(struct.unpack("<i", data[4:8])[0])
     if hasattr(socket, "LOCAL_PEERCRED"):
         data = connection.getsockopt(0, socket.LOCAL_PEERCRED, 76)
         if len(data) >= 8:

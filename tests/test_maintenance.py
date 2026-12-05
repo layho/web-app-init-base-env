@@ -174,3 +174,21 @@ def test_credential_store_through_daemon_roundtrip(tmp_path, monkeypatch):
     with pytest.raises(m.MaintenanceError, match="target credentials only"):
         m.validate_request(make_request(action="credential_status", component="host-services",
                                         slot="web_pat"), 501, m.read_policy(root))
+
+
+def test_peer_uid_linux_so_peercred_fallback(monkeypatch):
+    import struct
+    import socket as socket_module
+
+    class FakeSocket:
+        def __init__(self, data):
+            self._data = data
+
+        def getsockopt(self, level, option, size):
+            return self._data
+
+    cred = struct.pack("<iii", 1234, 501, 20)
+    monkeypatch.delattr(socket_module.socket, "getpeereid", raising=False)
+    assert m.peer_uid(FakeSocket(cred)) == 501
+    with pytest.raises(m.MaintenanceError, match="peer identity unavailable"):
+        m.peer_uid(FakeSocket(b"x"))
