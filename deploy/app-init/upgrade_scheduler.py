@@ -181,6 +181,19 @@ def tick_app(repo, entry, target, force=False):
                         return record(repo, mode, target, app_sha, "upgrade_admitted",
                                       pr_url=url, pending_target_sha=pending_target,
                                       reason="waiting_formal_test")
+                if (auto_merge.last_reason in {"file_scope_mismatch", "upgrade_report_mismatch",
+                                               "upgrade_report_invalid", "upgrade_change_invalid"}
+                        and pending_target != target
+                        and auto_merge.safe_replace(repo, row, app_sha, target,
+                                                    "invalid_upgrade_report")):
+                    # A stale scheduler Draft whose recorded report no longer
+                    # matches its own diff can never be promoted; close it the
+                    # same way an unknown-target Draft is closed and re-plan the
+                    # latest target on the next tick. Any test, human commit or
+                    # Ready transition keeps the PR (checked inside).
+                    return record(repo, mode, target, app_sha, "upgrade_replaced",
+                                  pr_url=url, replaced_target_sha=pending_target,
+                                  replacement_reason="invalid_upgrade_report")
                 return record(repo, mode, target, app_sha, "upgrade_waiting_verification",
                               pr_url=url, pending_target_sha=pending_target, reason=auto_merge.last_reason)
         previous = read_json(status_path(repo), {})

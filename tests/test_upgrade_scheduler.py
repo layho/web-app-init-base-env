@@ -245,3 +245,38 @@ def test_failure_receipt_records_stage_without_secrets(monkeypatch, capsys):
     assert receipt["error_type"] == "CalledProcessError"
     assert receipt["exit_code"] == 128
     assert "ghp_secret_value" not in err
+
+
+def test_stale_draft_with_invalid_report_is_replaced(monkeypatch):
+    import json
+    import upgrade_scheduler as sched
+    released = {}
+    monkeypatch.setattr(sched, "lock", lambda name: __import__("contextlib").nullcontext())
+    monkeypatch.setattr(sched, "registry", lambda: {"apps": {"layho/macmini-office-app-panel": {"mode": "create", "legacy_base": None}}})
+    monkeypatch.setattr(sched.upgrade, "remote_ref", lambda *a, **k: ("b" * 40))
+    monkeypatch.setattr(sched, "open_upgrades", lambda repo: [{
+        "number": 17, "url": "https://github.com/acme/panel/pull/17",
+        "headRefName": "base-upgrade/" + "a" * 40}])
+    monkeypatch.setattr(sched, "safe_url", lambda repo, url: url)
+    monkeypatch.setattr(sched.auto_merge, "official_foundation_target", lambda sha: True)
+    def fake_promote(*args):
+        sched.auto_merge.last_reason = "file_scope_mismatch"
+        return False
+
+    monkeypatch.setattr(sched.auto_merge, "promote", fake_promote)
+    replaced = {}
+
+    def fake_replace(repo, row, app_sha, target, reason):
+        replaced.update(repo=repo, reason=reason)
+        return True
+
+    monkeypatch.setattr(sched.auto_merge, "safe_replace", fake_replace)
+
+    def record(*args, **kwargs):
+        released.update(kwargs)
+        return args
+
+    monkeypatch.setattr(sched, "record", record)
+    sched.tick()
+    assert replaced == {"repo": "layho/macmini-office-app-panel", "reason": "invalid_upgrade_report"}
+    assert released.get("replacement_reason") == "invalid_upgrade_report"
