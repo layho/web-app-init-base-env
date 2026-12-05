@@ -14,7 +14,7 @@ import stat
 import subprocess
 import sys
 
-from . import budget, execution, hosts, macci, notifications, notify_channels
+from . import budget, execution, hosts, macci, notifications, notify_channels, sessions
 from .polling import load_sources, start_polling
 from .store import PROTOCOL, ServiceError, Store
 
@@ -48,6 +48,11 @@ HOST_ROUTES = {
     ("POST", "/v1/execution/grant"): ("controller", execution.allow, ("agent", "project", "environment", "enabled")),
     ("POST", "/v1/execution/request"): ("application", execution.request_development, ("sequence",)),
     ("POST", "/v1/execution/claim"): ("executor", execution.claim, ()),
+    ("POST", "/v1/execution/sessions/record"): ("executor", sessions.record_remote, ("id", "generation", "lease", "session")),
+    ("POST", "/v1/execution/sessions/checkpoint"): ("executor", sessions.checkpoint_remote, ("id", "generation", "lease", "stage", "summary")),
+    ("POST", "/v1/execution/sessions/finish"): ("executor", sessions.finish_remote, ("id", "generation", "lease", "outcome", "summary")),
+    ("GET", "/v1/execution/sessions"): ("application", sessions.activity, ()),
+    ("POST", "/v1/execution/sessions/takeover"): ("application", sessions.takeover_summary, ("execution",)),
     ("POST", "/v1/execution/quota"): ("executor", execution.report_quota, ("windows",)),
     ("POST", "/v1/execution/heartbeat"): ("executor", execution.heartbeat, ("id", "generation", "lease", "session")),
     ("POST", "/v1/execution/integrate"): ("application", execution.request_integration, ("id", "base")),
@@ -161,6 +166,10 @@ class Handler(BaseHTTPRequestHandler):
             status, result = 400, {"error": "invalid JSON body"}
         except TimeoutError:
             status, result = 408, {"error": "request timed out"}
+        except Exception as unexpected:
+            import traceback
+            print("agent-service: UNHANDLED " + traceback.format_exc(limit=6), file=sys.stderr, flush=True)
+            status, result = 500, {"error": "internal service error"}
         response = json.dumps(result, separators=(",", ":"), allow_nan=False).encode()
         try:
             self.send_response(status)
@@ -328,7 +337,7 @@ def serve(socket_path, state, host, token_path=None, source_config=None, guard_r
                         or token_stat.st_mode & 0o077 or token_stat.st_size > 80):
                     raise RuntimeError("unsafe controller credential file")
                 token = token_path.read_text(encoding="ascii").strip()
-            store.initialize(host, token, extensions=macci.SCHEMA + execution.SCHEMA + budget.SCHEMA + notifications.SCHEMA + notify_channels.SCHEMA + hosts.SCHEMA)
+            store.initialize(host, token, extensions=macci.SCHEMA + execution.SCHEMA + budget.SCHEMA + notifications.SCHEMA + notify_channels.SCHEMA + hosts.SCHEMA + sessions.SCHEMA)
             try:
                 socket_stat = socket_path.lstat()
             except FileNotFoundError:

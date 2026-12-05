@@ -1,0 +1,83 @@
+"""W04-B session index tests: record, checkpoints, takeover summary, isolation."""
+import sqlite3
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy" / "agent_service"))
+import sessions as s
+from deploy.agent_service import store as store_module
+from deploy.agent_service import execution, macci, budget
+
+
+class Principal:
+    def __init__(self, agent="agent-1", project="web"):
+        self.controller = False
+        self.agent = agent
+        self.macci = False
+        self.project = project
+        self.environment = "preview"
+        self.enrolled = True
+        self.host = "local"
+
+
+@pytest.fixture
+def db(tmp_path):
+    database = sqlite3.connect(str(tmp_path / "state.sqlite3"))
+    database.row_factory = sqlite3.Row
+    for statement in (store_module.SCHEMA + macci.SCHEMA + execution.SCHEMA + budget.SCHEMA + s.SCHEMA).split(";"):
+        if statement.strip():
+            database.execute(statement)
+    database.execute("INSERT INTO host (identity, controller) VALUES ('local', 'd')")
+    database.execute("INSERT INTO accounts (id, concurrency) VALUES ('a', 2)")
+    database.execute("INSERT INTO projects (id, repository) VALUES ('web', 'r/w')")
+    database.execute("INSERT INTO applications (project, environment) VALUES ('web', 'preview')")
+    database.execute("INSERT INTO agents (id, vendor, account, enabled) VALUES ('agent-1', 'codex', 'a', 1)")
+    database.execute("INSERT INTO events (project, environment, source, event_id, task, document)"
+                     " VALUES ('web', 'preview', 'issues', 'open', 't1', '{}')")
+    database.execute("INSERT INTO tasks (project, id) VALUES ('web', 't1')")
+    database.execute("INSERT INTO executions (project, environment, task, source_sequence, trigger, agent, state)"
+                     " VALUES ('web', 'preview', 't1', 1, 'open', 'agent-1', 'leased')")
+    database.commit()
+    return database
+
+
+def test_upsert_checkpoint_finish_and_activity(db):
+    database = db
+    s.upsert_session(database, 1, "sess-abc", "agent-1", head="a" * 40)
+    s.checkpoint(database, 1, "claimed", "任务已领取")
+    s.checkpoint(database, 1, "turn_started", "第一轮完成，进入核对")
+    s.finish_session(database, 1, "completed", "交付完成")
+    rows = s.activity(database, Principal())
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["session"] == "sess-abc" and row["outcome"] == "completed"
+    assert row["checkpoint"] == "turn_started"
+    assert len(row["checkpoints"]) == 2
+    assert row["head"] == "a" * 40
+
+
+def test_takeover_summary_bounds_and_scopes(db):
+    database = db
+    s.upsert_session(database, 1, "sess-abc", "agent-1")
+    for index in range(7):
+        s.checkpoint(database, 1, "claimed", f"summary-{index}")
+    summary = s.takeover_summary(database, Principal(), 1)
+    assert summary["session"] == "sess-abc"
+    assert len(summary["recent_checkpoints"]) == 5
+    with pytest.raises(s.SessionsError):
+        s.takeover_summary(database, Principal("agent-1", "other"), 1)
+
+
+def test_checkpoint_stage_validation(db):
+    database = db
+    s.upsert_session(database, 1, "sess-abc", "agent-1")
+    with pytest.raises(s.SessionsError, match="unknown"):
+        s.checkpoint(database, 1, "sudo_everything", "x")
+
+
+def test_remote_record_requires_valid_fence(db):
+    database = db
+    with pytest.raises(ValueError):
+        s.record_remote(database, Principal(), 1, 0, "bad-lease", "sess")

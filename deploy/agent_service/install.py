@@ -22,7 +22,7 @@ import time
 FILES = (
     "app/__init__.py", "app/agent_service_client.py", "app/github_budget.py",
     *("deploy/agent_service/" + name for name in (
-        "__init__.py", "budget.py", "client.py", "codex.py", "codex_quota.py", "enrollment.py", "execution.py", "executor.py", "hosts.py", "notifications.py", "notify_channels.py",
+        "__init__.py", "budget.py", "client.py", "codex.py", "codex_quota.py", "enrollment.py", "execution.py", "executor.py", "hosts.py", "notifications.py", "notify_channels.py", "sessions.py",
         "github.py", "grok.py", "macci.py", "polling.py", "project.py", "release.py", "server.py", "store.py",
         "service/base-agent.service", "service/com.layho.base-agent.plist",
     )),
