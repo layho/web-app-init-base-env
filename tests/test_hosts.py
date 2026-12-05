@@ -133,3 +133,32 @@ def test_claim_respects_host_fence(db, monkeypatch):
     monkeypatch.setenv("BASE_HOST_ID", "host-a")
     result = execution.claim(database, principal)
     assert result.get("assignment") and result["assignment"]["id"] == 1
+
+
+def test_lifecycle_fence_covers_heartbeat_and_finish(db, monkeypatch):
+    """Ownership loss must block heartbeat/results, not only claim."""
+    database, principal = db
+    from deploy.agent_service import execution
+    principal.agent = "agent-1"
+    database.execute("INSERT INTO agents (id, vendor, account, enabled) VALUES ('agent-1', 'codex', 'a', 1)")
+    database.execute("INSERT INTO executor_grants (agent, project, environment) VALUES ('agent-1', 'web', 'preview')")
+    database.execute("INSERT INTO events (project, environment, source, event_id, task, document) VALUES ('web', 'preview', 'issues', 'open', 't1', '{}')")
+    database.execute("INSERT INTO tasks (project, id) VALUES ('web', 't1')")
+    database.execute("INSERT INTO executions (project, environment, task, source_sequence, trigger, agent, state) VALUES ('web', 'preview', 't1', 1, 'open', NULL, 'pending')")
+    database.commit()
+    h.register(database, principal, "host-a", "0.8.0", ["agent"], {"web": "preview"})
+    monkeypatch.setenv("BASE_HOST_ID", "host-a")
+    assignment = execution.claim(database, principal)["assignment"]
+    fence = {"job": assignment["id"], "generation": assignment["generation"], "lease": assignment["lease"]}
+    # Ownership transfers away while the execution is leased.
+    database.execute("DELETE FROM host_projects WHERE project='web'")
+    h.register(database, principal, "host-b", "0.8.0", ["agent"], {"web": "preview"})
+    with pytest.raises(Exception, match="fenced to another host"):
+        execution.heartbeat(database, principal, fence["job"], fence["generation"], fence["lease"], None)
+    with pytest.raises(Exception, match="fenced to another host"):
+        execution.finish(database, principal, fence["job"], fence["generation"], fence["lease"], "completed")
+    # Transfer back: the original lease becomes valid again for lifecycle ops.
+    database.execute("DELETE FROM host_projects WHERE project='web'")
+    h.register(database, principal, "host-a", "0.8.0", ["agent"], {"web": "preview"})
+    result = execution.finish(database, principal, fence["job"], fence["generation"], fence["lease"], "completed")
+    assert result["state"] == "completed"

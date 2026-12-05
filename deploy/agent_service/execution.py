@@ -566,6 +566,24 @@ def active(db, principal, job, generation, token):
             or row["reason"] in OPERATOR_STOPS
             or not secrets.compare_digest(row["lease"], digest(token))):
         raise ServiceError(409, "execution lease is expired, revoked or superseded")
+    # Multi-host fencing covers the whole lifecycle: once an application has a
+    # registered owner, every executor operation (heartbeat, finish, checked,
+    # defer, stop) must come from that owner's live lease. Unregistered hosts
+    # keep the legacy single-host behavior.
+    holder = db.execute(
+        "SELECT host FROM host_projects WHERE project=? AND environment=?",
+        (row["project"], row["environment"]),
+    ).fetchone()
+    if holder is not None:
+        from .hosts import current_host_id
+        host_id = current_host_id()
+        if host_id is None or host_id != holder["host"]:
+            raise ServiceError(409, "execution is fenced to another host")
+        registered = db.execute(
+            "SELECT enabled, lease_expires FROM hosts WHERE id=?", (host_id,),
+        ).fetchone()
+        if registered is None or not registered["enabled"] or registered["lease_expires"] <= int(time.time()):
+            raise ServiceError(409, "host lease is expired or revoked")
     return row
 
 
