@@ -26,6 +26,21 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHand
 from urllib.parse import urlsplit
 import uuid
 
+
+def _sibling(name):
+    """MacCI modules are imported both as scripts and from the repository root."""
+    try:
+        return __import__(name)
+    except ImportError:
+        folder = str(Path(__file__).resolve().parent)
+        if folder not in sys.path:
+            sys.path.append(folder)
+        return __import__(name)
+
+
+merge_refresh = _sibling("merge_refresh")
+github_read_cache = _sibling("github_read_cache")
+
 ROOT = Path.home() / '.local/share/macmini-pr-tests'
 ISOLATED = False
 LOCK_HANDOFF_PROTOCOL = 1  # Supported by trusted web-side manual PR runner
@@ -75,13 +90,34 @@ def github_git_ssh():
 
 
 def api(token, path, data=None):
-    req = Request('https://api.github.com' + path,
-                  data=json.dumps(data).encode() if data is not None else None,
-                  headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json',
-                           'Content-Type': 'application/json', 'User-Agent': 'macmini-pr-tests'})
+    url = 'https://api.github.com' + path
+    headers = {'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json',
+               'Content-Type': 'application/json', 'User-Agent': 'macmini-pr-tests'}
+    cache = _read_cache(url) if data is None else None
+    if cache is not None:
+        hit = cache.lookup(url, token)
+        if hit is not None and hit["fresh"] and github_read_cache.allows_ttl(url):
+            return hit["payload"]
+        if hit is not None and hit["etag"]:
+            headers["If-None-Match"] = hit["etag"]
+    req = Request(url, data=json.dumps(data).encode() if data is not None else None, headers=headers)
     opener = build_opener(ProxyHandler({}), NoRedirect())
     with github_open(req, lambda outbound: opener.open(outbound, timeout=30)) as response:
-        return json.load(response)
+        return _finish_get(response, cache, url, token) if cache is not None else json.load(response)
+
+
+def _read_cache(url):
+    if os.getenv("BASE_GITHUB_BUDGET_ENABLED") == "true":
+        return None
+    try:
+        return github_read_cache.GitHubGetCache(ROOT)
+    except OSError:
+        print("GitHub read cache unavailable; live request continues", flush=True)
+        return None
+
+
+def _finish_get(response, cache, url, token):
+    return github_read_cache.consume(response, cache, url, token)
 
 
 @lru_cache(maxsize=1)
@@ -178,7 +214,12 @@ def current_candidate(token, repo, pr):
         return None
     commit = api(token, f'/repos/{repo}/git/commits/{merge}')
     if [p['sha'] for p in commit['parents']] != [base, head]:
-        return None
+        # The recorded merge ref belongs to an older preview. Rebuild this exact
+        # pair. None means conflict or a moved tip, never an ancestor success.
+        refreshed = refresh_candidate_merge(repo, pr['number'], pr['base']['ref'], base, head, token=token)
+        if refreshed is None:
+            return None
+        return head, base, refreshed
     return head, base, merge
 
 
@@ -222,10 +263,70 @@ def run(args, log, timeout=300, **kwargs):
     return subprocess.run(args, check=True, timeout=timeout, stdout=log, stderr=log, **kwargs)
 
 
-def fetch_merge_ref(gitdir, repo, number, log, env, *, token=None):
-    """Retry only the exact GitHub merge ref; never substitute another SHA."""
-    command = ['git', '-C', str(gitdir), 'fetch', '--no-tags', '--depth=2',
-               f'git@github.com:{repo}.git', f'refs/pull/{number}/merge']
+def refresh_candidate_merge(repo, number, branch, base, head, *, token=None):
+    """One bounded rebuild of the live base and this head. Cached by the pair and TTL."""
+    import io
+    def build():
+        try:
+            log = io.StringIO()
+            with TemporaryDirectory(prefix='macci-refresh-') as folder:
+                gitdir = Path(folder) / 'repo.git'
+                run(['git', 'init', '--bare', str(gitdir)], log)
+                env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0'}
+                github_fetch(gitdir, repo, [
+                    f'refs/heads/{branch}:refs/refresh/base',
+                    f'refs/pull/{number}/head:refs/refresh/head',
+                ], log, env, token=token, depth=False)
+                tips = subprocess.check_output(
+                    ['git', '-C', str(gitdir), 'rev-parse', 'refs/refresh/base', 'refs/refresh/head'],
+                    text=True, timeout=30).split()
+                if tips != [base, head]:
+                    return None
+                return merge_refresh.deterministic_merge(gitdir, base, head)
+        except (OSError, subprocess.SubprocessError, RuntimeError):
+            return None
+    return merge_refresh.cached_merge(repo, base, head, build)
+
+
+def rebuild_exact_merge(gitdir, repo, number, branch, base, head, log, env, *, token=None):
+    """Materialize the same commit inside the test repository."""
+    github_fetch(gitdir, repo, [
+        f'refs/heads/{branch}:refs/refresh/base',
+        f'refs/pull/{number}/head:refs/refresh/head',
+    ], log, env, token=token, depth=False)
+    tips = subprocess.check_output(
+        ['git', '-C', str(gitdir), 'rev-parse', 'refs/refresh/base', 'refs/refresh/head'],
+        text=True, timeout=30).split()
+    if tips != [base, head]:
+        raise RuntimeError('Preview or head moved before the exact merge refresh')
+    built = merge_refresh.deterministic_merge(gitdir, base, head)
+    if built is None:
+        raise RuntimeError('Exact merge refresh conflicted; an ancestor is not a candidate')
+    return built
+
+
+def resolve_tested_merge(gitdir, repo, pr, head, base, expected, log, env, *, token=None):
+    """Use GitHub's merge ref only when its parents are this exact pair."""
+    fetch_merge_ref(gitdir, repo, pr['number'], log, env, token=token)
+    parents = subprocess.check_output(
+        ['git', '-C', str(gitdir), 'show', '-s', '--format=%H %P', 'FETCH_HEAD'],
+        text=True, timeout=30)
+    try:
+        merge = verify_parents(parents, head, base)
+    except RuntimeError:
+        merge = None
+    if merge == expected:
+        return merge
+    rebuilt = rebuild_exact_merge(
+        gitdir, repo, pr['number'], pr['base']['ref'], base, head, log, env, token=token)
+    if rebuilt != expected:
+        raise RuntimeError('Candidate SHA changed before testing')
+    return rebuilt
+
+
+def github_fetch(gitdir, repo, refspecs, log, env, *, token=None, depth=True):
+    """Retry one exact fetch. depth is only for the single pull-merge ref."""
+    remote = f'git@github.com:{repo}.git'
     env = {**env, "GIT_SSH_COMMAND": github_git_ssh(), "NO_PROXY": "", "no_proxy": ""}
     if ISOLATED:
         if not token:
@@ -240,7 +341,12 @@ def fetch_merge_ref(gitdir, repo, number, log, env, *, token=None):
                    GIT_CONFIG_KEY_2='http.followRedirects', GIT_CONFIG_VALUE_2='false',
                    GIT_CONFIG_KEY_3='http.proxy', GIT_CONFIG_VALUE_3=github_proxy(),
                    GIT_CONFIG_KEY_4='http.version', GIT_CONFIG_VALUE_4='HTTP/1.1')
-        command[-2] = f"https://github.com/{repo}.git"
+        remote = f"https://github.com/{repo}.git"
+    command = ['git', '-C', str(gitdir), 'fetch', '--no-tags']
+    if depth:
+        command.append('--depth=2')
+    command.append(remote)
+    command.extend(refspecs)
     for attempt in range(3):
         try:
             run(command, log, timeout=120, env=env)
@@ -253,6 +359,11 @@ def fetch_merge_ref(gitdir, repo, number, log, env, *, token=None):
             print('Merge ref fetch unavailable; bounded retry', attempt + 1,
                   type(exc).__name__, file=log, flush=True)
             time.sleep(2 * (attempt + 1))
+
+
+def fetch_merge_ref(gitdir, repo, number, log, env, *, token=None):
+    """Retry only the exact GitHub merge ref; never substitute another SHA."""
+    github_fetch(gitdir, repo, [f'refs/pull/{number}/merge'], log, env, token=token, depth=True)
 
 
 def make_context(gitdir, merge, path):
@@ -301,11 +412,8 @@ def test_candidate(repo, pr, log, progress=lambda phase: None, *, token=None):
                 progress(phase)
                 run(['git', 'init', '--bare', str(gitdir)], log)
                 env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0', 'GIT_SSH_COMMAND': 'ssh -o BatchMode=yes'}
-                fetch_merge_ref(gitdir, repo, pr["number"], log, env, token=token)
-                parents = subprocess.check_output(['git', '-C', str(gitdir), 'show', '-s', '--format=%H %P', 'FETCH_HEAD'], text=True, timeout=30)
-                merge = verify_parents(parents, head, base)
-                if merge != pr['merge_commit_sha']:
-                    raise RuntimeError('Candidate SHA changed before testing')
+                merge = resolve_tested_merge(
+                    gitdir, repo, pr, head, base, pr['merge_commit_sha'], log, env, token=token)
                 phase = 'context'
                 progress(phase)
                 make_context(gitdir, merge, context)
@@ -351,7 +459,7 @@ def failure_summary(raw, phase):
         if len(line) > 512:
             continue
         if phase == "pytest-failed":
-            match = re.fullmatch(r"FAILED (tests/[A-Za-z0-9_/]{1,120}\.py)::([A-Za-z_][A-Za-z0-9_]{0,79})(?:::(?:([A-Za-z_][A-Za-z0-9_]{0,79})))?(?:\[[^\r\n]*\])?(?: - .*)?",line)
+            match = re.fullmatch(r"(?:FAILED|ERROR) (tests/[A-Za-z0-9_/]{1,120}\.py)::([A-Za-z_][A-Za-z0-9_]{0,79})(?:::(?:([A-Za-z_][A-Za-z0-9_]{0,79})))?(?:\[[^\r\n]*\])?(?: - .*)?",line)
             if match:
                 row = {"file":match[1],"test":match[2]+("::"+match[3] if match[3] else ""),"category":"pytest_failure"}
             else:
@@ -1333,24 +1441,37 @@ def flush_managed_receipts(token):
     return ManagedReceipts().flush(token)
 
 
+RECEIPT_LOCK_ATTEMPTS = 5
+RECEIPT_LOCK_PAUSE = 0.4
+
+
 def deliver_pending_reports(token):
-    """Return true only when both channels report no outstanding delivery failure."""
-    try:
-        with receipt_lock():
-            delivered = True
-            destinations = (flush_managed_receipts, flush_reports) if ISOLATED else (flush_managed_receipts, report_base_deployments, flush_reports)
-            for deliver in destinations:
-                try:
-                    if deliver(token) is not True:
+    """Return true only when both channels report no outstanding delivery failure.
+
+    Another sender keeps the lock. Wait a bounded number of times and say why
+    delivery did not start. An unsafe lock is not retried.
+    """
+    for attempt in range(RECEIPT_LOCK_ATTEMPTS):
+        try:
+            with receipt_lock():
+                delivered = True
+                destinations = (flush_managed_receipts, flush_reports) if ISOLATED else (flush_managed_receipts, report_base_deployments, flush_reports)
+                for deliver in destinations:
+                    try:
+                        if deliver(token) is not True:
+                            delivered = False
+                    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
                         delivered = False
-                except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
-                    delivered = False
-                    print('Receipt delivery deferred; retry next tick', flush=True)
-            return delivered
-    except BlockingIOError:
-        print('Another receipt sender is active; retry next tick', flush=True)
-    except (OSError, ValueError):
-        print('Receipt delivery lock unavailable; retry next tick', flush=True)
+                        print('Receipt delivery deferred; retry next tick', flush=True)
+                return delivered
+        except BlockingIOError:
+            if attempt + 1 == RECEIPT_LOCK_ATTEMPTS:
+                print(f'Receipt lock still held after {RECEIPT_LOCK_ATTEMPTS} attempts; delivery deferred', flush=True)
+                return False
+            time.sleep(RECEIPT_LOCK_PAUSE)
+        except (OSError, ValueError) as exc:
+            print(f'Receipt delivery lock unavailable ({type(exc).__name__}); retry next tick', flush=True)
+            return False
     return False
 
 

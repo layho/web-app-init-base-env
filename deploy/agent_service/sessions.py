@@ -9,6 +9,7 @@ never credentials, private messages or provider internals.
 from __future__ import annotations
 
 import json
+import re
 import time
 
 SCHEMA = """
@@ -17,6 +18,12 @@ CREATE TABLE IF NOT EXISTS session_index (
     session TEXT NOT NULL, started INTEGER NOT NULL, ended INTEGER,
     outcome TEXT, checkpoint TEXT, summary TEXT,
     agent TEXT, head TEXT
+);
+CREATE TABLE IF NOT EXISTS session_messages (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    execution INTEGER NOT NULL REFERENCES executions(id),
+    at INTEGER NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL,
+    summary TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS session_checkpoints (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -27,6 +34,24 @@ CREATE TABLE IF NOT EXISTS session_checkpoints (
 """
 STAGES = ("claimed", "turn_started", "self_check", "repair", "ready", "finished")
 MAX_SUMMARY = 2000
+MESSAGE_ROLES = ("agent", "system", "tool")
+MESSAGE_KINDS = ("reply", "prompt", "action", "result", "note")
+MAX_MESSAGE = 400
+SECRET_PATTERNS = (
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"sk-[A-Za-z0-9]{20,}"),
+    re.compile(r"(?i)bearer\s+[A-Za-z0-9._-]{16,}"),
+    re.compile(r"(?i)(password|secret|token)\s*[=:]\s*\S{8,}"),
+)
+
+
+def redact(text):
+    """Public summaries never carry credential-shaped values."""
+    cleaned = str(text or "")
+    for pattern in SECRET_PATTERNS:
+        cleaned = pattern.sub("[redacted]", cleaned)
+    return cleaned[:MAX_MESSAGE]
 
 
 class SessionsError(RuntimeError):
@@ -51,6 +76,32 @@ def upsert_session(db, execution, session, agent, head=None):
         (execution, session, now, agent, head),
     )
     return {"execution": execution, "session": session}
+
+
+def message(db, execution, role, kind, summary):
+    """One public message/reply/tool-action summary with a monotonic cursor."""
+    if not isinstance(execution, int) or execution <= 0:
+        raise SessionsError("invalid execution id")
+    if role not in MESSAGE_ROLES or kind not in MESSAGE_KINDS:
+        raise SessionsError("unknown message role or kind")
+    db.execute(
+        "INSERT INTO session_messages (execution, at, role, kind, summary) VALUES (?, ?, ?, ?, ?)",
+        (execution, int(time.time()), role, kind, redact(summary)),
+    )
+    row = db.execute("SELECT MAX(sequence) AS cursor FROM session_messages WHERE execution=?",
+                     (execution,)).fetchone()
+    return {"execution": execution, "cursor": int(row["cursor"] or 0)}
+
+
+def messages(db, execution, after=0, limit=50):
+    after = int(after or 0)
+    limit = max(1, min(int(limit or 50), 200))
+    rows = db.execute(
+        """SELECT sequence, at, role, kind, summary FROM session_messages
+           WHERE execution=? AND sequence>? ORDER BY sequence LIMIT ?""",
+        (execution, after, limit)).fetchall()
+    return {"messages": [dict(row) for row in rows],
+            "cursor": max((row["sequence"] for row in rows), default=after)}
 
 
 def checkpoint(db, execution, stage, summary, head=None):
@@ -107,7 +158,9 @@ def takeover_summary(db, principal, execution):
         """SELECT at, stage, summary, head FROM session_checkpoints
            WHERE execution=? ORDER BY sequence DESC LIMIT 5""", (execution,),
     ).fetchall()
-    return {**dict(row), "recent_checkpoints": [dict(item) for item in checkpoints]}
+    recent = messages(db, execution, after=0, limit=8)
+    return {**dict(row), "recent_checkpoints": [dict(item) for item in checkpoints],
+            "recent_messages": recent["messages"], "cursor": recent["cursor"]}
 
 
 def _active():
@@ -127,6 +180,15 @@ def record_remote(db, principal, job, generation, lease, session):
 def checkpoint_remote(db, principal, job, generation, lease, stage, summary):
     _active()(db, principal, job, generation, lease)
     return checkpoint(db, job, stage, summary)
+
+
+def message_remote(db, principal, job, generation, lease, role, kind, summary):
+    _active()(db, principal, job, generation, lease)
+    return message(db, job, role, kind, summary)
+
+
+def messages_remote(db, principal, execution, after, limit):
+    return messages(db, execution, after=after, limit=limit)
 
 
 def finish_remote(db, principal, job, generation, lease, outcome, summary):

@@ -318,8 +318,14 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(runner.current_candidate('fake', REPO, candidate), (HEAD, BASE, MERGE))
         with patch.object(runner, 'api', side_effect=[
             {'commit': {'sha': BASE}}, {'parents': [{'sha': 'd'*40}, {'sha': HEAD}]}
-        ]):
+        ]), patch.object(runner, 'refresh_candidate_merge', return_value=None):
             self.assertIsNone(runner.current_candidate('fake', REPO, candidate))
+        refreshed = 'e' * 40
+        with patch.object(runner, 'api', side_effect=[
+            {'commit': {'sha': BASE}}, {'parents': [{'sha': 'd'*40}, {'sha': HEAD}]}
+        ]), patch.object(runner, 'refresh_candidate_merge', return_value=refreshed) as refresh:
+            self.assertEqual(runner.current_candidate('fake', REPO, candidate), (HEAD, BASE, refreshed))
+            refresh.assert_called_once()
 
     def test_same_base_new_merge_requires_retest(self):
         status = {'context': runner.CONTEXT, 'state': 'success',
@@ -328,6 +334,13 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse(runner.completed([status], BASE, 'd'*40))
         status.update(state='error', description=runner.description(BASE, MERGE, 'ref-changed'))
         self.assertFalse(runner.completed([status], BASE, MERGE))
+
+    def test_ancestor_receipt_is_not_success(self):
+        status = {'context': runner.CONTEXT, 'state': 'success',
+                  'description': runner.description(BASE, MERGE, 'passed')}
+        self.assertFalse(runner.completed([status], 'd' * 40, MERGE))
+        self.assertFalse(runner.completed([status], BASE, 'e' * 40))
+        self.assertTrue(runner.completed([status], BASE, MERGE))
 
     def test_fetch_failure_retries_at_most_three_per_exact_candidate(self):
         def status(state='failure', result='fetch-failed', merge=MERGE):
@@ -400,9 +413,12 @@ class RunnerTests(unittest.TestCase):
 
 class ReportTests(unittest.TestCase):
     def test_safe_failure_summary(self):
-        raw="FAILED tests/test_demo.py::test_login - SECRET_TOKEN=ghp_secret\nFAILED /tmp/private.py::test_x - private\n"
+        raw="FAILED tests/test_demo.py::test_login - SECRET_TOKEN=ghp_secret\nFAILED /tmp/private.py::test_x - private\nERROR tests/test_trusted_entry.py::test_policy_status_is_readable_by_authorized_caller\n"
         result=runner.failure_summary(raw,"pytest-failed")
-        self.assertEqual(result,[{"file":"tests/test_demo.py","test":"test_login","category":"pytest_failure"}])
+        self.assertEqual(result,[
+            {"file":"tests/test_demo.py","test":"test_login","category":"pytest_failure"},
+            {"file":"tests/test_trusted_entry.py","test":"test_policy_status_is_readable_by_authorized_caller","category":"pytest_failure"},
+        ])
         self.assertNotIn("SECRET",str(result))
     def test_ts_error_only(self):
         result=runner.failure_summary("src/main.tsx(12,3): error TS2552: private details","frontend-failed")
@@ -686,9 +702,11 @@ class ReceiptAvailabilityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(runner, "ROOT", Path(tmp)), \
                  patch.object(runner, "report_base_deployments") as deploy, \
-                 patch.object(runner, "flush_reports") as flush:
+                 patch.object(runner, "flush_reports") as flush, \
+                 patch.object(runner.time, "sleep") as pause:
                 with runner.receipt_lock():
                     runner.deliver_pending_reports("fake")
+                self.assertEqual(pause.call_count, runner.RECEIPT_LOCK_ATTEMPTS - 1)
                 deploy.assert_not_called()
                 flush.assert_not_called()
                 runner.deliver_pending_reports("fake")

@@ -145,13 +145,35 @@ def preview_deployment_events(raw):
     return reports
 
 
+def _sibling(name):
+    try:
+        return __import__(name)
+    except ImportError:
+        folder = str(Path(__file__).resolve().parent)
+        if folder not in sys.path:
+            sys.path.append(folder)
+        return __import__(name)
+
+
 def api(token, path):
-    request = Request("https://api.github.com/repos/" + REPO + path,
-                      headers={"Authorization": "Bearer " + token,
-                               "Accept": "application/vnd.github+json", "User-Agent": "macci-preview-merge"})
+    url = "https://api.github.com/repos/" + REPO + path
+    headers = {"Authorization": "Bearer " + token,
+               "Accept": "application/vnd.github+json", "User-Agent": "macci-preview-merge"}
+    cache = None
+    if os.getenv("BASE_GITHUB_BUDGET_ENABLED") != "true":
+        reads = _sibling("github_read_cache")
+        cache = reads.GitHubGetCache(ROOT)
+        hit = cache.lookup(url, token)
+        if hit is not None and hit["fresh"] and reads.allows_ttl(url):
+            return hit["payload"]
+        if hit is not None and hit["etag"]:
+            headers["If-None-Match"] = hit["etag"]
+    request = Request(url, headers=headers)
     opener = build_opener(ProxyHandler({}), NoRedirect())
     with github_open(request, lambda outbound: opener.open(outbound, timeout=20)) as response:
-        return json.load(response)
+        if cache is None:
+            return json.load(response)
+        return _sibling("github_read_cache").consume(response, cache, url, token)
 
 
 def github_open(outbound, opener):
@@ -626,7 +648,12 @@ def authorization(token, number):
         return gate_block(number, "invalid_preview_sha")
     commit = api(token, "/git/commits/" + merge)
     if [p["sha"] for p in commit["parents"]] != [base, head]:
-        return gate_block(number, "candidate_parents_mismatch")
+        # GitHub's merge ref is still the previous preview. Rebuild this exact
+        # pair and require a receipt for that commit. An ancestor is not enough.
+        from runner import refresh_candidate_merge
+        merge = refresh_candidate_merge(REPO, number, "preview", base, head, token=token)
+        if not valid(merge):
+            return gate_block(number, "candidate_parents_mismatch")
     comments = all_pages(token, f"/issues/{number}/comments")
     required = review(comments, head)
     if not required:
@@ -673,6 +700,22 @@ def git(folder, *args):
     return subprocess.check_output(
         ["git", "-c", "core.hooksPath=/dev/null", "-C", str(folder), *args],
         env=env, text=True, stderr=subprocess.STDOUT, timeout=90).strip()
+
+
+def bind_tested_commit(folder, number, base, head, merge):
+    """Keep GitHub's merge object when it is exact. Otherwise rebuild that SHA locally."""
+    shown = git(folder, "show", "-s", "--format=%H %P", "refs/macci/tested")
+    if not isinstance(shown, str) or shown.split() == [merge, base, head]:
+        return
+    if git(folder, "rev-parse", "refs/macci/base") != base:
+        raise ValueError("Preview moved")
+    git(folder, "fetch", "--no-tags", REMOTE, f"refs/pull/{number}/head:refs/macci/head")
+    if git(folder, "rev-parse", "refs/macci/head") != head:
+        raise ValueError("Head moved")
+    built = _sibling("merge_refresh").deterministic_merge(folder, base, head)
+    if built != merge:
+        raise ValueError("Refreshed merge does not match the tested candidate")
+    git(folder, "update-ref", "refs/macci/tested", built)
 
 
 def verify_candidate(folder, base, head, candidate, required):
@@ -744,6 +787,7 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
         git(folder, "fetch", "--no-tags", REMOTE,
             f"refs/pull/{number}/merge:refs/macci/tested",
             "refs/heads/preview:refs/macci/base")
+        bind_tested_commit(folder, number, base, head, merge)
         try:
             verify_candidate(folder, base, head, merge, required)
         except (ValueError, subprocess.CalledProcessError):

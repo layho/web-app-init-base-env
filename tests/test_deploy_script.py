@@ -1,4 +1,5 @@
 """Deployment control-flow regression without starting macOS services."""
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -177,6 +178,51 @@ def test_schema_gate_is_retryable_and_real_failures_are_held():
     assert 'UPDATE_DETAIL=frontend_build_failed' in script
     assert 'rollback "$old" "$new"; exit 1' in script
     assert 'git merge-base --is-ancestor "$old" "$new"' in script
+
+def test_host_pytest_archives_the_tree_and_drops_inherited_secrets(tmp_path):
+    script = SCRIPT.read_text()
+    body = script[script.index("test_app() {"):script.index("build() {")]
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "logs").mkdir()
+    binary = root / ".venv" / "bin"
+    binary.mkdir(parents=True)
+    wrapper = binary / "python"
+    wrapper.write_text("""#!/bin/bash
+set -e
+if [[ "$1" == "-m" && "$2" == "pytest" ]]; then
+  pwd > "@ROOT@/pytest-cwd"
+  env | sort > "@ROOT@/pytest-env"
+  test -f archived.txt
+  test ! -d .git
+  exit 0
+fi
+if [[ "$1" == "-m" && "$2" == "compileall" ]]; then
+  env | sort > "@ROOT@/compile-env"
+  exit 0
+fi
+exec /usr/bin/python3 "$@"
+""".replace("@ROOT@", str(root)))
+    wrapper.chmod(0o755)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.email", "t@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.name", "t"], check=True)
+    (root / "archived.txt").write_text("tree\n")
+    subprocess.run(["git", "-C", str(root), "add", "archived.txt"], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", "tree"], check=True)
+    program = "log() { :; }\nrecord_operation() { printf '%s\\n' \"$*\" >> operations; }\n" + body + "\ntest_app\n"
+    env = os.environ.copy()
+    env.update(ROOT=str(root), LEAKED_SECRET="parent-secret", DATABASE_URL="postgresql://prod/secret")
+    result = subprocess.run(["bash", "-c", program], cwd=root, capture_output=True, text=True, env=env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    pytest_env = (root / "pytest-env").read_text()
+    compile_env = (root / "compile-env").read_text()
+    assert "LEAKED_SECRET" not in pytest_env
+    assert "DATABASE_URL=sqlite:///:memory:" in pytest_env
+    assert "postgresql://prod/secret" not in pytest_env
+    assert "LEAKED_SECRET" not in compile_env
+    assert (root / "pytest-cwd").read_text().strip() != str(root)
+
 
 def test_reinstall_preserves_previous_assets_until_healthy():
     script = SCRIPT.read_text()
