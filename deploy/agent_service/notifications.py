@@ -37,8 +37,12 @@ CREATE TABLE IF NOT EXISTS notification_outbox (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
     message INTEGER NOT NULL REFERENCES notification_messages(sequence),
     channel TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
-    attempts INTEGER NOT NULL DEFAULT 0, next_attempt INTEGER NOT NULL DEFAULT 0
+    attempts INTEGER NOT NULL DEFAULT 0, next_attempt INTEGER NOT NULL DEFAULT 0,
+    claimed_until INTEGER NOT NULL DEFAULT 0, delivered_at INTEGER,
+    unknown_at INTEGER, idempotency TEXT
 );
+CREATE UNIQUE INDEX IF NOT EXISTS notification_outbox_unique
+    ON notification_outbox(message, channel);
 """
 
 EVENTS = {
