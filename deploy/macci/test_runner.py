@@ -413,9 +413,12 @@ class RunnerTests(unittest.TestCase):
 
 class ReportTests(unittest.TestCase):
     def test_safe_failure_summary(self):
-        raw="FAILED tests/test_demo.py::test_login - SECRET_TOKEN=ghp_secret\nFAILED /tmp/private.py::test_x - private\n"
+        raw="FAILED tests/test_demo.py::test_login - SECRET_TOKEN=ghp_secret\nFAILED /tmp/private.py::test_x - private\nERROR tests/test_trusted_entry.py::test_policy_status_is_readable_by_authorized_caller\n"
         result=runner.failure_summary(raw,"pytest-failed")
-        self.assertEqual(result,[{"file":"tests/test_demo.py","test":"test_login","category":"pytest_failure"}])
+        self.assertEqual(result,[
+            {"file":"tests/test_demo.py","test":"test_login","category":"pytest_failure"},
+            {"file":"tests/test_trusted_entry.py","test":"test_policy_status_is_readable_by_authorized_caller","category":"pytest_failure"},
+        ])
         self.assertNotIn("SECRET",str(result))
     def test_ts_error_only(self):
         result=runner.failure_summary("src/main.tsx(12,3): error TS2552: private details","frontend-failed")

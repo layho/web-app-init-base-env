@@ -269,7 +269,7 @@ import re,sys
 from pathlib import Path
 raw=Path(sys.argv[1]).read_text(errors="replace")
 for line in raw.splitlines():
-    m=re.fullmatch(r"FAILED (tests/[A-Za-z0-9_/]{1,120}\.py)::([A-Za-z_][A-Za-z0-9_]{0,79})(?:::([A-Za-z_][A-Za-z0-9_]{0,79}))?(?:\[[^\r\n]*\])?(?: - .*)?",line)
+    m=re.fullmatch(r"(?:FAILED|ERROR) (tests/[A-Za-z0-9_/]{1,120}\.py)::([A-Za-z_][A-Za-z0-9_]{0,79})(?:::([A-Za-z_][A-Za-z0-9_]{0,79}))?(?:\[[^\r\n]*\])?(?: - .*)?",line)
     if m:
         print(m[1]+"::"+m[2]+("::"+m[3] if m[3] else ""))
 ' "$output" > "$output.safe" || { rm -f "$output" "$output.safe"; return 1; }

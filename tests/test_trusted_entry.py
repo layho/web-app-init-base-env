@@ -2,7 +2,10 @@
 import json
 import os
 import sys
+import tempfile
+import threading
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -22,17 +25,23 @@ def service(tmp_path, monkeypatch):
     maintenance.bootstrap_state(root, policy)
     monkeypatch.setattr(credentials, "SLOT_ROOT", tmp_path / "vault")
     credentials.initialize({slot: [] for slot in credentials.EXTERNAL_SLOTS})
-    socket_path = tmp_path / "maint.sock"
-    import threading
+    # Unix socket paths are limited to ~104 bytes; deep pytest tmp dirs break the bind.
+    socket_path = Path(tempfile.gettempdir()) / f"ba-entry-{os.getpid()}-{uuid.uuid4().hex[:6]}.sock"
     thread = threading.Thread(target=maintenance.serve,
                               kwargs={"root": root, "socket_path": socket_path}, daemon=True)
     thread.start()
-    deadline = time.monotonic() + 10
-    while not socket_path.exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert socket_path.exists()
-    yield {"root": root, "policy": maintenance.read_policy(root), "socket": socket_path}
-    thread.join(timeout=1)
+    try:
+        deadline = time.monotonic() + 10
+        while not socket_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert socket_path.exists()
+        yield {"root": root, "policy": maintenance.read_policy(root), "socket": socket_path}
+    finally:
+        try:
+            socket_path.unlink()
+        except OSError:
+            pass
+        thread.join(timeout=1)
 
 
 def test_policy_status_is_readable_by_authorized_caller(service):
