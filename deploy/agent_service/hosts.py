@@ -93,6 +93,36 @@ def register(db, principal, host_id, version, capabilities, ownership):
     return status(db, principal, host_id)
 
 
+def transfer(db, principal, project, environment, to_host):
+    """Controller-only ownership transfer: the generation always advances, so
+    leases granted under the previous owner can never be resurrected."""
+    if not valid_host_id(to_host):
+        raise HostsError("invalid host id")
+    row = db.execute(
+        "SELECT enabled FROM hosts WHERE id=?", (to_host,),
+    ).fetchone()
+    if row is None or not row["enabled"]:
+        raise HostsError("target host is not registered or disabled")
+    holder = db.execute(
+        "SELECT host, ownership_generation FROM host_projects WHERE project=? AND environment=?",
+        (project, environment),
+    ).fetchone()
+    if holder is None:
+        db.execute(
+            "INSERT INTO host_projects (host, project, environment, ownership_generation) VALUES (?, ?, ?, 1)",
+            (to_host, project, environment))
+    elif holder["host"] == to_host:
+        db.execute(
+            "UPDATE host_projects SET ownership_generation=ownership_generation+1"
+            " WHERE project=? AND environment=?", (project, environment))
+    else:
+        db.execute(
+            "UPDATE host_projects SET host=?, ownership_generation=ownership_generation+1"
+            " WHERE project=? AND environment=?", (to_host, project, environment))
+    db.commit()
+    return {"project": project, "environment": environment, "host": to_host}
+
+
 def status(db, principal, host_id=None):
     if host_id is not None and not valid_host_id(host_id):
         raise HostsError("invalid host id")

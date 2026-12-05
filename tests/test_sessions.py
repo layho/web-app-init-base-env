@@ -93,3 +93,29 @@ def test_re_registration_resets_terminal_lifecycle_fields(db):
     row = database.execute("SELECT ended, outcome, checkpoint, summary FROM session_index WHERE execution=1").fetchone()
     assert row["ended"] is None and row["outcome"] is None and row["checkpoint"] is None and row["summary"] is None
     assert database.execute("SELECT session FROM session_index WHERE execution=1").fetchone()["session"] == "sess-b"
+
+
+def test_public_messages_are_bounded_redacted_and_cursored(db):
+    database = db
+    s.upsert_session(database, 1, "sess-m", "agent-1")
+    first = s.message(database, 1, "agent", "reply", "已完成第一批修改 ghp_" + "a" * 30)
+    assert first["cursor"] >= 1
+    second = s.message(database, 1, "tool", "action", "npm run build")
+    assert second["cursor"] > first["cursor"]
+    page = s.messages(database, 1)
+    assert [item["kind"] for item in page["messages"]] == ["reply", "action"]
+    assert "ghp_" not in page["messages"][0]["summary"]
+    assert "[redacted]" in page["messages"][0]["summary"]
+    later = s.messages(database, 1, after=first["cursor"])
+    assert len(later["messages"]) == 1 and later["messages"][0]["kind"] == "action"
+    with pytest.raises(s.SessionsError):
+        s.message(database, 1, "system", "unknown", "x")
+
+
+def test_takeover_summary_includes_recent_public_messages(db):
+    database = db
+    s.upsert_session(database, 1, "sess-t", "agent-1")
+    s.message(database, 1, "agent", "reply", "已完成修改，等待测试")
+    summary = s.takeover_summary(database, Principal(), 1)
+    assert summary["recent_messages"][-1]["kind"] == "reply"
+    assert summary["cursor"] >= 1
