@@ -84,3 +84,23 @@ def test_status_requires_a_policy_version_from_non_root(service, monkeypatch):
     monkeypatch.setattr(maintenance.os, "geteuid", lambda: 501)
     with pytest.raises(maintenance.MaintenanceError, match="policy_version"):
         maintenance.request("policy_status", "host-services", socket_path=service["socket"])
+
+
+def test_notification_slots_store_and_deploy_to_the_agent_consumer(tmp_path, monkeypatch):
+    """Notification credentials live in the vault and reach the agent service
+    through a deployed consumer file, never through the web or the config."""
+    monkeypatch.setenv("CREDENTIAL_TEST", "1")
+    consumer_dir = tmp_path / "agent-state"
+    consumer_dir.mkdir(mode=0o700)
+    consumer = consumer_dir / "notify-smtp"
+    monkeypatch.setattr(credentials, "SLOT_ROOT", tmp_path / "vault")
+    credentials.initialize({"notify_smtp": [{
+        "kind": "token_file", "path": str(consumer), "activate": "atomic_replace",
+        "owner_uid": os.getuid()}]})
+    result = credentials.store("notify_smtp", "smtp-app-password-123", 0, "trusted-entry")
+    assert result["generation"] == 1
+    assert consumer.read_text(encoding="utf-8").strip() == "smtp-app-password-123"
+    assert oct(consumer.stat().st_mode & 0o777) == "0o600"
+    status = credentials.status("notify_smtp")["notify_smtp"]
+    assert status["generation"] == 1
+    assert "smtp-app-password-123" not in json.dumps(status)

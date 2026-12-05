@@ -29,9 +29,12 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener, ProxyHandler
 
 SLOT_ROOT = Path("/private/var/db/base-credentials")
-EXTERNAL_SLOTS = ("web_pat", "forge_pat", "macci_pat")
+EXTERNAL_SLOTS = ("web_pat", "forge_pat", "macci_pat",
+                  "notify_smtp", "notify_wecom", "notify_webhook")
 INTERNAL_SLOTS = ("controller", "application", "executor", "macci_scoped")
 TOKEN = re.compile(r"\A(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\Z")
+GITHUB_SLOTS = ("web_pat", "forge_pat", "macci_pat")
+NOTIFY_VALUE = re.compile(r"\A[^\x00-\x1f\x7f]{8,2048}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 
 
@@ -161,7 +164,8 @@ def store(slot, value, expected_generation, source):
     if slot not in EXTERNAL_SLOTS:
         raise CredentialError("slot is not an external PAT slot")
     value = str(value).strip()
-    if not TOKEN.fullmatch(value):
+    pattern = TOKEN if slot in GITHUB_SLOTS else NOTIFY_VALUE
+    if not pattern.fullmatch(value):
         raise CredentialError("token format is invalid")
     data = read_registry()
     entry = data["slots"][slot]

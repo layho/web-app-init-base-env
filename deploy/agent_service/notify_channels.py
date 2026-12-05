@@ -488,3 +488,19 @@ def enqueue(db, message_sequence):
         )
     db.commit()
     return len(channels)
+
+
+def credential_reference(state, project, environment, channel):
+    """Reference metadata for the trusted vault (no secret material)."""
+    if channel not in CHANNELS:
+        raise ChannelError("unknown channel")
+    path = secret_path(state, project, environment, channel)
+    try:
+        info = path.stat()
+        present = True
+        generation_hint = info.st_mtime_ns
+    except OSError:
+        present, generation_hint = False, None
+    slot = {"smtp": "notify_smtp", "wecom": "notify_wecom", "webhook": "notify_webhook"}[channel]
+    return {"slot": slot, "configured": present, "generation_hint": generation_hint,
+            "path": str(path)}
