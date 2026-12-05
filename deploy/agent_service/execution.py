@@ -482,6 +482,7 @@ def claim(db, principal, guard_root=None):
     ).fetchone()[0]
     if active_account >= config["concurrency"]:
         return {"assignment": None, "reason": "account_capacity"}
+    from .hosts import current_host_id, owns
     row = db.execute(
         """SELECT e.*, p.repository, event.document FROM executions e
            JOIN executor_grants g ON g.agent=? AND g.project=e.project AND g.environment=e.environment
@@ -503,6 +504,11 @@ def claim(db, principal, guard_root=None):
     ).fetchone()
     if row is None:
         return {"assignment": None, "reason": "empty"}
+    host_id = current_host_id()
+    fenced = owns(db, host_id, row["project"], row["environment"], now)
+    if fenced is False:
+        return {"assignment": None,
+                "reason": "host_identity_required" if host_id is None else "fenced_to_other_host"}
     token = secrets.token_urlsafe(32)
     expires = now + LEASE_SECONDS
     generation = row["generation"] + 1

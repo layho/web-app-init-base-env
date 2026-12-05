@@ -143,3 +143,32 @@ def reconcile(db, principal, now=None):
     for row in expired:
         db.execute("UPDATE hosts SET enabled=0 WHERE id=?", (row["id"],))
     return {"expired": [row["id"] for row in expired]}
+
+
+def current_host_id():
+    """The service's own registry id from BASE_HOST_ID; None = unregistered."""
+    value = __import__("os").environ.get("BASE_HOST_ID", "").strip()
+    if not value:
+        return None
+    return value if valid_host_id(value) else None
+
+
+def owns(db, host_id, project, environment, now=None):
+    """Fence check for scheduling: True when the host owns the application
+    with a live lease; False when another host owns it; None when no mapping
+    exists (legacy single-host mode, unfenced)."""
+    holder = db.execute(
+        "SELECT host FROM host_projects WHERE project=? AND environment=?",
+        (project, environment),
+    ).fetchone()
+    if holder is None:
+        return None
+    if host_id is None or host_id != holder["host"]:
+        return False
+    row = db.execute(
+        "SELECT enabled, lease_expires FROM hosts WHERE id=?", (host_id,),
+    ).fetchone()
+    now = now if now is not None else int(time.time())
+    if row is None or not row["enabled"] or row["lease_expires"] <= now:
+        return False
+    return True
