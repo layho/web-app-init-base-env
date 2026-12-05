@@ -58,7 +58,8 @@ SYSTEM_SERVICES = {
     "hostops": "com.layho.hostops.agent",
 }
 RESTARTABLE = frozenset(SYSTEM_SERVICES)
-COMPONENTS = ("agent-runtime", "agent-socket", "host-services", "credentials", "app-environments")
+COMPONENTS = ("agent-runtime", "agent-socket", "host-services", "credentials", "app-environments",
+             "agent", "codex-executor", "macci", "preview-merge", "main-publish", "receipts", "hostops")
 ACTIONS = ("diagnostics", "service_restart", "agent_runtime_switch", "agent_runtime_rollback",
            "health_check", "permission_repair",
            "credential_status", "credential_store", "credential_verify", "credential_disable",
@@ -128,18 +129,7 @@ def default_policy(authorized_uids, admin_uid):
     }
 
 
-def read_policy(root=STATE_ROOT):
-    path = policy_path(root)
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError as error:
-        raise MaintenanceError(f"maintenance policy unreadable: {error}") from None
-    with os.fdopen(fd, "r", encoding="utf-8") as stream:
-        info = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(info.st_mode) or (not _root_ok() and info.st_uid != 0)
-                or info.st_mode & 0o077 or info.st_size > 16384):
-            raise MaintenanceError("unsafe maintenance policy file")
-        data = json.load(stream)
+def validate_policy(data):
     required = {"schema", "version", "authorized_uids", "actions", "components",
                 "max_request_ttl", "trusted_digests", "created_at"}
     if (not isinstance(data, dict) or set(data) != required or data["schema"] != POLICY_SCHEMA
@@ -155,6 +145,21 @@ def read_policy(root=STATE_ROOT):
             or type(data["created_at"]) is not int):
         raise MaintenanceError("invalid maintenance policy")
     return data
+
+
+def read_policy(root=STATE_ROOT):
+    path = policy_path(root)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        raise MaintenanceError(f"maintenance policy unreadable: {error}") from None
+    with os.fdopen(fd, "r", encoding="utf-8") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or (not _root_ok() and info.st_uid != 0)
+                or info.st_mode & 0o077 or info.st_size > 16384):
+            raise MaintenanceError("unsafe maintenance policy file")
+        data = json.load(stream)
+    return validate_policy(data)
 
 
 def open_ledger(root=STATE_ROOT):
@@ -173,6 +178,7 @@ def open_ledger(root=STATE_ROOT):
 
 
 def bootstrap_state(root, policy):
+    validate_policy(policy)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = root.lstat()
     if (not stat.S_ISDIR(info.st_mode) or (not _root_ok() and info.st_uid != 0)
@@ -218,16 +224,23 @@ def peer_uid(connection):
 
 
 def _bounded_launchctl_print(label, timeout=4):
-    """Fixed-argv read-only launchctl print; never environment or raw args."""
+    """Fixed-argv read-only launchctl print; only fixed fields escape.
+
+    Raw launchctl output can carry environment values and paths, so the
+    response is reduced to state/pid/exit fields with no free text."""
     try:
         result = subprocess.run(["/bin/launchctl", "print", f"system/{label}"],
                                 capture_output=True, text=True, timeout=timeout,
                                 stdin=subprocess.DEVNULL, check=False)
     except (OSError, subprocess.SubprocessError):
         return {"label": label, "state": "unknown"}
-    tail = (result.stdout or "")[-800:]
+    stdout = result.stdout or ""
+    pid_match = re.search(r"(?m)^\s*pid = (\d+)", stdout)
+    exit_match = re.search(r"(?m)^\s*last exit code = (\d+)", stdout)
     return {"label": label, "state": "loaded" if result.returncode == 0 else "not_loaded",
-            "exit_code": result.returncode, "summary": tail}
+            "exit_code": result.returncode,
+            "pid": int(pid_match.group(1)) if pid_match else None,
+            "last_exit_code": int(exit_match.group(1)) if exit_match else None}
 
 
 def _restart_service(component):
@@ -509,17 +522,27 @@ def serve(root=STATE_ROOT, socket_path=SOCKET_PATH):
             uid = None
             try:
                 connection.settimeout(10)
-                payload = connection.recv(MAX_REQUEST_BYTES + 1)
-                if len(payload) > MAX_REQUEST_BYTES:
+                chunks = []
+                total = 0
+                while total <= MAX_REQUEST_BYTES:
+                    chunk = connection.recv(min(4096, MAX_REQUEST_BYTES + 1 - total))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if b"\n" in chunk:
+                        break
+                if total > MAX_REQUEST_BYTES:
                     raise MaintenanceError("request too large")
-                request = json.loads(payload.decode("utf-8"))
+                request = json.loads(b"".join(chunks).decode("utf-8"))
                 uid = peer_uid(connection)
                 response = serve_request(request, uid, root=root)
             except (MaintenanceError, ValueError, UnicodeDecodeError, OSError, sqlite3.Error) as error:
                 audit_denial(uid if uid is not None else -1, str(error), root=root)
                 response = {"accepted": False, "status": "refused", "detail": str(error)[:200]}
             try:
-                connection.sendall(json.dumps(response, sort_keys=True).encode("utf-8")[:MAX_RESPONSE_BYTES])
+                encoded = json.dumps(response, sort_keys=True).encode("utf-8")
+                connection.sendall(encoded[:MAX_RESPONSE_BYTES] + b"\n")
             except OSError:
                 pass
             finally:
@@ -535,7 +558,12 @@ def serve(root=STATE_ROOT, socket_path=SOCKET_PATH):
 
 def request(action, component, *, socket_path=SOCKET_PATH, timeout=15,
             policy_version=None, nonce=None, ttl=120):
-    """Client helper for authorized identities."""
+    """Client helper for authorized identities.
+
+    Non-root callers cannot read the root-owned policy file, so they must
+    carry an explicit policy_version (the daemon re-validates it anyway)."""
+    if os.geteuid() != 0 and not os.environ.get("MAINTENANCE_TEST") and policy_version is None:
+        raise MaintenanceError("non-root callers must pass an explicit policy_version")
     policy_version = policy_version or read_policy()["version"]
     nonce = nonce or os.urandom(16).hex()
     payload = {"schema": 1,
@@ -549,8 +577,18 @@ def request(action, component, *, socket_path=SOCKET_PATH, timeout=15,
     client.settimeout(timeout)
     try:
         client.connect(str(socket_path))
-        client.sendall(json.dumps(payload, sort_keys=True).encode("utf-8"))
-        data = client.recv(MAX_RESPONSE_BYTES)
+        client.sendall(json.dumps(payload, sort_keys=True).encode("utf-8") + b"\n")
+        chunks = []
+        total = 0
+        while total < MAX_RESPONSE_BYTES:
+            chunk = client.recv(min(4096, MAX_RESPONSE_BYTES - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if b"\n" in chunk:
+                break
+        data = b"".join(chunks).rstrip(b"\n")
     finally:
         client.close()
     return json.loads(data.decode("utf-8"))

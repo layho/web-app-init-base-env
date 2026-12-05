@@ -288,3 +288,37 @@ def test_environment_validation_rejects_escapes(tmp_path):
             root, "environment_provision", label="panel", environment="preview",
             paths=["/private/var/db/app-environments/panel/x"]) | {"component": "host-services"},
             501, policy, now=now)
+
+
+def test_diagnostics_are_redacted_to_fixed_fields(monkeypatch):
+    class Result:
+        returncode = 0
+        stdout = "state = running\npid = 4242\nlast exit code = 0\n  path = /Users/x/.env SECRET\n"
+
+    monkeypatch.setattr(m.subprocess, "run",
+                        lambda *a, **k: Result())
+    out = m._bounded_launchctl_print("web")
+    assert set(out) == {"label", "state", "exit_code", "pid", "last_exit_code"}
+    assert out["pid"] == 4242 and out["last_exit_code"] == 0
+    assert "SECRET" not in json.dumps(out)
+
+
+def test_service_restart_targets_are_authorizable(tmp_path):
+    policy = m.default_policy([501], 501)
+    m.bootstrap_state(tmp_path / "state", policy)
+    stored = m.read_policy(tmp_path / "state")
+    assert "agent" in stored["components"] and "macci" in stored["components"]
+    now = int(time.time())
+    request = {"schema": 1, "transaction_id": "%08x-%04x-%04x-%04x-%012x" % (3, 4, 5, 6, 7),
+               "action": "service_restart", "component": "macci",
+               "created_at": now - 10, "expires_at": now + 60,
+               "policy_version": 1, "nonce": "n" * 16}
+    action, component, fields = m.validate_request(request, 501, stored, now=now)
+    assert (action, component) == ("service_restart", "macci")
+
+
+def test_non_root_request_requires_explicit_policy_version(monkeypatch):
+    monkeypatch.delenv("MAINTENANCE_TEST", raising=False)
+    monkeypatch.setattr(m.os, "geteuid", lambda: 501)
+    with pytest.raises(m.MaintenanceError, match="policy_version"):
+        m.request("diagnostics", "host-services")
