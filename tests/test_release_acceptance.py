@@ -1,5 +1,6 @@
 """Release acceptance must authorize exactly a tested candidate; no live Github calls."""
 import json
+import os
 import pytest
 from app import release_acceptance as acceptance
 
@@ -445,3 +446,33 @@ def test_silent_close_never_reopens_submission(monkeypatch, github):
                                       "at": datetime.now().isoformat(), "test_head": HEAD})
     assert acceptance.superseded(91) is False
     assert acceptance.state(RUNNING)["state"] == "blocked"
+
+
+def test_receipt_reader_acl_granted_only_for_declared_reader(tmp_path, monkeypatch, github):
+    monkeypatch.setenv("APP_BASE_PREVIEW", "1")
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://base.layho.com")
+    monkeypatch.setenv("APP_GITHUB_TOKEN", "test-token")
+    runs = []
+    monkeypatch.setattr(acceptance, "reader_acl_uid", lambda: 0)
+    monkeypatch.setattr(acceptance.sys, "platform", "darwin")
+    monkeypatch.setattr(acceptance.subprocess, "run",
+                        lambda argv, **kw: runs.append(argv) or type("R", (), {"returncode": 0})())
+    path = tmp_path / "receipt.json"
+    monkeypatch.setattr(acceptance, "receipt_path", lambda sha: path)
+    acceptance.RECEIPTS.mkdir(parents=True, exist_ok=True)
+    acceptance.save_receipt("a" * 40, {"issue": 7})
+    assert path.read_text()
+    assert runs and any("allow read" in arg for arg in runs[0])
+
+
+def test_receipt_reader_acl_skipped_without_target(tmp_path, monkeypatch, github):
+    runs = []
+    monkeypatch.setattr(acceptance, "reader_acl_uid", lambda: None)
+    monkeypatch.setattr(acceptance.sys, "platform", "darwin")
+    monkeypatch.setattr(acceptance.subprocess, "run",
+                        lambda argv, **kw: runs.append(argv) or type("R", (), {"returncode": 0})())
+    path = tmp_path / "receipt.json"
+    monkeypatch.setattr(acceptance, "receipt_path", lambda sha: path)
+    acceptance.RECEIPTS.mkdir(parents=True, exist_ok=True)
+    acceptance.save_receipt("a" * 40, {"issue": 7})
+    assert runs == []
