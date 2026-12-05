@@ -1,0 +1,225 @@
+"""W09-A maintenance service tests: policy, replay ledger, socket identity and dispatch."""
+import json
+import os
+import sqlite3
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy" / "app-init"))
+import maintenance as m
+
+
+@pytest.fixture(autouse=True)
+def test_mode(monkeypatch):
+    monkeypatch.setenv("MAINTENANCE_TEST", "1")
+
+
+def make_policy(root, uids=()):
+    policy = m.default_policy(uids, os.getuid())
+    m.bootstrap_state(root, policy)
+    return policy
+
+
+_TID = [0]
+
+
+def make_request(**overrides):
+    _TID[0] += 1
+    payload = {"schema": 1,
+               "transaction_id": "%08x-%04x-%04x-%04x-%012x" % (123, 456, 789, 0, _TID[0]),
+               "action": "diagnostics", "component": "host-services",
+               "created_at": int(time.time()) - 10, "expires_at": int(time.time()) + 60,
+               "policy_version": 1, "nonce": "n" * 16}
+    payload.update(overrides)
+    return payload
+
+
+def test_policy_roundtrip_and_validation(tmp_path):
+    root = tmp_path / "state"
+    policy = make_policy(root, uids=[os.getuid(), 499])
+    assert m.read_policy(root)["version"] == 1
+    assert os.getuid() in m.read_policy(root)["authorized_uids"]
+    with pytest.raises(m.MaintenanceError):
+        m.bootstrap_state(root, policy)  # already initialized
+    bad = {**policy, "authorized_uids": []}
+    target = root / "policy.json"
+    target.write_text(json.dumps(bad))
+    with pytest.raises(m.MaintenanceError, match="invalid maintenance policy"):
+        m.read_policy(root)
+
+
+def test_validate_request_rejection_matrix(tmp_path):
+    root = tmp_path / "state"
+    make_policy(root, uids=[501])
+    policy = m.read_policy(root)
+    now = int(time.time())
+    with pytest.raises(m.MaintenanceError, match="not authorized"):
+        m.validate_request(make_request(), 999, policy, now=now)
+    with pytest.raises(m.MaintenanceError, match="version mismatch"):
+        m.validate_request(make_request(policy_version=2), 501, policy, now=now)
+    with pytest.raises(m.MaintenanceError, match="not authorized"):
+        m.validate_request(make_request(action="sudo_everything"), 501, policy, now=now)
+    with pytest.raises(m.MaintenanceError, match="component is not authorized"):
+        m.validate_request(make_request(component="web-ui"), 501, policy, now=now)
+    with pytest.raises(m.MaintenanceError, match="expired"):
+        m.validate_request(make_request(expires_at=now - 5), 501, policy, now=now)
+    with pytest.raises(m.MaintenanceError, match="invalid or expired"):
+        m.validate_request(make_request(expires_at=now + 5000), 501, policy, now=now)
+    with pytest.raises(m.MaintenanceError, match="invalid transaction id"):
+        m.validate_request(make_request(transaction_id="x"), 501, policy, now=now)
+    with pytest.raises(m.MaintenanceError, match="invalid nonce"):
+        m.validate_request(make_request(nonce="short"), 501, policy, now=now)
+    with pytest.raises(m.MaintenanceError, match="component is not restartable"):
+        m.validate_request(make_request(action="service_restart", component="agent-socket"), 501, policy, now=now)
+    with pytest.raises(m.MaintenanceError, match="target agent-runtime only"):
+        m.validate_request(make_request(action="agent_runtime_switch", component="agent-socket"), 501, policy, now=now)
+    with pytest.raises(m.MaintenanceError, match="target host-services only"):
+        m.validate_request(make_request(action="health_check", component="agent-socket"), 501, policy, now=now)
+
+
+def test_serve_request_executes_once_and_blocks_replay(tmp_path, monkeypatch):
+    root = tmp_path / "state"
+    make_policy(root, uids=[501])
+    calls = []
+    monkeypatch.setattr(m, "execute", lambda action, component, policy, **kw: calls.append(action) or {"ok": True})
+    fixed_id = "%08x-%04x-%04x-%04x-%012x" % (1, 2, 3, 4, 5)
+    first = m.serve_request(make_request(transaction_id=fixed_id), 501, root=root)
+    assert first["accepted"] is True and first["status"] == "completed"
+    with pytest.raises(m.MaintenanceError, match="already used"):
+        m.serve_request(make_request(transaction_id=fixed_id), 501, root=root)
+    db = sqlite3.connect(str(m.ledger_path(root)))
+    assert db.execute("SELECT status FROM transactions").fetchone()[0] == "completed"
+    assert db.execute("SELECT COUNT(*) FROM audits").fetchone()[0] == 1
+    db.close()
+
+
+def test_serve_request_refusal_is_audited(tmp_path, monkeypatch):
+    root = tmp_path / "state"
+    make_policy(root, uids=[501])
+    monkeypatch.setattr(m, "execute", lambda *a, **kw: (_ for _ in ()).throw(m.MaintenanceError("nope")))
+    response = m.serve_request(make_request(), 501, root=root)
+    assert response["accepted"] is False and response["status"] == "refused"
+    db = sqlite3.connect(str(m.ledger_path(root)))
+    assert db.execute("SELECT status FROM transactions").fetchone()[0] == "refused"
+    db.close()
+
+
+def test_dispatch_uses_fixed_registry_only(tmp_path, monkeypatch):
+    root = tmp_path / "state"
+    make_policy(root, uids=[501])
+    with pytest.raises(m.MaintenanceError, match="not in the restart whitelist"):
+        m._restart_service("web-ui")
+    printed = []
+    restarted = []
+    monkeypatch.setattr(m, "_bounded_launchctl_print", lambda label: printed.append(label) or {"label": label, "state": "loaded"})
+    monkeypatch.setattr(m, "_restart_service", lambda component: restarted.append(component) or {"state": "restarted"})
+    policy = m.read_policy(root)
+    result = m.execute("diagnostics", "host-services", policy, root=root)
+    assert {row["label"] for row in result["services"]} == set(m.SYSTEM_SERVICES.values())
+    assert m.execute("service_restart", "macci", policy, root=root)["state"] == "restarted"
+    assert restarted == ["macci"]
+
+
+def test_socket_roundtrip_identity_and_policy(tmp_path, monkeypatch):
+    root = tmp_path / "state"
+    make_policy(root, uids=[os.getuid()])
+    socket_path = tmp_path / "maint.sock"
+    thread = threading.Thread(target=m.serve, kwargs={"root": root, "socket_path": socket_path}, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not socket_path.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert socket_path.exists()
+    response = m.request("diagnostics", "host-services", socket_path=socket_path,
+                         policy_version=1, ttl=60)
+    assert response["accepted"] is True, response
+    db = sqlite3.connect(str(m.ledger_path(root)))
+    peer = db.execute("SELECT peer_uid FROM transactions").fetchone()[0]
+    assert peer == os.getuid()
+    db.close()
+
+
+def test_runtime_switch_refuses_without_authorized_digest(tmp_path):
+    root = tmp_path / "state"
+    make_policy(root, uids=[501])
+    policy = m.read_policy(root)
+    with pytest.raises(m.MaintenanceError, match="no authorized agent runtime digest"):
+        m.execute("agent_runtime_switch", "agent-runtime", policy, root=root)
+
+
+def test_credential_store_through_daemon_roundtrip(tmp_path, monkeypatch):
+    import credentials as vault
+    monkeypatch.setenv("CREDENTIAL_TEST", "1")
+    monkeypatch.setattr(vault, "SLOT_ROOT", tmp_path / "vault")
+    consumer = tmp_path / "web.token"
+    vault.initialize({"web_pat": [{"path": str(consumer), "owner_uid": os.getuid(),
+                                   "kind": "token_file", "activate": "atomic_replace"}]})
+    root = tmp_path / "state"
+    make_policy(root, uids=[501])
+    token = "github_pat_" + "A" * 82
+    stored = m.serve_request(make_request(
+        action="credential_store", component="credentials", slot="web_pat",
+        value=token, expected_generation=None, source="trusted-entry"), 501, root=root)
+    assert stored["accepted"] is True, stored
+    assert consumer.read_text() == token
+    status = m.serve_request(make_request(
+        action="credential_status", component="credentials", slot="web_pat"), 501, root=root)
+    assert status["accepted"] is True
+    assert status["result"]["web_pat"]["generation"] == 1
+    # A credential action outside the credentials component is refused.
+    with pytest.raises(m.MaintenanceError, match="target credentials only"):
+        m.validate_request(make_request(action="credential_status", component="host-services",
+                                        slot="web_pat"), 501, m.read_policy(root))
+
+
+def test_peer_uid_linux_so_peercred_fallback(monkeypatch):
+    import struct
+    import socket as socket_module
+
+    class FakeSocket:
+        def __init__(self, data):
+            self._data = data
+
+        def getsockopt(self, level, option, size):
+            return self._data
+
+    cred = struct.pack("<iii", 1234, 501, 20)
+    monkeypatch.delattr(socket_module.socket, "getpeereid", raising=False)
+    assert m.peer_uid(FakeSocket(cred)) == 501
+    with pytest.raises(m.MaintenanceError, match="peer identity unavailable"):
+        m.peer_uid(FakeSocket(b"x"))
+
+
+def test_request_field_mutations_are_rejected_property():
+    from app import property_check as pc
+    now = int(time.time())
+
+    def make_request():
+        return {"schema": 1, "transaction_id": "%08x-%04x-%04x-%04x-%012x" % (1, 2, 3, 4, 5),
+                "action": "diagnostics", "component": "host-services",
+                "created_at": now - 10, "expires_at": now + 60,
+                "policy_version": 1, "nonce": "n" * 16}
+
+    def prop(field_index, mutation_index):
+        fields = ("action", "component", "transaction_id", "expires_at", "nonce")
+        mutations = ("", "evil", 9999999999, None, {"x": 1}, "x" * 200)
+        request = make_request()
+        request[fields[field_index % len(fields)]] = mutations[mutation_index % len(mutations)]
+        with pytest.raises(m.MaintenanceError):
+            m.validate_request(request, 501, m.read_policy(_policy_root()), now=now)
+
+    import tempfile
+    from pathlib import Path
+    root = Path(tempfile.mkdtemp()) / "state"
+    m.bootstrap_state(root, m.default_policy([501], 501))
+    import tests.test_maintenance as self_module
+
+    def _policy_root():
+        return root
+
+    globals()["_policy_root"] = _policy_root
+    pc.check(prop, (pc.integers(0, 5), pc.integers(0, 6)), seed=21, cases=120)

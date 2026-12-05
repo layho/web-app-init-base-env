@@ -105,9 +105,18 @@
   "subprocess.run(command, check=True)",
   "wait_for(\"\u6570\u636e\u5e93\u542f\u52a8\", lambda: subprocess.run("
  ],
+ "deploy/app-init/credentials.py": [
+  "result = subprocess.run(item[\"restart_command\"].split(), capture_output=True,"
+ ],
  "deploy/app-init/install-upgrade-scheduler.py": [
   "probe = subprocess.run([\"launchctl\",\"print\",domain+\"/\"+scheduler.LABEL],capture_output=True,timeout=15)",
   "subprocess.run(args, check=True, timeout=120)"
+ ],
+ "deploy/app-init/maintenance.py": [
+  "bootstrapped = subprocess.run([\"/bin/launchctl\", \"bootstrap\", \"system\", str(target)],",
+  "result = subprocess.run([\"/bin/launchctl\", \"kickstart\", \"-k\", f\"system/{label}\"],",
+  "result = subprocess.run([\"/bin/launchctl\", \"print\", f\"system/{label}\"],",
+  "subprocess.run([\"/bin/launchctl\", \"kickstart\", f\"system/{SERVICE_LABEL}\"],"
  ],
  "deploy/app-init/upgrade_plan.py": [
   "check = subprocess.run([\"bash\", \"-n\"], input=result, capture_output=True, timeout=10)",
