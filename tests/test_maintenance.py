@@ -379,3 +379,60 @@ def test_environment_backup_and_restore_drill(tmp_path, monkeypatch):
         m.validate_request(_environment_request(root, "environment_restore", label="panel",
                                                 environment="main", paths=[str(workspace)],
                                                 backup="/etc"), 501, policy, now=now)
+
+
+def test_runtime_digest_check_fails_closed(monkeypatch):
+    policy = {"trusted_digests": {"agent-runtime": "a" * 64}}
+    class Installer:
+        pass
+    monkeypatch.setattr(m, "agent_install", Installer())
+    monkeypatch.setattr(m, "_artifact", lambda root: ("b" * 64, {}))
+    with pytest.raises(m.MaintenanceError, match="digest does not match"):
+        m._runtime_digest_check(policy)
+
+
+def test_runtime_switch_rejects_unknown_generation_and_missing_rollback(monkeypatch):
+    policy = {"trusted_digests": {"agent-runtime": "a" * 64}}
+    class Installer:
+        LABEL = "com.layho.base-agent"
+        SOCK = "/tmp/agent.sock"
+        @staticmethod
+        def reload_launchd_service(label):
+            return True
+        @staticmethod
+        def verify_health(sock, digest):
+            return True
+    monkeypatch.setattr(m, "agent_install", Installer())
+    monkeypatch.setattr(m, "_runtime_digest_check", lambda policy: "a" * 64)
+    monkeypatch.setattr(m, "AGENT_RUNTIME_ROOT", __import__("pathlib").Path("/nonexistent-agent-root"))
+    with pytest.raises(m.MaintenanceError, match="already at the requested generation"):
+        m._runtime_switch(policy, "a" * 64)
+    with pytest.raises(m.MaintenanceError, match="known-good"):
+        m._runtime_switch(policy, "", rollback=True)
+
+
+def test_runtime_switch_activates_the_requested_generation(monkeypatch, tmp_path):
+    policy = {"trusted_digests": {"agent-runtime": "a" * 64}}
+    calls = []
+    class Installer:
+        LABEL = "com.layho.base-agent"
+        SOCK = tmp_path / "agent.sock"
+        @staticmethod
+        def reload_launchd_service(label):
+            calls.append(("reload", label))
+        @staticmethod
+        def verify_health(sock, digest):
+            calls.append(("health", digest))
+            return True
+        @staticmethod
+        def activate(root, generation, reloaded, health):
+            calls.append(("activate", generation))
+            return health(generation)
+    monkeypatch.setattr(m, "agent_install", Installer())
+    monkeypatch.setattr(m, "_runtime_digest_check", lambda policy: "a" * 64)
+    monkeypatch.setattr(m, "AGENT_RUNTIME_ROOT", tmp_path)
+    result = m._runtime_switch(policy, "c" * 64)
+    assert result == {"generation": "c" * 64, "rollback": False}
+    assert ("reload", "system/com.layho.base-agent") in calls
+    assert ("activate", "c" * 64) in calls
+    assert ("health", "c" * 64) in calls
