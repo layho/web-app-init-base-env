@@ -668,7 +668,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
                 {title:'模式', dataIndex:'mode', width:90, render:(mode:string)=><Tag>{mode==='proxy'?'代理':'直连'}</Tag>},
                 {title:'状态', dataIndex:'state', width:100, render:(state:string)=><Tag color={{ok:'success',tls:'error',timeout:'warning',http:'warning',dns:'error',refused:'error',unknown:'default'}[state] ?? 'default'}>{state}</Tag>},
                 {title:'延迟 ms', dataIndex:'latency_ms', width:100},
-                {title:'证据', render:(_, probe)=><Typography.Text type="secondary">{probe.code !== undefined ? `HTTP ${probe.code}` : (probe.detail ?? '')}</Typography.Text>},
+                {title:'证据', render:(_, probe)=><Typography.Text type="secondary">{probe.tool ? (probe.code !== undefined && probe.code !== null ? `exit ${probe.code}` : (probe.detail ?? '')) : (probe.code !== undefined ? `HTTP ${probe.code}` : (probe.detail ?? ''))}</Typography.Text>},
               ]}/>}
             {networkSnapshot && networkSnapshot.history.length > 1 && <Typography.Paragraph type="secondary" style={{marginTop:12, marginBottom:0}}>
               近 {networkSnapshot.history.length} 次摘要：{networkSnapshot.history.slice(-8).map(entry => `${new Date(entry.at*1000).toLocaleTimeString('zh-CN',{hour12:false})}·${Object.values(entry.summary).filter(state => state !== 'ok').length}异常`).join(' → ')}

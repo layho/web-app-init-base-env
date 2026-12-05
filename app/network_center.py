@@ -13,6 +13,7 @@ import os
 import shutil
 import ssl
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -92,6 +93,25 @@ def _probe(url, proxy, timeout=TIMEOUT):
                 "latency_ms": round((time.monotonic() - started) * 1000)}
 
 
+def _consumer_environment(proxy):
+    """Direct mode must not inherit the operator proxy; proxy mode sets only that URL."""
+    environment = dict(os.environ)
+    for key in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "all_proxy"):
+        environment.pop(key, None)
+    if proxy:
+        environment["http_proxy"] = environment["https_proxy"] = proxy
+        environment["HTTP_PROXY"] = environment["HTTPS_PROXY"] = proxy
+    environment["NO_PROXY"] = environment["no_proxy"] = ""
+    return environment
+
+
+def consumer_command(tool, argv):
+    """The tool name is the executable. pip is the interpreter module, not a PATH guess."""
+    if tool == "pip":
+        return [sys.executable, "-m", "pip", *argv]
+    return [tool, *argv]
+
+
 def consumer_probe(tool, argv, proxy, timeout=15):
     """Run one real consumer command; classify by exit code, never by text."""
     started = time.monotonic()
@@ -100,16 +120,11 @@ def consumer_probe(tool, argv, proxy, timeout=15):
         argv = [argument if argument is not None else directory for argument in argv]
     else:
         directory = None
-    environment = dict(os.environ)
-    if proxy:
-        environment["http_proxy"] = environment["https_proxy"] = proxy
-    else:
-        environment.pop("http_proxy", None)
-        environment.pop("https_proxy", None)
-    environment["NO_PROXY"] = environment["no_proxy"] = ""
+    command = consumer_command(tool, argv)
+    environment = _consumer_environment(proxy)
     try:
         result = subprocess.run(
-            argv, capture_output=True, text=True, timeout=timeout,
+            command, capture_output=True, text=True, timeout=timeout,
             stdin=subprocess.DEVNULL, env=environment, check=False)
         code = result.returncode
         state = "ok" if code == 0 else "failed"

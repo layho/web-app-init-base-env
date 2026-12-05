@@ -89,12 +89,19 @@ def test_consumer_probe_classifies_real_tool_exit_codes(monkeypatch):
         returncode = 0
         stdout = ""
         stderr = ""
-    monkeypatch.setattr(nc.subprocess, "run", lambda *a, **k: Result())
-    outcome = nc.consumer_probe("git", ["git", "ls-remote", "x", "HEAD"], None)
+    seen = {}
+    def fake_run(argv, **kwargs):
+        seen["argv"] = argv
+        return Result()
+    monkeypatch.setattr(nc.subprocess, "run", fake_run)
+    outcome = nc.consumer_probe("git", ["ls-remote", "x", "HEAD"], None)
+    assert seen["argv"][:2] == ["git", "ls-remote"]
     assert outcome["state"] == "ok" and outcome["code"] == 0
     Result.returncode = 128
-    outcome = nc.consumer_probe("git", ["git", "ls-remote", "x", "HEAD"], None)
+    outcome = nc.consumer_probe("git", ["ls-remote", "x", "HEAD"], None)
     assert outcome["state"] == "failed" and outcome["code"] == 128
+    nc.consumer_probe("pip", ["download", "--dest", "/tmp/unused", "six==1.16.0"], None)
+    assert seen["argv"][:3] == [nc.sys.executable, "-m", "pip"]
 
 
 def test_consumer_probe_timeout_and_env_modes(monkeypatch):
@@ -104,21 +111,28 @@ def test_consumer_probe_timeout_and_env_modes(monkeypatch):
         seen["env"] = env
         raise sp.TimeoutExpired(argv, timeout)
     monkeypatch.setattr(nc.subprocess, "run", fake_run)
-    outcome = nc.consumer_probe("npm", ["npm", "ping"], "http://127.0.0.1:7897")
+    outcome = nc.consumer_probe("npm", ["ping"], "http://127.0.0.1:7897")
     assert outcome["state"] == "timeout"
     assert seen["env"]["https_proxy"] == "http://127.0.0.1:7897"
-    nc.consumer_probe("npm", ["npm", "ping"], None)
+    assert seen["env"]["HTTP_PROXY"] == "http://127.0.0.1:7897"
+    nc.consumer_probe("npm", ["ping"], None)
     assert "https_proxy" not in seen["env"]
+    assert "HTTP_PROXY" not in seen["env"]
+    assert "ALL_PROXY" not in seen["env"]
 
 
-def test_probe_all_carries_both_modes_per_consumer(monkeypatch):
-    monkeypatch.setattr(nc, "probe_all", lambda proxy=None: {
-        "observed_at": 1, "proxy": None,
-        "targets": {"git-direct": {"state": "ok", "mode": "direct"},
-                    "git-proxy": {"state": "failed", "mode": "proxy"},
-                    "npm-direct": {"state": "ok", "mode": "direct"},
-                    "npm-proxy": {"state": "ok", "mode": "proxy"}}})
-    monkeypatch.setattr(nc, "record_probe", lambda result: [])
-    snapshot = nc.snapshot()
-    assert "git-direct" in snapshot["latest"]["targets"]
-    assert "npm-proxy" in snapshot["latest"]["targets"]
+def test_probe_all_runs_each_consumer_direct_and_proxy(monkeypatch):
+    calls = []
+    monkeypatch.setattr(nc, "_probe", lambda url, proxy, timeout=8: {"state": "ok", "code": 200, "latency_ms": 1})
+    def fake_consumer(tool, argv, proxy, timeout=15):
+        calls.append((tool, argv[0], proxy))
+        return {"state": "ok", "code": 0, "latency_ms": 1}
+    monkeypatch.setattr(nc, "consumer_probe", fake_consumer)
+    monkeypatch.setattr(nc, "proxy_url", lambda: "http://127.0.0.1:7897")
+    result = nc.probe_all()
+    assert ("git", "ls-remote", None) in calls
+    assert ("git", "ls-remote", "http://127.0.0.1:7897") in calls
+    assert ("npm", "ping", None) in calls
+    assert ("pip", "download", "http://127.0.0.1:7897") in calls
+    assert result["targets"]["git-direct"]["mode"] == "direct"
+    assert result["targets"]["pip-proxy"]["mode"] == "proxy"
