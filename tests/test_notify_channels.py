@@ -300,3 +300,23 @@ def test_second_claim_of_the_same_row_gets_nothing(db):
     first = c.claim_rows(database, now)
     second = c.claim_rows(database, now)
     assert len(first) == 1 and second == []
+
+
+def test_credential_reference_lives_in_the_vault_not_the_config(db):
+    import time as time_module
+    database, web, other = db
+    c.ensure_schema(database)
+    c.register(database, web, "smtp", "企业邮箱", {
+        "host": "smtp.example.com", "port": 587, "username": "u@example.com",
+        "from": "u@example.com", "recipients": ["ops@example.com"]})
+    ref = c.credential_reference(Path(os.environ["NOTIFY_STATE_DIR"]), "web", "preview", "smtp")
+    assert ref["slot"] == "notify_smtp" and ref["configured"] is False
+    c.write_secret(Path(os.environ["NOTIFY_STATE_DIR"]), "web", "preview", "smtp",
+                   "smtp-secret-value", db=database)
+    ref = c.credential_reference(Path(os.environ["NOTIFY_STATE_DIR"]), "web", "preview", "smtp")
+    assert ref["configured"] is True
+    # The channel config and status never carry the secret itself.
+    status = c.status(database, web)
+    assert "smtp-secret-value" not in json.dumps(status)
+    config = database.execute("SELECT config FROM notification_channels WHERE channel='smtp'").fetchone()["config"]
+    assert "smtp-secret-value" not in config

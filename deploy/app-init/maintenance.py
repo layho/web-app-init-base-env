@@ -404,7 +404,8 @@ def validate_request(request, peer_uid, policy, now=None):
         if component != "credentials":
             raise MaintenanceError("credential actions target credentials only")
         slot = request.get("slot")
-        if slot not in ("web_pat", "forge_pat", "macci_pat"):
+        if slot not in ("web_pat", "forge_pat", "macci_pat",
+                        "notify_smtp", "notify_wecom", "notify_webhook"):
             raise MaintenanceError("unknown credential slot")
         fields["slot"] = slot
         if action == "credential_store":
