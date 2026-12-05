@@ -219,12 +219,20 @@ def tick_app(repo, entry, target, force=False):
         return record(repo, mode, target, locals().get("app_sha"), "error", reason=type(exc).__name__, promotion_reason=auto_merge.last_reason if locals().get("pending") else None)
 
 
+_STAGE = {"name": "start"}
+
+
+def stage(name):
+    _STAGE["name"] = name
+
+
 def tick(force=False):
     # Explicitly opted-in installations may refresh the independently copied
     # host runtime only from accepted official main. This runs BEFORE the
     # scheduler's tick lock because the trusted installer acquires that lock.
     # Its subprocess cannot circumvent the application PR safety gates.
     updater = ROOT / "runtime" / "upgrade_runtime_auto.py"
+    stage("runtime_update")
     if updater.is_file() and not updater.is_symlink():
         try:
             update_result = subprocess.run([sys.executable, "-B", str(updater)],
@@ -241,13 +249,18 @@ def tick(force=False):
     os.environ["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
     os.environ["GH_PROMPT_DISABLED"] = "1"
     with lock("tick.lock"):
+        stage("registry")
         with lock("registry.lock"):
             apps = registry()["apps"]
+        stage("remote_ref")
         target = upgrade.remote_ref(upgrade.SOURCE_URL, "refs/heads/main")
         if not target:
             raise ValueError("Official foundation main unavailable")
+        stage("apps")
         for repo, entry in sorted(apps.items()):
+            stage("app:" + repo)
             tick_app(repo, entry, target, force)
+        stage("done")
 
 
 def main():
@@ -275,7 +288,16 @@ def main():
         print("Scheduler busy; next scheduled invocation will retry", flush=True)
         return 0 if args.command == "tick" else 1
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-        print("Scheduler stopped: " + type(exc).__name__, file=sys.stderr)
+        # Diagnosable failure receipt: stage, exception type and exit code only;
+        # never raw stderr, commands or credentials.
+        stage_name = _STAGE["name"]
+        exit_code = getattr(exc, "returncode", None)
+        print(json.dumps({"event": "scheduler_failed", "stage": stage_name,
+                          "error_type": type(exc).__name__,
+                          "exit_code": exit_code if isinstance(exit_code, int) else None,
+                          "checked_at": datetime.now(timezone.utc).isoformat()},
+                         ensure_ascii=False), file=sys.stderr, flush=True)
+        print("Scheduler stopped: " + type(exc).__name__ + " at " + stage_name, file=sys.stderr)
         return 1
     return 0
 
