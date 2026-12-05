@@ -9,7 +9,8 @@ import { ReleasePage, SystemLogPage } from './OperationsPage'
 import type { ReleaseHistory, SystemLogs } from './OperationsPage'
 type NotifyMessage = {sequence:number;event:string;severity:string;title:string;body:string;created:number;read:number}
 type NotifySubscription = {event:string;enabled:boolean;quiet_start:number;quiet_end:number;digest:boolean}
-type NotificationsPayload = {available:boolean;messages:NotifyMessage[];subscriptions:NotifySubscription[]}
+type NotificationsPayload = {available:boolean;messages:NotifyMessage[];subscriptions:NotifySubscription[];subscription_updates?:string}
+type ChannelPayload = {available:boolean;channels:unknown[]}
 import { DevelopmentTasksPage, workspaceDisplayMetrics } from './DevelopmentTasksPage'
 import type { TaskSnapshot } from './DevelopmentTasksPage'
 import { FoundationVersionPanel } from './ProjectInfoPage'
@@ -18,6 +19,8 @@ import { WorkbenchPage } from './v2/workbench/WorkbenchPage'
 import { overviewEvidence } from './v2/workbench/facts'
 import { HostOpsPage } from './HostOpsPage'
 import { AgentPool, AgentProjectStatus, GitHubBudget } from './AgentPool'
+import { SessionHistory } from './SessionHistory'
+import { channelRows, credentialEntry, qualityEvidence, quietWindow, subscriptionRows } from './assembly-view.mjs'
 import { WorkspaceShell } from './WorkspaceShell'
 import { LoginPage } from './LoginPage'
 import { FeedbackDelivery } from './FeedbackDelivery'
@@ -146,7 +149,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [rememberTree,setRememberTree]=useState(()=>{try{return localStorage.getItem('foundation.ui.rememberTree')!=='false'}catch{return true}})
   const [reduceMotion,setReduceMotion]=useState(()=>{try{return localStorage.getItem('foundation.ui.reduceMotion')==='true'}catch{return false}})
   useEffect(()=>{document.documentElement.dataset.tableDensity=density;document.documentElement.dataset.reduceMotion=String(reduceMotion);try{localStorage.setItem('foundation.ui.density',density);localStorage.setItem('foundation.ui.rememberTree',String(rememberTree));localStorage.setItem('foundation.ui.reduceMotion',String(reduceMotion));if(!rememberTree)localStorage.removeItem(expandedKey)}catch{/* browser preference only */}},[density,rememberTree,reduceMotion])
-  const [settingsTab, setSettingsTab] = useState<'branding' | 'password' | 'foundation' | 'appearance'>('appearance')
+  const [settingsTab, setSettingsTab] = useState<'branding' | 'password' | 'foundation' | 'appearance' | 'credentials'>('appearance')
   const [agentTab, setAgentTab] = useState('overview')
   const [capabilities, setCapabilities] = useState<AgentCapabilities | null>(null)
   const [settingsSaving, setSettingsSaving] = useState(false)
@@ -182,7 +185,8 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const taskAppliedSequence=useRef(0)
   const [systemLogs, setSystemLogs] = useState<SystemLogs | null>(null)
   const [notifications, setNotifications] = useState<NotificationsPayload | null>(null)
-  const [notificationsLoading, setNotificationsLoading] = useState(false)
+  const [channels, setChannels] = useState<ChannelPayload | null>(null)
+  const operationRead = useRef<Record<string, number>>({})
   const [networkSnapshot, setNetworkSnapshot] = useState<NetworkSnapshot | null>(null)
   const [networkLoading, setNetworkLoading] = useState(false)
   const networkPolls = useRef(0)
@@ -446,27 +450,60 @@ function App({preference,onThemeChange}:AppearanceProps) {
   }, [signedIn, page])
 
   async function loadOperations(key: 'releases' | 'logs' | 'tasks' | 'notifications' | 'network' | 'project', refresh = false) {
+    const generation = (operationRead.current[key] ?? 0) + 1
+    operationRead.current[key] = generation
+    const still = () => operationRead.current[key] === generation
+    let taskSequence = 0
     setLoadingOperations(key)
     setNotice(null)
     try {
-      if (key === 'releases') setReleaseHistory(await api<ReleaseHistory>('/api/release-notes'))
-      else if (key === 'logs') setSystemLogs(await api<SystemLogs>('/api/v1/system-logs'))
-      else if (key === 'notifications') setNotifications(await api<NotificationsPayload>('/api/notifications'))
-      else if (key === 'network') setNetworkSnapshot(await api<NetworkSnapshot>('/api/network/status'))
+      if (key === 'releases') {
+        const value = await api<ReleaseHistory>('/api/release-notes')
+        if (!still()) return
+        setReleaseHistory(value)
+      }
+      else if (key === 'logs') {
+        const value = await api<SystemLogs>('/api/v1/system-logs')
+        if (!still()) return
+        setSystemLogs(value)
+      }
+      else if (key === 'notifications') {
+        const [notes, channelStatus] = await Promise.allSettled([
+          api<NotificationsPayload>('/api/notifications'),
+          api<ChannelPayload>('/api/notifications/channels'),
+        ])
+        if (!still()) return
+        setChannels(channelStatus.status === 'fulfilled' ? channelStatus.value : null)
+        if (notes.status === 'rejected') throw notes.reason
+        setNotifications(notes.value)
+      }
+      else if (key === 'network') {
+        const value = await api<NetworkSnapshot>('/api/network/status')
+        if (!still()) return
+        setNetworkSnapshot(value)
+      }
       else if (key === 'tasks') {
+        taskSequence = ++taskReadSequence.current
         if (refresh && session && !(developmentTasks?.github_retry_at && developmentTasks.github_retry_at * 1000 > Date.now())) {
           await api('/api/v1/development-tasks/active-refresh',{method:'POST'},session.csrf_token)
           await api('/api/v1/development-tasks/refresh', {method:'POST'}, session.csrf_token)
+          if (!still() || taskSequence !== taskReadSequence.current) return
         }
-        const sequence=++taskReadSequence.current
         const result=await api<TaskSnapshot>('/api/v1/development-tasks')
-        if(sequence>taskAppliedSequence.current){taskAppliedSequence.current=sequence;setDevelopmentTasks(result);setTaskReadError(false)}
+        if (!still() || taskSequence !== taskReadSequence.current) return
+        if(taskSequence>taskAppliedSequence.current){taskAppliedSequence.current=taskSequence;setDevelopmentTasks(result);setTaskReadError(false)}
       }
-      else setProjectInfo(await api<ProjectInfo>(refresh ? '/api/v1/project-info?refresh=true' : '/api/v1/project-info'))
+      else {
+        const value = await api<ProjectInfo>(refresh ? '/api/v1/project-info?refresh=true' : '/api/v1/project-info')
+        if (!still()) return
+        setProjectInfo(value)
+      }
     } catch (error) {
-      if(key==='tasks')setTaskReadError(true)
+      if (!still()) return
+      if (key === 'tasks' && taskSequence === taskReadSequence.current && taskSequence > taskAppliedSequence.current) setTaskReadError(true)
       showError(error)
     } finally {
+      if (!still()) return
       setLoadingOperations(current => current === key ? null : current)
     }
   }
@@ -591,7 +628,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
         <header className="foundation-page-head"><div><span className="foundation-eyebrow">PREFERENCES / 系统配置</span><h1>系统设置</h1><p>统一管理外观、账号和基座升级。</p></div></header>
         <div className="foundation-settings-grid">
           <nav className="foundation-settings-nav" aria-label="设置导航">
-            {([{key:'appearance',label:'外观与主题',icon:<SunOutlined/>},{key:'branding',label:'名称设置',icon:<SettingOutlined/>},{key:'password',label:'账户与安全',icon:<UserOutlined/>},{key:'foundation',label:'基座升级',icon:<HistoryOutlined/>}] as const).map(item=><button type="button" key={item.key} className={settingsTab===item.key?'is-selected':''} aria-current={settingsTab===item.key?'page':undefined} onClick={()=>{if(settingsTab==='password'&&item.key!=='password')passwordForm.resetFields();if(item.key==='branding')brandingForm.setFieldsValue(branding);setSettingsTab(item.key);if(item.key==='foundation')void loadOperations('project')}}>{item.icon}{item.label}</button>)}
+            {([{key:'appearance',label:'外观与主题',icon:<SunOutlined/>},{key:'branding',label:'名称设置',icon:<SettingOutlined/>},{key:'password',label:'账户与安全',icon:<UserOutlined/>},{key:'credentials',label:'可信凭据',icon:<SettingOutlined/>},{key:'foundation',label:'基座升级',icon:<HistoryOutlined/>}] as const).map(item=><button type="button" key={item.key} className={settingsTab===item.key?'is-selected':''} aria-current={settingsTab===item.key?'page':undefined} onClick={()=>{if(settingsTab==='password'&&item.key!=='password')passwordForm.resetFields();if(item.key==='branding')brandingForm.setFieldsValue(branding);setSettingsTab(item.key);if(item.key==='foundation')void loadOperations('project')}}>{item.icon}{item.label}</button>)}
           </nav>
           <div className="foundation-settings-content">
         {settingsTab === 'appearance' ? <><Card title="外观主题"><Typography.Paragraph type="secondary">温润的表面、细腻高光与明确的信息层级。</Typography.Paragraph><div className="foundation-theme-previews">{themeOptions.map(option=><button type="button" key={option.value} className={'foundation-theme-option'+(preference===option.value?' is-selected':'')} aria-pressed={preference===option.value} onClick={()=>onThemeChange(option.value as ThemePreference)}><span className={'foundation-mini-ui '+option.value}><i/><span><i/><i/></span></span><span className="foundation-theme-label">{option.label}{preference===option.value&&<CheckOutlined/>}</span></button>)}</div></Card><Card title="显示与交互" style={{marginTop:14}}>
@@ -603,7 +640,15 @@ function App({preference,onThemeChange}:AppearanceProps) {
           <Form.Item name="workspace_name" label="工作台名称" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Form.Item name="reference_name" label="引用名称（浏览器 Title）" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Button type="primary" htmlType="submit" loading={settingsSaving}>保存</Button>
-        </Form></Card> : settingsTab === 'foundation' ? <FoundationVersionPanel info={projectInfo?.foundation_version} loading={loadingOperations === 'project'} onRefresh={() => void loadOperations('project', true)} /> : <Card title="账户与安全"><Form form={passwordForm} layout="vertical" onFinish={changePassword}>
+        </Form></Card> : settingsTab === 'foundation' ? <FoundationVersionPanel info={projectInfo?.foundation_version} loading={loadingOperations === 'project'} onRefresh={() => void loadOperations('project', true)} /> : settingsTab === 'credentials' ? <Space direction="vertical" size="middle" style={{width:'100%'}}>
+          <Card title="可信凭据"><Alert type="info" showIcon message="独立可信入口未接入本页" description="秘密只在独立可信入口经标准输入进入受保护服务。本页不提供录入、粘贴或上传。"/>
+            <Descriptions style={{marginTop:12}} size="small" column={1} items={credentialEntry().slots.map(slot => ({key:slot.slot, label:slot.label, children:'未知'}))}/>
+            <Typography.Paragraph type="secondary" style={{marginBottom:0}}>槽位代次、来源和校验状态未从维护服务投影到这个站点，所以保持未知。</Typography.Paragraph>
+          </Card>
+          <Card title="质量证据"><Alert type={qualityEvidence(capabilities?.host_management).state === 'linked' ? 'info' : 'warning'} showIcon message={qualityEvidence(capabilities?.host_management).state === 'linked' ? '可打开宿主证据' : '质量证据未知'} description={qualityEvidence(capabilities?.host_management).detail}/>
+            {capabilities?.host_management === true && <Button style={{marginTop:12}} onClick={() => navigate('hostops')}>打开宿主机管理</Button>}
+          </Card>
+        </Space> : <Card title="账户与安全"><Form form={passwordForm} layout="vertical" onFinish={changePassword}>
           <Form.Item name="current_password" label="当前密码" rules={[{required:true}]}><Input.Password autoComplete="current-password"/></Form.Item>
           <Form.Item name="new_password" label="新密码（至少12位）" rules={[{required:true,min:12,max:256}]}><Input.Password autoComplete="new-password"/></Form.Item>
           <Form.Item name="confirm_password" label="确认新密码" dependencies={['new_password']}
@@ -662,7 +707,11 @@ function App({preference,onThemeChange}:AppearanceProps) {
             <Descriptions.Item label="当前应用 Agent 访问权限">{capabilities.application_agent ? '已配置 · 实际连接见下方' : '未获确认或不可用'}</Descriptions.Item>
             <Descriptions.Item label="宿主管理权限">{capabilities.host_management ? '已配置' : '未获确认或不可用'}</Descriptions.Item>
           </Descriptions>}
-          {capabilities?.application_agent === true ? <AgentProjectStatus load={signal => api('/api/hostops/v1/agent-pool/project', {signal})}/> :
+          {capabilities?.application_agent === true ? <><AgentProjectStatus load={signal => api('/api/hostops/v1/agent-pool/project', {signal})}/>
+            <SessionHistory api={{
+              list: signal => api('/api/sessions', {signal}),
+              takeover: execution => api('/api/sessions/takeover?execution=' + execution, {method:'POST'}, session.csrf_token),
+            }}/></> :
             <Alert type="warning" showIcon message="暂无可读取的当前应用执行记录" description="宿主服务安装或隔离试运行成功，不代表本 Web 应用已获授权。未授权的其他项目和全局运行数据不会在此显示。"/>}
         </Space> : null},
             ...(capabilities?.application_agent === true ? [{key:'project', label:'调度设置', children:activeAgentTab === 'project' ? capabilities?.application_agent === true && <AgentPool key="project" api={{
@@ -679,7 +728,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
           <div className="workspace-page-heading"><Typography.Title level={3}>通知中心</Typography.Title><Typography.Text type="secondary">真实事件通知；未接入或未配置如实显示</Typography.Text></div>
           {notifications?.available === false && <Alert type="info" showIcon message="当前实例未接入公共通知服务（Agent 服务未配置）" />}
-          {notifications?.available === true && <Card title="站内消息" extra={<Button size="small" loading={notificationsLoading} onClick={()=>void loadOperations('notifications')}>刷新</Button>}>
+          {notifications?.available === true && <Card title="站内消息" extra={<Button size="small" loading={loadingOperations === 'notifications'} disabled={loadingOperations === 'notifications'} onClick={()=>void loadOperations('notifications')}>刷新</Button>}>
             {notifications.messages.length === 0 ? <Empty description="暂无消息" image={Empty.PRESENTED_IMAGE_SIMPLE} />
             : notifications.messages.slice(0,50).map(row => <div key={row.sequence} style={{padding:'8px 0',borderBottom:'1px solid #f0f0f0'}}>
               <Flex align="center" justify="space-between">
@@ -691,6 +740,32 @@ function App({preference,onThemeChange}:AppearanceProps) {
               {row.read !== 1 && <Button size="small" type="link" onClick={()=>void markNotificationRead(row.sequence)}>标记已读</Button>}
             </div>)}
           </Card>}
+          {notifications && <Card title="订阅">
+            {subscriptionRows(notifications).state === 'unavailable' && <Alert type="info" showIcon message="订阅状态未接入"/>}
+            {subscriptionRows(notifications).state === 'unknown' && <Alert type="warning" showIcon message="订阅记录格式未知"/>}
+            {subscriptionRows(notifications).state === 'empty' && <Empty description="尚未配置订阅" image={Empty.PRESENTED_IMAGE_SIMPLE}/>}
+            {subscriptionRows(notifications).state === 'ready' && <Table size="small" pagination={false} rowKey="event" dataSource={subscriptionRows(notifications).rows} columns={[
+              {title:'事件', dataIndex:'event'},
+              {title:'启用', dataIndex:'enabled', render:(value:boolean|null)=>value===null?'未知':value?'是':'否'},
+              {title:'免打扰', render:(_, row)=>quietWindow(row.quietStart, row.quietEnd)},
+              {title:'摘要', dataIndex:'digest', render:(value:boolean|null)=>value===null?'未知':value?'是':'否'},
+            ]}/>}
+            <Typography.Paragraph type="secondary" style={{marginTop:12, marginBottom:0}}>{subscriptionRows(notifications).updates === 'unknown' ? '订阅是否可修改：未知。' : '订阅变更未接通。当前传输不能调用公共通知服务的写入接口，本页不提供开关。'}</Typography.Paragraph>
+          </Card>}
+          <Card title="渠道状态">
+            {channels === null && <Alert type={loadingOperations === 'notifications' ? 'info' : 'warning'} showIcon message={loadingOperations === 'notifications' ? '正在读取渠道状态' : '渠道状态未知'} description={loadingOperations === 'notifications' ? undefined : '读取失败。不把未知显示成未配置。'}/>}
+            {channels && channelRows(channels).state === 'unavailable' && <Alert type="info" showIcon message="当前实例未接入通知渠道"/>}
+            {channels && channelRows(channels).state === 'unknown' && <Alert type="warning" showIcon message="渠道状态格式未知"/>}
+            {channels && channelRows(channels).state === 'ready' && <Table size="small" pagination={false} rowKey="channel" dataSource={channelRows(channels).rows} columns={[
+              {title:'渠道', dataIndex:'channel', width:100},
+              {title:'名称', dataIndex:'name', render:(value:string)=>value||'未命名'},
+              {title:'登记', dataIndex:'present', render:(value:boolean)=>value?'已登记':'未登记'},
+              {title:'启用', dataIndex:'enabled', render:(value:boolean|null)=>value===null?'未知':value?'是':'否'},
+              {title:'校验', dataIndex:'verified', render:(value:string)=>value==='verified'?'已校验':value==='unverified'?'未校验':'未知'},
+              {title:'配置', dataIndex:'configured', render:(value:boolean)=>value?'有配置':'无配置'},
+            ]}/>}
+            <Typography.Paragraph type="secondary" style={{marginTop:12, marginBottom:0}}>不显示地址、收件人、用户名或秘密。真实投递凭据仍待授权。</Typography.Paragraph>
+          </Card>
         </Space>
       ) : page === 'network' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
@@ -724,7 +799,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
               近 {networkSnapshot.history.length} 次摘要：{networkSnapshot.history.slice(-8).map(entry => `${new Date(entry.at*1000).toLocaleTimeString('zh-CN',{hour12:false})}·${Object.values(entry.summary).filter(state => state !== 'ok').length}异常`).join(' → ')}
             </Typography.Paragraph>}
             {networkSnapshot?.alerts && networkSnapshot.alerts.length > 0 && <Typography.Paragraph type="secondary" style={{marginTop:8, marginBottom:0}}>
-              最近告警：{networkSnapshot.alerts.slice(-5).map(item => `${item.target}·${item.reason}`).join('，')}。通知渠道未接通。
+              最近告警：{networkSnapshot.alerts.slice(-5).map(item => `${item.target}·${item.reason}`).join('，')}。通知投递：{networkSnapshot.notification && networkSnapshot.notification !== 'unknown' ? networkSnapshot.notification : '未知'}。
             </Typography.Paragraph>}
             {networkSnapshot?.actions?.filter(action => !action.enabled).map(action => <Typography.Paragraph key={action.id} type="secondary" style={{marginTop:4, marginBottom:0}}>{action.reason}</Typography.Paragraph>)}
           </Card>

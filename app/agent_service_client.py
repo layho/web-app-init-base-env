@@ -26,7 +26,7 @@ class Connection(http.client.HTTPConnection):
         self.sock.connect(str(self.path))
 
 
-def request(path, route, *, token=None, data=None):
+def request(path, route, *, token=None, data=None, allow_list=False):
     connection = Connection(path)
     try:
         headers = {"Authorization": f"Bearer {token}"} if token else {}
@@ -45,9 +45,11 @@ def request(path, route, *, token=None, data=None):
             message = problem.get("error") if isinstance(problem, dict) else None
             raise RequestError(reply.status, message if isinstance(message, str) else "Agent Service rejected request")
         result = json.loads(raw)
-        if not isinstance(result, dict):
-            raise ValueError("invalid Agent Service response")
-        return result
+        # Most routes return an object. Session activity and notification feeds
+        # are arrays, and only those callers opt in.
+        if isinstance(result, dict) or (allow_list and isinstance(result, list)):
+            return result
+        raise ValueError("invalid Agent Service response")
     except (OSError, http.client.HTTPException, ValueError) as error:
         raise ServiceUnavailable("local Agent Service unavailable") from error
     finally:

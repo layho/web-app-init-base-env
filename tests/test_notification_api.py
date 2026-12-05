@@ -54,6 +54,7 @@ def test_notifications_proxy_unavailable_without_agent_service(client):
     data = response.json()
     assert data["available"] is False
     assert data["messages"] == [] and data["subscriptions"] == []
+    assert data["subscription_updates"] == "unsupported"
 
 
 def test_notifications_routes_require_session(client):
@@ -74,4 +75,108 @@ def test_sessions_proxy_unavailable_without_agent_service(client):
 def test_sessions_routes_require_session(client):
     assert client.get("/api/sessions").status_code == 401
     assert client.post("/api/sessions/takeover?execution=1").status_code == 401
+    assert client.get("/api/notifications/channels").status_code == 401
+
+
+def test_sessions_proxy_accepts_the_activity_list(client, monkeypatch):
+    login(client)
+    monkeypatch.setattr("app.agent_pool.scope_available", lambda scope: True)
+    monkeypatch.setattr("app.agent_pool.call", lambda *args, **kwargs: [
+        {"execution": 3, "task": "w08", "summary": "公开摘要"}])
+    response = client.get("/api/sessions")
+    assert response.status_code == 200
+    assert response.json()["sessions"][0]["execution"] == 3
+
+
+def test_sessions_proxy_rejects_a_non_list(client, monkeypatch):
+    login(client)
+    monkeypatch.setattr("app.agent_pool.scope_available", lambda scope: True)
+    monkeypatch.setattr("app.agent_pool.call", lambda *args, **kwargs: {"sessions": []})
+    assert client.get("/api/sessions").status_code == 503
+
+
+def test_channel_status_drops_destinations_and_unknown_channels(client, monkeypatch):
+    login(client)
+    monkeypatch.setattr("app.agent_pool.scope_available", lambda scope: True)
+
+    def call(scope, endpoint, data=None):
+        assert scope == "application" and endpoint == "notifications/channels" and data is None
+        return {
+            "smtp": {"name": "mail", "enabled": True, "verified": "verified",
+                     "config": {"host": "smtp.internal", "port": 587, "from": "a@b.example",
+                                "recipients": ["c@d.example"]}},
+            "webhook": {"name": "https://secret.example/hook", "enabled": False,
+                        "verified": "unverified", "config": {"url": "https://secret.example/hook"}},
+            "extra": {"name": "ignored", "config": {"token": "raw-secret"}},
+        }
+
+    monkeypatch.setattr("app.agent_pool.call", call)
+    response = client.get("/api/notifications/channels")
+    assert response.status_code == 200
+    body = response.text
+    assert "smtp.internal" not in body and "secret.example" not in body
+    assert "a@b.example" not in body and "raw-secret" not in body
+    rows = {row["channel"]: row for row in response.json()["channels"]}
+    assert rows["smtp"]["configured"] is True and rows["smtp"]["enabled"] is True
+    assert rows["webhook"]["name"] == "" and rows["webhook"]["configured"] is True
+    assert "extra" not in rows
+
+
+def test_channel_name_drops_a_pasted_credential(client, monkeypatch):
+    login(client)
+    monkeypatch.setattr("app.agent_pool.scope_available", lambda scope: True)
+    secret = "github_pat_" + "a" * 22
+    monkeypatch.setattr("app.agent_pool.call", lambda *args, **kwargs: {
+        "smtp": {"name": secret, "enabled": True, "verified": "verified", "config": {"host": "mail"}}})
+    response = client.get("/api/notifications/channels")
+    assert response.status_code == 200
+    assert secret not in response.text
+    assert response.json()["channels"][0]["name"] == ""
+
+
+def test_channel_status_unknown_shape_is_not_success(client, monkeypatch):
+    login(client)
+    monkeypatch.setattr("app.agent_pool.scope_available", lambda scope: True)
+    monkeypatch.setattr("app.agent_pool.call", lambda *args, **kwargs: ["smtp"])
+    assert client.get("/api/notifications/channels").status_code == 503
+
+
+def test_takeover_forwards_only_the_project_summary(client, monkeypatch):
+    logged = login(client)
+    headers = {"Origin": "https://webapp.example", "X-CSRF-Token": logged.json()["csrf_token"]}
+    monkeypatch.setattr("app.agent_pool.scope_available", lambda scope: True)
+    seen = {}
+
+    def call(scope, endpoint, data=None, **kwargs):
+        seen["scope"] = scope
+        seen["endpoint"] = endpoint
+        seen["data"] = data
+        seen["allow_list"] = kwargs.get("allow_list", False)
+        return {"task": "W08", "state": "leased", "checkpoint": "review", "summary": "已记录",
+                "head": "abc", "cursor": 4, "recent_messages": [], "recent_checkpoints": []}
+
+    monkeypatch.setattr("app.agent_pool.call", call)
+    refused = client.post("/api/sessions/takeover?execution=4", headers=headers)
+    assert refused.status_code == 200
+    assert seen == {"scope": "application", "endpoint": "execution/sessions/takeover",
+                    "data": {"execution": 4}, "allow_list": False}
+    assert client.post("/api/sessions/messages", headers=headers).status_code == 404
+    monkeypatch.setattr("app.agent_pool.call", lambda *args, **kwargs: ["not-an-object"])
+    assert client.post("/api/sessions/takeover?execution=4", headers=headers).status_code == 503
+
+
+def test_subscription_write_is_not_forwarded(client, monkeypatch):
+    logged = login(client)
+    headers = {"Origin": "https://webapp.example", "X-CSRF-Token": logged.json()["csrf_token"]}
+
+    def call(*args, **kwargs):
+        raise AssertionError("subscription write must not reach the agent")
+
+    monkeypatch.setattr("app.agent_pool.call", call)
+    refused = client.put("/api/notifications/subscriptions",
+                         params={"event": "macci_failed", "enabled": "true"}, headers=headers)
+    assert refused.status_code == 501
+    missing = client.put("/api/notifications/subscriptions",
+                         json={"event": "macci_failed", "enabled": True}, headers=headers)
+    assert missing.status_code == 422
 

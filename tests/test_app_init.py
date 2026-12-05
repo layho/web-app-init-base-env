@@ -103,7 +103,8 @@ def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch)
     # were absent even though app/main.py imported them.
     for module in ("admin_settings", "feedback_delivery", "manual_pr_actions",
                    "preview_macci_target",
-                   "pr_conflict_controls", "pr_draft_controls", "hostops"):
+                   "pr_conflict_controls", "pr_draft_controls", "hostops",
+                   "notification_view"):
         assert (repo / "app" / f"{module}.py").is_file()
     import ast
     package = ast.parse((repo / "app/main.py").read_text(encoding="utf-8"))
