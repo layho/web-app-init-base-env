@@ -1,6 +1,7 @@
 """Core API for the empty App workbench."""
 import json
 import os
+import time
 from pathlib import Path
 import subprocess
 
@@ -74,6 +75,33 @@ def public_branding(response: Response):
         return admin_settings.public()
     except (OSError, ValueError):
         raise HTTPException(503, "应用名称暂不可用") from None
+
+
+@app.get("/api/network/status", dependencies=[Depends(authorize)])
+def network_status(response: Response):
+    from . import network_center
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return network_center.snapshot()
+    except (OSError, ValueError) as error:
+        raise HTTPException(503, f"网络中心探测暂不可用：{type(error).__name__}") from None
+
+
+@app.post("/api/network/retest", dependencies=[Depends(authorize)])
+def network_retest(response: Response):
+    from . import network_center
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        last = network_center.read_history()["entries"]
+        if last:
+            newest = max(entry["at"] for entry in last)
+            if int(time.time()) - newest < 10:
+                raise HTTPException(429, "复测过于频繁，请稍后再试")
+    except HTTPException:
+        raise
+    except (OSError, ValueError):
+        pass
+    return network_center.snapshot()
 
 
 @app.get("/api/v1/account/settings", dependencies=[Depends(authorize)])
