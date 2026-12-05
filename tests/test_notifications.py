@@ -1,0 +1,118 @@
+"""W11-A notification core tests: projection, dedupe, policy and isolation."""
+import json
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy" / "agent_service"))
+import notifications as n
+
+
+class Principal:
+    def __init__(self, project, environment):
+        self.project = project
+        self.environment = environment
+
+
+def make_db(tmp_path):
+    import sqlite3
+    from deploy.agent_service import store as store_module
+    from deploy.agent_service import execution, macci, budget
+    db = sqlite3.connect(str(tmp_path / "state.sqlite3"))
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
+    for statement in (store_module.SCHEMA + macci.SCHEMA + execution.SCHEMA + budget.SCHEMA + n.SCHEMA).split(";"):
+        if statement.strip():
+            db.execute(statement)
+    db.execute("INSERT INTO host (identity, controller) VALUES ('test-host', 'token-digest')")
+    db.execute("INSERT INTO accounts (id, concurrency) VALUES ('acct-1', 2)")
+    db.execute("INSERT INTO projects (id, repository) VALUES ('web', 'example/web')")
+    db.execute("INSERT INTO projects (id, repository) VALUES ('other', 'example/other')")
+    db.execute("INSERT INTO applications (project, environment) VALUES ('web', 'preview')")
+    db.execute("INSERT INTO applications (project, environment) VALUES ('other', 'preview')")
+    db.execute("INSERT INTO agents (id, vendor, account, enabled) VALUES ('agent-1', 'codex', 'acct-1', 1)")
+    db.execute("INSERT INTO sources (project, id, kind, location, scope, environment)"
+               " VALUES ('web', 'issues', 'github', 'example/web', 'ready', 'preview')")
+    db.execute("INSERT INTO tasks (project, id) VALUES ('web', 't1')")
+    db.execute("INSERT INTO tasks (project, id) VALUES ('other', 't1')")
+    db.execute("INSERT INTO source_tasks (project, source, external_id, task) VALUES ('web', 'issues', '1', 't1')")
+    db.execute("INSERT INTO events (project, environment, source, event_id, task, document)"
+               " VALUES ('web', 'preview', 'issues', 'open', 't1', '{}')")
+    db.commit()
+    return db
+
+
+def test_projection_records_real_events(tmp_path):
+    db = make_db(tmp_path)
+    n.set_subscription(db, Principal("web", "preview"), "task_claimed", enabled=True)
+    db.execute("INSERT INTO executions (project, environment, task, source_sequence, trigger, agent, state)"
+               " VALUES ('web', 'preview', 't1', 1, 'open', 'agent-1', 'leased')")
+    db.commit()
+    count = n.projection(db, "web", "preview", now=int(time.time()))
+    assert count >= 1
+    rows = n.list_messages(db, Principal("web", "preview"))
+    assert any(row["event"] == "task_claimed" for row in rows)
+
+
+def test_same_root_cause_merges_and_distinct_runs_do_not(tmp_path):
+    db = make_db(tmp_path)
+    now = int(time.time())
+    n.record(db, "web", "preview", "macci_failed", "t", "b", "run:r1:same-signature", now=now)
+    n.record(db, "web", "preview", "macci_failed", "t", "b", "run:r1:same-signature", now=now + 60)
+    assert len(n.list_messages(db, Principal("web", "preview"))) == 1
+    n.record(db, "web", "preview", "macci_failed", "t", "b", "run:r1:different-signature", now=now + 120)
+    assert len(n.list_messages(db, Principal("web", "preview"))) == 2
+    n.record(db, "web", "preview", "macci_failed", "t", "b", "run:r1:same-signature", now=now + 300)
+    assert len(n.list_messages(db, Principal("web", "preview"))) == 2  # merged within window
+    n.record(db, "web", "preview", "macci_failed", "t", "b", "run:r2:same-signature", now=now + 3000)
+    assert len(n.list_messages(db, Principal("web", "preview"))) == 3  # outside the window
+
+
+def test_projection_is_idempotent_across_restarts(tmp_path):
+    db = make_db(tmp_path)
+    db.execute("INSERT INTO executions (project, environment, task, source_sequence, trigger, agent, state)"
+               " VALUES ('web', 'preview', 't1', 1, 'open', 'agent-1', 'completed')")
+    db.commit()
+    first = n.sync(db)
+    second = n.sync(db)
+    assert first >= 1
+    assert second == 0
+    assert len(n.list_messages(db, Principal("web", "preview"))) >= 1
+
+
+def test_project_isolation(tmp_path):
+    db = make_db(tmp_path)
+    db.execute("INSERT INTO executions (project, environment, task, source_sequence, trigger, agent, state)"
+               " VALUES ('other', 'preview', 't1', 1, 'open', 'agent-1', 'completed')")
+    db.commit()
+    n.sync(db)
+    assert n.list_messages(db, Principal("web", "preview")) == []
+    assert len(n.list_messages(db, Principal("other", "preview"))) >= 1
+
+
+def test_subscription_policy_and_quiet_hours(tmp_path):
+    db = make_db(tmp_path)
+    now = int(time.time())
+    # Default: optional nodes off until configured.
+    assert n.enabled(db, "web", "preview", "task_claimed", now=now) is False
+    assert n.enabled(db, "web", "preview", "macci_failed", now=now) is True
+    n.set_subscription(db, Principal("web", "preview"), "macci_failed", enabled=True,
+                       quiet_start=now - 3600, quiet_end=now + 3600)
+    assert n.enabled(db, "web", "preview", "macci_failed", now=now) is False
+    n.set_subscription(db, Principal("web", "preview"), "macci_failed", enabled=False)
+    assert n.enabled(db, "web", "preview", "macci_failed", now=now) is False
+    subs = n.list_subscriptions(db, Principal("web", "preview"))
+    assert any(s["event"] == "macci_failed" and s["enabled"] is False for s in subs)
+
+
+def test_mark_read_scoped_and_missing_refused(tmp_path):
+    db = make_db(tmp_path)
+    sequence = n.record(db, "web", "preview", "macci_failed", "t", "b", "run:mark", now=int(time.time()))
+    n.mark_read(db, Principal("web", "preview"), sequence)
+    assert n.list_messages(db, Principal("web", "preview"))[0]["read"] == 1
+    with pytest.raises(ValueError):
+        n.mark_read(db, Principal("other", "preview"), sequence)
+    with pytest.raises(ValueError):
+        n.mark_read(db, Principal("web", "preview"), 9999)

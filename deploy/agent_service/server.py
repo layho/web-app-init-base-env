@@ -8,13 +8,13 @@ import json
 import os
 import re
 from pathlib import Path
-from threading import BoundedSemaphore, Event
+from threading import BoundedSemaphore, Event, Thread
 import socketserver
 import stat
 import subprocess
 import sys
 
-from . import budget, execution, macci
+from . import budget, execution, macci, notifications
 from .polling import load_sources, start_polling
 from .store import PROTOCOL, ServiceError, Store
 
@@ -67,6 +67,10 @@ HOST_ROUTES = {
     ("POST", "/v1/macci/resolve"): ("macci", macci.runner_candidate, None),
     ("POST", "/v1/macci/results"): ("macci", macci.result, None),
     ("GET", "/v1/macci/results"): ("application", macci.pending, ()),
+    ("GET", "/v1/notifications"): ("application", notifications.list_messages, ()),
+    ("POST", "/v1/notifications/read"): ("application", notifications.mark_read, ("sequence",)),
+    ("GET", "/v1/notifications/subscriptions"): ("application", notifications.list_subscriptions, ()),
+    ("PUT", "/v1/notifications/subscriptions"): ("application", notifications.set_subscription, ("event", "enabled", "quiet_start", "quiet_end", "digest")),
     ("GET", "/v1/delivery/status"): ("application", macci.delivery_status, ()),
     ("POST", "/v1/delivery/accept"): ("application", macci.accept_delivery, ("merge",)),
     ("POST", "/v1/delivery/report"): ("application", macci.report_delivery, ("merge", "state")),
@@ -317,7 +321,7 @@ def serve(socket_path, state, host, token_path=None, source_config=None, guard_r
                         or token_stat.st_mode & 0o077 or token_stat.st_size > 80):
                     raise RuntimeError("unsafe controller credential file")
                 token = token_path.read_text(encoding="ascii").strip()
-            store.initialize(host, token, extensions=macci.SCHEMA + execution.SCHEMA + budget.SCHEMA)
+            store.initialize(host, token, extensions=macci.SCHEMA + execution.SCHEMA + budget.SCHEMA + notifications.SCHEMA)
             try:
                 socket_stat = socket_path.lstat()
             except FileNotFoundError:
@@ -330,6 +334,20 @@ def serve(socket_path, state, host, token_path=None, source_config=None, guard_r
                 grant_directory_search(socket_path.parent, writer)
             with Server(socket_path, store, guard_root) as server:
                 stop = Event()
+                notification_stop = Event()
+
+                def notification_pass():
+                    # Best-effort projection inside the existing service; a
+                    # failure never breaks delivery or the poll loop.
+                    while not notification_stop.wait(60):
+                        try:
+                            with store.transaction() as db:
+                                notifications.sync(db)
+                        except (OSError, ValueError):
+                            continue
+
+                worker = Thread(target=notification_pass, daemon=True, name="notification-pass")
+                worker.start()
                 try:
                     socket_path.chmod(0o660)
                     for writer in dict.fromkeys(socket_writers):
@@ -340,6 +358,7 @@ def serve(socket_path, state, host, token_path=None, source_config=None, guard_r
                     server.serve_forever()
                 finally:
                     stop.set()
+                    notification_stop.set()
                     socket_path.unlink(missing_ok=True)
 
 
