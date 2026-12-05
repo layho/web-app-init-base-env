@@ -1,3 +1,4 @@
+UUID_TEXT = "00000000-1111-2222-3333-444444444444"
 """W09-A maintenance service tests: policy, replay ledger, socket identity and dispatch."""
 import json
 import os
@@ -436,3 +437,40 @@ def test_runtime_switch_activates_the_requested_generation(monkeypatch, tmp_path
     assert ("reload", "system/com.layho.base-agent") in calls
     assert ("activate", "c" * 64) in calls
     assert ("health", "c" * 64) in calls
+def test_cross_uid_denial_is_audited(tmp_path):
+    """An unauthorized peer uid is refused and recorded with that uid."""
+    root = tmp_path / "state"
+    m.bootstrap_state(root, m.default_policy([501], 501))
+    policy = m.read_policy(root)
+    now = int(time.time())
+    request = {"schema": 1, "transaction_id": "%08x-%04x-%04x-%04x-%012x" % (9, 9, 9, 9, 9),
+               "action": "diagnostics", "component": "host-services",
+               "created_at": now - 10, "expires_at": now + 60,
+               "policy_version": policy["version"], "nonce": "n" * 16}
+    with pytest.raises(m.MaintenanceError, match="not authorized"):
+        m.validate_request(request, 99999, policy, now=now)
+    m.audit_denial(99999, "peer uid is not authorized", root=root)
+    db = m.open_ledger(root)
+    rows = db.execute("SELECT action, status, detail FROM audits WHERE action='denied'").fetchall()
+    db.close()
+    assert rows and "uid=99999" in rows[0]["detail"]
+    assert rows[0]["status"] == "refused"
+
+
+def test_replay_transaction_id_is_rejected(tmp_path):
+    root = tmp_path / "state"
+    m.bootstrap_state(root, m.default_policy([501], 501))
+    policy = m.read_policy(root)
+    now = int(time.time())
+    request = {"schema": 1, "transaction_id": UUID_TEXT, "action": "diagnostics",
+               "component": "host-services", "created_at": now - 10,
+               "expires_at": now + 60, "policy_version": policy["version"],
+               "nonce": "n" * 16}
+    db = m.open_ledger(root)
+    db.execute("INSERT INTO transactions (id, action, component, created, expires, peer_uid, status)"
+               " VALUES (?, 'diagnostics', 'host-services', ?, ?, 501, 'completed')",
+               (UUID_TEXT, now - 10, now + 60))
+    db.commit()
+    db.close()
+    with pytest.raises(m.MaintenanceError, match="already used"):
+        m.serve_request(request, 501, root=root)
