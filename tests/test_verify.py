@@ -1,5 +1,6 @@
 """Verify library tests: snapshot integrity, checks, gate resolution and evidence."""
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -131,3 +132,28 @@ def test_verify_ready_blocks_when_required_check_fails(tmp_path):
     repo, base = _make_base_repo(tmp_path, base_snapshot=base_snapshot, base_verify=base_verify)
     with pytest.raises(ProjectError, match="Quality Guard blocked Ready"):
         verify_ready(repo, "a" * 40, base, "project-x", "preview")
+
+
+def test_runtime_rules_skip_without_installed_runtime(monkeypatch, tmp_path):
+    import app.verify as verify
+    monkeypatch.setattr(verify, "_runtime_present", lambda *a, **k: False)
+    for check in ("runtime_maintenance", "runtime_agent_digest", "runtime_permissions"):
+        rule = type("R", (), {"check": check, "args": {}, "timeout": 5, "id": "X"})()
+        result = verify.run_check(rule)
+        assert result.state == "skip" and "not installed" in result.detail
+
+
+def test_runtime_permissions_reflect_real_state(tmp_path):
+    import app.verify as verify
+    state_root = tmp_path / "state"
+    state_root.mkdir(mode=0o700)
+    state, detail, repair = verify._runtime_permissions(state_root)
+    # The test process is not root, so the real state root is not root-owned.
+    if os.getuid() == 0:
+        assert state == "pass"
+    else:
+        assert state == "fail" and "root-owned" in detail
+    (state_root / "x").write_text("x")
+    os.chmod(state_root, 0o755)
+    state, detail, _ = verify._runtime_permissions(state_root)
+    assert state == "fail" and ("root-owned" in detail or "accessible" in detail)
