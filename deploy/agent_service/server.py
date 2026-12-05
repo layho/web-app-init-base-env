@@ -362,6 +362,7 @@ def serve(socket_path, state, host, token_path=None, source_config=None, guard_r
                         try:
                             with store.transaction() as db:
                                 notifications.sync(db)
+                                notifications.digest_pass(db)
                                 notify_channels.process_outbox(db, state)
                         except (OSError, ValueError):
                             continue

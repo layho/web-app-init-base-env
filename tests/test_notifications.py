@@ -174,3 +174,23 @@ def test_projection_binds_transitions_without_duplicates(tmp_path):
     row = db.execute("""SELECT transition FROM notification_messages
                         WHERE event='task_completed'""").fetchone()
     assert row is not None and row["transition"] == "completed"
+
+
+def test_daily_digest_respects_local_hour_and_is_idempotent(tmp_path):
+    import time as time_module
+    db = make_db(tmp_path)
+    now = int(time_module.time())
+    local = time_module.localtime(now)
+    principal = Principal("web", "preview")
+    n.set_subscription(db, principal, "macci_failed", enabled=True, digest=1,
+                       digest_hour=local.tm_hour)
+    n.record(db, "web", "preview", "macci_failed", "失败1", "b", "run:d1", now=now)
+    first = n.digest_pass(db, now=now)
+    assert first == 1
+    rows = db.execute("SELECT event, dedupe_key FROM notification_messages WHERE event='daily_digest'").fetchall()
+    assert len(rows) == 1 and "digest:" in rows[0]["dedupe_key"]
+    assert n.digest_pass(db, now=now) == 0  # same local day: idempotent
+    # Another hour: nothing is summarised.
+    other_hour = (local.tm_hour + 5) % 24
+    n.set_subscription(db, principal, "macci_failed", enabled=True, digest=1, digest_hour=other_hour)
+    assert n.digest_pass(db, now=now) == 0

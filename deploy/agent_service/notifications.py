@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS notification_subscriptions (
     project TEXT NOT NULL, environment TEXT NOT NULL, event TEXT NOT NULL,
     severity TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
     quiet_start INTEGER NOT NULL DEFAULT 0, quiet_end INTEGER NOT NULL DEFAULT 0,
-    digest INTEGER NOT NULL DEFAULT 0,
+    digest INTEGER NOT NULL DEFAULT 0, digest_hour INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (project, environment, event),
     FOREIGN KEY (project, environment) REFERENCES applications(project, environment)
 );
@@ -52,6 +52,7 @@ EVENTS = {
     "pr_ready": {"severity": "info", "immediate": False},
     "macci_passed": {"severity": "success", "immediate": True},
     "macci_failed": {"severity": "error", "immediate": True},
+    "daily_digest": {"severity": "info"},
     "preview_deployed": {"severity": "success", "immediate": True},
     "awaiting_acceptance": {"severity": "warning", "immediate": True},
     "acceptance_rejected": {"severity": "error", "immediate": True},
@@ -66,6 +67,7 @@ EVENTS = {
     "stalled_no_progress": {"severity": "warning", "immediate": True},
 }
 MAX_TITLES = ("macci_failed", "macci_passed", "awaiting_acceptance", "main_published",
+              "daily_digest",
               "task_completed", "quota_exhausted", "quota_recovered", "agent_takeover",
               "service_anomaly", "service_recovered", "receipt_failed")
 MERGE_WINDOW = 900  # same root cause merges into one message within this window
@@ -310,18 +312,25 @@ def mark_read(db, principal, sequence):
         raise ValueError("notification not found in this project")
 
 
-def set_subscription(db, principal, event, enabled=True, quiet_start=0, quiet_end=0, digest=0):
+def set_subscription(db, principal, event, enabled=True, quiet_start=0, quiet_end=0,
+                     digest=0, digest_hour=9):
     if event not in EVENTS:
         raise ValueError("unknown notification event")
+    if type(digest_hour) is not int or not 0 <= digest_hour <= 23:
+        raise ValueError("invalid digest hour")
     db.execute(
-        """INSERT INTO notification_subscriptions VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """INSERT INTO notification_subscriptions
+           (project, environment, event, severity, enabled, quiet_start, quiet_end, digest, digest_hour)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(project, environment, event) DO UPDATE SET
            enabled=excluded.enabled, quiet_start=excluded.quiet_start,
-           quiet_end=excluded.quiet_end, digest=excluded.digest""",
+           quiet_end=excluded.quiet_end, digest=excluded.digest,
+           digest_hour=excluded.digest_hour""",
         (principal.project, principal.environment, event, severity_of(event),
-         int(bool(enabled)), int(quiet_start), int(quiet_end), int(bool(digest))),
+         int(bool(enabled)), int(quiet_start), int(quiet_end), int(bool(digest)),
+         int(digest_hour)),
     )
-    return {"event": event, "enabled": bool(enabled)}
+    return {"event": event, "enabled": bool(enabled), "digest": bool(digest)}
 
 
 def list_subscriptions(db, principal):
@@ -332,3 +341,55 @@ def list_subscriptions(db, principal):
     ).fetchall()
     return [{**dict(row), "enabled": bool(row["enabled"]), "digest": bool(row["digest"])}
             for row in rows]
+
+
+DIGEST_EVENT = "daily_digest"
+DIGEST_WINDOW = 24 * 3600
+
+
+def digest_pass(db, *, now=None):
+    """Daily digest by the configured local hour: digest-flagged events are
+    summarised into one message per application and local day. Idempotent."""
+    now = now if now is not None else utc_now()
+    local = time.localtime(now)
+    hour = local.tm_hour
+    day_start = int(now - (local.tm_hour * 3600 + local.tm_min * 60 + local.tm_sec))
+    applications = db.execute(
+        """SELECT DISTINCT project, environment FROM notification_subscriptions
+           WHERE digest=1 AND enabled=1 ORDER BY project""").fetchall()
+    recorded = 0
+    for row in applications:
+        project, environment = row["project"], row["environment"]
+        hour_row = db.execute(
+            """SELECT digest_hour FROM notification_subscriptions
+               WHERE project=? AND environment=? AND digest=1 AND enabled=1
+               ORDER BY digest_hour LIMIT 1""", (project, environment)).fetchone()
+        if hour_row is None or int(hour_row["digest_hour"]) != hour:
+            continue
+        events = [item["event"] for item in db.execute(
+            """SELECT event FROM notification_subscriptions
+               WHERE project=? AND environment=? AND digest=1 AND enabled=1""",
+            (project, environment)).fetchall()]
+        placeholders = ",".join("?" for _ in events)
+        pending = db.execute(
+            f"""SELECT COUNT(*) AS total FROM notification_messages
+                WHERE project=? AND environment=? AND created>=? AND event IN ({placeholders})""",
+            (project, environment, day_start - DIGEST_WINDOW, *events)).fetchone()["total"]
+        if not pending:
+            continue
+        key = f"digest:{time.strftime('%Y-%m-%d', local)}"
+        if db.execute(
+                """SELECT 1 FROM notification_messages
+                   WHERE project=? AND environment=? AND dedupe_key=?""",
+                (project, environment, key)).fetchone():
+            continue
+        titles = db.execute(
+            f"""SELECT title FROM notification_messages
+                WHERE project=? AND environment=? AND created>=? AND event IN ({placeholders})
+                ORDER BY sequence DESC LIMIT 5""",
+            (project, environment, day_start - DIGEST_WINDOW, *events)).fetchall()
+        body = f"过去 24 小时共 {pending} 条事件。最近： " + "；".join(item["title"] for item in titles)
+        recorded += bool(record(db, project, environment, DIGEST_EVENT,
+                                "每日通知摘要", body, key, now=now,
+                                transition="digest")) or 0
+    return recorded
