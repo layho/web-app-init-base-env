@@ -23,6 +23,10 @@ def deny(reason):
 
 
 
+MAX_RESPONSE = 1024 * 1024
+FILES_RESPONSE = 8 * 1024 * 1024
+
+
 def api(path, *, method="GET", payload=None):
     if not re.fullmatch(r"/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:pulls/[1-9][0-9]*(?:/files|/merge)?|issues/[1-9][0-9]*/comments|commits/[0-9a-f]{40}/statuses|git/commits/[0-9a-f]{40}|branches/main|compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40}(?:\?per_page=[1-9][0-9]?)?)", path):
         raise ValueError("Unsupported auto-merge endpoint")
@@ -34,8 +38,12 @@ def api(path, *, method="GET", payload=None):
     try:
         opener = build_opener(ProxyHandler({}), upgrade.NoRedirect())
         with upgrade.github_open(req, lambda outbound: opener.open(outbound, timeout=12), critical=True) as response:
-            result = response.read(1024 * 1024 + 1)
-            if len(result) > 1024 * 1024:
+            # PR file lists carry the patches and legitimately approach
+            # several megabytes for a foundation upgrade; every other endpoint
+            # keeps the strict 1MB bound.
+            limit = FILES_RESPONSE if re.search(r"/pulls/[1-9][0-9]*/files$", path) else MAX_RESPONSE
+            result = response.read(limit + 1)
+            if len(result) > limit:
                 raise ValueError("Oversized API response")
             return json.loads(result)
     except HTTPError as exc:
