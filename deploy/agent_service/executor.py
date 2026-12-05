@@ -16,6 +16,7 @@ from .client import RequestError, ServiceUnavailable, request
 from .codex import ENV_PATH, TurnError, invoke
 from .codex_quota import read_limits
 from .execution import fence_path, hold_guard
+from .sessions import checkpoint as session_checkpoint, finish_session, upsert_session
 from .github import read_token
 from .grok import invoke as invoke_grok
 from .project import ancestor, integration_ref, task_branch
@@ -158,6 +159,7 @@ def run_once(socket, token, *, workspace_root, binary, home, codex_home=None, gr
 def execute_job(call, job, workspace_root, binary, home, vendor, provider_home, provider_proxy,
                 run_turn, check_command, guard_fd):
     fence = {key: job[key] for key in ("id", "generation", "lease")}
+    call("sessions/record", {**fence, "session": job.get("session") or ""})
     stopped = Event()
     lost = Event()
     completed = False
@@ -209,6 +211,7 @@ def execute_job(call, job, workspace_root, binary, home, vendor, provider_home, 
         turn = run_turn(binary, checkout, home, provider_home, task_prompt(job, integration),
                         model=job["model"], effort=job["effort"], session=job["session"],
                         provider_proxy=provider_proxy, cancelled=lost, on_session=renew_now, **guard_options)
+        call("sessions/checkpoint", {**fence, "stage": "turn_started", "summary": "模型回合完成，进入提交核对"})
         if lost.is_set():
             raise TurnError("completed turn could not be fenced", turn.session)
         if check_command:
@@ -232,6 +235,7 @@ def execute_job(call, job, workspace_root, binary, home, vendor, provider_home, 
         for attempt in range(2):
             try:
                 if deferral:
+                    call("sessions/checkpoint", {**fence, "stage": "repair", "summary": "本轮失败进入回派：" + str(deferral)[:400]})
                     deferred = call("defer", {**fence, "reason": deferral})["state"]
                     outcome = "deferred" if deferred == "pending" else deferred
                 elif checked_head:
@@ -251,6 +255,10 @@ def execute_job(call, job, workspace_root, binary, home, vendor, provider_home, 
             outcome = "unverified"
         else:
             outcome = "stopped"
+    try:
+        call("sessions/finish", {**fence, "outcome": outcome, "summary": "任务终结：" + outcome})
+    except (RequestError, ServiceUnavailable):
+        pass
     return {"execution": job["id"], "outcome": outcome}
 
 
