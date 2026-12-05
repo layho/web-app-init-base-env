@@ -47,7 +47,7 @@
       "root_cause": "发布器基线变更分支不终结记录；Web submit 对既有回执一律拒绝",
       "missed_by": "验收链缺少基线变更回归样本",
       "minimal_reproduction": "在同一运行候选上以旧 expected_main 签发验收后推进 main，观察 queued 永久",
-      "fixed_sha": "PENDING_ACCEPTANCE_FIX_MERGE",
+      "fixed_sha": "4eca4b2544a6a1692553c56013e0100c7cfec279",
       "guard_test": "tests/test_release_acceptance.py::test_superseded_acceptance_reopens_submission",
       "guard_rule": null,
       "range": "发布验收链",
