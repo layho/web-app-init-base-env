@@ -35,6 +35,7 @@ tests/test_platform_registry.py 强制：新增未登记的 subprocess/os 调用
 | chmod +a / chmod -N / ls -lde | agent_service/install、macos_ipc_probe | BSD ACL 专用；已登记 |
 | id -G | macos_ipc_probe | Darwin 专用；已登记 |
 | codesign / sysctl | agent_service/install、preview_observer | Darwin 专用；已登记 |
+| docker info / docker buildx ls | app/network_center.py | 固定 argv、无 shell、超时 4 秒；只读查询本地 daemon 与 builder。缺失或退出码 127 记为未配置，不创建 builder，不改 daemon 代理，命令输出正文不入库 |
 
 完整调用点基线：tests/fixtures/platform_call_sites.json（生成自 app/、deploy/、scripts/，
 排除测试文件；键为规范化后的调用行内容而非行号，上游合并的行位移不产生噪音，新增/删除/编辑

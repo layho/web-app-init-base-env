@@ -2,6 +2,7 @@
 import json
 import os
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 import subprocess
 
@@ -18,8 +19,24 @@ from . import feedback_attachments, feedback_queue
 from .models import UserFeedback
 from .request_limits import RequestBodyLimits
 
+def start_network_center():
+    if os.getenv("PYTEST_CURRENT_TEST") or os.getenv("NETWORK_CENTER_BACKGROUND") == "0":
+        return
+    try:
+        from . import network_center
+        network_center.start_background()
+    except (OSError, ValueError):
+        return
+
+
+@asynccontextmanager
+async def app_lifespan(_app):
+    start_network_center()
+    yield
+
+
 RELEASE_NOTES = Path(__file__).with_name("release_notes.json")
-app = FastAPI(title="Web App Foundation", version=json.loads(RELEASE_NOTES.read_text(encoding="utf-8"))[0]["version"], docs_url="/docs" if os.getenv("APP_ENABLE_DOCS") == "true" else None, openapi_url="/openapi.json" if os.getenv("APP_ENABLE_DOCS") == "true" else None)
+app = FastAPI(title="Web App Foundation", version=json.loads(RELEASE_NOTES.read_text(encoding="utf-8"))[0]["version"], docs_url="/docs" if os.getenv("APP_ENABLE_DOCS") == "true" else None, openapi_url="/openapi.json" if os.getenv("APP_ENABLE_DOCS") == "true" else None, lifespan=app_lifespan)
 app.add_middleware(RequestBodyLimits)
 
 
@@ -95,31 +112,52 @@ def sessions_takeover(execution: int, response: Response):
     return agent_pool.call("application", "execution/sessions/takeover", {"execution": execution})
 
 
+class NetworkRetestIn(BaseModel):
+    target: str | None = None
+    mode: str | None = None
+    diagnosis: bool = False
+
+
 @app.get("/api/network/status", dependencies=[Depends(authorize)])
 def network_status(response: Response):
     from . import network_center
     response.headers["Cache-Control"] = "no-store"
     try:
-        return network_center.snapshot()
+        return network_center.view()
     except (OSError, ValueError) as error:
         raise HTTPException(503, f"网络中心探测暂不可用：{type(error).__name__}") from None
 
 
 @app.post("/api/network/retest", dependencies=[Depends(authorize)])
-def network_retest(response: Response):
+def network_retest(response: Response, body: NetworkRetestIn | None = None):
+    from . import network_center
+    response.headers["Cache-Control"] = "no-store"
+    body = body or NetworkRetestIn()
+    try:
+        result = network_center.enqueue(
+            kind="retest" if body.target else "snapshot",
+            target=body.target, mode=body.mode, diagnosis=body.diagnosis, start_worker=True)
+    except (OSError, ValueError) as error:
+        raise HTTPException(503, f"网络中心探测暂不可用：{type(error).__name__}") from None
+    if not result["accepted"]:
+        raise HTTPException(result["http_status"], result["reason"])
+    payload = network_center.view()
+    payload.update(accepted=True, ticket=result["ticket"])
+    response.status_code = result["http_status"]
+    return payload
+
+
+@app.post("/api/network/rollback", dependencies=[Depends(authorize)])
+def network_rollback(ticket: str, response: Response):
     from . import network_center
     response.headers["Cache-Control"] = "no-store"
     try:
-        last = network_center.read_history()["entries"]
-        if last:
-            newest = max(entry["at"] for entry in last)
-            if int(time.time()) - newest < 10:
-                raise HTTPException(429, "复测过于频繁，请稍后再试")
-    except HTTPException:
-        raise
-    except (OSError, ValueError):
-        pass
-    return network_center.snapshot()
+        result = network_center.rollback(ticket)
+    except (OSError, ValueError) as error:
+        raise HTTPException(503, f"网络中心探测暂不可用：{type(error).__name__}") from None
+    if result.get("rolled_back") is False:
+        raise HTTPException(result.get("http_status", 409), result.get("reason", "无法撤回"))
+    return result
 
 
 @app.get("/api/notifications", dependencies=[Depends(authorize)])
