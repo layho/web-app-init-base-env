@@ -240,11 +240,30 @@ def request_repair(db, receipt, candidate):
         detail = json.dumps({key: receipt[key] for key in (
             "run_id", "pr", "head", "base", "merge", "tree", "phase", "failures",
         )})
+        from app.stop_loss import failure_signature, retry_decision
+        signature = failure_signature(receipt.get("failures"))
+        prior = db.execute(
+            """SELECT repair FROM executions WHERE project=? AND environment=? AND task=?
+               AND trigger LIKE 'repair-%' AND state != 'failed'
+               ORDER BY id""", key,
+        ).fetchall()
+        prior_signatures = []
+        for row in prior:
+            try:
+                document = json.loads(row["repair"] or "{}")
+                prior_signatures.append(failure_signature(document.get("failures")))
+            except (ValueError, TypeError):
+                continue
+        decision = retry_decision(prior_signatures, signature)
+        trigger = ("repair-" if decision == "retry" else "stop-loss-") + receipt["run_id"]
         db.execute(
             """INSERT OR IGNORE INTO executions
-               (project, environment, task, source_sequence, trigger, repair, candidate, preferred_agent)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (*key, previous["source_sequence"], "repair-" + receipt["run_id"], detail, candidate, previous["agent"]),
+               (project, environment, task, source_sequence, trigger, repair, candidate, preferred_agent,
+                state, reason)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (*key, previous["source_sequence"], trigger, detail, candidate, previous["agent"],
+             "pending" if decision == "retry" else "failed",
+             None if decision == "retry" else "stop_loss_same_root_cause"),
         )
 
 
