@@ -152,6 +152,19 @@ def test_tasks_page_state_matches_api_shape(instance, browser):
 
 def test_database_holds_the_same_session_facts(instance):
     import sqlite3
+    # Log in over plain HTTP (no browser dependency) so the persistence
+    # assertion holds in CI containers that skip the Playwright matrix.
+    import json as _json
+    import urllib.request
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(
+        instance["origin"] + "/api/login",
+        data=_json.dumps({"username": "admin", "password": PASSWORD}).encode(),
+        headers={"Content-Type": "application/json",
+                 "Origin": instance["origin"]},
+        method="POST")
+    with opener.open(request, timeout=10) as response:
+        assert response.status == 200
     connection = sqlite3.connect(instance["database"])
     connection.row_factory = sqlite3.Row
     sessions = connection.execute(
