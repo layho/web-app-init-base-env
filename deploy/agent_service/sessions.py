@@ -252,6 +252,10 @@ def messages_remote(db, principal, execution, after, limit):
     return messages(db, execution, after=after, limit=limit)
 
 
+def takeover_verify_remote(db, principal, execution, current_head):
+    return takeover_verify(db, principal, execution, current_head=current_head or None)
+
+
 def finish_remote(db, principal, job, generation, lease, outcome, summary):
     _active()(db, principal, job, generation, lease)
     return finish_session(db, job, outcome if outcome in ("completed", "failed", "stopped", "stop_loss") else "failed", summary)
@@ -310,3 +314,61 @@ def take_spooled_events(directory, execution):
         if isinstance(event, dict):
             events.append(event)
     return events
+
+
+def takeover_verify(db, principal, execution, current_head=None):
+    """Pre-takeover checks: old lease state, recorded head drift and the
+    receipt state. A takeover proceeds only on verified facts; anything
+    unknown is reported as not ready, never assumed."""
+    row = db.execute(
+        """SELECT s.execution, s.session, s.checkpoint, s.head AS recorded_head,
+                  e.state, e.task, e.project, e.environment, e.generation
+           FROM session_index s JOIN executions e ON e.id = s.execution
+           WHERE s.execution=? AND e.project=? AND e.environment=?""",
+        (execution, principal.project, principal.environment),
+    ).fetchone()
+    if row is None:
+        raise SessionsError("session not found in this project")
+    now = int(time.time())
+    lease = db.execute(
+        "SELECT state, expires, generation FROM executions WHERE id=?", (execution,),
+    ).fetchone()
+    lease_active = bool(lease and lease["state"] == "leased" and (lease["expires"] or 0) > now)
+    head = row["recorded_head"]
+    drift = None
+    if current_head is not None:
+        if not HEAD.fullmatch(str(current_head)):
+            raise SessionsError("invalid current head")
+        drift = head is not None and current_head != head
+    candidate = db.execute(
+        """SELECT c.head, c.base, c.merge FROM macci_candidates c
+           JOIN executions e ON e.candidate = c.sequence WHERE e.id=?""",
+        (execution,),
+    ).fetchone()
+    receipt_state = None
+    if candidate is not None:
+        document = db.execute(
+            """SELECT document FROM macci_results WHERE candidate=?
+               ORDER BY sequence DESC LIMIT 1""", (candidate and db.execute(
+                   "SELECT candidate FROM executions WHERE id=?", (execution,)).fetchone()["candidate"],)).fetchone()
+        state = None
+        if document is not None:
+            try:
+                state = json.loads(document["document"]).get("state")
+            except (ValueError, TypeError):
+                state = None
+        receipt_state = {"head": candidate["head"], "base": candidate["base"],
+                         "merge": candidate["merge"], "state": state}
+    ready = not lease_active and drift is not True
+    reason = ""
+    if lease_active:
+        reason = "an active lease must be stopped before takeover"
+    elif drift is True:
+        reason = "recorded head differs from the current checkout"
+    return {"execution": execution, "ready": ready, "reason": reason,
+            "session": row["session"], "recorded_head": head,
+            "current_head": current_head, "drift": drift,
+            "lease": {"state": lease["state"] if lease else None,
+                      "expires": lease["expires"] if lease else None,
+                      "active": lease_active},
+            "receipt": receipt_state, "checkpoint": row["checkpoint"]}

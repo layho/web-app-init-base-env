@@ -55,6 +55,7 @@ HOST_ROUTES = {
     ("POST", "/v1/execution/sessions/messages"): ("application", sessions.messages_remote, ("execution", "after", "limit")),
     ("GET", "/v1/execution/sessions"): ("application", sessions.activity, ()),
     ("POST", "/v1/execution/sessions/takeover"): ("application", sessions.takeover_summary, ("execution",)),
+    ("POST", "/v1/execution/sessions/takeover-verify"): ("application", sessions.takeover_verify_remote, ("execution", "current_head")),
     ("POST", "/v1/execution/quota"): ("executor", execution.report_quota, ("windows",)),
     ("POST", "/v1/execution/heartbeat"): ("executor", execution.heartbeat, ("id", "generation", "lease", "session")),
     ("POST", "/v1/execution/integrate"): ("application", execution.request_integration, ("id", "base")),
