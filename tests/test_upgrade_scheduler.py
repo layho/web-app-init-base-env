@@ -223,3 +223,25 @@ class SchedulerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_failure_receipt_records_stage_without_secrets(monkeypatch, capsys):
+    import json
+    import upgrade_scheduler as sched
+    monkeypatch.setattr(sched, "lock", lambda name: __import__("contextlib").nullcontext())
+    def failing_remote(*args, **kwargs):
+        raise __import__("subprocess").CalledProcessError(128, ["git", "ls-remote", "ghp_secret_value"])
+    monkeypatch.setattr(sched.upgrade, "remote_ref", failing_remote)
+    monkeypatch.setattr(sched, "registry", lambda: {"apps": {}})
+    import sys as sys_module
+    monkeypatch.setattr(sys_module, "argv", ["upgrade_scheduler.py", "tick"])
+    code = sched.main()
+    assert code == 1
+    err = capsys.readouterr().err
+    lines = [line for line in err.splitlines() if line.strip()]
+    receipt = json.loads(lines[0])
+    assert receipt["event"] == "scheduler_failed"
+    assert receipt["stage"] == "remote_ref"
+    assert receipt["error_type"] == "CalledProcessError"
+    assert receipt["exit_code"] == 128
+    assert "ghp_secret_value" not in err
