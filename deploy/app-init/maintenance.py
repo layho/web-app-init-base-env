@@ -61,7 +61,7 @@ RESTARTABLE = frozenset(SYSTEM_SERVICES)
 COMPONENTS = ("agent-runtime", "agent-socket", "host-services", "credentials", "app-environments",
              "agent", "codex-executor", "macci", "preview-merge", "main-publish", "receipts", "hostops")
 ACTIONS = ("diagnostics", "service_restart", "agent_runtime_switch", "agent_runtime_rollback",
-           "health_check", "permission_repair",
+           "health_check", "permission_repair", "policy_status",
            "credential_status", "credential_store", "credential_verify", "credential_disable",
            "environment_provision", "environment_backup")
 CREDENTIAL_FIELDS = {
@@ -317,6 +317,10 @@ def execute(action, component, policy, *, root=STATE_ROOT, fields=None):
     fields = fields or {}
     if action == "diagnostics":
         return {"services": [_bounded_launchctl_print(label) for label in SYSTEM_SERVICES.values()]}
+    if action == "policy_status":
+        policy = read_policy(root)
+        return {"policy_version": policy["version"],
+                "authorized_uids": policy["authorized_uids"]}
     if action == "health_check":
         services = {name: _bounded_launchctl_print(label) for name, label in SYSTEM_SERVICES.items()}
         health = None
@@ -369,7 +373,7 @@ def validate_request(request, peer_uid, policy, now=None):
         raise MaintenanceError("invalid request shape")
     if peer_uid not in policy["authorized_uids"]:
         raise MaintenanceError("requesting identity is not authorized")
-    if request["policy_version"] != policy["version"]:
+    if action != "policy_status" and request["policy_version"] != policy["version"]:
         raise MaintenanceError("policy version mismatch")
     if action not in policy["actions"] or action not in ACTIONS:
         raise MaintenanceError("action is not authorized")
@@ -390,7 +394,7 @@ def validate_request(request, peer_uid, policy, now=None):
         raise MaintenanceError("runtime actions target agent-runtime only")
     if action == "permission_repair" and component != "agent-socket":
         raise MaintenanceError("permission repair targets agent-socket only")
-    if action in {"diagnostics", "health_check"} and component != "host-services":
+    if action in {"diagnostics", "health_check", "policy_status"} and component != "host-services":
         raise MaintenanceError("diagnostics target host-services only")
     fields = {}
     if action in CREDENTIAL_FIELDS:
@@ -557,14 +561,15 @@ def serve(root=STATE_ROOT, socket_path=SOCKET_PATH):
 
 
 def request(action, component, *, socket_path=SOCKET_PATH, timeout=15,
-            policy_version=None, nonce=None, ttl=120):
+            policy_version=None, nonce=None, ttl=120, fields=None):
     """Client helper for authorized identities.
 
     Non-root callers cannot read the root-owned policy file, so they must
     carry an explicit policy_version (the daemon re-validates it anyway)."""
     if os.geteuid() != 0 and not os.environ.get("MAINTENANCE_TEST") and policy_version is None:
         raise MaintenanceError("non-root callers must pass an explicit policy_version")
-    policy_version = policy_version or read_policy()["version"]
+    if policy_version is None:
+        policy_version = read_policy()["version"]
     nonce = nonce or os.urandom(16).hex()
     payload = {"schema": 1,
                "transaction_id": "%08x-%04x-%04x-%04x-%012x" % (
@@ -573,6 +578,8 @@ def request(action, component, *, socket_path=SOCKET_PATH, timeout=15,
                "action": action, "component": component,
                "created_at": int(time.time()), "expires_at": int(time.time()) + ttl,
                "policy_version": policy_version, "nonce": nonce}
+    if fields:
+        payload.update(fields)
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     client.settimeout(timeout)
     try:
