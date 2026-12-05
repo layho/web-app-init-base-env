@@ -320,3 +320,20 @@ def test_credential_reference_lives_in_the_vault_not_the_config(db):
     assert "smtp-secret-value" not in json.dumps(status)
     config = database.execute("SELECT config FROM notification_channels WHERE channel='smtp'").fetchone()["config"]
     assert "smtp-secret-value" not in config
+
+
+def test_rows_of_disabled_channels_are_cancelled_not_pending(db):
+    import time as time_module
+    database, web, other = db
+    c.ensure_schema(database)
+    n.set_subscription(database, web, "macci_failed", enabled=True)
+    n.record(database, "web", "preview", "macci_failed", "t", "b", "run:cancel", now=int(time_module.time()))
+    c.register(database, web, "wecom", "群", {"recipients": ["layho"]}, enabled=True)
+    c.enqueue(database, 1)
+    c.register(database, web, "wecom", "群", {"recipients": ["layho"]}, enabled=False)
+    cancelled = c.cancel_orphaned(database, int(time_module.time()))
+    assert cancelled == 1
+    row = database.execute("SELECT state FROM notification_outbox").fetchone()
+    assert row["state"] == "cancelled"
+    # A cancelled row is never picked up again.
+    assert c.process_outbox(database, Path(os.environ["NOTIFY_STATE_DIR"])) == []

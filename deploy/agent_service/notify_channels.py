@@ -409,6 +409,20 @@ def claim_rows(db, now, limit=8, channel=None):
     return claimed
 
 
+def cancel_orphaned(db, now):
+    """Rows whose channel is disabled or removed become cancelled, never
+    pending forever (the state machine has no silent leaks)."""
+    cursor = db.execute(
+        """UPDATE notification_outbox SET state='cancelled', claimed_until=0
+           WHERE state IN ('pending', 'retry') AND NOT EXISTS (
+             SELECT 1 FROM notification_messages m
+             JOIN notification_channels c ON c.project = m.project
+                AND c.environment = m.environment AND c.channel = notification_outbox.channel
+             WHERE m.sequence = notification_outbox.message AND c.enabled = 1)""")
+    db.commit()
+    return cursor.rowcount
+
+
 def reap_expired_claims(db, now):
     """A crashed sender's claim returns to retry; never a silent loss."""
     cursor = db.execute(
@@ -423,6 +437,7 @@ def process_outbox(db, state, *, now=None, limit=8, channel=None):
     now = now or int(time.time())
     ensure_schema(db)
     reap_expired_claims(db, now)
+    cancel_orphaned(db, now)
     results = []
     for row in claim_rows(db, now, limit=limit, channel=channel):
         results.append((row["sequence"], deliver_one(db, state, row, now=now)))
