@@ -31,6 +31,7 @@ def db(tmp_path):
         if statement.strip():
             database.execute(statement)
     database.execute("INSERT INTO host (identity, controller) VALUES ('local-host', 'd')")
+    database.execute("INSERT INTO accounts (id, concurrency) VALUES ('a', 2)")
     database.execute("INSERT INTO projects (id, repository) VALUES ('web', 'r/w')")
     database.execute("INSERT INTO projects (id, repository) VALUES ('other', 'r/o')")
     database.execute("INSERT INTO applications (project, environment) VALUES ('web', 'preview')")
@@ -83,3 +84,52 @@ def test_invalid_inputs_rejected(db):
         h.register(database, principal, "host-a", "0.8.0", ["teleport"], {})
     with pytest.raises(h.HostsError):
         h.register(database, principal, "host-a", "0.8.0", ["agent"], {"bad": ""})
+
+
+def test_owns_fence_matrix(db, monkeypatch):
+    database, principal = db
+    now = int(time.time())
+    assert h.owns(database, None, "web", "preview", now) is None
+    h.register(database, principal, "host-a", "0.8.0", ["agent"], {"web": "preview"})
+    assert h.owns(database, "host-a", "web", "preview", now) is True
+    assert h.owns(database, "host-b", "web", "preview", now) is False
+    assert h.owns(database, None, "web", "preview", now) is False
+    assert h.owns(database, "host-a", "web", "preview", now + h.LEASE_TTL + 10) is False
+    assert h.owns(database, "host-a", "other", "preview", now) is None
+
+
+def test_current_host_id_reads_env(monkeypatch):
+    monkeypatch.setenv("BASE_HOST_ID", "host-a")
+    assert h.current_host_id() == "host-a"
+    monkeypatch.setenv("BASE_HOST_ID", "bad host")
+    assert h.current_host_id() is None
+    monkeypatch.delenv("BASE_HOST_ID")
+    assert h.current_host_id() is None
+
+
+def test_claim_respects_host_fence(db, monkeypatch):
+    """A fenced application yields host_identity_required/fenced_to_other_host,
+    never a silent assignment."""
+    database, principal = db
+    from deploy.agent_service import execution
+    now = int(time.time())
+    principal.agent = "agent-1"
+    database.execute("INSERT INTO agents (id, vendor, account, enabled) VALUES ('agent-1', 'codex', 'a', 1)")
+    database.execute("INSERT INTO executor_grants (agent, project, environment) VALUES ('agent-1', 'web', 'preview')")
+    database.execute("INSERT INTO events (project, environment, source, event_id, task, document) VALUES ('web', 'preview', 'issues', 'open', 't1', '{}')")
+    database.execute("INSERT INTO tasks (project, id) VALUES ('web', 't1')")
+    database.execute("INSERT INTO executions (project, environment, task, source_sequence, trigger, agent, state) VALUES ('web', 'preview', 't1', 1, 'open', NULL, 'pending')")
+    database.commit()
+    h.register(database, principal, "host-b", "0.8.0", ["agent"], {"web": "preview"})
+    monkeypatch.setenv("BASE_HOST_ID", "host-a")
+    result = execution.claim(database, principal)
+    assert result["assignment"] is None and result["reason"] == "fenced_to_other_host"
+    monkeypatch.delenv("BASE_HOST_ID")
+    result = execution.claim(database, principal)
+    assert result["assignment"] is None and result["reason"] == "host_identity_required"
+    # Ownership transfer (controller-only in production) then owner claim.
+    database.execute("DELETE FROM host_projects WHERE project='web'")
+    h.register(database, principal, "host-a", "0.8.0", ["agent"], {"web": "preview"})
+    monkeypatch.setenv("BASE_HOST_ID", "host-a")
+    result = execution.claim(database, principal)
+    assert result.get("assignment") and result["assignment"]["id"] == 1
