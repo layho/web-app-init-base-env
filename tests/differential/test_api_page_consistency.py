@@ -17,6 +17,10 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 PASSWORD = "Diff-Pass-9k2d"
+SPA_INDEX = ROOT / "frontend" / "dist" / "index.html"
+pytestmark = pytest.mark.skipif(
+    not SPA_INDEX.is_file(),
+    reason="frontend assets are not built; the SPA cannot be exercised honestly")
 
 
 def free_port():

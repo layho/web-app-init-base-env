@@ -16,6 +16,10 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+SPA_INDEX = ROOT / "frontend" / "dist" / "index.html"
+pytestmark = pytest.mark.skipif(
+    not SPA_INDEX.is_file(),
+    reason="frontend assets are not built; the SPA cannot be exercised honestly")
 ADMIN_PASSWORD = "E2E-Local-Pass-9f2k"
 HASH = "pbkdf2_sha256$310000$00000000000000000000000000000000$0000000000000000000000000000000000000000000000000000000000000000"
 
