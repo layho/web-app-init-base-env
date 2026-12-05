@@ -80,7 +80,7 @@ RESERVED_SHA256 = {
     # Login calls effective_password_hash() so only the 09:25:42 override can retire.
     "app/auth.py": "b5f61258e1c87223126025d971caf69432fd0efada154368edda46e0108fc1c3",
     # #236 adds an allowlisted TypeScript diagnostic event; W09 isolation assertions still apply.
-    "app/operations.py": "274590b6cbaf02553d414d25de897a76247bc85575bb71543d149a0b780881b6",
+    "app/operations.py": "05d0bcab6b4fc6003a2f3ff88ac51e2824bcdc2af7e2397b83c2ddffadbb2add",
 }
 INIT_NAMES = [
     "README.md",
