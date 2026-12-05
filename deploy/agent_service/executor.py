@@ -214,7 +214,14 @@ def execute_job(call, job, workspace_root, binary, home, vendor, provider_home, 
             if not check_command:
                 raise TurnError("integration requires a project regression command")
             integration = integration_context(checkout, job["repair"], check_command, home, guard_fd)
-        turn = run_turn(binary, checkout, home, provider_home, task_prompt(job, integration),
+        prompt = task_prompt(job, integration)
+        try:
+            call("sessions/message", {**fence, "role": "system", "kind": "prompt",
+                                      "summary": prompt})
+        except (RequestError, ServiceUnavailable):
+            spool_event(spool_directory, job["id"],
+                        {"role": "system", "kind": "prompt", "summary": prompt})
+        turn = run_turn(binary, checkout, home, provider_home, prompt,
                         model=job["model"], effort=job["effort"], session=job["session"],
                         provider_proxy=provider_proxy, cancelled=lost, on_session=renew_now, **guard_options)
         call("sessions/checkpoint", {

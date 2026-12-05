@@ -206,3 +206,13 @@ def test_takeover_verify_reports_lease_head_and_receipt(db):
     assert result["ready"] is False and "differs" in result["reason"] and result["drift"] is True
     with pytest.raises(s.SessionsError):
         s.takeover_verify(database, Principal(), 1, current_head="not-a-sha")
+
+
+def test_prompt_and_reply_both_persist_as_public_events(db):
+    database = db
+    s.upsert_session(database, 1, "sess-pp", "agent-1")
+    s.message(database, 1, "system", "prompt", "修复任务 t1：按验收修复失败用例", event_id="p-1")
+    s.message(database, 1, "agent", "reply", "已修复并提交", event_id="r-1")
+    page = s.messages(database, 1)
+    kinds = [(item["role"], item["kind"]) for item in page["messages"]]
+    assert kinds == [("system", "prompt"), ("agent", "reply")]
