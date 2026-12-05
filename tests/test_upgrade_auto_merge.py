@@ -297,3 +297,32 @@ class AdmissionTests(unittest.TestCase):
         with patch.object(m, "api", side_effect=pending_api):
             self.assertFalse(m.safe_replace(REPO, {"number": 9}, BASE, "f" * 40, "stale"))
             self.assertEqual(m.last_reason, "tested_or_in_flight")
+
+
+class CompareBoundedTests(unittest.TestCase):
+    def test_compare_uses_a_truncated_commit_list(self):
+        import upgrade_auto_merge as am
+        seen = {}
+
+        def fake_api(path, **kwargs):
+            seen["path"] = path
+            return {"status": "ahead", "merge_base_commit": {"sha": "a" * 40}}
+
+        original_api = am.api
+        am.api = fake_api
+        original_remote = am.upgrade.remote_ref
+        am.upgrade.remote_ref = lambda *args, **kwargs: "b" * 40
+        try:
+            self.assertTrue(am.official_foundation_target("a" * 40))
+        finally:
+            am.api = original_api
+            am.upgrade.remote_ref = original_remote
+        self.assertIn("?per_page=", seen["path"])
+        self.assertTrue(seen["path"].endswith("?per_page=1"))
+
+    def test_compare_endpoint_validation_accepts_the_bounded_query(self):
+        import upgrade_auto_merge as am
+        with self.assertRaises(ValueError):
+            am.api("/repos/a/b/compare/" + "a" * 40 + "..." + "b" * 40 + "?per_page=200")
+        with self.assertRaises(ValueError):
+            am.api("/repos/a/b/compare/" + "a" * 40 + "..." + "b" * 40 + "?evil=1")
