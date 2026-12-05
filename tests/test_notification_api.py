@@ -47,7 +47,6 @@ def login(client):
                        headers={"Origin": "https://webapp.example"})
 
 
-<<<<<<< HEAD
 def test_notifications_proxy_unavailable_without_agent_service(client):
     login(client)
     response = client.get("/api/notifications")
@@ -62,7 +61,6 @@ def test_notifications_routes_require_session(client):
     assert client.post("/api/notifications/read?sequence=1").status_code == 401
     assert client.put("/api/notifications/subscriptions", json={
         "event": "macci_failed", "enabled": True}).status_code == 401
-=======
 
 
 def test_sessions_proxy_unavailable_without_agent_service(client):

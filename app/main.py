@@ -95,7 +95,7 @@ def sessions_takeover(execution: int, response: Response):
     return agent_pool.call("application", "execution/sessions/takeover", {"execution": execution})
 
 
-@app.get("/api/notifications", dependencies=[Depends(authorize)])
+@app.get("/api/network/status", dependencies=[Depends(authorize)])
 def network_status(response: Response):
     from . import network_center
     response.headers["Cache-Control"] = "no-store"
