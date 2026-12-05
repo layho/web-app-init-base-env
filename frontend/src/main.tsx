@@ -1,7 +1,7 @@
 /// <reference types="vite/client" />
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { AppstoreOutlined, HistoryOutlined, ProfileOutlined, CloudDownloadOutlined, UnorderedListOutlined, RobotOutlined, ApiOutlined, SettingOutlined, UserOutlined, SunOutlined, CheckOutlined, BellOutlined } from '@ant-design/icons'
+import { AppstoreOutlined, HistoryOutlined, ProfileOutlined, CloudDownloadOutlined, UnorderedListOutlined, RobotOutlined, ApiOutlined, SettingOutlined, UserOutlined, SunOutlined, CheckOutlined, BellOutlined, ClusterOutlined } from '@ant-design/icons'
 import { Alert, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Flex, Form, Input, Modal, Popover, Select, Space, Switch, Table, Tabs, Tag, Typography, theme } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import 'antd/dist/reset.css'
@@ -20,6 +20,7 @@ import { overviewEvidence } from './v2/workbench/facts'
 import { HostOpsPage } from './HostOpsPage'
 import { AgentPool, AgentProjectStatus, GitHubBudget } from './AgentPool'
 import { SessionHistory } from './SessionHistory'
+import { ModuleNav } from './ModuleNav'
 import { channelRows, credentialEntry, qualityEvidence, quietWindow, subscriptionRows } from './assembly-view.mjs'
 import { WorkspaceShell } from './WorkspaceShell'
 import { LoginPage } from './LoginPage'
@@ -89,6 +90,7 @@ const navigation = [
   { key: 'hostops', label: '宿主机管理', icon: <CloudDownloadOutlined /> },
   { key: 'network', label: '网络管理', icon: <ApiOutlined /> },
   { key: 'notifications', label: '通知中心', icon: <BellOutlined /> },
+  { key: 'modules', label: '业务模块', icon: <ClusterOutlined /> },
   { key: 'settings', label: '系统设置', icon: <SettingOutlined /> },
 ] as const
 
@@ -824,6 +826,8 @@ function App({preference,onThemeChange}:AppearanceProps) {
         }} />
       ) : page === 'logs' ? (
         <SystemLogPage data={systemLogs} loading={loadingOperations === 'logs'} onRefresh={() => void loadOperations('logs')} onOpenTasks={()=>navigate('tasks')} />
+      ) : page === 'modules' ? (
+        <ModuleNav load={signal => api('/api/modules', {signal})} />
       ) : (
         <Space direction="vertical" size="middle" style={{ width: '100%' }}>
           <Card title="需求管理" extra={<Space wrap>
