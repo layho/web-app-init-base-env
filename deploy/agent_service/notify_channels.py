@@ -13,10 +13,12 @@ truncated and redacted.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
 import smtplib
+import socket
 import ssl
 import time
 import urllib.error
@@ -41,6 +43,51 @@ RETRY_DELAYS = (60, 300, 900)
 
 class ChannelError(RuntimeError):
     pass
+
+
+def _permitted_webhook(url):
+    """Fixed https destination whose hostname resolves only to public addresses.
+
+    Checked again at send time: a DNS change after registration must not
+    widen the reachable network.
+    """
+    if not isinstance(url, str) or not URL.fullmatch(url):
+        return False
+    split = urllib.parse.urlsplit(url)
+    if split.scheme != "https" or not split.hostname:
+        return False
+    host = split.hostname.lower().rstrip(".")
+    if host in {"localhost", "127.0.0.1", "::1", "0.0.0.0", "::"} or host.endswith(".local"):
+        return False
+    try:
+        literal = ipaddress.ip_address(host)
+        if (literal.is_private or literal.is_loopback or literal.is_link_local
+                or literal.is_multicast or literal.is_reserved or literal.is_unspecified):
+            return False
+    except ValueError:
+        pass
+    try:
+        addresses = {item[4][0] for item in socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)}
+    except OSError:
+        return False
+    if not addresses:
+        return False
+    for address in addresses:
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            return False
+        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
+                or ip.is_reserved or ip.is_unspecified):
+            return False
+    return True
+
+
+class _GuardedRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _permitted_webhook(newurl):
+            raise ChannelError("webhook redirect destination is not permitted")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def secrets_dir(state):
@@ -82,14 +129,17 @@ def write_secret(state, project, environment, channel, value):
 
 def validate_config(channel, config):
     if channel == "smtp":
-        if not isinstance(config, dict) or set(config) != {"host", "port", "username", "from"}:
+        if not isinstance(config, dict) or set(config) != {"host", "port", "username", "from", "recipients"}:
             raise ChannelError("invalid smtp config")
         if (not isinstance(config["host"], str) or not config["host"]
                 or not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", config["host"])
                 or type(config["port"]) is not int or not 1 <= config["port"] <= 65535
                 or not isinstance(config["username"], str) or not config["username"]
                 or not isinstance(config["from"], str)
-                or not re.fullmatch(r"[^@\s]{1,64}@[A-Za-z0-9.-]{1,253}", config["from"])):
+                or not re.fullmatch(r"[^@\s]{1,64}@[A-Za-z0-9.-]{1,253}", config["from"])
+                or not isinstance(config["recipients"], list) or not 1 <= len(config["recipients"]) <= 10
+                or not all(isinstance(item, str) and re.fullmatch(r"[^@\s]{1,64}@[A-Za-z0-9.-]{1,253}", item)
+                           for item in config["recipients"])):
             raise ChannelError("invalid smtp values")
         return config
     if channel == "wecom":
@@ -102,11 +152,7 @@ def validate_config(channel, config):
     if channel == "webhook":
         if not isinstance(config, dict) or set(config) != {"url"}:
             raise ChannelError("invalid webhook config")
-        url = config["url"]
-        if not isinstance(url, str) or not URL.fullmatch(url):
-            raise ChannelError("webhook url must be a fixed https destination")
-        host = urllib.parse.urlsplit(url).hostname
-        if not host or host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local"):
+        if not _permitted_webhook(config["url"]):
             raise ChannelError("webhook destination is not permitted")
         return config
     raise ChannelError("unknown channel")
@@ -119,7 +165,8 @@ def register(db, principal, channel, name, config, enabled=True):
     db.execute(
         """INSERT INTO notification_channels VALUES (?, ?, ?, ?, ?, ?, 'unverified')
            ON CONFLICT(project, environment, channel) DO UPDATE SET
-           name=excluded.name, config=excluded.config, enabled=excluded.enabled""",
+           name=excluded.name, config=excluded.config, enabled=excluded.enabled,
+           verified='unverified'""",
         (principal.project, principal.environment, channel, name,
          json.dumps(config, sort_keys=True), int(bool(enabled))),
     )
@@ -147,14 +194,14 @@ def status(db, principal, channel=None):
     return result if channel is None else result.get(channel, {})
 
 
-def smtp_send(host, port, username, password, sender, recipient, subject, body):
+def smtp_send(host, port, username, password, sender, recipients, subject, body):
     with smtplib.SMTP(host, port, timeout=30) as server:
         context = ssl.create_default_context()
         server.starttls(context=context)
         server.login(username, password)
-        message = (f"From: {sender}\r\nTo: {recipient}\r\n"
+        message = (f"From: {sender}\r\nTo: {', '.join(recipients)}\r\n"
                    f"Subject: {subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}")
-        server.sendmail(sender, [recipient], message.encode("utf-8"))
+        server.sendmail(sender, list(recipients), message.encode("utf-8"))
 
 
 def wecom_send(key, recipients, title, body):
@@ -174,7 +221,8 @@ def webhook_send(url, title, body):
     payload = json.dumps({"title": title, "body": body[:1800]}).encode()
     request = urllib.request.Request(url, data=payload,
                                      headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(request, timeout=20) as response:
+    opener = urllib.request.build_opener(_GuardedRedirect())
+    with opener.open(request, timeout=20) as response:
         response.read(2049)
 
 
@@ -186,14 +234,19 @@ def deliver_one(db, state, row, *, now=None):
         if channel == "smtp":
             password = read_secret(state, row["project"], row["environment"], "smtp")
             smtp_send(config["host"], config["port"], config["username"], password,
-                      config["from"], config["username"], title, body)
+                      config["from"], config["recipients"], title, body)
         elif channel == "wecom":
             key = read_secret(state, row["project"], row["environment"], "wecom")
             wecom_send(key, config["recipients"], title, body)
         elif channel == "webhook":
+            if not _permitted_webhook(config["url"]):
+                raise ChannelError("webhook destination is no longer permitted")
             webhook_send(config["url"], title, body)
         else:
             raise ChannelError("unknown channel")
+        db.execute(
+            "UPDATE notification_outbox SET state='sent', attempts=? WHERE sequence=?",
+            (int(row["attempts"] or 0) + 1, row["sequence"]))
         return "delivered"
     except Exception as error:
         attempts = int(row["attempts"] or 0) + 1
