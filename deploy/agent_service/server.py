@@ -14,7 +14,7 @@ import stat
 import subprocess
 import sys
 
-from . import budget, execution, macci, notifications, notify_channels
+from . import budget, execution, hosts, macci, notifications, notify_channels
 from .polling import load_sources, start_polling
 from .store import PROTOCOL, ServiceError, Store
 
@@ -66,6 +66,10 @@ HOST_ROUTES = {
     ("POST", "/v1/macci/candidate"): ("controller", macci.register_candidate, None),
     ("POST", "/v1/macci/resolve"): ("macci", macci.runner_candidate, None),
     ("POST", "/v1/macci/results"): ("macci", macci.result, None),
+    ("PUT", "/v1/hosts"): ("controller", hosts.register, ("host", "version", "capabilities", "ownership")),
+    ("GET", "/v1/hosts"): ("controller", hosts.status, ()),
+    ("POST", "/v1/hosts/heartbeat"): ("controller", hosts.heartbeat, ("host",)),
+    ("POST", "/v1/hosts/reconcile"): ("controller", hosts.reconcile, ()),
     ("GET", "/v1/macci/results"): ("application", macci.pending, ()),
     ("GET", "/v1/notifications"): ("application", notifications.list_messages, ()),
     ("GET", "/v1/notifications/channels"): ("application", notify_channels.status, ()),
@@ -324,7 +328,7 @@ def serve(socket_path, state, host, token_path=None, source_config=None, guard_r
                         or token_stat.st_mode & 0o077 or token_stat.st_size > 80):
                     raise RuntimeError("unsafe controller credential file")
                 token = token_path.read_text(encoding="ascii").strip()
-            store.initialize(host, token, extensions=macci.SCHEMA + execution.SCHEMA + budget.SCHEMA + notifications.SCHEMA + notify_channels.SCHEMA)
+            store.initialize(host, token, extensions=macci.SCHEMA + execution.SCHEMA + budget.SCHEMA + notifications.SCHEMA + notify_channels.SCHEMA + hosts.SCHEMA)
             try:
                 socket_stat = socket_path.lstat()
             except FileNotFoundError:
