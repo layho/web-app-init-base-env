@@ -1,12 +1,15 @@
 /// <reference types="vite/client" />
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { AppstoreOutlined, HistoryOutlined, ProfileOutlined, CloudDownloadOutlined, UnorderedListOutlined, RobotOutlined, ApiOutlined, SettingOutlined, UserOutlined, SunOutlined, CheckOutlined } from '@ant-design/icons'
-import { Alert, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Form, Input, Modal, Popover, Select, Space, Switch, Table, Tabs, Tag, Typography, theme } from 'antd'
+import { AppstoreOutlined, HistoryOutlined, ProfileOutlined, CloudDownloadOutlined, UnorderedListOutlined, RobotOutlined, ApiOutlined, SettingOutlined, UserOutlined, SunOutlined, CheckOutlined, BellOutlined } from '@ant-design/icons'
+import { Alert, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Flex, Form, Input, Modal, Popover, Select, Space, Switch, Table, Tabs, Tag, Typography, theme } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import 'antd/dist/reset.css'
 import { ReleasePage, SystemLogPage } from './OperationsPage'
 import type { ReleaseHistory, SystemLogs } from './OperationsPage'
+type NotifyMessage = {sequence:number;event:string;severity:string;title:string;body:string;created:number;read:number}
+type NotifySubscription = {event:string;enabled:boolean;quiet_start:number;quiet_end:number;digest:boolean}
+type NotificationsPayload = {available:boolean;messages:NotifyMessage[];subscriptions:NotifySubscription[]}
 import { DevelopmentTasksPage, workspaceDisplayMetrics } from './DevelopmentTasksPage'
 import type { TaskSnapshot } from './DevelopmentTasksPage'
 import { FoundationVersionPanel } from './ProjectInfoPage'
@@ -82,6 +85,7 @@ const navigation = [
   { key: 'agents', label: 'Agent 管理', icon: <RobotOutlined /> },
   { key: 'hostops', label: '宿主机管理', icon: <CloudDownloadOutlined /> },
   { key: 'network', label: '网络管理', icon: <ApiOutlined /> },
+  { key: 'notifications', label: '通知中心', icon: <BellOutlined /> },
   { key: 'settings', label: '系统设置', icon: <SettingOutlined /> },
 ] as const
 
@@ -159,7 +163,9 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const taskReadSequence=useRef(0)
   const taskAppliedSequence=useRef(0)
   const [systemLogs, setSystemLogs] = useState<SystemLogs | null>(null)
-  const [loadingOperations, setLoadingOperations] = useState<'releases' | 'logs' | 'tasks' | 'project' | null>(null)
+  const [notifications, setNotifications] = useState<NotificationsPayload | null>(null)
+  const [notificationsLoading, setNotificationsLoading] = useState(false)
+  const [loadingOperations, setLoadingOperations] = useState<'releases' | 'logs' | 'tasks' | 'notifications' | 'project' | null>(null)
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
   const [form] = Form.useForm<FeedbackInput>()
 
@@ -418,12 +424,13 @@ function App({preference,onThemeChange}:AppearanceProps) {
     return () => { active = false; window.clearInterval(timer) }
   }, [signedIn, page])
 
-  async function loadOperations(key: 'releases' | 'logs' | 'tasks' | 'project', refresh = false) {
+  async function loadOperations(key: 'releases' | 'logs' | 'tasks' | 'notifications' | 'project', refresh = false) {
     setLoadingOperations(key)
     setNotice(null)
     try {
       if (key === 'releases') setReleaseHistory(await api<ReleaseHistory>('/api/release-notes'))
       else if (key === 'logs') setSystemLogs(await api<SystemLogs>('/api/v1/system-logs'))
+      else if (key === 'notifications') setNotifications(await api<NotificationsPayload>('/api/notifications'))
       else if (key === 'tasks') {
         if (refresh && session && !(developmentTasks?.github_retry_at && developmentTasks.github_retry_at * 1000 > Date.now())) {
           await api('/api/v1/development-tasks/active-refresh',{method:'POST'},session.csrf_token)
@@ -456,7 +463,12 @@ function App({preference,onThemeChange}:AppearanceProps) {
     setSelectedFeedbackId(null)
     setNotice(null)
     if (key === 'feedback') void loadFeedback()
-    if (key === 'releases' || key === 'logs' || key === 'tasks') void loadOperations(key)
+    if (key === 'releases' || key === 'logs' || key === 'tasks' || key === 'notifications') void loadOperations(key)
+  }
+  const markNotificationRead = async (sequence:number) => {
+    if (!session) return
+    await api(`/api/notifications/read?sequence=${sequence}`, {method:'POST'}, session.csrf_token)
+    setNotifications(current => current ? {...current, messages: current.messages.map(row => row.sequence === sequence ? {...row, read:1} : row)} : current)
   }
 
   if (loading) return <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center' }}>正在验证登录状态…</div>
@@ -603,6 +615,23 @@ function App({preference,onThemeChange}:AppearanceProps) {
           save: change => api('/api/hostops/v1/agent-pool',{method:'POST',body:JSON.stringify(change)},session.csrf_token),
         }} /> : null}] : []),
           ]}/>
+        </Space>
+      ) : page === 'notifications' ? (
+        <Space direction="vertical" size="middle" style={{width:'100%'}}>
+          <div className="workspace-page-heading"><Typography.Title level={3}>通知中心</Typography.Title><Typography.Text type="secondary">真实事件通知；未接入或未配置如实显示</Typography.Text></div>
+          {notifications?.available === false && <Alert type="info" showIcon message="当前实例未接入公共通知服务（Agent 服务未配置）" />}
+          {notifications?.available === true && <Card title="站内消息" extra={<Button size="small" loading={notificationsLoading} onClick={()=>void loadOperations('notifications')}>刷新</Button>}>
+            {notifications.messages.length === 0 ? <Empty description="暂无消息" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+            : notifications.messages.slice(0,50).map(row => <div key={row.sequence} style={{padding:'8px 0',borderBottom:'1px solid #f0f0f0'}}>
+              <Flex align="center" justify="space-between">
+                <Space size={8}><Tag color={{error:'error',warning:'warning',success:'success',info:'default'}[row.severity] ?? 'default'}>{row.event}</Tag>
+                  <Typography.Text strong={row.read !== 1}>{row.title}</Typography.Text></Space>
+                <Typography.Text type="secondary">{new Date(row.created*1000).toLocaleString('zh-CN',{hour12:false})}</Typography.Text>
+              </Flex>
+              <Typography.Paragraph type="secondary" ellipsis={{rows:2}} style={{margin:'4px 0'}}>{row.body}</Typography.Paragraph>
+              {row.read !== 1 && <Button size="small" type="link" onClick={()=>void markNotificationRead(row.sequence)}>标记已读</Button>}
+            </div>)}
+          </Card>}
         </Space>
       ) : page === 'network' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
