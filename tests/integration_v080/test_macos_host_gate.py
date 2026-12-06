@@ -95,7 +95,7 @@ def test_real_host_pytest_archive_and_failure_receipt(tmp_path, probe, status, r
     assert before == set(checkout.glob("logs/*"))
 
 
-def test_darwin_health_gate_rejects_stale_or_unprotected_release(tmp_path):
+def test_darwin_health_gate_and_rollback_restore_exact_previous_release(tmp_path):
     checkout = tmp_path.resolve()
     script = (ROOT / "deploy/macmini/manage.sh").read_text()
     executable = checkout / ".venv/bin/python"
@@ -126,10 +126,19 @@ def test_darwin_health_gate_rejects_stale_or_unprotected_release(tmp_path):
         "/api/session": (401, ""),
     }
     responses = healthy.copy()
+    restart = checkout / "restart-requested"
 
     class Probe(BaseHTTPRequestHandler):
         def do_GET(self):
-            status, body = responses.get(self.path, (404, ""))
+            if restart.exists():
+                assets = {"/": "index.html", "/build-sha.txt": "build-sha.txt"}
+                if self.path in assets:
+                    artifact = checkout / "frontend/dist" / assets[self.path]
+                    status, body = (200, artifact.read_text()) if artifact.is_file() else (404, "")
+                else:
+                    status, body = healthy.get(self.path, (404, ""))
+            else:
+                status, body = responses.get(self.path, (404, ""))
             self.send_response(status)
             self.end_headers()
             self.wfile.write(body.encode())
@@ -143,13 +152,14 @@ def test_darwin_health_gate_rejects_stale_or_unprotected_release(tmp_path):
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            def check():
-                return subprocess.run(["/bin/bash", "-c", program, "health-probe",
-                                       str(server.server_port), sha], cwd=checkout,
-                                      env=env, capture_output=True, text=True, timeout=20)
+            def check(command=program, *extra):
+                return subprocess.run(["/bin/bash", "-c", command, "health-probe",
+                                       str(server.server_port), sha, *extra], cwd=checkout,
+                                      env=env, capture_output=True, text=True, timeout=40)
 
             result = check()
             assert result.returncode == 0, result.stderr
+
             for path, bad_response in (
                 ("/api/version", (200, json.dumps({"running_sha": "0" * 40}))),
                 ("/api/health", (200, '{"status":"failed"}')),
@@ -163,6 +173,45 @@ def test_darwin_health_gate_rejects_stale_or_unprotected_release(tmp_path):
                 responses[path] = healthy[path]
             result = check()
             assert result.returncode == 0, result.stderr
+
+            # The previous HTTP response becomes available only after the
+            # isolated restart hook. No launchd job is addressed by this test.
+            git("-c", "user.name=Integration", "-c", "user.email=integration@example.invalid",
+                "commit", "--allow-empty", "-m", "next candidate")
+            bad = git("rev-parse", "HEAD")
+            for directory in ("dist", "dist.previous", "dist.next"):
+                (checkout / "frontend" / directory).mkdir(parents=True)
+            (checkout / "frontend/dist.previous/index.html").write_text(healthy["/"][1])
+            (checkout / "frontend/dist.previous/build-sha.txt").write_text(sha)
+            (checkout / "frontend/dist/build-sha.txt").write_text(bad)
+            (checkout / ".venv.previous").mkdir()
+            previous_executable = checkout / ".venv.previous/bin/python"
+            previous_executable.parent.mkdir()
+            previous_executable.write_bytes(executable.read_bytes())
+            previous_executable.chmod(0o700)
+            (checkout / ".venv.previous/environment").write_text("previous")
+            responses["/api/version"] = (200, json.dumps({"running_sha": bad}))
+
+            rollback = (
+                "set -euo pipefail\nPORT=$1\nWEB=isolated-preview\n"
+                + script[script.index("replace_path_entry() {"):script.index("\ncheck_schema() {")]
+                + script[script.index("\nhealth_once() {"):script.index("\nserve() {")]
+                + script[script.index("\nrollback() {"):script.index("\n# Classify the captured error")]
+                + "\nlog() { printf '%s\\n' \"$*\"; }\n"
+                + "record_operation() { printf 'operation %s\\n' \"$*\"; }\n"
+                + "restart_web() { test ! -e restart-requested && touch restart-requested; }\n"
+                + 'rollback "$2" "$3"\n'
+            )
+            result = check(rollback, bad)
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert restart.is_file()
+            assert git("rev-parse", "HEAD") == sha
+            assert (checkout / ".webapp-failed-sha").read_text().strip() == bad
+            assert (checkout / "frontend/dist/build-sha.txt").read_text() == sha
+            assert (checkout / ".venv/environment").read_text() == "previous"
+            assert not (checkout / "frontend/dist.next").exists()
+            assert f"operation rollback {bad}" in result.stdout
+            assert f"operation rollback_ok {sha}" in result.stdout
         finally:
             server.shutdown()
             worker.join(timeout=5)

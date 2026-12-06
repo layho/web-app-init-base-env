@@ -14,12 +14,18 @@ from app.agent_service_client import RequestError, ServiceUnavailable, request
 ROOT = Path(__file__).resolve().parents[2]
 
 
-@pytest.mark.parametrize("check_other", [
-    False,
-    pytest.param(True, marks=pytest.mark.xfail(strict=True, raises=pytest.fail.Exception,
+class UnverifiedTakeoverReady(AssertionError):
+    """Known contract violation, distinct from setup and transport failures."""
+
+
+@pytest.mark.parametrize("boundary", [
+    "persistence",
+    pytest.param("project", marks=pytest.mark.xfail(strict=True, raises=pytest.fail.Exception,
                       reason="#124: conversation reads require execution/project/environment binding")),
+    pytest.param("unknown-head", marks=pytest.mark.xfail(strict=True, raises=UnverifiedTakeoverReady,
+                      reason="#124: takeover readiness must not infer a verified checkout from a missing head")),
 ])
-def test_restart_preserves_session_cursor_and_rejects_completed_execution_lease(check_other):
+def test_restart_preserves_session_and_takeover_evidence(boundary):
     temp_base = "/private/tmp" if sys.platform == "darwin" else "/tmp"
     with TemporaryDirectory(prefix="v08c-", dir=temp_base) as folder:
         root = Path(folder)
@@ -88,6 +94,14 @@ def test_restart_preserves_session_cursor_and_rejects_completed_execution_lease(
             fence = {name: job[name] for name in ("id", "generation", "lease")}
             session = "11111111-1111-4111-8111-111111111111"
             call("execution/sessions/record", work, {**fence, "session": session})
+            call("execution/sessions/checkpoint", work, {
+                **fence, "stage": "self_check", "summary": "awaiting checkout reconciliation",
+                "workspace": "fixture-workspace", "next_action": "verify head and test receipt",
+                "external_wait": None, "side_effects": "fixture receipt pending", "acceptance": None,
+            })
+            verify = {"execution": job["id"], "current_head": "a" * 40}
+            active = call("execution/sessions/takeover-verify", site, verify)
+            assert active["lease"]["active"] and not active["ready"]
             for number in range(3):
                 call("execution/sessions/message", work, {**fence, "role": "agent", "kind": "reply",
                                                           "summary": f"checkpoint {number}"})
@@ -101,13 +115,26 @@ def test_restart_preserves_session_cursor_and_rejects_completed_execution_lease(
             process = start()
             rest = call("execution/sessions/messages", site, {"execution": job["id"], "after": cursor, "limit": 10})
             assert [row["summary"] for row in rest["messages"]] == ["checkpoint 1", "checkpoint 2"]
+            summary = call("execution/sessions/takeover", site, {"execution": job["id"]})
+            assert summary["session"] == session
+            assert summary["checkpoint"] == "self_check"
+            assert summary["recent_checkpoints"][0]["next_action"] == "verify head and test receipt"
+            assert summary["recent_checkpoints"][0]["side_effects"] == "fixture receipt pending"
+            assert [row["summary"] for row in summary["recent_messages"]] == [
+                "checkpoint 0", "checkpoint 1", "checkpoint 2",
+            ]
             with pytest.raises(RequestError):
                 call("execution/sessions/message", work, {**fence, "role": "agent", "kind": "reply",
                                                            "summary": "after completion"})
             assert call("execution/sessions/messages", site, {"execution": job["id"], "after": cursor, "limit": 10}) == rest
-            if check_other:
+            if boundary == "project":
                 with pytest.raises(RequestError):
                     call("execution/sessions/messages", other, {"execution": job["id"], "after": cursor, "limit": 10})
+            if boundary == "unknown-head":
+                result = call("execution/sessions/takeover-verify", site, verify)
+                assert not result["lease"]["active"] and result["recorded_head"] is None
+                if result["ready"]:
+                    raise UnverifiedTakeoverReady("readiness requires a verified checkout")
         finally:
             if process is not None:
                 stop(process)
