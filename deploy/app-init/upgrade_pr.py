@@ -382,11 +382,16 @@ def github(path, *, query=None, payload=None, token=None):
     token = read_token() if token is None else token
     if not valid_token(token):
         raise ValueError("Invalid scheduler token")
-    url = "https://api.github.com" + path
+    provider = os.getenv("APP_FORGE_PROVIDER", "").strip().lower()
+    base = os.getenv("APP_FORGE_BASE_URL", "https://api.github.com").strip().rstrip("/")
+    if provider not in {"github", "gitea"}:
+        provider = "gitea" if "gitea" in base.lower() else "github"
+    url = base + path
     if query:
         url += "?" + urlencode(query)
+    scheme = "token " if provider == "gitea" else "Bearer "
     req = Request(url, data=json.dumps(payload).encode() if payload is not None else None,
-                  headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
+                  headers={"Authorization": scheme + token, "Accept": "application/vnd.github+json",
                            "User-Agent": "foundation-upgrade-scheduler", "Content-Type": "application/json"})
     try:
         opener = build_opener(ProxyHandler({}), NoRedirect())
@@ -558,7 +563,15 @@ def coordinate(repository, legacy_base=None, create_pr=False, *, expected_target
     approved against; every other review decision still blocks the plan."""
     if not REPO.fullmatch(repository) or repository.lower() == FOUNDATION.lower():
         raise ValueError("Invalid downstream repository")
-    app_url = "git@github.com:" + repository + ".git"
+    provider = os.getenv("APP_FORGE_PROVIDER", "").strip().lower()
+    base = os.getenv("APP_FORGE_BASE_URL", "https://api.github.com").strip().rstrip("/")
+    if provider not in {"github", "gitea"}:
+        provider = "gitea" if "gitea" in base.lower() else "github"
+    if provider == "gitea":
+        root = base[:-len("/api/v1")] if base.endswith("/api/v1") else base
+        app_url = f"{root}/{repository}.git"
+    else:
+        app_url = "git@github.com:" + repository + ".git"
     with TemporaryDirectory(prefix="foundation-upgrade-") as tmp:
         folder = Path(tmp)
         source, app = folder / "foundation", folder / "app"
