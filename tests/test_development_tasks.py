@@ -741,3 +741,18 @@ def test_unrecorded_task_stale_tracking_does_not_claim_current_delivery():
          "published_in_main": True, "deployment": {"state": "running"}}]})[0]
     assert row["status"] == "开发中"
     assert row["delivery_status"] == "已有关联代码 · 最新交付状态待核实"
+
+
+@pytest.mark.parametrize("decision, deployment, expected_stage, expected_status", [
+    ("accepted", "running", "验收通过 · 待正式发布", "待验收"),
+    ("accepted", "failed", "部署失败", "受阻"),
+    ("rejected", "running", "验收不通过 · 待修复", "受阻"),
+    (None, "running", "当前版本运行中 · 待验收确认", "待验收"),
+])
+def test_standalone_pr_stage_matches_acceptance_evidence(decision, deployment, expected_stage, expected_status):
+    pr = {"number": 452, "merge_state": "merged",
+          "deployment": {"state": deployment}, "acceptance": {"decision": decision},
+          "test": {"state": "success"}}
+    row = development_tasks.unified_tasks([], {"prs": [pr]})[0]
+    assert row["delivery_status"] == expected_stage
+    assert row["status"] == expected_status
