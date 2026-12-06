@@ -182,3 +182,58 @@ def test_github_uses_existing_proxy_and_budget_reservation(monkeypatch):
     assert provider.issues() == ((), None)
     assert [operation for operation, _ in budget_calls] == ["reserve", "finish"]
     assert budget_calls[0][1]["consumer"] == "feedback"
+
+
+@pytest.mark.parametrize("fault", [None, "moved", "reversed", "other-repo", "closed", "indeterminate"])
+def test_exact_github_candidate_uses_current_base_ordered_parents_and_tree(monkeypatch, fault):
+    repo = "isolated/sample"
+    binding = forge.Binding("github-01", "github", repo, "preview", "fixture-token", "https://github.com")
+    monkeypatch.setenv("BASE_GITHUB_PROXY", "http://127.0.0.1:7897")
+    monkeypatch.setenv("BASE_GITHUB_BUDGET_ENABLED", "false")
+    provider = forge.ForgeProvider(binding)
+    head, base, merge, tree = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+    owner = {"full_name": repo}
+    parents = [{"sha": base}, {"sha": head}]
+    if fault == "reversed":
+        parents.reverse()
+    rows = {
+        "/pulls/12": {
+            "number": 12, "state": "closed" if fault == "closed" else "open", "merged": False,
+            "head": {"sha": head, "repo": {"full_name": "isolated/other"} if fault == "other-repo" else owner},
+            "base": {"ref": "preview", "sha": base, "repo": owner},
+            "merge_commit_sha": merge, "mergeable": None if fault == "indeterminate" else True,
+        },
+        f"/git/commits/{merge}": {"sha": merge, "parents": parents, "tree": {"sha": tree}},
+        "/git/ref/heads/preview": {
+            "ref": "refs/heads/preview",
+            "object": {"type": "commit", "sha": head if fault == "moved" else base},
+        },
+    }
+    requests = []
+
+    @contextmanager
+    def connect(outbound, *, timeout):
+        assert outbound.get_method() == "GET" and 0 < timeout <= 5
+        path = urlsplit(outbound.full_url).path.removeprefix("/repos/" + repo)
+        requests.append(path)
+        response = io.BytesIO(json.dumps(rows[path]).encode())
+        response.status = 200
+        response.headers = {}
+        yield response
+
+    monkeypatch.setattr(provider._opener, "open", connect)
+    if fault:
+        with pytest.raises(forge.ForgeError, match="candidate_changed" if fault == "moved" else "candidate_unavailable"):
+            provider.test_candidate(12, "preview")
+    else:
+        assert provider.test_candidate(12, "preview") == forge.TestCandidate(
+            ("github-01", repo, "pull", 12), head, base, merge, tree,
+        )
+        assert requests == list(rows)
+
+
+def test_gitea_does_not_substitute_unverified_test_merge(local_forge):
+    binding, tls, requests, _ = local_forge
+    with pytest.raises(forge.ForgeError, match="capability_unavailable"):
+        forge.ForgeProvider(binding, tls=tls).test_candidate(12, "preview")
+    assert requests == []
