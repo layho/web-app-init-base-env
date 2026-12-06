@@ -651,6 +651,8 @@ def test_forge_provider_defaults_to_github_and_maps_gitea(monkeypatch):
     headers = acceptance.forge_headers("ghp_x")
     assert headers["Authorization"] == "Bearer ghp_x"
     monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.delenv("APP_FORGE_PROVIDER", raising=False)
+    assert acceptance.forge_provider() == "gitea"
     monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
     assert acceptance.forge_provider() == "gitea"
     headers = acceptance.forge_headers("gitea-token")
@@ -663,6 +665,73 @@ def test_forge_base_rejects_an_invalid_value(monkeypatch):
     monkeypatch.setenv("APP_FORGE_BASE_URL", "ftp://evil")
     with pytest.raises(acceptance.AcceptanceError, match="FORGE-CONFIG"):
         acceptance.forge_base()
+    for value in ("https://git.layho.com/api/v1", "http://10.1.2.3:3000/api/v1",
+                  "https://127.0.0.1:3000/api/v1", "http://127.0.0.1:3000/api/../v1",
+                  "http://127.0.0.1:99999/api/v1", "http://127.0.0.1:not-a-port/api/v1",
+                  "http://127.0.0.1\t:3000/api/v1", "http://127.0.0.1:3000/api/v1?",
+                  "http://127.0.0.1:3000/api/v1#", "http://127.0.0.1:3000/api/v1?/",
+                  "http://127.0.0.1:3000/api/v1#/"):
+        monkeypatch.setenv("APP_FORGE_BASE_URL", value)
+        with pytest.raises(acceptance.AcceptanceError, match="FORGE-CONFIG"):
+            acceptance.forge_base()
+        monkeypatch.delenv("APP_FORGE_PROVIDER", raising=False)
+        assert acceptance.forge_provider() == "github"
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    assert acceptance.forge_base() == "http://127.0.0.1:3000/api/v1"
+
+
+def test_loopback_forge_skips_the_github_proxy(monkeypatch):
+    from io import BytesIO
+    from app import github_budget
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_GITHUB_TOKEN", "local-token")
+    monkeypatch.setenv("BASE_GITHUB_BUDGET_ENABLED", "true")
+
+    def routed(outbound):
+        raise AssertionError(outbound.full_url)
+
+    monkeypatch.setattr(github_budget, "github_request_route", routed)
+    seen = {}
+
+    class Opener:
+        def open(self, request, timeout):
+            seen["url"] = request.full_url
+            seen["auth"] = request.get_header("Authorization")
+            seen["tunnel"] = getattr(request, "_tunnel_host", None)
+            return BytesIO(b'{"ok": true}')
+
+    monkeypatch.setattr(acceptance, "build_opener", lambda *args: Opener())
+    assert acceptance.github("/repos/layho/web-app-init-base-env/branches/main") == {"ok": True}
+    assert seen["url"] == "http://127.0.0.1:3000/api/v1/repos/layho/web-app-init-base-env/branches/main"
+    assert seen["auth"] == "token local-token"
+    assert seen["tunnel"] is None
+
+
+def test_malformed_forge_url_stays_an_acceptance_error(monkeypatch):
+    from http.client import InvalidURL
+    monkeypatch.setattr(acceptance, "github_token", lambda: "test-only")
+
+    class Opener:
+        def open(self, request, timeout):
+            raise InvalidURL("control character in url")
+
+    monkeypatch.setattr(acceptance, "build_opener", lambda *args: Opener())
+    with pytest.raises(acceptance.AcceptanceError, match="GH-REST-NETWORK") as error:
+        acceptance.github("/repos/layho/web-app-init-base-env")
+    assert "control character" not in str(error.value)
+
+
+def test_forge_provider_must_match_the_base(monkeypatch):
+    monkeypatch.setattr(acceptance, "github_token", lambda: "test-only")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "github")
+    with pytest.raises(acceptance.AcceptanceError, match="FORGE-CONFIG"):
+        acceptance.github("/user")
+    monkeypatch.delenv("APP_FORGE_BASE_URL", raising=False)
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    with pytest.raises(acceptance.AcceptanceError, match="FORGE-CONFIG"):
+        acceptance.github("/user")
 
 
 def test_status_state_reads_both_dialects():
@@ -686,3 +755,30 @@ def test_gitea_ancestry_uses_the_local_history(monkeypatch):
     assert acceptance.contains("a" * 40, "b" * 40) is True
     assert "merge-base" in calls["args"]
     assert "--is-ancestor" in calls["args"]
+
+    def not_ancestor(args, **kwargs):
+        return subprocess.CompletedProcess(args=args, returncode=1)
+
+    monkeypatch.setattr(acceptance.subprocess, "run", not_ancestor)
+    assert acceptance.contains("a" * 40, "b" * 40) is False
+
+    def missing(args, **kwargs):
+        return subprocess.CompletedProcess(args=args, returncode=128)
+
+    monkeypatch.setattr(acceptance.subprocess, "run", missing)
+    with pytest.raises(acceptance.AcceptanceError, match="ANCESTRY"):
+        acceptance.contains("a" * 40, "b" * 40)
+
+    def timed_out(args, **kwargs):
+        raise subprocess.TimeoutExpired(args, 15)
+
+    monkeypatch.setattr(acceptance.subprocess, "run", timed_out)
+    with pytest.raises(acceptance.AcceptanceError, match="ANCESTRY"):
+        acceptance.contains("a" * 40, "b" * 40)
+
+    def refused(args, **kwargs):
+        raise AssertionError(args)
+
+    monkeypatch.setattr(acceptance.subprocess, "run", refused)
+    with pytest.raises(acceptance.AcceptanceError, match="ANCESTRY"):
+        acceptance.contains("not-a-sha", "b" * 40)

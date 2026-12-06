@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import subprocess
 from tempfile import TemporaryDirectory
@@ -228,26 +229,43 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        token = m.read_token()
-        with (m.ROOT / "main-publish.lock").open("a") as lock:
+        # The preview coordinator fetches through the same proxy. Skip this
+        # tick instead of starting a second full pack.
+        with (m.ROOT / "preview-merge.lock").open("a") as preview_lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(preview_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return 0
-            issues = m.all_pages(token, "/issues?state=open&sort=created&direction=asc")
-            for issue in issues:
-                if parse(issue) is None:
-                    continue
-                number = issue["number"]
-                try:
-                    if publish_one(token, number, args.dry_run):
-                        return 0
-                except (OSError, URLError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-                    print(f"Acceptance #{number}: blocked: {type(exc).__name__}", flush=True)
-            return 0
+            # Network git is its own session. This handler reaps it when
+            # launchd stops the publisher; otherwise the push outlives the job.
+            previous = signal.signal(signal.SIGTERM, m._stop_for_runner)
+            try:
+                return _publish_locked(args)
+            finally:
+                signal.signal(signal.SIGTERM, previous)
     except (OSError, URLError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-        print(f"Main publisher blocked: {type(exc).__name__}", flush=True)
+        print(f"Main publisher blocked: {m.failure_detail(exc)}", flush=True)
         return 1
+
+
+def _publish_locked(args):
+    token = m.read_token()
+    with (m.ROOT / "main-publish.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        issues = m.all_pages(token, "/issues?state=open&sort=created&direction=asc")
+        for issue in issues:
+            if parse(issue) is None:
+                continue
+            number = issue["number"]
+            try:
+                if publish_one(token, number, args.dry_run):
+                    return 0
+            except (OSError, URLError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                print(f"Acceptance #{number}: blocked: {m.failure_detail(exc)}", flush=True)
+        return 0
 
 
 if __name__ == "__main__":
