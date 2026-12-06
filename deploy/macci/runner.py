@@ -1521,11 +1521,19 @@ def preview_test_guard(enabled):
         yield True
         return
     with (ROOT / "preview-merge.lock").open("a") as stream:
-        try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield False
-            return
+        # The scheduled coordinator holds this lock for a few seconds every
+        # minute; a single non-blocking attempt phase-locks the worker into
+        # deferring forever. Wait a bounded window instead of losing the race.
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(0.5)
         yield True
 
 
