@@ -28,6 +28,8 @@ FILES = (
     )),
 )
 ROOT = Path("/usr/local/libexec/base-agent")
+# Canonical service socket; the maintenance service verifies health through it.
+SOCK = Path("/private/var/db/base-agent/socket/service.sock")
 CONTROLLER_PYTHON = Path("/Library/Developer/CommandLineTools/usr/bin/python3")
 MACOS_DEFINITION = "deploy/agent_service/service/com.layho.base-agent.plist"
 CODEX_LAUNCHER = Path("/private/var/db/base-agent-executor/launcher.py")
@@ -442,7 +444,7 @@ def install(source, expected, host, *, public_preview=False):
         raise ValueError("public Preview profile is only supported on macOS")
     if sys.platform == "darwin":
         unit = Path("/Library/LaunchDaemons/com.layho.base-agent.plist")
-        socket = Path("/private/var/db/base-agent/socket/service.sock")
+        socket = SOCK
         definition = files[MACOS_DEFINITION].replace(
             b"__HOST_ID__", host.encode(),
         )
