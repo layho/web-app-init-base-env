@@ -208,6 +208,47 @@ def test_metadata_archive_preserves_comments_and_ids_in_private_file(tmp_path, m
         tool.archive_metadata(config, token, path)
 
 
+@pytest.mark.parametrize("change", [None, "pull", "reviews", "foreign_comment"])
+def test_review_archive_binds_pull_and_inline_comments(tmp_path, monkeypatch, change):
+    from app import forge_provider
+
+    config, token, path = (tmp_path / name for name in ("binding.json", "token", "review.json"))
+    config.write_text(json.dumps({
+        "instance": "fixture", "kind": "gitea", "repository": "fixture/sample", "environment": "preview",
+        "credential_ref": "fixture-token", "web_origin": "https://git.example.invalid",
+    }))
+    token.write_text("synthetic")
+    token.chmod(0o600)
+    monkeypatch.setattr(forge_provider.ForgeProvider, "repository", lambda self: None)
+
+    pull = {"number": 3, "head": {"sha": "a" * 40}, "base": {"sha": "b" * 40}}
+    snapshots = iter((pull, {**pull, "head": {"sha": "c" * 40}} if change == "pull" else pull))
+    monkeypatch.setattr(forge_provider.ForgeProvider, "archive_pull", lambda self, number: next(snapshots))
+    summaries = iter(([{"id": 20}], [] if change == "reviews" else [{"id": 20}]))
+    comment = {"id": 90, "pull_request_review_id": 21 if change == "foreign_comment" else 20,
+               "path": "app.txt", "in_reply_to_id": 89, "body": "Historical line note"}
+
+    def archive_page(self, resource, page, *, subject=None):
+        assert page == 1
+        if resource == "reviews":
+            assert subject == 3
+            return next(summaries), False
+        assert (resource, subject) == ("review_comments", (3, 20))
+        return [comment], False
+
+    monkeypatch.setattr(forge_provider.ForgeProvider, "archive_page", archive_page)
+    if change:
+        with pytest.raises(tool.MigrationError, match="changed during archive|identity does not match"):
+            tool.archive_reviews(config, token, path, 3)
+        assert not path.exists()
+    else:
+        result = tool.archive_reviews(config, token, path, 3)
+        data = json.loads(path.read_text())
+        assert (result["reviews"], result["comments"], result["sha256"]) == (1, 1, tool.checksum(path))
+        assert data["pull"] == pull and data["comments_by_review"] == {"20": [comment]}
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
 def test_metadata_dry_run_requires_bound_number_actor_and_comment_parent(tmp_path, capsys):
     source_id = {"kind": "github", "instance": "old", "repository": "fixture/sample", "environment": "preview"}
     target_id = {"kind": "gitea", "instance": "new", "repository": "fixture/sample", "environment": "preview"}

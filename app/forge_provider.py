@@ -214,6 +214,22 @@ class ForgeProvider:
             raise ForgeError("invalid_response")
         return tuple(self._commit_status(row) for row in raw)
 
+    def archive_pull(self, number):
+        if type(number) is not int or number <= 0:
+            raise ValueError("invalid archive pull number")
+        raw, _ = self._request(f"/pulls/{number}")
+        row = _fields(raw)
+        if type(row.get("number")) is not int or row["number"] != number:
+            raise ForgeError("invalid_response")
+        snapshot = {key: row.get(key) for key in ("number", "state", "updated_at")}
+        for side in ("head", "base"):
+            ref = _fields(row.get(side))
+            if not _sha(ref.get("sha")) or not isinstance(ref.get("ref"), str) or not ref["ref"]:
+                raise ForgeError("invalid_response")
+            snapshot[side] = {"ref": ref["ref"], "sha": ref["sha"],
+                              "repository": _fields(ref.get("repo")).get("full_name")}
+        return snapshot
+
     def archive_page(self, resource, page, *, subject=None):
         """Read-only lossless source metadata for an operator's migration snapshot."""
         paths = {"issues": "/issues", "pulls": "/pulls", "labels": "/labels", "releases": "/releases"}
@@ -223,10 +239,23 @@ class ForgeProvider:
             path = f"/issues/{subject}/comments"
         elif resource == "statuses" and _sha(subject):
             path = f"/commits/{subject}/statuses"
+        elif resource == "reviews" and type(subject) is int and subject > 0:
+            path = f"/pulls/{subject}/reviews"
+        elif (resource == "review_comments" and isinstance(subject, tuple) and len(subject) == 2
+              and all(type(part) is int and part > 0 for part in subject)):
+            path = f"/pulls/{subject[0]}/reviews/{subject[1]}/comments"
         else:
             raise ValueError("invalid archive resource or subject")
         if type(page) is not int or page < 1:
             raise ValueError("invalid archive page")
+        if resource == "review_comments" and self.binding.kind == "gitea":
+            # This Gitea endpoint returns a single collection without pagination.
+            if page != 1:
+                raise ValueError("Gitea review comments do not support pagination")
+            rows, link = self._request(path)
+            if link or not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                raise ForgeError("invalid_response")
+            return rows, False
         size = "per_page" if self.binding.kind == "github" else "limit"
         query = {"page": page, size: 20}
         if resource in {"issues", "pulls"}:
