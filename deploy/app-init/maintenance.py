@@ -57,7 +57,27 @@ SYSTEM_SERVICES = {
     "receipts": "com.layho.macci-receipt-delivery",
     "hostops": "com.layho.hostops.agent",
 }
+# Host services the agent layer runs as the operator's LaunchAgents live in
+# the gui domain; only the agent runtime and its executor are system daemons.
+USER_DOMAIN_SERVICES = frozenset({"macci", "preview-merge", "main-publish", "receipts", "hostops"})
 RESTARTABLE = frozenset(SYSTEM_SERVICES)
+
+
+def _operator_uid():
+    try:
+        import pwd
+        return pwd.getpwnam("layho").pw_uid
+    except (KeyError, OSError, ImportError):
+        return None
+
+
+def _service_domain(component):
+    if component in USER_DOMAIN_SERVICES:
+        uid = _operator_uid()
+        if uid is None:
+            raise MaintenanceError("operator identity is unavailable")
+        return f"gui/{uid}"
+    return "system"
 COMPONENTS = ("agent-runtime", "agent-socket", "host-services", "credentials", "app-environments",
              "agent", "codex-executor", "macci", "preview-merge", "main-publish", "receipts", "hostops")
 ACTIONS = ("diagnostics", "service_restart", "agent_runtime_switch", "agent_runtime_rollback",
@@ -88,7 +108,7 @@ MAINTENANCE_FILES = (
     "deploy/agent_service/macos_executor.py",
     "deploy/app-init/credentials.py",
 )
-MAINTENANCE_DIGEST = "0c835e3ee08c32ef38e653bdc541b251c0f341687cfe23b63dc86e5d23563b71"
+MAINTENANCE_DIGEST = "71654c5a661863bcf273aeda2225910669858beb295e6286bccd86a079121ea4"
 PLIST_DIGEST = "b02ddb47cda9f22f46f9ca6bd2f49b66ebd3c5b57834e9869533197eb758b2a0"
 
 
@@ -224,13 +244,13 @@ def peer_uid(connection):
     raise MaintenanceError("peer identity unavailable")
 
 
-def _bounded_launchctl_print(label, timeout=4):
+def _bounded_launchctl_print(label, timeout=4, domain="system"):
     """Fixed-argv read-only launchctl print; only fixed fields escape.
 
     Raw launchctl output can carry environment values and paths, so the
     response is reduced to state/pid/exit fields with no free text."""
     try:
-        result = subprocess.run(["/bin/launchctl", "print", f"system/{label}"],
+        result = subprocess.run(["/bin/launchctl", "print", f"{domain}/{label}"],
                                 capture_output=True, text=True, timeout=timeout,
                                 stdin=subprocess.DEVNULL, check=False)
     except (OSError, subprocess.SubprocessError):
@@ -248,8 +268,9 @@ def _restart_service(component):
     if component not in RESTARTABLE:
         raise MaintenanceError("component is not in the restart whitelist")
     label = SYSTEM_SERVICES[component]
+    domain = _service_domain(component)
     try:
-        result = subprocess.run(["/bin/launchctl", "kickstart", "-k", f"system/{label}"],
+        result = subprocess.run(["/bin/launchctl", "kickstart", "-k", f"{domain}/{label}"],
                                 capture_output=True, text=True, timeout=30,
                                 stdin=subprocess.DEVNULL, check=False)
     except (OSError, subprocess.SubprocessError) as error:
@@ -317,13 +338,15 @@ def execute(action, component, policy, *, root=STATE_ROOT, fields=None):
     """Dispatch one fixed action; every step stays inside the whitelist."""
     fields = fields or {}
     if action == "diagnostics":
-        return {"services": [_bounded_launchctl_print(label) for label in SYSTEM_SERVICES.values()]}
+        return {"services": [_bounded_launchctl_print(label, domain=_service_domain(name))
+                             for name, label in SYSTEM_SERVICES.items()]}
     if action == "policy_status":
         policy = read_policy(root)
         return {"policy_version": policy["version"],
                 "authorized_uids": policy["authorized_uids"]}
     if action == "health_check":
-        services = {name: _bounded_launchctl_print(label) for name, label in SYSTEM_SERVICES.items()}
+        services = {name: _bounded_launchctl_print(label, domain=_service_domain(name))
+                    for name, label in SYSTEM_SERVICES.items()}
         health = None
         if policy["trusted_digests"].get("agent-runtime") and agent_install is not None:
             health = agent_install.verify_health(agent_install.SOCK,
@@ -722,7 +745,8 @@ def reconcile():
         rows.update({"expected_agent_runtime": expected, "installed_agent_runtime": observed,
                      "runtime_healthy": bool(healthy),
                      "drift": None if expected is None else (expected != observed)})
-    rows["services"] = {name: _bounded_launchctl_print(label) for name, label in SYSTEM_SERVICES.items()}
+    rows["services"] = {name: _bounded_launchctl_print(label, domain=_service_domain(name))
+                        for name, label in SYSTEM_SERVICES.items()}
     return rows
 
 
