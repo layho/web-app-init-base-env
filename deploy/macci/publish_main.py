@@ -90,7 +90,7 @@ def local_receipt(sha, issue):
 def ref(token, name):
     if name not in {"main", "preview"}:
         raise ValueError("Unexpected branch")
-    sha = m.api(token, "/branches/" + name)["commit"]["sha"]
+    sha = m.branch_commit_sha(m.api(token, "/branches/" + name))
     if not m.valid(sha):
         raise ValueError("Invalid ref")
     return sha

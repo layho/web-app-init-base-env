@@ -31,6 +31,20 @@ def success():
             "description":f"base={B} merge={C} passed"}
 
 
+def test_gitea_status_field_satisfies_the_same_receipt_gate():
+    row = success()
+    row.pop("state")
+    row["status"] = "success"
+    assert m.test_receipt_reason([row], H, B, C) is None
+    pending = {"context": "macmini/progress-v1", "status": "pending", "creator": {"login": m.OWNER},
+               "description": f"base={B} merge={C} test"}
+    assert m.advisory_only([pending], B, C) is True
+    assert m.commit_status_state({"state": "failure", "status": "success"}) == "failure"
+    assert m.commit_status_state({"state": None, "status": "success"}) is None
+    assert m.branch_commit_sha({"commit": {"id": H}}) == H
+    assert m.branch_commit_sha({"commit": {"sha": B, "id": H}}) == B
+
+
 def preview_target(root, service_uid=None):
     evidence = root / "basepreview-evidence"
     evidence.mkdir(mode=0o700, exist_ok=True)

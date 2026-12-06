@@ -31,6 +31,19 @@ def preview_target(root):
 def pr():
     return {'state': 'open', 'draft': False, 'author_association': 'OWNER', 'number': 14, 'head': {'repo': {'full_name': REPO}, 'sha': HEAD}, 'base': {'ref': 'preview', 'sha': BASE}}
 
+
+def test_gitea_status_field_completes_the_same_candidate():
+    passed = runner.description(BASE, MERGE, "passed")
+    assert runner.completed(
+        [{"context": runner.CONTEXT, "status": "success", "description": passed}], BASE, MERGE) is True
+    failed = runner.description(BASE, MERGE, "fetch-failed")
+    rows = [{"context": runner.CONTEXT, "status": "failure", "description": failed} for _ in range(3)]
+    assert runner.completed(rows[:2], BASE, MERGE) is False
+    assert runner.completed(rows, BASE, MERGE) is True
+    assert runner.commit_status_state({"state": "error", "status": "success"}) == "error"
+    assert runner.branch_commit_sha({"commit": {"id": HEAD}}) == HEAD
+    assert runner.branch_commit_sha({"commit": {"sha": BASE, "id": HEAD}}) == BASE
+
 class RunnerTests(unittest.TestCase):
     def test_scheduled_worker_runs_only_matching_requested_draft(self):
         from contextlib import ExitStack, nullcontext

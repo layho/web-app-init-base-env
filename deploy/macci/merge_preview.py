@@ -296,6 +296,26 @@ def automatic_diff_allowed(folder, base, merge, allowed):
     return True
 
 
+def commit_status_state(row):
+    """GitHub returns state. Gitea 28.4.0 returns that same value as status."""
+    if not isinstance(row, dict):
+        return None
+    if "state" in row:
+        return row.get("state")
+    return row.get("status")
+
+
+def branch_commit_sha(branch):
+    """GitHub branch commits use sha. Gitea 28.4.0 uses id."""
+    commit = branch["commit"] if isinstance(branch, dict) else None
+    if isinstance(commit, dict):
+        if "sha" in commit:
+            return commit["sha"]
+        if isinstance(commit.get("id"), str):
+            return commit["id"]
+    raise KeyError("sha")
+
+
 def test_receipt_reason(statuses, head, base, merge):
     """Check the newest raw MacCI status, never an advisory CI success."""
     if not all(valid(x) for x in (head, base, merge)):
@@ -310,7 +330,7 @@ def test_receipt_reason(statuses, head, base, merge):
         return "test_receipt_creator_missing"
     if creator["login"] != OWNER:
         return "test_receipt_creator_untrusted"
-    if latest.get("state") != "success":
+    if commit_status_state(latest) != "success":
         return "test_receipt_not_success"
     if latest.get("description") != f"base={base} merge={merge} passed":
         return "test_receipt_candidate_mismatch"
@@ -329,9 +349,9 @@ def advisory_only(statuses, base, merge):
             return False
         latest.setdefault(context, item)
     for context, item in latest.items():
-        if item.get("state") == "success":
+        if commit_status_state(item) == "success":
             continue
-        if (context != "macmini/progress-v1" or item.get("state") != "pending"
+        if (context != "macmini/progress-v1" or commit_status_state(item) != "pending"
                 or (item.get("creator") or {}).get("login") != OWNER
                 or not re.fullmatch(r"base=" + base + r" merge=" + merge + r" (setup|fetch|context|dependencies|test|cleanup)", item.get("description") or "")):
             return False
@@ -421,8 +441,8 @@ def preview_frozen(token):
     Fail closed on inconsistent or unreachable refs / release metadata.
     Automatic unfreeze occurs only after main reaches the candidate version.
     """
-    preview = api(token, "/branches/preview")["commit"]["sha"]
-    main = api(token, "/branches/main")["commit"]["sha"]
+    preview = branch_commit_sha(api(token, "/branches/preview"))
+    main = branch_commit_sha(api(token, "/branches/main"))
     if not valid(preview) or not valid(main):
         raise ValueError("Invalid branch SHA")
     preview_version, requires_acceptance = latest_release(token, preview)
@@ -439,8 +459,8 @@ def preview_frozen(token):
     if not published_preview_equivalent(lambda path: api(token, path), preview, main):
         return True
     # The caller still verifies the candidate, OWNER review and test receipt.
-    return (api(token, "/branches/preview")["commit"]["sha"] != preview
-            or api(token, "/branches/main")["commit"]["sha"] != main)
+    return (branch_commit_sha(api(token, "/branches/preview")) != preview
+            or branch_commit_sha(api(token, "/branches/main")) != main)
 
 
 
@@ -503,7 +523,7 @@ def deployment_replacement_allowed(token, number, base, head, merge, main):
     """Validate rollback evidence and the exact repair review, without push authority."""
     statuses = api(token, "/commits/" + base + "/statuses?per_page=100")
     receipt = next((s for s in statuses if s.get("context") == "macmini/deployment-v1"), None)
-    if not receipt or receipt.get("state") != "failure" or (receipt.get("creator") or {}).get("login") != OWNER:
+    if not receipt or commit_status_state(receipt) != "failure" or (receipt.get("creator") or {}).get("login") != OWNER:
         return False
     description = receipt.get("description") or ""
     receipt_match = re.fullmatch(
@@ -569,9 +589,9 @@ def deployment_replacement_allowed(token, number, base, head, merge, main):
 
 def replacement_allowed(token, number, base, head, merge):
     """Narrow exception: an explicitly rejected SHA and a specifically approved repair PR."""
-    if api(token, "/branches/preview")["commit"]["sha"] != base:
+    if branch_commit_sha(api(token, "/branches/preview")) != base:
         return False
-    main = api(token, "/branches/main")["commit"]["sha"]
+    main = branch_commit_sha(api(token, "/branches/main"))
     if not valid(main) or main == base:
         return False
     title = f"[BASE-REJECTION {base}]"
@@ -644,7 +664,7 @@ def authorization(token, number):
     if not eligible(pr):
         return gate_block(number, "github_merge_state_unstable" if pr.get("mergeable") is True and pr.get("mergeable_state") == "unstable" and not pr.get("draft") else "pr_ineligible")
     head, merge = pr["head"]["sha"], pr["merge_commit_sha"]
-    base = api(token, "/branches/preview")["commit"]["sha"]
+    base = branch_commit_sha(api(token, "/branches/preview"))
     if not valid(base):
         return gate_block(number, "invalid_preview_sha")
     commit = api(token, "/git/commits/" + merge)
@@ -682,9 +702,9 @@ def authorization(token, number):
                 or checks.get("total_count") != len(checks["check_runs"])
                 or any(x.get("status") != "completed" or x.get("conclusion") != "success" for x in checks["check_runs"])):
             return gate_block(number, "github_check_run_blocked")
-        if not any(x.get("context") == "macmini/progress-v1" and x.get("state") == "pending" for x in statuses[:1] + [next((x for x in statuses if x.get("context") == "macmini/progress-v1"), {})]):
+        if not any(x.get("context") == "macmini/progress-v1" and commit_status_state(x) == "pending" for x in statuses[:1] + [next((x for x in statuses if x.get("context") == "macmini/progress-v1"), {})]):
             return gate_block(number, "github_unstable_unexplained")
-    if api(token, "/branches/preview")["commit"]["sha"] != base:
+    if branch_commit_sha(api(token, "/branches/preview")) != base:
         return gate_block(number, "preview_changed")
     return head, base, merge, required
 
@@ -1013,12 +1033,12 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
                 accepted_timeout=push_timeout)
         except subprocess.CalledProcessError as exc:
             if journal is not None and definitive_push_rejection(exc):
-                actual=api(token,"/branches/preview")["commit"]["sha"]
+                actual=branch_commit_sha(api(token,"/branches/preview"))
                 if journal.reject_without_push(number,head,base,merge,actual):
                     print(f"PR #{number}: definitive push rejection recorded; fresh gates required",flush=True)
                     return False
             raise
-        actual = api(token, "/branches/preview")["commit"]["sha"]
+        actual = branch_commit_sha(api(token, "/branches/preview"))
         if actual != merge:
             print(f"PR #{number}: preview changed after push; reconcile before further release", flush=True)
             return True
@@ -1074,7 +1094,7 @@ def _advance_locked(token, args):
         from preview_journal import PreviewJournal
         journal = PreviewJournal(ROOT / ("integration-queue.sqlite3" if managed_queue else "preview-integration.sqlite3"))
         # Never dispatch another push while an earlier outcome is unknown.
-        if not journal.reconcile(lambda: api(token, "/branches/preview")["commit"]["sha"]):
+        if not journal.reconcile(lambda: branch_commit_sha(api(token, "/branches/preview"))):
             print("Preview coordinator blocked: unresolved integration journal", flush=True)
             return 1
     if managed_queue and journal is not None:

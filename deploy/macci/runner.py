@@ -209,7 +209,7 @@ def current_candidate(token, repo, pr):
         return None
     head = pr['head']['sha']
     branch = pr['base']['ref']
-    base = api(token, f'/repos/{repo}/branches/{branch}')['commit']['sha']
+    base = branch_commit_sha(api(token, f'/repos/{repo}/branches/{branch}'))
     merge = pr.get('merge_commit_sha')
     if not all(SHA.fullmatch(str(x)) for x in (base, merge)):
         return None
@@ -228,6 +228,26 @@ def description(base, merge=None, result='pending'):
     return f'base={base} merge={merge or "unknown"} {result}'
 
 
+def commit_status_state(row):
+    """GitHub returns state. Gitea 28.4.0 returns that same value as status."""
+    if not isinstance(row, dict):
+        return None
+    if "state" in row:
+        return row.get("state")
+    return row.get("status")
+
+
+def branch_commit_sha(branch):
+    """GitHub branch commits use sha. Gitea 28.4.0 uses id."""
+    commit = branch["commit"] if isinstance(branch, dict) else None
+    if isinstance(commit, dict):
+        if "sha" in commit:
+            return commit["sha"]
+        if isinstance(commit.get("id"), str):
+            return commit["id"]
+    raise KeyError("sha")
+
+
 def completed(statuses, base, merge=None):
     """Never let one temporary merge-ref fetch failure permanently block a PR.
 
@@ -240,13 +260,13 @@ def completed(statuses, base, merge=None):
     if not matching:
         return False
     latest = matching[0]
-    if latest.get('state') not in {'success', 'failure', 'error'}:
+    if commit_status_state(latest) not in {'success', 'failure', 'error'}:
         return False
     detail = latest.get('description', '')
     if detail.endswith(' ref-changed'):
         return False
-    if detail.endswith(' fetch-failed') and latest.get('state') == 'failure':
-        attempts = sum(s.get('state') == 'failure' and
+    if detail.endswith(' fetch-failed') and commit_status_state(latest) == 'failure':
+        attempts = sum(commit_status_state(s) == 'failure' and
                        s.get('description', '').endswith(' fetch-failed') for s in matching)
         return attempts >= 3
     return True
@@ -770,7 +790,7 @@ def replay_terminal_status(token, report):
     if not eligible(repo, pr) or pr["head"]["sha"] != head:
         return
     branch = pr["base"]["ref"]
-    target = api(token, f"/repos/{repo}/branches/{branch}")["commit"]["sha"]
+    target = branch_commit_sha(api(token, f"/repos/{repo}/branches/{branch}"))
     if target != base:
         return
     current = current_candidate(token, repo, pr)
@@ -792,7 +812,7 @@ def replay_terminal_status(token, report):
         observed = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
         if observed > report["finished_at"]:
             return
-        if latest.get("description") == exact and latest.get("state") == state:
+        if latest.get("description") == exact and commit_status_state(latest) == state:
             if not finish_progress(token, repo, head, base, merge, state):
                 raise ValueError("Progress receipt still pending")
             return
@@ -934,12 +954,12 @@ def reconcile_progress(token, repo, head, base, merge, statuses):
         return False
     if any((s.get("creator") or {}).get("login") != "layho" for s in (receipt, advisory)):
         return False
-    state = receipt.get("state")
+    state = commit_status_state(receipt)
     valid_details = {"passed"} if state == "success" else REPORT_PHASES - {"passed", "ref-changed"}
     if state not in {"success", "failure", "error"} or not any(
             receipt.get("description") == description(base, merge, detail) for detail in valid_details):
         return False
-    if (advisory.get("state") == "pending" and any(
+    if (commit_status_state(advisory) == "pending" and any(
             advisory.get("description") == description(base, merge, phase) for phase in PROGRESS_PHASES)):
         return finish_progress(token, repo, head, base, merge, state)
     return False
@@ -1288,7 +1308,7 @@ def claim_preview_manual_request(request, candidate, statuses=None):
             return False
         latest = max(receipts, key=lambda row: row["id"], default=None)
         if (latest and latest["id"] > marker["baseline"]
-                and latest.get("state") in {"success", "failure", "error"}):
+                and commit_status_state(latest) in {"success", "failure", "error"}):
             save_manual_marker(request, {**marker, "state": "finished"})
             return False
         if marker["attempts"] == 2:
@@ -1516,7 +1536,7 @@ class ManagedReceipts:
                 # GitHub may be recalculating the merge ref. Only definitive
                 # changes can invalidate the run, so defer delivery.
                 branch = latest["base"]["ref"]
-                base = api(token, f"/repos/{repo}/branches/{branch}")["commit"]["sha"]
+                base = branch_commit_sha(api(token, f"/repos/{repo}/branches/{branch}"))
                 if base == report["base"]:
                     raise ValueError("GitHub merge identity is temporarily unavailable")
             elif observed == candidate:
@@ -1537,7 +1557,7 @@ class ManagedReceipts:
             exact = description(base, merge, detail)
             matching = next((item for item in statuses if item.get("context") == CONTEXT), None)
             if (not matching or (matching.get("creator") or {}).get("login") != "layho"
-                    or (matching.get("state"), matching.get("description")) != (state, exact)):
+                    or (commit_status_state(matching), matching.get("description")) != (state, exact)):
                 status(token, repo, head, base, merge, state, detail)
             if not finish_progress(token, repo, head, base, merge, state):
                 raise ValueError("Advisory terminal receipt is pending")
