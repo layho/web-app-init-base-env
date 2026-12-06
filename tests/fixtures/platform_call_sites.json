@@ -118,9 +118,7 @@
  ],
  "deploy/app-init/maintenance.py": [
   "bootstrapped = subprocess.run([\"/bin/launchctl\", \"bootstrap\", \"system\", str(target)],",
-  "result = subprocess.run([\"/bin/launchctl\", \"kickstart\", \"-k\", f\"system/{label}\"],",
   "result = subprocess.run([\"/bin/launchctl\", \"kickstart\", \"-k\", f\"{domain}/{label}\"],",
-  "result = subprocess.run([\"/bin/launchctl\", \"print\", f\"system/{label}\"],",
   "result = subprocess.run([\"/bin/launchctl\", \"print\", f\"{domain}/{label}\"],",
   "subprocess.run([\"/bin/launchctl\", \"kickstart\", f\"system/{SERVICE_LABEL}\"],"
  ],
