@@ -1493,7 +1493,8 @@ def advance_preview_before_test():
     """Drain an already-authorized Preview integration before spending another test."""
     coordinator = Path(__file__).resolve().with_name("merge_preview.py")
     try:
-        subprocess.run([sys.executable, str(coordinator)], check=True, timeout=180)
+        from merge_preview import COORDINATOR_TIMEOUT_SECONDS
+        subprocess.run([sys.executable, str(coordinator)], check=True, timeout=COORDINATOR_TIMEOUT_SECONDS)
     except (OSError, subprocess.SubprocessError):
         print("Preview integration preflight unavailable; defer new candidate", flush=True)
         return False
@@ -1723,7 +1724,8 @@ def main():
                         # Run the installed trusted coordinator immediately, not candidate code.
                         coordinator = Path(__file__).resolve().with_name("merge_preview.py")
                         try:
-                            subprocess.run([sys.executable, str(coordinator)], check=True, timeout=180)
+                            from merge_preview import COORDINATOR_TIMEOUT_SECONDS
+                            subprocess.run([sys.executable, str(coordinator)], check=True, timeout=COORDINATOR_TIMEOUT_SECONDS)
                         except (OSError, subprocess.SubprocessError):
                             print("Preview integration trigger failed; scheduled coordinator can retry", flush=True)
                     print(f'{state}: {logfile}', flush=True)

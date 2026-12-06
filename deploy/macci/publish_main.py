@@ -243,10 +243,10 @@ def main():
                     if publish_one(token, number, args.dry_run):
                         return 0
                 except (OSError, URLError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-                    print(f"Acceptance #{number}: blocked: {type(exc).__name__}", flush=True)
+                    print(f"Acceptance #{number}: blocked: {m.failure_detail(exc)}", flush=True)
             return 0
     except (OSError, URLError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-        print(f"Main publisher blocked: {type(exc).__name__}", flush=True)
+        print(f"Main publisher blocked: {m.failure_detail(exc)}", flush=True)
         return 1
 
 

@@ -844,5 +844,17 @@ class ProgressTerminalTests(unittest.TestCase):
             runner.reconcile_progress("fake",REPO,HEAD,BASE,MERGE,[{**receipt,"state":"pending"},receipt,progress])
             finish.assert_not_called()
 
+def test_coordinator_wait_covers_one_slow_fetch():
+    from unittest.mock import Mock
+    import merge_preview as preview
+    source = Path(runner.__file__).read_text()
+    assert source.count("timeout=COORDINATOR_TIMEOUT_SECONDS") == 2
+    assert "timeout=180)" not in source
+    with patch.object(runner.subprocess, "run", return_value=Mock(returncode=0)) as run:
+        assert runner.advance_preview_before_test() is True
+    assert run.call_args.kwargs["timeout"] == preview.COORDINATOR_TIMEOUT_SECONDS
+    assert preview.COORDINATOR_TIMEOUT_SECONDS > preview.GIT_TIMEOUT_SECONDS
+
+
 if __name__ == "__main__":
     unittest.main()

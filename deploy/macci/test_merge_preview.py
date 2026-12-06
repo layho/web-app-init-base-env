@@ -563,6 +563,26 @@ class AutomaticPolicyTests(unittest.TestCase):
             self.assertFalse(m.automatic_diff_allowed(folder, base_sha, candidate, {"docs/other.md"}))
 
 
+def test_failure_detail_keeps_status_and_git_verb_only():
+    from urllib.error import HTTPError
+    expired = subprocess.TimeoutExpired(
+        ["git", "-C", "/tmp/secret", "fetch", "--no-tags", "git@github.com:layho/web-app-init-base-env.git"],
+        m.GIT_TIMEOUT_SECONDS)
+    assert m.failure_detail(expired) == "TimeoutExpired fetch"
+    denied = HTTPError("https://api.github.com/rate", 403, "limit", hdrs=None, fp=None)
+    assert m.failure_detail(denied) == "HTTPError 403"
+
+
+def test_git_timeout_is_the_slow_fetch_budget(monkeypatch):
+    monkeypatch.setattr("runner.github_git_ssh", lambda: "ssh -o BatchMode=yes")
+
+    def fake_output(*_args, **kwargs):
+        return str(kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "check_output", fake_output)
+    assert m.git("/tmp/unused", "rev-parse", "HEAD") == str(m.GIT_TIMEOUT_SECONDS)
+    assert m.COORDINATOR_TIMEOUT_SECONDS > m.GIT_TIMEOUT_SECONDS
+
 
 def test_current_rollback_snapshot_must_be_fresh_and_match_live_hold():
     target = {"host_id": "isolated-test", "service_uid": 487, "checkout": "/review/preview"}

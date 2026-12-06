@@ -19,7 +19,7 @@ import time
 from tempfile import TemporaryDirectory
 from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
 from urllib.parse import urlsplit
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 REPO = "layho/web-app-init-base-env"
 OWNER = "layho"
@@ -688,6 +688,25 @@ def authorization(token, number):
     return head, base, merge, required
 
 
+GIT_TIMEOUT_SECONDS = 240
+COORDINATOR_TIMEOUT_SECONDS = GIT_TIMEOUT_SECONDS + 60
+_GIT_VERBS = {"cat-file", "diff", "fetch", "init", "ls-tree", "merge-base", "push", "rev-parse", "show"}
+
+
+def failure_detail(exc):
+    """Status code and git verb only. Never the remote, path, or response body."""
+    detail = type(exc).__name__
+    code = exc.code if isinstance(exc, HTTPError) and type(exc.code) is int else None
+    if code is not None:
+        detail += f" {code}"
+    cmd = getattr(exc, "cmd", None)
+    if isinstance(cmd, (list, tuple)):
+        verbs = [part for part in cmd if isinstance(part, str) and part in _GIT_VERBS]
+        if verbs:
+            detail += " " + verbs[0]
+    return detail
+
+
 def git(folder, *args):
     if __package__:
         from .runner import github_git_ssh
@@ -699,7 +718,7 @@ def git(folder, *args):
     # Never pass a GitHub token as a command argument.
     return subprocess.check_output(
         ["git", "-c", "core.hooksPath=/dev/null", "-C", str(folder), *args],
-        env=env, text=True, stderr=subprocess.STDOUT, timeout=90).strip()
+        env=env, text=True, stderr=subprocess.STDOUT, timeout=GIT_TIMEOUT_SECONDS).strip()
 
 
 def bind_tested_commit(folder, number, base, head, merge):
@@ -921,13 +940,13 @@ def main():
                     if merge_one(token, number, args.dry_run, journal=journal, managed_queue=managed_queue):
                         return 0  # New base requires fresh tests for following PRs.
                 except (ValueError, KeyError, TypeError, OSError, URLError, subprocess.SubprocessError, sqlite3.Error) as exc:
-                    print(f"PR #{number}: gate/push blocked: {type(exc).__name__}", flush=True)
+                    print(f"PR #{number}: gate/push blocked: {failure_detail(exc)}", flush=True)
                     if journal is not None and journal.pending():
                         return 1  # A possibly completed push must be reconciled on the next tick.
                     # Known pre-push failures must not starve later independent candidates.
             return 0
     except (ValueError, KeyError, TypeError, OSError, URLError, subprocess.SubprocessError, sqlite3.Error) as exc:
-        print(f"Preview coordinator blocked: {type(exc).__name__}", flush=True)
+        print(f"Preview coordinator blocked: {failure_detail(exc)}", flush=True)
         return 1
 
 
