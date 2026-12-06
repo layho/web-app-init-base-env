@@ -158,8 +158,8 @@ def github(path, data=None, *, consumer="delivery"):
                 reason += "；已尝试 " + str(attempt + 1) + " 次"
             raise AcceptanceError(reason) from None
 
-def api(path, data=None):
-    return github(f"/repos/{REPO}{path}", data)
+def api(path, data=None, *, consumer="delivery"):
+    return github(f"/repos/{REPO}{path}", data, consumer=consumer)
 
 
 def valid_sha(value):
@@ -203,12 +203,16 @@ def test_evidence(candidate):
     return {"test_head": head, "test_base": base, "tested_merge": match[2], "tree": commit["tree"]["sha"]}
 
 
-def features(baseline, candidate):
+def features(baseline, candidate, *, consumer="delivery"):
     """Aggregate the effective changes between the published Main and the
     accepted candidate, by pull request. Bounded; never blocks acceptance on
-    a transient compare failure (reported as unavailable instead)."""
+    a transient compare failure (reported as unavailable instead).
+
+    Submit keeps the delivery consumer. A read-only page may pass another
+    consumer so refreshing the list does not spend the acceptance write budget.
+    """
     try:
-        comparison = api(f"/compare/{baseline}...{candidate}")
+        comparison = api(f"/compare/{baseline}...{candidate}", consumer=consumer)
     except (AcceptanceError, KeyError, TypeError, OSError):
         return {"features": [], "features_unavailable": True}
     commits = comparison.get("commits") if isinstance(comparison, dict) else None
@@ -222,7 +226,10 @@ def features(baseline, candidate):
         text = message.get("message") if isinstance(message, dict) else None
         if not isinstance(text, str):
             continue
-        title = text.splitlines()[0][:160] if text else ""
+        lines = text.splitlines()
+        title = (lines[0][:160] if lines else "").strip()
+        if not title:
+            continue
         match = re.search(r"Merge pull request #([0-9]{1,7})\b", title) or re.search(r"\(#([0-9]{1,7})\)", title)
         number = int(match[1]) if match else None
         sha = commit.get("sha")
@@ -230,7 +237,7 @@ def features(baseline, candidate):
             # Coordinator merges name the head sha, not the pull request; ask
             # GitHub which pull request the commit belongs to (bounded).
             try:
-                related = api(f"/commits/{sha}/pulls?per_page=1")
+                related = api(f"/commits/{sha}/pulls?per_page=1", consumer=consumer)
                 if isinstance(related, list) and related and isinstance(related[0], dict):
                     candidate = related[0].get("number")
                     if type(candidate) is int and candidate > 0:
@@ -367,7 +374,7 @@ def state(sha):
         if type(issue) is int and issue > 0:
             current = api(f"/issues/{issue}")
             if current.get("state") == "closed" and superseded(issue):
-                return {"enabled": True, "state": "not_requested", **publication}
+                return {"enabled": True, "state": "not_requested", "baseline_carried": True, **publication}
             return {"enabled": True, "state": "blocked" if current.get("state") == "closed" else "queued", "issue": issue, **publication}
         return {"enabled": True, "state": "blocked", **publication}
     except (AcceptanceError, KeyError, TypeError, OSError):
