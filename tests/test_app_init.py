@@ -421,3 +421,22 @@ def test_generated_application_validates_test_journal_dependency(tmp_path):
     path.parent.mkdir(parents=True)
     path.write_text("class PreviewJournal: pass\n")
     app_init.validate_generated_application(root)
+
+
+def test_gitea_push_check_uses_the_rest_permissions(monkeypatch):
+    import json
+    import urllib.request as urllib_request
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setenv("APP_FORGE_TOKEN", "x" * 40)
+    class Reply:
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def read(self, *args): return json.dumps({"permissions": {"push": True}}).encode()
+    class Opener:
+        def open(self, req, timeout=None):
+            assert req.full_url == "http://127.0.0.1:3000/api/v1/repos/a/b"
+            assert req.headers["Authorization"] == "token " + "x" * 40
+            return Reply()
+    monkeypatch.setattr(urllib_request, "build_opener", lambda *a: Opener())
+    app_init.require_github_push("a/b", install=False)  # must not need gh/brew
