@@ -8,6 +8,7 @@ import json
 import ssl
 import subprocess
 from threading import Thread
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -186,7 +187,9 @@ def test_github_uses_existing_proxy_and_budget_reservation(monkeypatch):
     assert budget_calls[0][1]["consumer"] == "feedback"
 
 
-@pytest.mark.parametrize("fault", [None, "moved", "reversed", "other-repo", "closed", "indeterminate"])
+@pytest.mark.parametrize("fault", [
+    None, "moved-base", "moved-head", "removed-head", "bad-ref", "reversed", "other-repo", "closed", "indeterminate",
+])
 def test_exact_github_candidate_uses_current_base_ordered_parents_and_tree(monkeypatch, fault):
     repo = "isolated/sample"
     binding = forge.Binding("github-01", "github", repo, "preview", "fixture-token", "https://github.com")
@@ -201,14 +204,19 @@ def test_exact_github_candidate_uses_current_base_ordered_parents_and_tree(monke
     rows = {
         "/pulls/12": {
             "number": 12, "state": "closed" if fault == "closed" else "open", "merged": False,
-            "head": {"sha": head, "repo": {"full_name": "isolated/other"} if fault == "other-repo" else owner},
+            "head": {"ref": "agent/../test" if fault == "bad-ref" else "agent/test", "sha": head,
+                     "repo": {"full_name": "isolated/other"} if fault == "other-repo" else owner},
             "base": {"ref": "preview", "sha": base, "repo": owner},
             "merge_commit_sha": merge, "mergeable": None if fault == "indeterminate" else True,
         },
         f"/git/commits/{merge}": {"sha": merge, "parents": parents, "tree": {"sha": tree}},
+        "/git/ref/heads/agent/test": {
+            "ref": "refs/heads/agent/test",
+            "object": {"type": "commit", "sha": base if fault == "moved-head" else head},
+        },
         "/git/ref/heads/preview": {
             "ref": "refs/heads/preview",
-            "object": {"type": "commit", "sha": head if fault == "moved" else base},
+            "object": {"type": "commit", "sha": head if fault == "moved-base" else base},
         },
     }
     requests = []
@@ -218,6 +226,8 @@ def test_exact_github_candidate_uses_current_base_ordered_parents_and_tree(monke
         assert outbound.get_method() == "GET" and 0 < timeout <= 5
         path = urlsplit(outbound.full_url).path.removeprefix("/repos/" + repo)
         requests.append(path)
+        if fault == "removed-head" and path == "/git/ref/heads/agent/test":
+            raise HTTPError(outbound.full_url, 404, "fixture branch removed", {}, None)
         response = io.BytesIO(json.dumps(rows[path]).encode())
         response.status = 200
         response.headers = {}
@@ -225,8 +235,12 @@ def test_exact_github_candidate_uses_current_base_ordered_parents_and_tree(monke
 
     monkeypatch.setattr(provider._opener, "open", connect)
     if fault:
-        with pytest.raises(forge.ForgeError, match="candidate_changed" if fault == "moved" else "candidate_unavailable"):
+        code = ("candidate_changed" if fault in {"moved-head", "moved-base", "removed-head"}
+                else "candidate_unavailable")
+        with pytest.raises(forge.ForgeError, match=code):
             provider.test_candidate(12, "preview")
+        if fault == "bad-ref":
+            assert requests == ["/pulls/12"]
     else:
         assert provider.test_candidate(12, "preview") == forge.TestCandidate(
             ("github-01", repo, "pull", 12), head, base, merge, tree,

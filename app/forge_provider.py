@@ -108,6 +108,11 @@ def _fields(value):
     return value if isinstance(value, dict) else {}
 
 
+def _branch(value):
+    return (isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_./-]{1,180}", value)
+            and all(part not in {"", ".", ".."} for part in value.split("/")))
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -165,9 +170,7 @@ class ForgeProvider:
         """Read a GitHub preview snapshot. Callers still gate actions on freshness and receipts."""
         if self.binding.kind != "github":
             raise ForgeError("capability_unavailable")
-        if (type(number) is not int or number <= 0 or not isinstance(base_branch, str)
-                or not re.fullmatch(r"[A-Za-z0-9_./-]{1,180}", base_branch)
-                or any(part in {"", ".", ".."} for part in base_branch.split("/"))):
+        if type(number) is not int or number <= 0 or not _branch(base_branch):
             raise ValueError("invalid pull request or base branch")
 
         pull, _ = self._request(f"/pulls/{number}")
@@ -175,9 +178,11 @@ class ForgeProvider:
         pull = _fields(pull)
         head = _fields(pull.get("head"))
         base = _fields(pull.get("base"))
+        head_branch = head.get("ref")
         head_sha, base_sha, merge_sha = head.get("sha"), base.get("sha"), pull.get("merge_commit_sha")
         if (pull.get("number") != number or pull.get("state") != "open" or pull.get("merged") is not False
                 or pull.get("mergeable") is not True or base.get("ref") != base_branch
+                or not _branch(head_branch)
                 or any(_fields(side.get("repo")).get("full_name") != repo for side in (head, base))
                 or not all(_sha(value) for value in (head_sha, base_sha, merge_sha))):
             raise ForgeError("candidate_unavailable")
@@ -188,12 +193,21 @@ class ForgeProvider:
         if (commit.get("sha") != merge_sha or not _sha(tree) or not isinstance(parents, list)
                 or [_fields(parent).get("sha") for parent in parents] != [base_sha, head_sha]):
             raise ForgeError("candidate_unavailable")
-        current, _ = self._request("/git/ref/heads/" + quote(base_branch, safe="/"))
+        self._verify_candidate_ref(head_branch, head_sha)
+        self._verify_candidate_ref(base_branch, base_sha)
+        return TestCandidate((self.binding.instance, repo, "pull", number), head_sha, base_sha, merge_sha, tree)
+
+    def _verify_candidate_ref(self, branch, sha):
+        try:
+            current, _ = self._request("/git/ref/heads/" + quote(branch, safe="/"))
+        except ForgeError as error:
+            if error.code == "not_found":
+                raise ForgeError("candidate_changed") from None
+            raise
         current = _fields(current)
         ref = _fields(current.get("object"))
-        if current.get("ref") != "refs/heads/" + base_branch or ref.get("type") != "commit" or ref.get("sha") != base_sha:
+        if current.get("ref") != "refs/heads/" + branch or ref.get("type") != "commit" or ref.get("sha") != sha:
             raise ForgeError("candidate_changed")
-        return TestCandidate((self.binding.instance, repo, "pull", number), head_sha, base_sha, merge_sha, tree)
 
     def _issue(self, row, *, outcome="not_sent"):
         if (not isinstance(row, dict) or type(row.get("number")) is not int or row["number"] <= 0

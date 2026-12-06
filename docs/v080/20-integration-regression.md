@@ -26,9 +26,9 @@ macOS 命令 `TMPDIR=/private/tmp python -m pytest -q tests/integration_v080/tes
 
 ### C4 候选读取补充
 
-GitHub 候选读取绑定仓库和目标分支，要求开放且可合并的 PR，核对测试合成提交的有序父提交、树 SHA 与当前基线 ref。它只返回本次以非缓存 HTTP 获取的证据，正式队列仍需在执行前后复核候选和可信回执。当前 Gitea 路线明确返回候选能力不可用，待获准实例验证等价证据后接入。[GitHub PR API](https://docs.github.com/en/rest/pulls/pulls) · [Git ref API](https://docs.github.com/en/rest/git/refs)
+GitHub 候选读取绑定仓库和目标分支，要求开放且可合并的 PR，核对测试合成提交的有序父提交、树 SHA 以及来源和基线的当前 ref。来源分支在查询间移动或被删除时拒绝旧候选。它只返回本次以非缓存 HTTP 获取的证据，正式队列仍需在执行前后复核候选和可信回执。当前 Gitea 路线明确返回候选能力不可用，待获准实例验证等价证据后接入。[GitHub PR API](https://docs.github.com/en/rest/pulls/pulls) · [Git ref API](https://docs.github.com/en/rest/git/refs)
 
-相同专项命令已通过 58 项。经 Clash 匿名读取真实 #457 得到 Head `570b0eee297ffbe9a57c67a27b87fcd82cac8c01`、Base `aedce9670ed52078a6642fd3bb805e38d02a2dc0`、Merge `85d4f456bea4d91e09087bb694b05e8cd092c906` 与 Tree `c385ab44d12789c69995ca24924c316692ccc5f8`。
+相同专项命令已通过 62 项。经 Clash 匿名读取真实 #457 得到 Head `878e7be563cdcb3f6ff9a6031fb4a6acf9cc7dd9`、Base `aedce9670ed52078a6642fd3bb805e38d02a2dc0`、Merge `079d62007b7dbe18ca41808f5ff6caa9046dcf29` 与 Tree `29999fd6bcfb518deb79cb96958ba435a7945587`。
 
 ## 可复现命令
 
