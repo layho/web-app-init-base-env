@@ -19,6 +19,9 @@ MARKER = "[BASE_ACCEPTANCE] "
 KEYS = {"schema", "candidate_sha", "expected_main_sha", "version", "test_head",
         "test_base", "tested_merge", "tree"}
 SHA_KEYS = KEYS - {"schema", "version"}
+# Optional additive record fields (cumulative-acceptance feature list). They
+# never change the authorization facts above; unknown keys still fail closed.
+OPTIONAL_KEYS = {"features", "features_unavailable"}
 
 
 def parse(issue):
@@ -35,7 +38,8 @@ def parse(issue):
         data = json.loads(body[len(MARKER):])
     except ValueError:
         return None
-    if (not isinstance(data, dict) or set(data) != KEYS or type(data["schema"]) is not int
+    if (not isinstance(data, dict)
+            or set(data) - OPTIONAL_KEYS != KEYS or type(data["schema"]) is not int
             or data["schema"] != 1 or data["candidate_sha"] != match[1]
             or not all(m.valid(data[k]) for k in SHA_KEYS)
             or not isinstance(data["version"], str)

@@ -162,3 +162,34 @@ if __name__=="__main__":
             with patch.object(p, "write_api", side_effect=write):
                 p.supersede("token", 335, A, B)
         self.assertEqual([item for item in calls if item[1] == "POST"], [])
+
+
+class OptionalRecordKeysTests(unittest.TestCase):
+    def test_optional_feature_keys_keep_the_authorization_facts(self):
+        import publish_main as publisher
+        issue = self_issue()
+        body = json.loads(issue["body"][len(publisher.MARKER):])
+        body["features"] = [{"pr": 1, "title": "change"}]
+        body["features_unavailable"] = False
+        issue = dict(issue, body=publisher.MARKER + json.dumps(body))
+        parsed = publisher.parse(issue)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["candidate_sha"], "a" * 40)
+
+    def test_unknown_keys_still_fail_closed(self):
+        import publish_main as publisher
+        issue = self_issue()
+        body = json.loads(issue["body"][len(publisher.MARKER):])
+        body["unexpected"] = True
+        issue = dict(issue, body=publisher.MARKER + json.dumps(body))
+        self.assertIsNone(publisher.parse(issue))
+
+
+def self_issue():
+    import publish_main as publisher
+    body = {"schema": 1, "candidate_sha": "a" * 40, "expected_main_sha": "b" * 40,
+            "version": "0.1.0", "test_head": "c" * 40, "test_base": "d" * 40,
+            "tested_merge": "e" * 40, "tree": "f" * 40}
+    return {"number": 5, "title": "[BASE-ACCEPTANCE " + "a" * 40 + "]", "state": "open",
+            "author_association": "OWNER", "user": {"login": publisher.m.OWNER},
+            "body": publisher.MARKER + json.dumps(body)}
