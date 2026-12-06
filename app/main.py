@@ -389,6 +389,45 @@ def deployment_block_reason(sha):
     return ""
 
 
+def project_acceptance_features(aggregated):
+    """Keep the acceptance page on the aggregator's facts, nothing else."""
+    if not isinstance(aggregated, dict) or aggregated.get("features_unavailable") is True:
+        return {"features": [], "features_unavailable": True}
+    raw = aggregated.get("features")
+    if not isinstance(raw, list):
+        return {"features": [], "features_unavailable": True}
+    items = []
+    for row in raw[:50]:
+        if not isinstance(row, dict):
+            continue
+        title = row.get("title")
+        if not isinstance(title, str):
+            continue
+        lines = title.splitlines()
+        title = (lines[0] if lines else "")[:160].strip()
+        if not title:
+            continue
+        number = row.get("pr")
+        if type(number) is not int or not 0 < number < 10_000_000:
+            number = None
+        items.append({"pr": number, "title": title})
+    return {"features": items, "features_unavailable": False}
+
+
+def acceptance_feature_list(acceptance, running_sha):
+    """Project the existing Main-to-candidate list. Failure stays non-blocking."""
+    if not acceptance.get("enabled"):
+        return {"features": [], "features_unavailable": False}
+    main = acceptance.get("main_sha")
+    if not release_acceptance.valid_sha(running_sha) or not release_acceptance.valid_sha(main):
+        return {"features": [], "features_unavailable": True}
+    if running_sha == main:
+        return {"features": [], "features_unavailable": False}
+    # Refreshing the page must not spend the critical delivery budget submit() uses.
+    return project_acceptance_features(
+        release_acceptance.features(main, running_sha, consumer="core"))
+
+
 def candidate_update_details(running_sha):
     """Immutable merge-SHA metadata; version notes must not masquerade as PR changes."""
     if os.getenv("APP_BASE_PREVIEW") != "1" or not pr_tracking.valid_sha(running_sha):
@@ -487,7 +526,8 @@ def release_notes(response: Response):
         "deployments": deployments,
         "candidate_mode": os.getenv("APP_BASE_PREVIEW") == "1",
         "candidate_updates": updates,
-        "acceptance": {**acceptance, **readiness, "ready": readiness["ready"] and acceptance.get("state") == "not_requested" and "is_published" in acceptance},
+        "acceptance": {**acceptance, **readiness, **acceptance_feature_list(acceptance, running_sha),
+                       "ready": readiness["ready"] and acceptance.get("state") == "not_requested" and "is_published" in acceptance},
     }
 
 

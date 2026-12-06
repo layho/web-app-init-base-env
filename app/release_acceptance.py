@@ -33,6 +33,38 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+FORGE_DEFAULT = "https://api.github.com"
+
+
+def forge_base():
+    """Release REST base; a local Gitea goes through its trusted loopback path."""
+    value = os.getenv("APP_FORGE_BASE_URL", FORGE_DEFAULT).strip().rstrip("/")
+    if not re.fullmatch(r"https?://[A-Za-z0-9.:_-]+(?:/[A-Za-z0-9._/-]*)?", value):
+        raise AcceptanceError("GH-FORGE-CONFIG：forge 基址无效")
+    return value
+
+
+def forge_provider():
+    explicit = os.getenv("APP_FORGE_PROVIDER", "").strip().lower()
+    if explicit in {"github", "gitea"}:
+        return explicit
+    return "gitea" if "gitea" in forge_base().lower() else "github"
+
+
+def forge_headers(token):
+    provider = forge_provider()
+    return {"Authorization": ("token " if provider == "gitea" else "Bearer ") + token,
+            "Accept": "application/json" if provider == "gitea" else "application/vnd.github+json",
+            "Content-Type": "application/json", "User-Agent": "base-release-acceptance"}
+
+
+def status_state(item):
+    """GitHub reports 'state', Gitea reports 'status' for commit statuses."""
+    if not isinstance(item, dict):
+        return None
+    return item.get("state") or item.get("status")
+
+
 def github_token():
     """Use one configured GitHub credential for release REST and GraphQL.
 
@@ -87,10 +119,9 @@ def github(path, data=None, *, consumer="delivery"):
     token = github_token()
     if not token:
         raise AcceptanceError("GH-TOKEN-MISSING：运行服务未配置 GitHub Token")
-    request = Request("https://api.github.com" + path,
+    request = Request(forge_base() + path,
                       data=json.dumps(data).encode() if data is not None else None,
-                      headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
-                               "Content-Type": "application/json", "User-Agent": "base-release-acceptance"})
+                      headers=forge_headers(token))
     # Only idempotent GET requests may be replayed. A POST might have
     # succeeded remotely even if the response was lost.
     delays = (0.5, 1.0) if data is None else ()
@@ -127,8 +158,8 @@ def github(path, data=None, *, consumer="delivery"):
                 reason += "；已尝试 " + str(attempt + 1) + " 次"
             raise AcceptanceError(reason) from None
 
-def api(path, data=None):
-    return github(f"/repos/{REPO}{path}", data)
+def api(path, data=None, *, consumer="delivery"):
+    return github(f"/repos/{REPO}{path}", data, consumer=consumer)
 
 
 def valid_sha(value):
@@ -160,7 +191,7 @@ def test_evidence(candidate):
         raise AcceptanceError("MacCI 回执缺少创建者身份，请核对原始状态和 MacCI 凭据")
     if login != OWNER:
         raise AcceptanceError("MacCI 回执创建者不可信，请使用可信 MacCI 身份重新测试")
-    if latest.get("state") != "success":
+    if status_state(latest) != "success":
         raise AcceptanceError("当前候选尚无有效 MacCI 成功回执")
     description = latest.get("description")
     match = re.fullmatch(r"base=([0-9a-f]{40}) merge=([0-9a-f]{40}) passed", description) if isinstance(description, str) else None
@@ -172,12 +203,16 @@ def test_evidence(candidate):
     return {"test_head": head, "test_base": base, "tested_merge": match[2], "tree": commit["tree"]["sha"]}
 
 
-def features(baseline, candidate):
+def features(baseline, candidate, *, consumer="delivery"):
     """Aggregate the effective changes between the published Main and the
     accepted candidate, by pull request. Bounded; never blocks acceptance on
-    a transient compare failure (reported as unavailable instead)."""
+    a transient compare failure (reported as unavailable instead).
+
+    Submit keeps the delivery consumer. A read-only page may pass another
+    consumer so refreshing the list does not spend the acceptance write budget.
+    """
     try:
-        comparison = api(f"/compare/{baseline}...{candidate}")
+        comparison = api(f"/compare/{baseline}...{candidate}", consumer=consumer)
     except (AcceptanceError, KeyError, TypeError, OSError):
         return {"features": [], "features_unavailable": True}
     commits = comparison.get("commits") if isinstance(comparison, dict) else None
@@ -191,7 +226,10 @@ def features(baseline, candidate):
         text = message.get("message") if isinstance(message, dict) else None
         if not isinstance(text, str):
             continue
-        title = text.splitlines()[0][:160] if text else ""
+        lines = text.splitlines()
+        title = (lines[0][:160] if lines else "").strip()
+        if not title:
+            continue
         match = re.search(r"Merge pull request #([0-9]{1,7})\b", title) or re.search(r"\(#([0-9]{1,7})\)", title)
         number = int(match[1]) if match else None
         sha = commit.get("sha")
@@ -199,7 +237,7 @@ def features(baseline, candidate):
             # Coordinator merges name the head sha, not the pull request; ask
             # GitHub which pull request the commit belongs to (bounded).
             try:
-                related = api(f"/commits/{sha}/pulls?per_page=1")
+                related = api(f"/commits/{sha}/pulls?per_page=1", consumer=consumer)
                 if isinstance(related, list) and related and isinstance(related[0], dict):
                     candidate = related[0].get("number")
                     if type(candidate) is int and candidate > 0:
@@ -219,6 +257,16 @@ def features(baseline, candidate):
 def contains(ancestor, descendant):
     if ancestor == descendant:
         return True
+    if forge_provider() == "gitea":
+        # Gitea's compare has no status/merge-base facts; use the local
+        # checkout's history (the deployment tree) for the ancestry question.
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(Path(__file__).resolve().parents[1]), "merge-base", "--is-ancestor",
+                 ancestor, descendant], capture_output=True, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return result.returncode == 0
     comparison = api(f"/compare/{ancestor}...{descendant}")
     return comparison.get("status") in {"ahead", "identical"}
 
@@ -326,7 +374,7 @@ def state(sha):
         if type(issue) is int and issue > 0:
             current = api(f"/issues/{issue}")
             if current.get("state") == "closed" and superseded(issue):
-                return {"enabled": True, "state": "not_requested", **publication}
+                return {"enabled": True, "state": "not_requested", "baseline_carried": True, **publication}
             return {"enabled": True, "state": "blocked" if current.get("state") == "closed" else "queued", "issue": issue, **publication}
         return {"enabled": True, "state": "blocked", **publication}
     except (AcceptanceError, KeyError, TypeError, OSError):

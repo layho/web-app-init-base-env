@@ -31,6 +31,7 @@
   "result = subprocess.run([\"/bin/launchctl\", \"kickstart\", f\"gui/{os.getuid()}/com.layho.macci-receipt-delivery\"],"
  ],
  "app/release_acceptance.py": [
+  "result = subprocess.run(",
   "subprocess.run([\"/bin/chmod\", \"+a\", f\"user:{name} allow read\", str(path)],"
  ],
  "app/verify.py": [
@@ -190,13 +191,14 @@
  "deploy/macci/runner.py": [
   "endpoint = os.getenv('DOCKER_HOST') or subprocess.check_output(",
   "parents = subprocess.check_output(",
-  "tips = subprocess.check_output(",
+  "result = subprocess.run([sys.executable, str(coordinator)],",
   "return subprocess.run(args, check=True, timeout=timeout, stdout=log, stderr=log, **kwargs)",
   "subprocess.run(['docker', 'info', '--format', '{{.ServerVersion}}'], check=True, timeout=30)",
   "subprocess.run(['git', '-C', str(gitdir), 'archive', '--format=tar', merge], stdout=out, check=True, timeout=120)",
   "subprocess.run([sys.executable, str(coordinator)], check=True, timeout=180)",
   "subprocess.run([sys.executable, str(coordinator)], check=True, timeout=180)",
-  "subprocess.run(docker + cmd, stdout=log, stderr=log, timeout=30, env=docker_env)"
+  "subprocess.run(docker + cmd, stdout=log, stderr=log, timeout=30, env=docker_env)",
+  "tips = subprocess.check_output("
  ],
  "deploy/macci/upgrade-runtime.py": [
   "return subprocess.check_output("

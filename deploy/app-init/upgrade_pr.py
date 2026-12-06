@@ -536,7 +536,12 @@ def verify_upgrade_inventory(app, app_sha, target_sha, before, after, decisions)
             "rejected": [d for d in result["decisions"] if d["verdict"] == "reject"]}
 
 
-def coordinate(repository, legacy_base=None, create_pr=False, *, expected_target=None, expected_app=None):
+def coordinate(repository, legacy_base=None, create_pr=False, *, expected_target=None, expected_app=None,
+               approved_review=None):
+    """approved_review: paths the operator explicitly reviewed for this target.
+
+    A reviewed host file is applied (replace) only for the exact target it was
+    approved against; every other review decision still blocks the plan."""
     if not REPO.fullmatch(repository) or repository.lower() == FOUNDATION.lower():
         raise ValueError("Invalid downstream repository")
     app_url = "git@github.com:" + repository + ".git"
@@ -581,6 +586,12 @@ def coordinate(repository, legacy_base=None, create_pr=False, *, expected_target
         before, after = preserve_verified_panel_auth_tests(
             source, old_sha, target_sha, repository, before, after, current)
         decisions = planner.plan(before, after, current)
+        approved = approved_review if isinstance(approved_review, (set, frozenset, list, tuple)) else ()
+        approved = {str(path) for path in approved if isinstance(path, str)}
+        for decision in decisions:
+            if decision.action == "review" and decision.path in approved:
+                decision.action = "replace"
+                decision.reason = "operator reviewed for this target"
         seeds = planner.module_seed_snapshot(new_dir)
         observed_modes = {}
         for entry in git(app, "ls-tree", "-rz", app_sha).split(b"\0"):
