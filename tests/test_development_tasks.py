@@ -709,3 +709,35 @@ def test_stale_open_pr_does_not_claim_waiting_for_test():
     row = development_tasks.unified_tasks([], {"prs": [pr], "stale": True})[0]
     assert row["delivery_status"] == "测试及交付状态同步异常 · 待核实"
     assert row["test_state"] == "unknown"
+
+
+@pytest.mark.parametrize("merge, deployment, published, test, expected", [
+    ("open", "not_merged", False, "pending", "开发中"),
+    ("open", "not_merged", False, "failure", "受阻"),
+    ("merged", "running", False, "success", "待验收"),
+    ("merged", "failed", False, "success", "受阻"),
+    ("merged", "running", True, "success", "开发中"),
+    ("closed", "not_merged", False, "failure", "待开发"),
+])
+def test_unrecorded_work_package_projects_linked_code_evidence(merge, deployment, published, test, expected):
+    issue = development_tasks.parse_issue(
+        {"number": 313, "title": "[PLANNED] work package", "body": "", "state": "open"},
+        "owner/repo")
+    pr = {"number": 452, "linked_issues": [313], "owner": "layho", "merge_state": merge,
+          "published_in_main": published, "test": {"state": test}, "deployment": {"state": deployment}}
+    row = development_tasks.unified_tasks([issue], {"prs": [pr]})[0]
+    assert row["status"] == expected
+    assert row["pr_numbers"] == [452]
+    assert row["owner"] == "未指定"
+    assert row["claimed_at"] is None
+    assert row["development_started_at"] is None
+
+
+def test_unrecorded_task_stale_tracking_does_not_claim_current_delivery():
+    issue = development_tasks.parse_issue(
+        {"number": 313, "title": "work package", "body": "", "state": "open"}, "owner/repo")
+    row = development_tasks.unified_tasks([issue], {"stale": True, "prs": [
+        {"number": 452, "linked_issues": [313], "merge_state": "merged",
+         "published_in_main": True, "deployment": {"state": "running"}}]})[0]
+    assert row["status"] == "开发中"
+    assert row["delivery_status"] == "已有关联代码 · 最新交付状态待核实"
