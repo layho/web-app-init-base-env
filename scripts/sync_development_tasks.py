@@ -15,6 +15,14 @@ from app import development_tasks, pr_tracking, release_acceptance
 from scripts.sync_feedback import REPO, github
 
 
+def _is_pull_request(issue):
+    from app.forge_provider import ForgeError, is_pull_request_row
+    try:
+        return is_pull_request_row(issue)
+    except ForgeError:
+        raise ValueError("Unexpected Issue row marker") from None
+
+
 def sync(*, force=False, repository=None, request=None, incremental=False, collect_only=False):
     repository = repository or REPO
     request = request or github
@@ -45,7 +53,7 @@ def sync(*, force=False, repository=None, request=None, incremental=False, colle
             if issue["number"] in seen:
                 continue
             seen.add(issue["number"])
-            if "pull_request" in issue:
+            if _is_pull_request(issue):
                 continue
             # GitHub user/login is shared by multiple AI workers. Structured
             # APP_PROGRESS comments provide an attributable agent claim.
@@ -395,7 +403,7 @@ def run_refresh(force=False, immediate=False):
                     if str(exc).startswith("GH-REST-404"):
                         continue
                     raise
-                if issue.get("number") != n or "pull_request" in issue:
+                if issue.get("number") != n or _is_pull_request(issue):
                     continue
                 task = fetch_task(issue, target[0], request)
                 if task:
