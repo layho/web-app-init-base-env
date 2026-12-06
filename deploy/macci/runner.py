@@ -22,7 +22,7 @@ import sys
 import tarfile
 import time
 import threading
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory, TemporaryFile
 from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
 from urllib.parse import urlsplit
 import uuid
@@ -1620,8 +1620,13 @@ def _signal_process_group(pid, sig):
             pass
 
 
-def run_process_group(args, timeout, **popen_kwargs):
-    """Run args in its own session. A timeout or worker SIGTERM reaps that session."""
+def run_process_group(args, timeout, *, check=True, **popen_kwargs):
+    """Run args in its own session. A timeout or worker SIGTERM reaps that session.
+
+    Returns the exit code. check=True raises CalledProcessError when that code
+    is non-zero. check=False returns the code so the caller can interpret it.
+    A timeout still raises TimeoutExpired.
+    """
     proc = subprocess.Popen(args, start_new_session=True, **popen_kwargs)
     _fetch_groups.append(proc.pid)
     try:
@@ -1635,8 +1640,10 @@ def run_process_group(args, timeout, **popen_kwargs):
                 _signal_process_group(proc.pid, signal.SIGKILL)
                 proc.wait()
             raise
-        if proc.returncode != 0:
-            raise subprocess.CalledProcessError(proc.returncode, args)
+        code = proc.returncode
+        if check and code != 0:
+            raise subprocess.CalledProcessError(code, args)
+        return code
     finally:
         try:
             if proc.poll() is None:
@@ -1652,12 +1659,11 @@ def run_process_group(args, timeout, **popen_kwargs):
             pass
 
 
-def _preflight_output(log_path):
-    if log_path is None:
-        return b""
+def _preflight_bytes(log):
     try:
-        return log_path.read_bytes()
-    except OSError:
+        log.seek(0)
+        return log.read()
+    except (OSError, ValueError):
         return b""
 
 
@@ -1665,6 +1671,12 @@ def _preflight_note(output):
     text = output.decode("utf-8", errors="replace").strip()
     if text:
         print(text[-400:], flush=True)
+
+
+def _preflight_defer(log):
+    _preflight_note(_preflight_bytes(log))
+    print("Preview integration preflight unavailable; defer new candidate", flush=True)
+    return False
 
 
 def advance_preview_before_test():
@@ -1676,39 +1688,33 @@ def advance_preview_before_test():
     otherwise refusing to test here deadlocks the queue (missing receipt ->
     blocked coordinator -> no dispatch -> missing receipt)."""
     coordinator = Path(__file__).resolve().with_name("merge_preview.py")
-    log_path = None
     try:
         from merge_preview import COORDINATOR_TIMEOUT_SECONDS
-        # A pipe plus wait() can fill and stall the coordinator. Keep the log
-        # on disk, and keep this session on the worker reap list.
-        temporary = NamedTemporaryFile(prefix="preview-preflight-", suffix=".log", delete=False)
-        log_path = Path(temporary.name)
-        temporary.close()
-        with log_path.open("w+b") as log:
-            run_process_group(
-                [sys.executable, str(coordinator)],
-                COORDINATOR_TIMEOUT_SECONDS,
-                stdout=log,
-                stderr=log,
-            )
-        return True
-    except subprocess.CalledProcessError:
-        output = _preflight_output(log_path)
+        # A pipe plus wait() can fill and stall the coordinator. check=False
+        # returns the exit code; blocked text is read from this file. The
+        # session stays on the worker reap list.
+        with TemporaryFile(prefix="preview-preflight-", suffix=".log") as log:
+            try:
+                code = run_process_group(
+                    [sys.executable, str(coordinator)],
+                    COORDINATOR_TIMEOUT_SECONDS,
+                    check=False,
+                    stdout=log,
+                    stderr=log,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return _preflight_defer(log)
+            output = _preflight_bytes(log)
+        if code == 0:
+            return True
         _preflight_note(output)
         if b"Preview coordinator blocked" in output or b"preview gate" in output:
             return True
         print("Preview integration preflight unavailable; defer new candidate", flush=True)
         return False
     except (OSError, subprocess.SubprocessError):
-        _preflight_note(_preflight_output(log_path))
         print("Preview integration preflight unavailable; defer new candidate", flush=True)
         return False
-    finally:
-        if log_path is not None:
-            try:
-                log_path.unlink()
-            except OSError:
-                pass
 
 
 @contextmanager

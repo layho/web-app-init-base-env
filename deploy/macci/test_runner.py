@@ -852,14 +852,19 @@ class ProgressTerminalTests(unittest.TestCase):
             runner.reconcile_progress("fake",REPO,HEAD,BASE,MERGE,[{**receipt,"state":"pending"},receipt,progress])
             finish.assert_not_called()
 
-def test_coordinator_wait_covers_the_shared_budget():
+def test_coordinator_wait_covers_the_shared_budget(tmp_path, monkeypatch):
     import merge_preview as preview
     source = Path(runner.__file__).read_text()
     assert "timeout=180)" not in source
     assert source.count("run_process_group(") >= 3
-    with patch.object(runner, "run_process_group") as run:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    with patch.object(runner, "run_process_group", return_value=0) as run:
         assert runner.advance_preview_before_test() is True
     assert run.call_args.args[1] == preview.COORDINATOR_TIMEOUT_SECONDS
+    assert run.call_args.kwargs.get("check") is False
+    assert os.environ["HOME"] == str(tmp_path)
     assert preview.COORDINATOR_TIMEOUT_SECONDS > preview.COORDINATOR_BUDGET_SECONDS
 
 

@@ -849,6 +849,20 @@ def test_current_rollback_snapshot_must_be_fresh_and_match_live_hold():
 
 
 class PreflightToleranceTests(unittest.TestCase):
+    def setUp(self):
+        self.real_home = os.environ.get("HOME")
+        self.home = tempfile.TemporaryDirectory(prefix="preflight-home-")
+        self.env = patch.dict(os.environ, {
+            "HOME": self.home.name,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        })
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        self.home.cleanup()
+
     def test_blocked_coordinator_is_not_a_failed_preflight(self):
         import importlib.util
         import subprocess
@@ -860,12 +874,20 @@ class PreflightToleranceTests(unittest.TestCase):
         spec.loader.exec_module(module)
 
         def finish(payload, code):
-            def run(args, timeout, **kwargs):
+            def run(args, timeout, *, check=True, **kwargs):
+                self.assertIs(check, False)
+                self.assertEqual(os.environ.get("HOME"), self.home.name)
+                self.assertNotEqual(os.environ.get("HOME"), self.real_home)
                 kwargs["stdout"].write(payload)
                 kwargs["stdout"].flush()
-                if code:
+                if check and code:
                     raise subprocess.CalledProcessError(code, args)
+                return code
             return run
+
+        def timed_out(*args, **kwargs):
+            self.assertIs(kwargs.get("check"), False)
+            raise subprocess.TimeoutExpired("coordinator", 1)
 
         import io
         from contextlib import redirect_stdout
@@ -886,6 +908,6 @@ class PreflightToleranceTests(unittest.TestCase):
         with patch.object(module, "run_process_group", side_effect=finish(b"", 0)):
             self.assertTrue(module.advance_preview_before_test())
         with redirect_stdout(io.StringIO()) as timed, patch.object(
-                module, "run_process_group", side_effect=subprocess.TimeoutExpired("coordinator", 1)):
+                module, "run_process_group", side_effect=timed_out):
             self.assertFalse(module.advance_preview_before_test())
         self.assertIn("defer new candidate", timed.getvalue())
