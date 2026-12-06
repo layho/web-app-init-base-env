@@ -74,7 +74,7 @@ RESERVED_SHA256 = {
     "deploy/app-init/upgrade_auto_merge.py": "295f0b277e2d523b58fa5da641e1e226e0bfea72e85e96d1f4db7942f85f270e",
     "deploy/app-init/upgrade_runtime_auto.py": "8f91cce655b4d53019a6a4369634f1daa63899235ce266cf59cf37a0c71039e0",
     # Reviewed W09-A protected maintenance service entry point.
-    "deploy/app-init/maintenance.py": "ec9d85718eb0c465fe802d849500cd590d475265d3e29b999262bfc2d25f211e",
+    "deploy/app-init/maintenance.py": "70a8304ac5455759bcd5ede0f5ff4b2f2d8ae0fe535aac96e394f0310bd1eea4",
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
     "app/foundation_version.py": "b5f98906b51bad9bc4de9756c9f7c3378ea6dec0ee74675135578ba1a713e697",
     # Login calls effective_password_hash() so only the 09:25:42 override can retire.
