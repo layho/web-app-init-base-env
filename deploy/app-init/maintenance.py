@@ -108,7 +108,7 @@ MAINTENANCE_FILES = (
     "deploy/agent_service/macos_executor.py",
     "deploy/app-init/credentials.py",
 )
-MAINTENANCE_DIGEST = "3bf9a5a47a5cc2be1767af068a40fdd1b6ba2b5c74f7bd1f19148e93316389b9"
+MAINTENANCE_DIGEST = "d4e4af27589f6b25b5558471fd469004560d4ee2527ed30447fb5f2b5c3b5418"
 PLIST_DIGEST = "b02ddb47cda9f22f46f9ca6bd2f49b66ebd3c5b57834e9869533197eb758b2a0"
 
 
@@ -280,10 +280,32 @@ def _restart_service(component):
             "detail": (result.stderr or "")[-200:]}
 
 
+def _selected_runtime():
+    """The runtime root holds numbered generations; the selected one is the
+    current symlink target, and only that tree can be verified. A flat legacy
+    root (an artifact tree directly, pre-generation layout) is also valid."""
+    current = AGENT_RUNTIME_ROOT / "current"
+    try:
+        target = current.readlink() if current.is_symlink() else None
+    except OSError:
+        target = None
+    text = str(target) if target is not None else ""
+    if not re.fullmatch(r"[0-9a-f]{64}", text):
+        text = Path(text).name if text else ""
+    if re.fullmatch(r"[0-9a-f]{64}", text):
+        return current, text
+    if (AGENT_RUNTIME_ROOT / "app/__init__.py").is_file():
+        return AGENT_RUNTIME_ROOT, ""
+    raise MaintenanceError("agent runtime selection cannot be verified")
+
+
 def _runtime_digest_check(policy):
     if agent_install is None or _artifact is None:
         raise MaintenanceError("trusted agent installer unavailable")
-    observed = _artifact(AGENT_RUNTIME_ROOT)[0]
+    selected, target = _selected_runtime()
+    observed = _artifact(selected)[0]
+    if target and observed != target:
+        raise MaintenanceError("agent runtime generation does not match its selection")
     expected = policy["trusted_digests"].get("agent-runtime")
     if not expected or observed != expected:
         raise MaintenanceError("agent runtime digest does not match the authorized policy")
@@ -686,7 +708,8 @@ def authorize(authorized_uids, admin_uid, source=Path(".")):
         raise MaintenanceError("authorization requires the administrator identity")
     if agent_install is None or _artifact is None:
         raise MaintenanceError("trusted agent installer unavailable")
-    agent_digest = _artifact(AGENT_RUNTIME_ROOT)[0]
+    selected, _target = _selected_runtime()
+    agent_digest = _artifact(selected)[0]
     stage_maintenance(source, maintenance_digest(source))
     policy = default_policy(authorized_uids, admin_uid)
     policy["trusted_digests"] = {

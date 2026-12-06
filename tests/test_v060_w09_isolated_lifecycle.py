@@ -74,7 +74,7 @@ RESERVED_SHA256 = {
     "deploy/app-init/upgrade_auto_merge.py": "295f0b277e2d523b58fa5da641e1e226e0bfea72e85e96d1f4db7942f85f270e",
     "deploy/app-init/upgrade_runtime_auto.py": "8f91cce655b4d53019a6a4369634f1daa63899235ce266cf59cf37a0c71039e0",
     # Reviewed W09-A protected maintenance service entry point.
-    "deploy/app-init/maintenance.py": "aca404a7b0d6ed0a5d90fe2555bfff29066d0cb47f9a67efc4be807476b8fee2",
+    "deploy/app-init/maintenance.py": "bc2626a1de38a4cb819819b2e47e233fc6dd1dc6099d2d4ac52ffd6f397f5753",
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
     "app/foundation_version.py": "dadffa7cee79380c721e32f0542b6b810068002ca4bcfda40898434d50a54ff5",
     # Direct browser origins share one allowlist. Password hash, session and CSRF stay.
