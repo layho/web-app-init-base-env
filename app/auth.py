@@ -47,8 +47,46 @@ def session_csrf(raw_session: str) -> str:
     return hmac.new(raw_session.encode(), b"webapp/csrf/v1", hashlib.sha256).hexdigest()
 
 
+def loopback_origin(request: Request) -> str | None:
+    """Recognize direct HTTP on this ASGI listener, never a remote/proxied host."""
+    server = request.scope.get("server")
+    if (request.scope.get("scheme") != "http" or not request.client
+            or request.client.host != "127.0.0.1" or not server):
+        return None
+    port = server[1]
+    if not isinstance(port, int) or not 1 <= port <= 65535:
+        return None
+    if any(name in request.headers for name in (
+        "forwarded", "x-forwarded-for", "x-forwarded-host",
+        "x-forwarded-proto", "x-forwarded-port", "cf-connecting-ip",
+        "cf-ray", "x-real-ip",
+    )):
+        return None
+    authority = "127.0.0.1" if port == 80 else f"127.0.0.1:{port}"
+    if request.headers.getlist("host") != [authority]:
+        return None
+    return f"http://{authority}"
+
+
+def session_cookie_name(request: Request) -> str:
+    # Cookies are not scoped by TCP port. Separate local instances' cookie
+    # names so logging into a second instance does not replace the first.
+    if loopback_origin(request):
+        return f"{COOKIE_NAME}_local_{request.scope['server'][1]}"
+    return COOKIE_NAME
+
+
+def session_cookie_secure(request: Request) -> bool:
+    return not loopback_origin(request) and os.getenv("APP_COOKIE_SECURE", "true").lower() == "true"
+
+
 def require_origin(request: Request):
     origin = request.headers.get("origin")
+    local = loopback_origin(request)
+    if local:
+        if origin != local:
+            raise HTTPException(403, "Origin not permitted")
+        return
     configured = os.getenv("APP_PUBLIC_ORIGIN", "").rstrip("/")
     if origin:
         allowed = {configured} if configured else set()
@@ -102,12 +140,12 @@ def login(request: Request, response: Response, db: Session, username: str, pass
                        expires_at=issued_at + timedelta(hours=TTL_HOURS))
     db.add(row)
     db.commit()
-    response.set_cookie(key=COOKIE_NAME, value=raw_token, secure=os.getenv("APP_COOKIE_SECURE", "true").lower()=="true",
+    response.set_cookie(key=session_cookie_name(request), value=raw_token, secure=session_cookie_secure(request),
                         httponly=True, samesite="strict", max_age=TTL_HOURS*3600, path="/api")
     return {"authenticated": True, "username": expected_user, "csrf_token": raw_csrf, "expires_in": TTL_HOURS*3600}
 
 def session_row(request: Request, db: Session) -> AdminSession | None:
-    raw = request.cookies.get(COOKIE_NAME)
+    raw = request.cookies.get(session_cookie_name(request))
     if not raw:
         return None
     row = db.scalar(select(AdminSession).where(AdminSession.token_hash == token_hash(raw)))
@@ -125,7 +163,7 @@ def session_info(request: Request, db: Session):
     row = session_row(request, db)
     if row is None:
         raise HTTPException(401, "No active session")
-    csrf = session_csrf(request.cookies[COOKIE_NAME])
+    csrf = session_csrf(request.cookies[session_cookie_name(request)])
     return {"authenticated": True, "username": row.username, "csrf_token": csrf}
 
 def authorize_request(request: Request, db: Session):
@@ -144,7 +182,7 @@ def authorize_session(request: Request, db: Session):
         require_origin(request)
         csrf = request.headers.get("x-csrf-token", "")
         csrf_digest = token_hash(csrf)
-        current_digest = token_hash(session_csrf(request.cookies[COOKIE_NAME]))
+        current_digest = token_hash(session_csrf(request.cookies[session_cookie_name(request)]))
         # Existing sessions can still use their last pre-upgrade token until expiry.
         if not (hmac.compare_digest(csrf_digest, current_digest)
                 or hmac.compare_digest(csrf_digest, row.csrf_hash)):
@@ -157,7 +195,7 @@ def logout(request: Request, response: Response, db: Session):
     if row is not None:
         db.delete(row)
         db.commit()
-    response.delete_cookie(COOKIE_NAME, path="/api", secure=os.getenv("APP_COOKIE_SECURE", "true").lower()=="true", httponly=True, samesite="strict")
+    response.delete_cookie(session_cookie_name(request), path="/api", secure=session_cookie_secure(request), httponly=True, samesite="strict")
     return {"ok": True}
 
 
