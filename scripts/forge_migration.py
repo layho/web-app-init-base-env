@@ -23,15 +23,21 @@ class MigrationError(RuntimeError):
 
 
 def git(folder, *args):
+    return git_result(folder, *args).stdout
+
+
+def git_result(folder, *args, allowed=()):
     command = ["git", "-c", "core.hooksPath=/dev/null", "-C", str(folder), *args]
     env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR") if key in os.environ}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0",
                GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", LANG="C")
     try:
-        result = run(command, env=env, timeout=240)
+        result = run(command, env=env, timeout=240, check=False)
     except CommandFailure:
         raise MigrationError("git operation failed: " + args[0]) from None
-    return result.stdout
+    if result.returncode != 0 and result.returncode not in allowed:
+        raise MigrationError("git operation failed: " + args[0])
+    return result
 
 
 def refs_from(text):
@@ -74,6 +80,36 @@ def compare(source, target):
     }
     return {"equal": old == new, "source_head": old["head"], "target_head": new["head"],
             "source_format": old["format"], "target_format": new["format"], "different_refs": diffs}
+
+
+def plan_refs(source, target):
+    """Classify ref drift offline; never prepare a force push or rewrite a tag."""
+    result = compare(source, target)
+    changes = []
+    same_format = result["source_format"] == result["target_format"]
+    for ref, versions in result["different_refs"].items():
+        wanted, current = versions["source"], versions["target"]
+        if wanted is None:
+            action = "preserve_target"
+        elif not ref.startswith(("refs/heads/", "refs/tags/")):
+            action = "archive_only"
+        elif not same_format:
+            action = "blocked_object_format"
+        elif current is None:
+            action = "create"
+        elif ref.startswith("refs/tags/"):
+            action = "blocked_changed_tag"
+        elif git_result(source, "cat-file", "-e", current + "^{commit}", allowed=(128,)).returncode != 0:
+            action = "blocked_unverified_ancestry"
+        elif git_result(source, "merge-base", "--is-ancestor", current, wanted, allowed=(1,)).returncode == 0:
+            action = "fast_forward"
+        else:
+            action = "blocked_divergent"
+        changes.append({"ref": ref, **versions, "action": action})
+    return {"equal": result["equal"], "source_head": result["source_head"], "target_head": result["target_head"],
+            "same_object_format": same_format, "actions": changes,
+            "blocked": (not same_format or result["source_head"] != result["target_head"]
+                        or any(row["action"].startswith("blocked_") for row in changes))}
 
 
 def backup(repo, destination):
@@ -218,6 +254,30 @@ def metadata_rows(document, collection):
     return result
 
 
+def pull_side(record, side):
+    value = record.get(side) or {}
+    ref, sha = value.get("ref"), value.get("sha")
+    if not isinstance(ref, str) or not ref or not isinstance(sha, str) or not OBJECT_ID.fullmatch(sha):
+        return None
+    return ref, sha
+
+
+def status_signatures(rows, kind, actors=None):
+    field = "status" if kind == "gitea" else "state"
+    result = []
+    for row in rows:
+        actor = (row.get("creator") or {}).get("login")
+        if actors is not None:
+            actor = actors.get(actor)
+        context, state, description = row.get("context"), row.get(field), row.get("description")
+        if (not isinstance(actor, str) or not actor or not isinstance(context, str) or not context
+                or state not in {"pending", "success", "failure", "error"}
+                or description is not None and not isinstance(description, str)):
+            return None
+        result.append((actor, context, state, description or ""))
+    return result
+
+
 def compare_metadata(source, target, identity_map):
     """Check an explicit mapping without publishing it or replaying messages."""
     old, new, mapping = [json.loads(path.read_text(encoding="utf-8")) for path in (source, target, identity_map)]
@@ -244,6 +304,11 @@ def compare_metadata(source, target, identity_map):
                 continue
             new_row, target_parent = new_rows[target_id]
             changed = [name for name in fields if old_row.get(name) != new_row.get(name)]
+            if collection == "pulls" and old_row.get("state") == "open":
+                for side in ("head", "base"):
+                    old_side = pull_side(old_row, side)
+                    if old_side is None or old_side != pull_side(new_row, side):
+                        changed.append(side)
             for account_key in ("user", "author"):
                 author = (old_row.get(account_key) or {}).get("login")
                 if author is not None and (
@@ -261,8 +326,17 @@ def compare_metadata(source, target, identity_map):
             differences.append({"kind": collection, "stale_source_ids": stale_links})
         if unexplained := sorted(new_rows.keys() - set(links.values())):
             differences.append({"kind": collection, "unmapped_target_ids": unexplained})
+    old_statuses, new_statuses = (archive["statuses_by_pull_head"] for archive in (old, new))
+    for sha in sorted(old_statuses.keys() | new_statuses.keys()):
+        if not OBJECT_ID.fullmatch(sha):
+            raise MigrationError("invalid status head in archive")
+        before = status_signatures(old_statuses.get(sha, []), old["source"]["kind"], actors)
+        after = status_signatures(new_statuses.get(sha, []), new["source"]["kind"])
+        if before is None or after is None or before != after:
+            differences.append({"kind": "statuses", "head": sha, "fields": ["receipt_evidence"]})
     return {"equal": not differences, "differences": differences,
-            "not_compared": ["commit status evidence", "binary attachments", "LFS objects", "runtime state"]}
+            "not_compared": ["statuses on non-PR commits", "binary attachments", "LFS objects",
+                             "review threads", "runtime state"]}
 
 
 def main(argv=None):
@@ -271,6 +345,7 @@ def main(argv=None):
     for name, action, paths in (
         ("inventory", inventory, ("mirror",)),
         ("dry-run", compare, ("source", "target")),
+        ("plan-refs", plan_refs, ("source", "target")),
         ("backup", backup, ("mirror", "directory")),
         ("verify", verify, ("directory",)),
         ("restore", restore, ("directory", "new_bare_repository")),
@@ -288,7 +363,11 @@ def main(argv=None):
         print(f"migration: {error}", file=sys.stderr)
         return 2
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
-    return 1 if args.command in {"dry-run", "metadata-dry-run"} and not result["equal"] else 0
+    needs_attention = (
+        args.command in {"dry-run", "metadata-dry-run"} and not result["equal"]
+        or args.command == "plan-refs" and result["blocked"]
+    )
+    return int(needs_attention)
 
 
 if __name__ == "__main__":
