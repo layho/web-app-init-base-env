@@ -57,7 +57,23 @@ def github_ssh_command():
     return "ssh -o BatchMode=yes -o HostName=ssh.github.com -o Port=443 -o " + shlex.quote("ProxyCommand=" + tunnel)
 
 
+def _forge_provider():
+    provider = os.getenv("APP_FORGE_PROVIDER", "").strip().lower()
+    if provider not in {"github", "gitea"}:
+        base = os.getenv("APP_FORGE_BASE_URL", "")
+        provider = "gitea" if "gitea" in base.lower() else "github"
+    return provider
+
+
+def _forge_api_base():
+    return os.getenv("APP_FORGE_BASE_URL", "https://api.github.com").strip().rstrip("/")
+
+
 def configure_github_transport(root, remote):
+    if _forge_provider() == "gitea":
+        # The local Gitea is reached directly; no proxy or SSH tunnel applies.
+        git(root, "config", "--local", "http.proxy", "")
+        return
     git(root, "config", "--local", "http.proxy", github_proxy_url())
     git(root, "config", "--local", "http.version", "HTTP/1.1")
     if remote.startswith("git@github.com:"):
@@ -65,6 +81,22 @@ def configure_github_transport(root, remote):
 
 
 def require_github_push(repository, install):
+    if _forge_provider() == "gitea":
+        token = (os.getenv("APP_FORGE_TOKEN", "").strip()
+                 or os.getenv("APP_GITHUB_FEEDBACK_TOKEN", "").strip())
+        need(bool(token), "需要目标仓库 Token（APP_FORGE_TOKEN）")
+        import urllib.request
+        req = urllib.request.Request(f"{_forge_api_base()}/repos/{repository}",
+                                     headers={"Authorization": "token " + token})
+        try:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=20) as reply:
+                data = json.loads(reply.read(1_000_000))
+        except Exception:
+            need(False, f"无法读取目标仓库 {repository}（请确认仓库已创建且 Token 有写权限）")
+        permissions = data.get("permissions") if isinstance(data, dict) else None
+        need(isinstance(permissions, dict) and permissions.get("push") is True,
+             f"当前 Token 无法推送到 {repository}，请确认仓库已创建且该账号有写权限")
+        return
     if not shutil.which("gh"):
         need(install and shutil.which("brew"), "请安装 GitHub CLI（gh）后重试")
         subprocess.run(["brew", "install", "gh"], check=True)
@@ -83,10 +115,16 @@ def require_github_push(repository, install):
 
 def configure_service_git(root, repository, token, proxy):
     credential_file = root / ".git" / "app-init-credentials"
+    if _forge_provider() == "gitea":
+        host = urlsplit(_forge_api_base()).netloc
+        scheme = urlsplit(_forge_api_base()).scheme
+        username = repository.split("/")[0]
+        entry = f"protocol={scheme}\nhost={host}\npath={repository}.git\nusername={username}\npassword={token}\n\n"
+    else:
+        entry = f"protocol=https\nhost=github.com\npath={repository}.git\nusername=x-access-token\npassword={token}\n\n"
     subprocess.run(
         ["git", "credential-store", "--file", str(credential_file), "store"],
-        input=f"protocol=https\nhost=github.com\npath={repository}.git\nusername=x-access-token\npassword={token}\n\n",
-        text=True, check=True,
+        input=entry, text=True, check=True,
     )
     credential_file.chmod(0o600)
     git(root, "config", "--local", "--replace-all", "credential.helper", "")
@@ -114,7 +152,7 @@ def copy_foundation(source, target, repository, title, domain, port, label):
     paths = [
         ".gitignore", "requirements.txt", "app/__init__.py", "app/auth.py", "app/db.py",
         "app/development_tasks.py", "app/foundation_version.py", "app/upgrade_status.py", "app/feedback_progress.py",
-        "app/admin_settings.py", "app/feedback_delivery.py", "app/feedback_queue.py", "app/manual_pr_actions.py",
+        "app/admin_credentials.py", "app/admin_settings.py", "app/forge_provider.py", "app/feedback_delivery.py", "app/feedback_queue.py", "app/manual_pr_actions.py",
         "app/preview_macci_target.py",
         "app/pr_conflict_controls.py", "app/pr_draft_controls.py", "app/hostops.py", "app/agent_pool.py", "app/agent_service_client.py", "app/host_service_console.py", "app/hostops_tasks.py", "app/integration_diagnostics.py", "app/integration_queue.py", "app/module_sdk.py", "app_modules/__init__.py", "app_modules/registry.py",
         "app/pr_tracking.py", "app/request_limits.py", "app/feedback_attachments.py", "app/release_acceptance.py", "app/github_budget.py", "app/main.py", "app/models.py", "app/operations.py", "app/network_center.py", "app/notification_view.py",

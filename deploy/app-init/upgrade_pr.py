@@ -22,7 +22,21 @@ import upgrade_plan as planner
 import ownership_preflight
 
 FOUNDATION = "layho/web-app-init-base-env"
-SOURCE_URL = "https://github.com/" + FOUNDATION + ".git"
+
+
+def _source_url():
+    """Foundation git URL on the configured trusted forge (GitHub default)."""
+    try:
+        import sys as _sys
+        if str(_sys.path[0]) not in ("", "."):
+            pass
+        from app.forge_provider import git_remote_url
+        return git_remote_url(FOUNDATION)
+    except Exception:
+        return "https://github.com/" + FOUNDATION + ".git"
+
+
+SOURCE_URL = _source_url()
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
 DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z")
@@ -368,11 +382,16 @@ def github(path, *, query=None, payload=None, token=None):
     token = read_token() if token is None else token
     if not valid_token(token):
         raise ValueError("Invalid scheduler token")
-    url = "https://api.github.com" + path
+    provider = os.getenv("APP_FORGE_PROVIDER", "").strip().lower()
+    base = os.getenv("APP_FORGE_BASE_URL", "https://api.github.com").strip().rstrip("/")
+    if provider not in {"github", "gitea"}:
+        provider = "gitea" if "gitea" in base.lower() else "github"
+    url = base + path
     if query:
         url += "?" + urlencode(query)
+    scheme = "token " if provider == "gitea" else "Bearer "
     req = Request(url, data=json.dumps(payload).encode() if payload is not None else None,
-                  headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
+                  headers={"Authorization": scheme + token, "Accept": "application/vnd.github+json",
                            "User-Agent": "foundation-upgrade-scheduler", "Content-Type": "application/json"})
     try:
         opener = build_opener(ProxyHandler({}), NoRedirect())
@@ -544,7 +563,15 @@ def coordinate(repository, legacy_base=None, create_pr=False, *, expected_target
     approved against; every other review decision still blocks the plan."""
     if not REPO.fullmatch(repository) or repository.lower() == FOUNDATION.lower():
         raise ValueError("Invalid downstream repository")
-    app_url = "git@github.com:" + repository + ".git"
+    provider = os.getenv("APP_FORGE_PROVIDER", "").strip().lower()
+    base = os.getenv("APP_FORGE_BASE_URL", "https://api.github.com").strip().rstrip("/")
+    if provider not in {"github", "gitea"}:
+        provider = "gitea" if "gitea" in base.lower() else "github"
+    if provider == "gitea":
+        root = base[:-len("/api/v1")] if base.endswith("/api/v1") else base
+        app_url = f"{root}/{repository}.git"
+    else:
+        app_url = "git@github.com:" + repository + ".git"
     with TemporaryDirectory(prefix="foundation-upgrade-") as tmp:
         folder = Path(tmp)
         source, app = folder / "foundation", folder / "app"

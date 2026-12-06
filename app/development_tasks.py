@@ -7,11 +7,20 @@ import re
 from app.feedback_progress import progress_from_comments
 
 CACHE_PATH = Path(__file__).resolve().parents[1] / "logs" / "development-tasks.json"
+
+
+def _issue_url(repository, number):
+    from .forge_provider import issue_web_url
+    return issue_web_url(repository, number)
 REFRESH_INTERVAL = timedelta(seconds=60)
 
 
 def parse_issue(issue: dict, repository: str, comments: list[dict] | None = None) -> dict | None:
-    if "pull_request" in issue:
+    from .forge_provider import ForgeError, is_pull_request_row
+    try:
+        if is_pull_request_row(issue):
+            return None
+    except ForgeError:
         return None
     body = issue.get("body") or ""
     section = re.search(r"^## 开发进度[ \t]*\r?\n([\s\S]*?)(?=^#{1,2} |\Z)", body, re.MULTILINE)
@@ -53,7 +62,7 @@ def parse_issue(issue: dict, repository: str, comments: list[dict] | None = None
         "origin": "feedback" if issue.get("title", "").startswith("[APP-FEEDBACK #") else "issue",
         "number": number,
         "title": issue["title"],
-        "url": f"https://github.com/{repository}/issues/{number}",
+        "url": _issue_url(repository, number),
         "status": state, "issue_state": issue.get("state"),
         "completed_steps": sum(mark != " " for mark in checks),
         "total_steps": len(checks),
@@ -197,7 +206,7 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
     if isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         for n in missing:
             real_issues.append({"number": n, "title": "关联 Issue 待同步",
-                "url": f"https://github.com/{repo}/issues/{n}", "owner": "待同步",
+                "url": _issue_url(repo, n), "owner": "待同步",
                 "status": "待同步", "issue_missing": True, "completed_steps": 0,
                 "total_steps": 0, "updated_at": None, "note": "PR 已存在，Issue 尚未核实"})
     attached: set[int] = set()

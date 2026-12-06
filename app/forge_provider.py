@@ -7,6 +7,7 @@ This adapter never retries a write or follows an API redirect.
 from dataclasses import dataclass, field
 from http.client import HTTPException
 import json
+import os
 import random
 import re
 import socket
@@ -26,6 +27,52 @@ SHA = re.compile(r"[0-9a-f]{40}")
 MAX_RESPONSE = 2_000_000
 REQUEST_BUDGET_SECONDS = 12
 SOCKET_TIMEOUT_SECONDS = 5
+
+
+def is_pull_request_row(row):
+    """True only when the row carries a real PR marker object.
+
+    GitHub omits pull_request for ordinary issues; Gitea serialises it as an
+    explicit null. Invalid marker values are rejected, never guessed."""
+    if not isinstance(row, dict):
+        raise ForgeError("invalid issue row")
+    if "pull_request" not in row:
+        return False
+    marker = row["pull_request"]
+    if marker is None:
+        return False
+    if not isinstance(marker, dict):
+        raise ForgeError("invalid pull_request marker")
+    return True
+
+
+def issue_web_url(repository, number):
+    """Issue page on the configured trusted forge instance."""
+    base = os.getenv("APP_FORGE_BASE_URL", "https://api.github.com").strip().rstrip("/")
+    provider = os.getenv("APP_FORGE_PROVIDER", "").strip().lower()
+    if provider not in {"github", "gitea"}:
+        provider = "gitea" if "gitea" in base.lower() else "github"
+    if provider == "gitea":
+        root = base[:-len("/api/v1")] if base.endswith("/api/v1") else base
+        return f"{root}/{repository}/issues/{int(number)}"
+    return f"https://github.com/{repository}/issues/{int(number)}"
+
+
+def git_remote_url(repository):
+    """Git transport URL of a repository on the configured trusted forge.
+
+    GitHub keeps HTTPS (the caller's existing credential handling); a local
+    Gitea uses its loopback origin so the fetch never leaves the host."""
+    provider = os.getenv("APP_FORGE_PROVIDER", "").strip().lower()
+    base = os.getenv("APP_FORGE_BASE_URL", "https://api.github.com").strip().rstrip("/")
+    if provider not in {"github", "gitea"}:
+        provider = "gitea" if "gitea" in base.lower() else "github"
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository or ""):
+        raise ValueError("invalid repository name")
+    if provider == "gitea":
+        root = base[:-len("/api/v1")] if base.endswith("/api/v1") else base
+        return f"{root}/{repository}.git"
+    return f"https://github.com/{repository}.git"
 
 
 class ForgeError(RuntimeError):

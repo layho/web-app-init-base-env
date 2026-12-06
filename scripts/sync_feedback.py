@@ -7,10 +7,12 @@ from app import feedback_progress, feedback_attachments, feedback_queue
 from app.github_budget import BudgetDeferred, TrustStoreUnavailable, describe_transport_failure, json_read, trusted_https_context
 from app.models import UserFeedback, utcnow
 from app.release_acceptance import NoRedirect
+from app import release_acceptance
 
 REPO = "layho/web-app-init-base-env" if os.getenv("APP_PREVIEW_FEEDBACK") == "1" else "example/web-app"
 API = "https://api.github.com"
 TOKEN = os.getenv("APP_GITHUB_FEEDBACK_TOKEN", "")
+MAX_RESPONSE = 2_000_000
 
 def feedback_token():
     return (os.getenv("APP_GITHUB_TOKEN", "").strip()
@@ -18,11 +20,27 @@ def feedback_token():
             or os.getenv("APP_GITHUB_FEEDBACK_TOKEN", "").strip()
             or TOKEN.strip())
 def github(method, path, data=None, *, diagnostic=False):
-    body=json.dumps(data).encode() if data is not None else None
-    req=urllib.request.Request(API+path, data=body, method=method,
-        headers={"Authorization":"Bearer "+feedback_token(),"Accept":"application/vnd.github+json",
-                 "X-GitHub-Api-Version":"2022-11-28","User-Agent":"web-app-feedback",
-                 "Content-Type":"application/json"})
+    """REST call against the configured trusted forge.
+
+    A local Gitea goes straight to its loopback origin (no proxy, no GitHub
+    budget accounting); GitHub keeps the budgeted HTTPS path unchanged."""
+    base = release_acceptance.forge_base()
+    provider = release_acceptance.forge_provider()
+    body = json.dumps(data).encode() if data is not None else None
+    headers = dict(release_acceptance.forge_headers(feedback_token()))
+    headers["User-Agent"] = "web-app-feedback"
+    if provider == "gitea":
+        req = urllib.request.Request(base + path, data=body, method=method, headers=headers)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        try:
+            with opener.open(req, timeout=20) as reply:
+                raw = reply.read(MAX_RESPONSE + 1)
+        except urllib.error.HTTPError as error:
+            raise
+        if len(raw) > MAX_RESPONSE:
+            raise ValueError("forge response exceeds the configured limit")
+        return json.loads(raw) if raw else None
+    req = urllib.request.Request(API + path, data=body, method=method, headers=headers)
     try:
         context = trusted_https_context()
     except TrustStoreUnavailable as exc:
@@ -55,7 +73,8 @@ def issue_body(entry, source="app.example.com"):
 
 
 def matches_issue(issue, feedback_id, category):
-    if not isinstance(issue, dict) or "pull_request" in issue:
+    marker = issue.get("pull_request") if isinstance(issue, dict) else None
+    if not isinstance(issue, dict) or (isinstance(marker, dict)):
         return False
     number = issue.get("number")
     body = issue.get("body")
