@@ -47,11 +47,16 @@ python -m scripts.forge_migration backup SOURCE_BARE NEW_BACKUP_DIR
 python -m scripts.forge_migration verify BACKUP_DIR
 python -m scripts.forge_migration restore BACKUP_DIR NEW_RESTORE_BARE
 python -m scripts.forge_migration dry-run SOURCE_BARE NEW_RESTORE_BARE
+python -m scripts.forge_migration lfs-inventory SOURCE_BARE
+python -m scripts.forge_migration lfs-backup SOURCE_BARE SOURCE_LFS_OBJECTS NEW_LFS_ARCHIVE
+python -m scripts.forge_migration lfs-restore NEW_RESTORE_BARE LFS_ARCHIVE NEW_LFS_OBJECTS
 python -m scripts.forge_migration metadata BINDING_JSON TOKEN_FILE NEW_METADATA_JSON
 python -m scripts.forge_migration metadata-dry-run SOURCE_METADATA TARGET_METADATA IDENTITY_MAP
 ```
 
-真实专用 Gitea 仓执行了备份、SHA-256 校验、恢复和 Git 对账，7 个 refs 完全一致。真实 API 导出保留 Issue/PR/评论、标签、Release 与 PR head 状态中的源编号、作者和证据。元数据对账验证映射文件的 `schema`（1）、`source`、`target`，以及 `actors`（登录名到登录名）和 `records`（各资源的源编号到目标编号）；只输出差异字段和 ID。独立记录附件内容、LFS、Review 线程、其他提交状态与运行时租约/outbox 尚未归档；元数据工具没有远端导入功能。
+真实专用 Gitea 仓执行了备份、SHA-256 校验、恢复和 Git 对账，7 个 refs 完全一致。真实 API 导出保留 Issue/PR/评论、标签、Release 与 PR head 状态中的源编号、作者和证据。元数据对账验证映射文件的 `schema`（1）、`source`、`target`，以及 `actors`（登录名到登录名）和 `records`（各资源的源编号到目标编号）；只输出差异字段和 ID。附件内容、Review 线程、其他提交状态与运行时租约/outbox 尚未归档；元数据工具没有远端导入功能。
+
+LFS 命令扫描全部 refs 可达历史，包含在当前工作树中已删除的文件。从标准 Git LFS `objects` 目录建立归档，复制时校验对象长度和 SHA-256，恢复时重新从裸仓核对清单及对象内容。失败后应使用新的空路径重试，只有成功返回的恢复目录可用于后续对账。该工具不访问远程 LFS 服务。Gitea 专用测试仓和本机备用镜像只读扫描分别覆盖 11 与 337 个 refs，均未发现 LFS 引用。源仓全量 refs、LFS 对象获取及目标服务端读回仍需要正式切换对账。
 
 `plan-refs` 用源裸仓提交图证明快进，区分新增 refs、目标独有 refs、受保护历史 PR refs 与需阻塞复核的分歧或标签变化。它只输出预期旧 SHA 和候选 SHA，不执行推送。用 GitHub `1d76153b` / `1dc3658a` 和 Gitea `30223614` / `e1f4b053` 的精确对象创建临时裸仓，只核对 Main/Preview 时两者均可快进。尚未检查全部 refs 的祖先计划，也未授权更新实际镜像。
 
