@@ -1,14 +1,16 @@
 """Read, back up and verify Git data before moving a repository's authority."""
 
 import argparse
+from contextlib import ExitStack, contextmanager
 import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
 import re
 import stat
 import sys
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryFile
 
 from app.platform_adapter import CommandFailure, run
 
@@ -16,6 +18,11 @@ from app.platform_adapter import CommandFailure, run
 BUNDLE = "repository.bundle"
 MANIFEST = "manifest.json"
 OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+LFS_POINTER = re.compile(
+    rb"version https://(?:git-lfs|hawser)\.github\.com/spec/v1\n"
+    rb"(?:ext-[a-z0-9.-]+ [^\x00\r\n]+\n)*"
+    rb"oid sha256:([a-f0-9]{64})\nsize (0|[1-9][0-9]{0,18})\n"
+)
 
 
 class MigrationError(RuntimeError):
@@ -26,13 +33,14 @@ def git(folder, *args):
     return git_result(folder, *args).stdout
 
 
-def git_result(folder, *args, allowed=()):
+def git_result(folder, *args, allowed=(), input_file=None, text=True):
     command = ["git", "-c", "core.hooksPath=/dev/null", "-C", str(folder), *args]
     env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR") if key in os.environ}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0",
                GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", LANG="C")
     try:
-        result = run(command, env=env, timeout=240, check=False)
+        options = {"stdin": input_file} if input_file is not None else {}
+        result = run(command, env=env, timeout=240, check=False, text=text, **options)
     except CommandFailure:
         raise MigrationError("git operation failed: " + args[0]) from None
     if result.returncode != 0 and result.returncode not in allowed:
@@ -162,6 +170,130 @@ def restore(directory, destination):
     if inventory(destination) != saved:
         raise MigrationError("restored refs differ from the backup inventory")
     return {"restored": True, "refs": len(saved["refs"]), "bundle_sha256": record["bundle_sha256"]}
+
+
+def objects_batch(repo, objects, mode):
+    with TemporaryFile() as stream:
+        for oid in objects:
+            if not OBJECT_ID.fullmatch(oid):
+                raise MigrationError("invalid object ID in mirror inventory")
+            stream.write(oid.encode("ascii") + b"\n")
+        stream.seek(0)
+        return git_result(repo, "cat-file", mode, input_file=stream, text=False).stdout
+
+
+def lfs_inventory(repo):
+    """Read every reachable small Git blob without executing repository filters."""
+    snapshot = inventory(repo)
+    objects = git(repo, "rev-list", "--objects", "--all", "--no-object-names").splitlines()
+    listed = objects_batch(repo, objects, "--batch-check")
+    small = []
+    for row in listed.decode("ascii").splitlines():
+        fields = row.split()
+        if len(fields) != 3 or not fields[2].isdecimal():
+            raise MigrationError("mirror contains a missing or invalid Git object")
+        oid, kind, size = fields
+        if kind == "blob" and 0 < int(size) < 1024:
+            small.append(oid)
+    result = {}
+    for start in range(0, len(small), 512):
+        group = small[start:start + 512]
+        data = BytesIO(objects_batch(repo, group, "--batch"))
+        for oid in group:
+            fields = data.readline().split()
+            if (len(fields) != 3 or fields[0] != oid.encode("ascii") or fields[1] != b"blob"
+                    or not fields[2].isdigit() or not 0 < int(fields[2]) < 1024):
+                raise MigrationError("invalid Git blob stream")
+            size = int(fields[2])
+            payload = data.read(size)
+            if len(payload) != size or data.read(1) != b"\n":
+                raise MigrationError("truncated Git blob stream")
+            if payload.startswith((b"version https://git-lfs.github.com/spec/",
+                                   b"version https://hawser.github.com/spec/")):
+                pointer = LFS_POINTER.fullmatch(payload)
+                if not pointer:
+                    raise MigrationError("invalid or unsupported LFS pointer")
+                digest, length = pointer[1].decode("ascii"), int(pointer[2])
+                if digest in result and result[digest] != length:
+                    raise MigrationError("conflicting LFS lengths for the same object")
+                result[digest] = length
+        if data.read(1):
+            raise MigrationError("unexpected Git blob stream excess")
+    if inventory(repo) != snapshot:
+        raise MigrationError("mirror refs moved during LFS inventory")
+    return {"schema": 1, "git": snapshot, "objects": dict(sorted(result.items()))}
+
+
+@contextmanager
+def open_lfs_object(store, oid):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        root = os.open(store, flags)
+        stack.callback(os.close, root)
+        for part in (oid[:2], oid[2:4]):
+            root = os.open(part, flags, dir_fd=root)
+            stack.callback(os.close, root)
+        fd = os.open(oid, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise MigrationError("LFS object must be a regular file")
+            yield stream, info.st_size
+
+
+def copy_lfs_objects(source_store, destination_store, objects):
+    destination_store.mkdir(mode=0o700)
+    for oid, size in objects.items():
+        digest = hashlib.sha256()
+        destination = destination_store / oid[:2] / oid[2:4] / oid
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            with open_lfs_object(source_store, oid) as (source, actual_size):
+                if actual_size != size:
+                    raise MigrationError("LFS object size mismatch: " + oid)
+                with NamedTemporaryFile(dir=destination.parent) as target:
+                    remaining = size
+                    while remaining:
+                        data = source.read(min(remaining, 1024 * 1024))
+                        if not data:
+                            raise MigrationError("LFS object truncated: " + oid)
+                        target.write(data)
+                        digest.update(data)
+                        remaining -= len(data)
+                    if source.read(1) or digest.hexdigest() != oid:
+                        raise MigrationError("LFS object SHA-256 mismatch: " + oid)
+                    target.flush()
+                    os.link(target.name, destination)
+        except OSError:
+            raise MigrationError("LFS object unreadable: " + oid) from None
+
+
+def lfs_backup(repo, store, directory):
+    record = lfs_inventory(repo)
+    directory.mkdir(mode=0o700)
+    copy_lfs_objects(store, directory / "objects", record["objects"])
+    if inventory(repo) != record["git"]:
+        raise MigrationError("mirror refs moved during LFS backup")
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory) as stream:
+        json.dump(record, stream, sort_keys=True)
+        stream.flush()
+        os.link(stream.name, directory / MANIFEST)
+    return {"objects": len(record["objects"]), "bytes": sum(record["objects"].values())}
+
+
+def lfs_restore(repo, directory, destination):
+    manifest = directory / MANIFEST
+    if manifest.is_symlink() or not manifest.is_file():
+        raise MigrationError("LFS archive requires a complete manifest")
+    record = json.loads(manifest.read_text(encoding="utf-8"))
+    expected = lfs_inventory(repo)
+    if record != expected or any(type(size) is not int for size in record["objects"].values()):
+        raise MigrationError("LFS archive manifest does not match mirror")
+    objects = expected["objects"]
+    copy_lfs_objects(directory / "objects", destination, objects)
+    if inventory(repo) != expected["git"]:
+        raise MigrationError("mirror refs moved during LFS restore")
+    return {"restored": True, "objects": len(objects), "bytes": sum(objects.values())}
 
 
 def archive_provider(config, token_file, output):
@@ -396,6 +528,9 @@ def main(argv=None):
         ("backup", backup, ("mirror", "directory")),
         ("verify", verify, ("directory",)),
         ("restore", restore, ("directory", "new_bare_repository")),
+        ("lfs-inventory", lfs_inventory, ("mirror",)),
+        ("lfs-backup", lfs_backup, ("mirror", "object_store", "new_archive")),
+        ("lfs-restore", lfs_restore, ("mirror", "archive", "new_object_store")),
         ("metadata", archive_metadata, ("binding_json", "token_file", "new_archive")),
         ("review-metadata", archive_reviews, ("binding_json", "token_file", "new_archive", "pull")),
         ("metadata-dry-run", compare_metadata, ("source_archive", "target_archive", "identity_map")),
