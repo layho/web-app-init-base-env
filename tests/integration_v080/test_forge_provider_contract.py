@@ -1,0 +1,184 @@
+"""Real loopback TLS with synthetic repository data and fault injection."""
+
+from contextlib import contextmanager
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import ssl
+import subprocess
+from threading import Thread
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+from app import forge_provider as forge
+
+
+@pytest.fixture
+def local_forge(tmp_path, monkeypatch):
+    config = tmp_path / "openssl.cnf"
+    config.write_text("[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n"
+                      "[dn]\nCN=127.0.0.1\n[ext]\nsubjectAltName=IP:127.0.0.1\n")
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-config", str(config), "-keyout", str(key), "-out", str(cert)],
+                   check=True, timeout=15, capture_output=True)
+    requests = []
+    issues = []
+    modes = {"reads": [], "write": "disconnect"}
+
+    class Handler(BaseHTTPRequestHandler):
+        def reply(self, status, payload, **headers):
+            data = json.dumps(payload).encode()
+            self.send_response(status)
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            requests.append(("GET", self.path, self.headers.get("Authorization")))
+            if modes["reads"]:
+                code, headers = modes["reads"].pop(0)
+                return self.reply(code, {}, **headers)
+            path = urlsplit(self.path)
+            if path.path == "/api/v1/repos/isolated/sample":
+                return self.reply(200, {"full_name": "isolated/sample", "default_branch": "trunk"})
+            page = parse_qs(path.query).get("page", [])
+            if path.path.endswith("/issues") and page == ["1"]:
+                return self.reply(200, issues, Link='<https://other.invalid/>; rel="next"')
+            return self.reply(200, [])
+
+        def do_POST(self):
+            requests.append(("POST", self.path, self.headers.get("Authorization")))
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if modes["write"] == "rejected":
+                return self.reply(422, {})
+            row = {"number": 17, "state": "open", "user": {"login": "fixture-user"}, **payload}
+            issues.append(row)
+            if modes["write"] == "disconnect":
+                self.close_connection = True
+                return
+            if modes["write"] == "server-error":
+                return self.reply(503, {})
+            if modes["write"] == "unconfirmed":
+                return self.reply(200, row)
+            return self.reply(201, row)
+
+        def log_message(self, *_):
+            pass
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("no_proxy", "")
+    monkeypatch.setenv("NO_PROXY", "")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            binding = forge.Binding("isolated", "gitea", "isolated/sample", "preview",
+                                    "fixture-token", f"https://127.0.0.1:{server.server_port}")
+            client_tls = ssl.create_default_context(cafile=str(cert))
+            yield binding, client_tls, requests, modes
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+
+
+def test_lost_write_response_is_reconciled_by_read_without_a_second_post(local_forge):
+    binding, tls, requests, _ = local_forge
+    provider = forge.ForgeProvider(binding, forge.Credential(binding, "fixtureSecret"), tls=tls)
+    assert provider.repository() == forge.Repository(("isolated", "isolated/sample"), "trunk")
+    with pytest.raises(forge.ForgeError) as caught:
+        provider.create_issue_once("Acceptance", "Existing protocol marker")
+    assert caught.value.outcome == "unknown"
+    issues, next_page = provider.issues()
+    assert len(issues) == 1
+    assert issues[0].identity == ("isolated", "isolated/sample", "issue", 17)
+    assert issues[0].body == "Existing protocol marker"
+    assert issues[0].author == "fixture-user"
+    assert issues[0].url == binding.web_origin + "/isolated/sample/issues/17"
+    assert next_page == 2
+    assert provider.issues(page=next_page) == ((), None)
+    assert [request[0] for request in requests] == ["GET", "POST", "GET", "GET"]
+    assert all(auth == "token fixtureSecret" for _, _, auth in requests)
+    assert parse_qs(urlsplit(requests[-1][1]).query)["limit"] == ["30"]
+
+
+def test_redirect_scope_rate_limit_and_tls_fail_closed(local_forge):
+    binding, tls, requests, modes = local_forge
+    secret = forge.Credential(binding, "fixtureSecret")
+    for other in (replace(binding, instance="other"), replace(binding, environment="main"),
+                  replace(binding, repository="isolated/other")):
+        with pytest.raises(forge.ForgeError, match="credential_scope"):
+            forge.ForgeProvider(other, secret, tls=tls)
+    assert requests == []
+    with pytest.raises(forge.ForgeError, match="tls"):
+        forge.ForgeProvider(binding, secret, tls=ssl.create_default_context()).repository()
+    assert requests == []
+    provider = forge.ForgeProvider(binding, secret, tls=tls)
+    modes["reads"] = [(302, {"Location": binding.web_origin + "/unexpected"})]
+    with pytest.raises(forge.ForgeError, match="redirect"):
+        provider.repository()
+    assert len(requests) == 1
+    modes["reads"] = [(429, {"Retry-After": "120"})]
+    with pytest.raises(forge.ForgeError, match="rate_limited") as caught:
+        provider.repository()
+    assert caught.value.retry_at is not None and len(requests) == 2
+    modes["reads"] = [(503, {}), (429, {"Retry-After": "0"})]
+    assert provider.repository().default_branch == "trunk"
+    assert len(requests) == 5
+    modes["write"] = "rejected"
+    with pytest.raises(forge.ForgeError) as rejected:
+        provider.create_issue_once("Rejected", "Fixture")
+    assert rejected.value.outcome == "rejected" and rejected.value.status == 422
+    assert len(requests) == 6
+
+
+@pytest.mark.parametrize("mode, status", [("server-error", 503), ("unconfirmed", 200)])
+def test_unconfirmed_write_is_never_resent(local_forge, mode, status):
+    binding, tls, requests, modes = local_forge
+    modes["write"] = mode
+    provider = forge.ForgeProvider(binding, forge.Credential(binding, "fixtureSecret"), tls=tls)
+    with pytest.raises(forge.ForgeError) as caught:
+        provider.create_issue_once("Fixture", "Already applied by the fixture")
+    assert caught.value.outcome == "unknown" and caught.value.status == status
+    assert [row[0] for row in requests] == ["POST"]
+
+
+def test_github_uses_existing_proxy_and_budget_reservation(monkeypatch):
+    binding = forge.Binding("github-01", "github", "isolated/sample", "preview",
+                            "fixture-token", "https://github.com")
+    monkeypatch.setenv("BASE_GITHUB_PROXY", "http://127.0.0.1:7897")
+    monkeypatch.setenv("BASE_GITHUB_BUDGET_ENABLED", "true")
+    budget_calls = []
+    from app import github_budget
+
+    def host_budget(path, route, *, token, data):
+        budget_calls.append((route.rsplit("/", 1)[-1], data))
+        return {"admitted": True, "lease": "fixture"} if route.endswith("/reserve") else None
+
+    monkeypatch.setattr(github_budget, "credentials", lambda: ("fixture.sock", "fixture-budget"))
+    monkeypatch.setattr(github_budget, "request", host_budget)
+    provider = forge.ForgeProvider(binding, forge.Credential(binding, "fixtureSecret"), consumer="feedback")
+
+    @contextmanager
+    def connect(outbound, *, timeout):
+        assert outbound.host == "127.0.0.1:7897"
+        assert outbound.get_header("Host") == "api.github.com"
+        assert outbound.get_header("Authorization") == "Bearer fixtureSecret"
+        assert 0 < timeout <= 5
+        response = io.BytesIO(b"[]")
+        response.status = 200
+        response.headers = {}
+        yield response
+
+    monkeypatch.setattr(provider._opener, "open", connect)
+    assert provider.issues() == ((), None)
+    assert [operation for operation, _ in budget_calls] == ["reserve", "finish"]
+    assert budget_calls[0][1]["consumer"] == "feedback"

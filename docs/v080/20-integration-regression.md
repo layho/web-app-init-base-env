@@ -9,6 +9,21 @@
 | C2 会话与通知 | Unix Socket 上启动、停止和恢复真实 Agent Service，验证停机不可用、消息跨进程持久化、分页游标和已结束租约拒绝。两次独立通知进程共享临时 SQLite，验证结果未知持久化、凭据代次更新、重复入队去重和取消后不再投递。 | 通知发送端为模拟，未联系真实供应商。会话检测使用同一台宿主的隔离进程。 |
 | C3 生成应用 | 真实 app-init 生成器、独立 SQLite、应用健康入口、Git 追踪的业务模块保持、真实监听端口占用与避让、生成元数据与双环境规划。 | 双环境生成契约当前预期失败。未开通数据库实例、域名或公网路由。 |
 
+## C4 首批仓库服务适配
+
+基于 Preview `aedce9670ed52078a6642fd3bb805e38d02a2dc0`。新增 `app/forge_provider.py` 提供受信的实例、仓库、环境、凭据引用与 HTTPS origin 绑定，以及仓库读取、Issue 分页和单次 Issue 发送。GitHub 经既有 Clash 路由与预算。Gitea 兼容客户端直连已配置的 HTTPS origin；私有 CA 由受信装配入口传入。调用者仍须执行现有业务授权和协议验证。[C4 规范](https://github.com/layho/web-app-init-base-env/issues/310#issuecomment-7451645028) · [Gitea API](https://docs.gitea.com/development/api-usage/) · [GitHub Issue API](https://docs.github.com/en/rest/issues/issues)
+
+读请求限定重试次数、退避预算和单次连接超时，并尊重限流窗口。下一页和 Issue 链接依据原绑定生成。写调用至多发送一次；失败区分未发送、被拒绝和结果未知。接线方须复用业务 outbox 保存操作和可信身份，结果未知后先读取核对。关键读取直接请求 provider。
+
+| 调用面 | 现有入口与接线缺口 |
+| --- | --- |
+| Web 与反馈验收 | `app/github_budget.py`、`app/release_acceptance.py`、`app/feedback_delivery.py`。首批复用预算 transport，Web 写路径仍用现有实现，#313 验收幂等由原负责人处理。 |
+| Agent 与 MacCI | `deploy/agent_service/project.py` 的 `gh` 调用以及 `deploy/macci/runner.py` 的 REST/运行副本。待原负责人接线，并保留精确候选证据门禁。 |
+| 合并发布与更新器 | `deploy/macci/merge_preview.py`、`publish_main.py`、`deploy/macmini/manage.sh`。Git HTTPS/SSH 和安装副本仍使用原实现。 |
+| 派生安装、升级与制品 | `deploy/app-init/app_init.py`、`bootstrap.sh`、`upgrade_pr.py`、`upgrade_runtime_auto.py`。显式文件清单和宿主副本摘要须随实际接线更新，raw/codeload 和 Git 传输留待接入。 |
+
+macOS 命令 `TMPDIR=/private/tmp python -m pytest -q tests/integration_v080/test_forge_provider_contract.py tests/test_github_proxy.py tests/test_release_acceptance.py`，51 项通过。真实公开 GitHub 仓库经 Clash 读取成功，默认分支为 `main`。Gitea 契约由真实本机 TLS 与合成 API 测试，覆盖证书错误、重定向、429/503、响应丢失后读回和写后不重发。实际 Gitea 版本、认证和真实写路径仍待获准测试仓库验证。首批未切换生产消费者或安装运行时。
+
 ## 可复现命令
 
 在独立 worktree 中使用项目 Python 环境。浏览器测试需要本机 Playwright 与 Chromium，并先构建前端；缺少前提时 pytest 显示 skip。原生 Mac 测试在非 Darwin 平台显式 skip。正式 MacCI 继续使用既有无网络入口。
