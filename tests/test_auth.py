@@ -786,3 +786,45 @@ def test_active_refresh_spawn_error_returns_unavailable(client, monkeypatch, tmp
     assert response.status_code == 503
     assert response.json() == {"detail": "活跃PR同步进程启动失败"}
     assert sync_development_tasks.active_refresh_status()["reason"] == "WorkerStartFailed"
+
+
+@pytest.mark.parametrize("port", [18000, 19000, 25936])
+def test_direct_loopback_login_session_csrf_logout(client, monkeypatch, port):
+    monkeypatch.setenv("APP_ALLOW_LOCAL_DEV", "false")
+    origin = f"http://127.0.0.1:{port}"
+    with TestClient(app, base_url=origin, client=("127.0.0.1", 12345)) as local:
+        headers = {"Origin": origin}
+        credentials = {"username": "admin", "password": "A-very-strong-passphrase-123"}
+        response = local.post("/api/login", json=credentials, headers=headers)
+        assert response.status_code == 200
+        cookie = response.headers["set-cookie"].lower()
+        assert f"{COOKIE_NAME}_local_{port}=" in cookie
+        assert "secure" not in cookie and "httponly" in cookie and "samesite=strict" in cookie
+        assert local.get("/api/session").status_code == 200
+        assert client.get("/api/session").status_code == 401
+        payload = {"category": "bug", "message": "Local session regression"}
+        assert local.post("/api/v1/feedback", json=payload, headers=headers).status_code == 403
+        authorized = {**headers, "X-CSRF-Token": response.json()["csrf_token"]}
+        assert local.post("/api/v1/feedback", json=payload, headers={**authorized, "Origin": "https://webapp.example"}).status_code == 403
+        assert local.post("/api/v1/feedback", json=payload, headers=authorized).status_code == 200
+        assert local.post("/api/logout", headers=authorized).status_code == 200
+        assert local.get("/api/session").status_code == 401
+
+
+@pytest.mark.parametrize("peer,base,headers", [
+    ("192.0.2.1", "http://127.0.0.1:18000", {}),
+    ("127.0.0.1", "http://127.0.0.1:18000", {"X-Forwarded-For": "127.0.0.1"}),
+    ("127.0.0.1", "http://127.0.0.1:18000", {"Forwarded": "for=127.0.0.1"}),
+    ("127.0.0.1", "http://127.0.0.1:18000", {"CF-Connecting-IP": "192.0.2.1"}),
+    ("127.0.0.1", "http://127.0.0.1:18000", {"Host": "127.0.0.1:19000"}),
+    ("127.0.0.1", "https://webapp.example", {"Host": "127.0.0.1:18000"}),
+    ("127.0.0.1", "http://webapp.example:18000", {}),
+])
+def test_loopback_origin_not_granted_to_remote_proxy_or_wrong_listener(client, monkeypatch, peer, base, headers):
+    monkeypatch.setenv("APP_ALLOW_LOCAL_DEV", "false")
+    with TestClient(app, base_url=base, client=(peer, 12345)) as other:
+        response = other.post("/api/login", json={
+            "username": "admin", "password": "A-very-strong-passphrase-123",
+        }, headers={**headers, "Origin": "http://127.0.0.1:18000"})
+        assert response.status_code == 403
+        assert "set-cookie" not in response.headers
