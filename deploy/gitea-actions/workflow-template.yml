@@ -1,0 +1,77 @@
+# Reusable Gitea Actions exact-candidate CI (verified 2026-12-07).
+name: v080-deep
+on:
+  push:
+    branches: [ci-deep, ci-deep-fail]
+
+env:
+  BASE_REPO: layho/v080-gitea-contract-test
+  SRC_PREVIEW: preview-src
+  SRC_MAIN: main-src
+
+jobs:
+  exact-candidate:
+    runs-on: host
+    timeout-minutes: 45
+    steps:
+      - name: Fetch exact head/base and build the merge tree (loopback only)
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY%%/*}"
+          rm -rf work && mkdir -p work && cd work
+          git init -q repo && cd repo
+          git remote add base "http://${owner}:${{ secrets.GITHUB_TOKEN }}@127.0.0.1:3000/${BASE_REPO}.git"
+          git fetch -q --no-tags base "$SRC_PREVIEW" "$SRC_MAIN"
+          HEAD_SHA=$(git rev-parse "base/$SRC_PREVIEW")
+          BASE_SHA=$(git rev-parse "base/$SRC_MAIN")
+          git config user.email ci@127.0.0.1 && git config user.name ci
+          git checkout -q -B merge-candidate "$BASE_SHA"
+          if ! git merge --no-ff --no-edit "$HEAD_SHA" > merge.log 2>&1; then
+            echo "merge conflict: the exact candidate cannot be tested as a merge object"
+            cat merge.log
+            exit 1
+          fi
+          MERGE_SHA=$(git rev-parse HEAD)
+          TREE=$(git rev-parse "HEAD^{tree}")
+          echo "head=$HEAD_SHA base=$BASE_SHA merge=$MERGE_SHA tree=$TREE"
+          test "$(git rev-list --parents -n1 HEAD | wc -w)" -eq 3
+          test "$(git rev-parse "HEAD^1")" = "$BASE_SHA"
+          test "$(git rev-parse "HEAD^2")" = "$HEAD_SHA"
+          git merge-base --is-ancestor "$BASE_SHA" HEAD
+          git merge-base --is-ancestor "$HEAD_SHA" HEAD
+          echo "MERGE_SHA=$MERGE_SHA" >> "$GITHUB_ENV"
+          echo "HEAD_SHA=$HEAD_SHA" >> "$GITHUB_ENV"
+          echo "BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
+          git archive --format=tar --output=../context.tar "$MERGE_SHA"
+          tar -tf ../context.tar | grep -q '^requirements.txt$'
+          tar -tf ../context.tar | grep -q '^tests/test_'
+      - name: Reuse the MacCI image definition (same Dockerfile, cached layers)
+        run: |
+          set -euo pipefail
+          cd work
+          rm -rf context && mkdir context && tar -xf context.tar -C context
+          cp /Users/layho/Projects/codex-dev/.v080-lead/repo/deploy/macci/runner.py /tmp/runner.py
+          python3 - <<'PY'
+          import ast
+          tree = ast.parse(open("/tmp/runner.py").read())
+          value = None
+          for node in tree.body:
+              if isinstance(node, ast.Assign) and any(
+                      isinstance(t, ast.Name) and t.id == "DOCKERFILE" for t in node.targets):
+                  value = ast.literal_eval(node.value)
+          assert value, "MacCI Dockerfile definition missing"
+          open("context/Dockerfile", "w").write(value)
+          PY
+          docker build --network host -f context/Dockerfile -t "ci-deep:${MERGE_SHA}" context
+      - name: Offline full backend + frontend build (--network none, exact merge image)
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --pids-limit 256 --memory 3g --cpus 2 \
+            -e DATABASE_URL=sqlite:////tmp/macmini-ci.sqlite3 \
+            "ci-deep:${MERGE_SHA}"
+      - name: Failure path (opt-in branch)
+        if: contains(github.ref_name, 'fail')
+        run: |
+          echo "forced failure for the failure-path verification"
+          exit 1

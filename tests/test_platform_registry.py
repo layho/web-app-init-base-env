@@ -59,3 +59,15 @@ def test_fixture_covers_registered_files():
     expected = json.loads(FIXTURE.read_text())
     actual = scan()
     assert set(expected) == set(actual), "fixture files differ from the scanned tree"
+
+
+def test_actions_client_is_read_only_and_provider_scoped():
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location(
+        "actions_client", Path(__file__).resolve().parents[1] / "deploy/gitea-actions/actions_client.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    source = Path(module.__file__).read_text()
+    assert '"POST"' not in source and '"DELETE"' not in source and '"PUT"' not in source
+    assert module._config  # provider-scoped through the environment
