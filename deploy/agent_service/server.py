@@ -52,6 +52,7 @@ HOST_ROUTES = {
     ("POST", "/v1/execution/sessions/checkpoint"): ("executor", sessions.checkpoint_remote, ("id", "generation", "lease", "stage", "summary", "workspace", "next_action", "external_wait", "side_effects", "acceptance")),
     ("POST", "/v1/execution/sessions/finish"): ("executor", sessions.finish_remote, ("id", "generation", "lease", "outcome", "summary")),
     ("POST", "/v1/execution/sessions/message"): ("executor", sessions.message_remote, ("id", "generation", "lease", "role", "kind", "summary")),
+    ("POST", "/v1/execution/history"): ("application", execution.history, ("limit",)),
     ("POST", "/v1/execution/sessions/messages"): ("application", sessions.messages_remote, ("execution", "after", "limit")),
     ("GET", "/v1/execution/sessions"): ("application", sessions.activity, ()),
     ("POST", "/v1/execution/sessions/takeover"): ("application", sessions.takeover_summary, ("execution",)),

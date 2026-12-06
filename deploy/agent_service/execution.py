@@ -831,3 +831,23 @@ def superseded_check(db, principal, task, job):
            WHERE e.project=? AND e.environment=? AND e.task=? AND e.id>? LIMIT 1""",
         (principal.project, principal.environment, task, job),
     ).fetchone() is not None
+
+
+def history(db, principal, limit=50):
+    """Read-only execution records for the application's own project.
+
+    Returns the real rows (never fabricated); a project with no executions
+    answers an empty list, which is honest data, not a failure."""
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ServiceError(400, "invalid history limit")
+    rows = db.execute(
+        """SELECT e.id, e.task, e.state, e.agent, e.reason, e.session, e.generation
+           FROM executions e
+           WHERE e.project=? AND e.environment=?
+           ORDER BY e.id DESC LIMIT ?""",
+        (principal.project, principal.environment, limit),
+    ).fetchall()
+    return [{"execution": row["id"], "task": row["task"], "state": row["state"],
+             "agent": row["agent"], "reason": row["reason"],
+             "session": row["session"], "generation": row["generation"]}
+            for row in rows]
