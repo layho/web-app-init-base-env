@@ -85,6 +85,13 @@ macOS 15.7.4 arm64，Python 3.12.16，Node 25.8.1。离线 npm 安装、前端�
 
 另外用暂存文件生成无 `.git` 的 Git 归档，单独运行新增套件，结果为 12 通过、3 个严格预期失败、1 跳过（归档不含构建产物）。该次归档运行验证了 app-init 临时来源仓库路径；浏览器测试已在前一轮有产物的独立 worktree 通过。
 
+## Review 后补测
+
+以 #452 的 Preview 合并提交 `aedce9670ed52078a6642fd3bb805e38d02a2dc0` 为基线，运行 `TMPDIR=/private/tmp python -m pytest -q tests/integration_v080 tests/test_deploy_script.py tests/test_sessions.py`，本机 50 通过、4 个严格预期失败。
+
+- 用真实 macOS Bash 执行更新器的 rollback、依赖恢复和 curl 健康门禁。隔离临时仓库中的 Git ref、前端构建 SHA 与 Python 代次恢复到上一版本，失败候选被保留并产生回滚成功事件。服务重启为可观察的本地钩子，HTTP 前端响应读取实际已恢复的文件。
+- 用真实隔离 Agent Service 验证活动租约拒绝接管，进程重启后仍保留公开检查点、下一动作、待对账副作用和分页消息。第 4 个预期失败单独约束缺失旧 HEAD 时仍返回接管就绪的问题。[#124 复现记录](https://github.com/layho/web-app-init-base-env/issues/124#issuecomment-7451473818)
+
 ## 已复现缺陷和接手人
 
 以下为严格预期失败。其它异常应作为失败暴露。修复进入测试基线后，撤掉对应标记并保留断言。
