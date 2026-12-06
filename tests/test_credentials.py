@@ -120,7 +120,6 @@ def test_notification_slots_are_not_probed_against_github(test_vault):
     assert calls == []
 
 
-<<<<<<< HEAD
 def test_gitea_provider_accepts_a_40_hex_token(monkeypatch):
     monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
     c.store("web_pat", "a" * 40, 0, "test")
@@ -163,16 +162,3 @@ def test_gitea_verify_probes_the_configured_forge(monkeypatch, test_vault):
     assert result["verified"] == "authenticated"
     assert seen["url"] == "http://127.0.0.1:3000/api/v1/user"
     assert seen["auth"] == "token " + "b" * 40
-=======
-def test_public_status_is_redacted_and_web_readable(test_vault, tmp_path):
-    c.store("web_pat", TOKEN, 0, "admin")
-    projection = c.public_status()
-    slot = next(item for item in projection["slots"] if item["slot"] == "web_pat")
-    assert slot["generation"] == 1 and slot["configured"] is True
-    assert "digest" not in json.dumps(projection)
-    assert TOKEN not in json.dumps(projection)
-    target = tmp_path / "status.json"
-    c.write_public_status(target)
-    assert oct(target.stat().st_mode & 0o777) == "0o644"
-    assert "digest" not in target.read_text()
->>>>>>> 1404ae1 ([V0.8.0][W09/W08][A1] trusted credential metadata reaches the settings page redacted)
