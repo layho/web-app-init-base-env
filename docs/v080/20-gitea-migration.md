@@ -62,4 +62,22 @@
 
 - GitHub connector 无法访问本地 Gitea；Gitea = 本机服务，外部只能经 `https://git.layho.com`（Cloudflare 隧道）访问。
 - 协作最小路径（待接通验证）：为外部 Agent 建独立 Gitea 用户 + 最小 scope token（repo:issue/PR/comment 读写），仅限指定仓库；操作记录留存 #310/#313。
+
+## Gitea 启用维护窗口
+
+以下顺序只在已确认的停写窗口执行。旧端 GitHub 数据保留，配置切换由各现有可信入口完成。
+
+1. 先完成隔离应用的真实 Agent 领取、PR、正式 MacCI、Preview 运行 SHA、业务验收和隔离 Main，保留精确候选四元组。部署链各端仍依赖 GitHub 时暂停切换，继续隔离验证。
+2. 暂停源端自动领取、写回、合并和发布，确认运行任务暂停在已保存检查点。停写后重采 Active Issue/PR、源与目标 HEAD、任务身份映射及在途状态。保存应用配置、数据库和裸库备份及恢复验证。本窗口只转移日常需要的 refs；既有审批与测试回执保留原始身份和关联 SHA，旧回执不写入新 Forge 的正式状态。
+3. 生成精确授权清单，仅列 Main、Preview 和同仓库在途分支。核对清单中的仓库、旧 ref、新 ref 和摘要。目标仓须保持无其他写入方，目标凭据只向本机 Gitea 回环提供。计划过期后重新生成，保持禁止强推和删除。
+
+```sh
+python -m scripts.forge_cutover plan SOURCE_BARE TARGET_BARE http://127.0.0.1:3000/OWNER/REPO.git NEW_PLAN_JSON refs/heads/main refs/heads/preview EXPLICIT_ACTIVE_REF
+python -m scripts.forge_cutover apply SOURCE_BARE PLAN_JSON APPROVED_PLAN_SHA256 GITEA_TOKEN_FILE GITEA_ACCOUNT
+```
+
+脚本在干净临时裸库中拉取精确对象，先只读确认目标旧值，再让 Git 检查实际推送协商返回的旧值，通过一次普通原子推送更新所列 refs 并读回。返回 `already_applied` 表示目标已经等于计划。结果未知时保留清单并只读对账，禁止盲目重试。实机演练使用专用仓的两个临时分支，原子创建、重复执行与快进均通过。
+
+4. 通过已有安装/运行时配置接口切换 Agent、Web、MacCI、Preview 更新器和 Main 发布器，逐一核对可信接口和运行配置，再启用唯一 Gitea 调度写入端。用已映射任务实测登录、领取、真实回执和部署 SHA。此处需要 A/B 的实际配置契约和可信部署材料；ref 工具的成功只确认 Git refs。
+5. 验证未通过时先暂停 Gitea 写入端并保存任何新工作。只有在新写入、在途 PR 及实际运行候选全部对账后，才用既有可信入口恢复旧配置和唯一源端调度。保留目标 refs 和历史，生产回滚不靠逆向改写 Git 历史。
 - 未接通前 GitHub 协作记录保留，任务不失联。
