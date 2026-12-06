@@ -5,6 +5,9 @@ import json
 import socket
 
 
+MAX_BODY = 64 * 1024
+
+
 class ServiceUnavailable(RuntimeError):
     pass
 
@@ -26,15 +29,27 @@ class Connection(http.client.HTTPConnection):
         self.sock.connect(str(self.path))
 
 
-def request(path, route, *, token=None, data=None, allow_list=False):
+def request(path, route, *, token=None, data=None, allow_list=False, method=None):
     connection = Connection(path)
     try:
         headers = {"Authorization": f"Bearer {token}"} if token else {}
-        if data is None:
+        if method not in (None, "GET", "POST", "PUT"):
+            raise ValueError("unsupported Agent Service method")
+        encoded = None if data is None else json.dumps(data, ensure_ascii=True)
+        if encoded is not None and len(encoded.encode()) > MAX_BODY:
+            # Refuse before writing: a streaming server closes early on an
+            # oversized body, so a local 413 keeps the error semantics clear.
+            raise RequestError(413, "request too large")
+        if method == "PUT":
+            if encoded is None:
+                raise ValueError("PUT requires a JSON body")
+            headers["Content-Type"] = "application/json"
+            connection.request("PUT", route, encoded, headers=headers)
+        elif encoded is None:
             connection.request("GET", route, headers=headers)
         else:
             headers["Content-Type"] = "application/json"
-            connection.request("POST", route, json.dumps(data, ensure_ascii=True), headers=headers)
+            connection.request("POST", route, encoded, headers=headers)
         reply = connection.getresponse()
         raw = reply.read(4 * 1024 * 1024)
         if reply.status != 200:

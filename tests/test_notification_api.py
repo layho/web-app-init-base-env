@@ -187,7 +187,7 @@ def test_subscription_write_forwards_and_degrades(client, monkeypatch):
     seen = {}
 
     def call(scope, endpoint, data=None, **kwargs):
-        seen.update(scope=scope, endpoint=endpoint, data=data)
+        seen.update(scope=scope, endpoint=endpoint, data=data, method=kwargs.get("method"))
         return {"event": "macci_failed", "enabled": True, "digest": False}
 
     monkeypatch.setattr("app.agent_pool.call", call)
@@ -196,6 +196,7 @@ def test_subscription_write_forwards_and_degrades(client, monkeypatch):
     assert response.status_code == 200
     assert seen["endpoint"] == "notifications/subscriptions"
     assert seen["data"]["quiet_start"] == 1320 and seen["data"]["digest_hour"] == 8
+    assert seen["method"] == "PUT"
 
 
 def test_channel_register_and_test_forward(client, monkeypatch):
@@ -205,7 +206,7 @@ def test_channel_register_and_test_forward(client, monkeypatch):
     calls = []
 
     def call(scope, endpoint, data=None, **kwargs):
-        calls.append((endpoint, data))
+        calls.append((endpoint, data, kwargs.get("method")))
         return {"ok": True}
 
     monkeypatch.setattr("app.agent_pool.call", call)
@@ -215,9 +216,9 @@ def test_channel_register_and_test_forward(client, monkeypatch):
     assert response.status_code == 200
     tested = client.post("/api/notifications/channels/test?channel=wecom", headers=headers)
     assert tested.status_code == 200
-    assert calls[0][0] == "notifications/channels"
+    assert calls[0][0] == "notifications/channels" and calls[0][2] == "PUT"
     assert calls[0][1]["channel"] == "wecom" and calls[0][1]["config"]["recipients"] == ["layho"]
-    assert calls[1][0] == "notifications/channels/test"
+    assert calls[1][0] == "notifications/channels/test" and calls[1][2] is None
 
 
 def test_sessions_cursor_and_messages_proxy(client, monkeypatch):

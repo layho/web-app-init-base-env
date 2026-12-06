@@ -147,10 +147,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.run_request()
 
+    def do_PUT(self):
+        self.run_request()
+
     def run_request(self):
         try:
             body = {}
-            if self.command == "POST":
+            if self.command in {"POST", "PUT"}:
                 lengths = self.headers.get_all("Content-Length", [])
                 if (len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal()
                         or len(lengths[0]) > 6 or self.headers.get("Transfer-Encoding") is not None):
