@@ -111,6 +111,15 @@ class TestCandidate:
 
 
 @dataclass(frozen=True)
+class GiteaPullParents:
+    identity: tuple[str, str, str, int]
+    head_ref: str
+    base_ref: str
+    head: str
+    base: str
+
+
+@dataclass(frozen=True)
 class CommitStatus:
     context: str
     state: str
@@ -214,10 +223,10 @@ class ForgeProvider:
             raise ForgeError("invalid_response")
         return tuple(self._commit_status(row) for row in raw)
 
-    def archive_branch(self, branch):
+    def archive_branch(self, branch, *, deadline=None):
         if not _branch(branch):
             raise ValueError("invalid archive branch")
-        raw, _ = self._request("/branches/" + quote(branch, safe=""))
+        raw, _ = self._request("/branches/" + quote(branch, safe=""), deadline=deadline)
         row = _fields(raw)
         commit = _fields(row.get("commit"))
         sha = commit.get("id" if self.binding.kind == "gitea" else "sha")
@@ -336,6 +345,40 @@ class ForgeProvider:
         self._verify_candidate_ref(head_branch, head_sha, deadline)
         self._verify_candidate_ref(base_branch, base_sha, deadline)
         return TestCandidate((self.binding.instance, repo, "pull", number), head_sha, base_sha, merge_sha, tree)
+
+    def gitea_pull_parents(self, number, base_branch):
+        """Authorize no writes; resolve what MacCI must fetch and test locally."""
+        if self.binding.kind != "gitea":
+            raise ForgeError("capability_unavailable")
+        if type(number) is not int or number <= 0 or not _branch(base_branch):
+            raise ValueError("invalid pull request or base branch")
+        deadline = time.monotonic() + REQUEST_BUDGET_SECONDS
+        raw, _ = self._request(f"/pulls/{number}", deadline=deadline)
+        pull = _fields(raw)
+        head, base = (_fields(pull.get(side)) for side in ("head", "base"))
+        repo = self.binding.repository
+        if (type(pull.get("number")) is not int or pull["number"] != number
+                or pull.get("state") != "open" or pull.get("merged") is not False
+                or pull.get("draft") is not False or pull.get("mergeable") is not True
+                or base.get("ref") != base_branch or not _branch(head.get("ref"))
+                or head["ref"] == base_branch or not _sha(head.get("sha"))
+                or any(_fields(side.get("repo")).get("full_name") != repo for side in (head, base))):
+            raise ForgeError("candidate_unavailable")
+        # The PR's base SHA may lag the target branch. Use the actual current
+        # target, and let MacCI revalidate both fetched parents before testing.
+        try:
+            base_sha = self.archive_branch(base_branch, deadline=deadline)
+            head_sha = self.archive_branch(head["ref"], deadline=deadline)
+        except ForgeError as error:
+            if error.code == "not_found":
+                raise ForgeError("candidate_changed") from None
+            raise
+        if head_sha != head["sha"]:
+            raise ForgeError("candidate_changed")
+        if head_sha == base_sha:
+            raise ForgeError("candidate_unavailable")
+        return GiteaPullParents((self.binding.instance, repo, "pull", number), head["ref"], base_branch,
+                                head_sha, base_sha)
 
     def _verify_candidate_ref(self, branch, sha, deadline):
         try:
