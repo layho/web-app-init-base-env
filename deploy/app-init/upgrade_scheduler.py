@@ -127,6 +127,49 @@ def record(repo, mode, target, app_sha, state, **extra):
     return item
 
 
+def approvals_path():
+    return ROOT / "approved-review.json"
+
+
+def approved_review(repo, target):
+    """Operator-approved review paths for exactly this repository and target.
+
+    Approvals are scoped to the target sha so a later release can never reuse
+    an approval granted for different content."""
+    try:
+        data = json.loads(approvals_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    entry = data.get("repositories", {}).get(repo) if isinstance(data, dict) else None
+    paths = entry.get("targets", {}).get(target) if isinstance(entry, dict) else None
+    return tuple(item for item in paths if isinstance(item, str)) if isinstance(paths, list) else ()
+
+
+def approve(repo, target, path):
+    """Record an explicit operator review for one host path and target."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        raise ValueError("invalid repository")
+    if not re.fullmatch(r"[0-9a-f]{40}", target):
+        raise ValueError("invalid target sha")
+    if not isinstance(path, str) or not path or ".." in path or path.startswith("/"):
+        raise ValueError("invalid review path")
+    private_root()
+    with lock("registry.lock"):
+        try:
+            data = json.loads(approvals_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        data.setdefault("schema", 1)
+        repositories = data.setdefault("repositories", {})
+        entry = repositories.setdefault(repo, {"targets": {}})
+        targets = entry.setdefault("targets", {})
+        paths = set(targets.get(target, []))
+        paths.add(path)
+        targets[target] = sorted(paths)
+    write_json(approvals_path(), data)
+    return {"repository": repo, "target": target, "path": path}
+
+
 def tick_app(repo, entry, target, force=False):
     mode = entry["mode"]
     auto_merge.deny("not_checked")
@@ -203,7 +246,8 @@ def tick_app(repo, entry, target, force=False):
             extra = {k: previous[k] for k in ("pr_url", "review_count", "legacy_base") if k in previous}
             return record(repo, mode, target, app_sha, previous["state"], **extra)
         result = upgrade.coordinate(repo, entry.get("legacy_base"), True, expected_target=target,
-                                    expected_app=app_sha)
+                                    expected_app=app_sha,
+                                    approved_review=approved_review(repo, target))
         state = result["state"]
         if state == "existing_pr":
             pr = result["pr"]
@@ -288,12 +332,19 @@ def main():
     t = sub.add_parser("tick")
     t.add_argument("--force", action="store_true")
     sub.add_parser("list")
+    ap = sub.add_parser("approve")
+    ap.add_argument("--repo", required=True)
+    ap.add_argument("--target", required=True)
+    ap.add_argument("--path", action="append", required=True)
     args = parser.parse_args()
     try:
         if args.command == "register":
             register(args.repo, args.mode, args.legacy_base, if_absent=args.if_absent)
         elif args.command == "tick":
             tick(args.force)
+        elif args.command == "approve":
+            for path in args.path:
+                print(json.dumps(approve(args.repo, args.target, path), ensure_ascii=False))
         else:
             private_root()
             print(json.dumps(registry(), ensure_ascii=False, indent=2))
