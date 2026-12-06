@@ -109,7 +109,15 @@ class Forge:
     def __init__(self, repo, *, budget_connection=None):
         self.repo = repository(repo)
         self.owner = self.repo.split("/", 1)[0]
-        self.remote = f"https://github.com/{self.repo}.git"
+        provider = os.getenv("APP_FORGE_PROVIDER", "").strip().lower()
+        base = os.getenv("APP_FORGE_BASE_URL", "https://api.github.com").strip().rstrip("/")
+        if provider not in {"github", "gitea"}:
+            provider = "gitea" if "gitea" in base.lower() else "github"
+        if provider == "gitea":
+            root = base[:-len("/api/v1")] if base.endswith("/api/v1") else base
+            self.remote = f"{root}/{self.repo}.git"
+        else:
+            self.remote = f"https://github.com/{self.repo}.git"
         self.budget_connection = budget_connection
 
     def api(self, path, *fields):
