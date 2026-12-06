@@ -37,7 +37,7 @@ class Forge:
     lose_reply: bool = False
     push_count: int = 0
 
-    def api(self, path, data=None):
+    def api(self, path, data=None, **_budget):
         if path.startswith("/branches/"):
             branch = path.split("/")[-1]
             return {"commit": {"sha": git(self.bare, "rev-parse", f"refs/heads/{branch}")}}

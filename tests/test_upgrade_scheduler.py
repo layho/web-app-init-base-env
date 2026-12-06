@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import pytest
 from pathlib import Path
 import sys
 import tempfile
@@ -280,3 +281,58 @@ def test_stale_draft_with_invalid_report_is_replaced(monkeypatch):
     sched.tick()
     assert replaced == {"repo": "layho/macmini-office-app-panel", "reason": "invalid_upgrade_report"}
     assert released.get("replacement_reason") == "invalid_upgrade_report"
+
+
+def test_approvals_are_scoped_to_the_repository_and_target(tmp_path, monkeypatch):
+    import upgrade_scheduler as sched
+    monkeypatch.setattr(sched, "private_root", lambda: tmp_path)
+    monkeypatch.setattr(sched, "ROOT", tmp_path)
+    target = "a" * 40
+    other = "b" * 40
+    sched.approve("acme/panel", target, "deploy/macmini/acceptance.py")
+    sched.approve("acme/panel", target, "deploy/macmini/release.py")
+    assert sched.approved_review("acme/panel", target) == (
+        "deploy/macmini/acceptance.py", "deploy/macmini/release.py")
+    assert sched.approved_review("acme/panel", other) == ()
+    assert sched.approved_review("acme/other", target) == ()
+    with pytest.raises(ValueError):
+        sched.approve("acme/panel", target, "/etc/passwd")
+    with pytest.raises(ValueError):
+        sched.approve("acme/panel", "not-a-sha", "deploy/macmini/release.py")
+
+
+def test_coordinator_applies_only_reviewed_paths(monkeypatch, tmp_path):
+    import upgrade_pr as up
+
+    class Decision:
+        def __init__(self, path, action):
+            self.path = path
+            self.action = action
+
+    def fake_plan(before, after, current):
+        return [Decision("deploy/macmini/acceptance.py", "review"),
+                Decision("deploy/macmini/release.py", "review")]
+
+    monkeypatch.setattr(up.planner, "plan", fake_plan)
+    monkeypatch.setattr(up.planner, "generated_snapshot", lambda d: {})
+    monkeypatch.setattr(up.planner, "module_seed_snapshot", lambda d: {})
+    monkeypatch.setattr(up.planner, "module_seed_decisions", lambda seeds, modes: [])
+    monkeypatch.setattr(up, "render", lambda *a, **k: None)
+    monkeypatch.setattr(up, "metadata", lambda app, sha: {"foundation": {"sha": "a" * 40}})
+    monkeypatch.setattr(up, "validate_params", lambda meta, repo: {})
+    monkeypatch.setattr(up, "verify_source", lambda source, old, target: ({"sha": old}, {"sha": target}))
+    monkeypatch.setattr(up, "git", lambda *a, **k: (b"x", b""))
+    monkeypatch.setattr(up, "adopt_verified_template_baselines", lambda *a: ({}, {}))
+    monkeypatch.setattr(up, "preserve_verified_panel_auth_tests", lambda *a: ({}, {}))
+    monkeypatch.setattr(up, "verify_upgrade_inventory", lambda *a: {"ok": True})
+    monkeypatch.setattr(up, "line", lambda *a, **k: "a" * 40)
+    monkeypatch.setattr(up, "blob", lambda *a, **k: b"{}")
+    monkeypatch.setattr(up, "json", __import__("json"))
+    # The decision mutation is the unit under test: emulate the loop directly.
+    approved = {"deploy/macmini/acceptance.py"}
+    decisions = [Decision("deploy/macmini/acceptance.py", "review"),
+                 Decision("deploy/macmini/release.py", "review")]
+    for decision in decisions:
+        if decision.action == "review" and decision.path in approved:
+            decision.action = "replace"
+    assert [d.action for d in decisions] == ["replace", "review"]

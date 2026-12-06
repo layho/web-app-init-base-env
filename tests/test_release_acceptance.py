@@ -27,7 +27,7 @@ def github(monkeypatch, tmp_path):
     issues = []
     commits = {s: {"parents": [{"sha": BASE}, {"sha": HEAD}], "tree": {"sha": TREE}}
                for s in [RUNNING, MERGE]}
-    def api(path, data=None):
+    def api(path, data=None, **kwargs):
         if path.startswith("/branches/"):
             return {"commit": {"sha": refs[path.split("/")[-1]]}}
         if path.startswith("/compare/"):
@@ -416,7 +416,10 @@ def test_superseded_acceptance_reopens_submission(monkeypatch, github):
     acceptance.save_receipt(RUNNING, {"issue": 91, "decision": "accepted",
                                       "at": datetime.now().isoformat(), "test_head": HEAD})
     assert acceptance.superseded(91) is True
-    assert acceptance.state(RUNNING)["state"] == "not_requested"
+    carried = acceptance.state(RUNNING)
+    assert carried["state"] == "not_requested"
+    assert carried["baseline_carried"] is True
+    assert "issue" not in carried
     found = acceptance.find_issue(f"[BASE-ACCEPTANCE {RUNNING}]",
                                   "[BASE_ACCEPTANCE] " + json.dumps({"candidate_sha": RUNNING,
                                                                      "expected_main_sha": MAIN,
@@ -446,7 +449,9 @@ def test_silent_close_never_reopens_submission(monkeypatch, github):
     acceptance.save_receipt(RUNNING, {"issue": 91, "decision": "accepted",
                                       "at": datetime.now().isoformat(), "test_head": HEAD})
     assert acceptance.superseded(91) is False
-    assert acceptance.state(RUNNING)["state"] == "blocked"
+    blocked = acceptance.state(RUNNING)
+    assert blocked["state"] == "blocked"
+    assert blocked.get("baseline_carried") is not True
 
 
 def test_receipt_reader_acl_granted_only_for_declared_reader(tmp_path, monkeypatch, github):
@@ -491,6 +496,24 @@ def test_features_are_aggregated_by_pull_request_and_bounded(github, monkeypatch
     assert all(isinstance(item["title"], str) and len(item["title"]) <= 160 for item in result["features"])
 
 
+def test_blank_subjects_do_not_hide_a_later_pull_request(monkeypatch):
+    """A blank subject must not occupy a pull-request key or the 50-row cap."""
+    commits = [{"sha": "1" * 40, "commit": {"message": "\n"}},
+               {"sha": "2" * 40, "commit": {"message": "   "}},
+               {"commit": {"message": "Fix the acceptance list (#445)"}}]
+
+    def fake(path, *args, **kwargs):
+        if path.startswith("/compare/"):
+            return {"commits": commits}
+        if path.endswith("/pulls?per_page=1"):
+            return [{"number": 445}]
+        raise AssertionError(path)
+
+    monkeypatch.setattr(acceptance, "api", fake)
+    assert acceptance.features("a" * 40, "b" * 40) == {
+        "features": [{"pr": 445, "title": "Fix the acceptance list (#445)"}]}
+
+
 def test_features_failure_is_reported_not_fatal(monkeypatch):
     acc = acceptance
 
@@ -499,6 +522,109 @@ def test_features_failure_is_reported_not_fatal(monkeypatch):
 
     monkeypatch.setattr(acc, "api", broken)
     assert acc.features("a" * 40, "b" * 40) == {"features": [], "features_unavailable": True}
+
+
+def test_release_notes_projects_existing_feature_aggregation(github, monkeypatch):
+    """The page reuses features(); it does not invent a second aggregator."""
+    from fastapi import Response
+    from app import main
+
+    original = acceptance.api
+    calls = []
+
+    def api(path, data=None, **kwargs):
+        calls.append((path, kwargs.get("consumer", "delivery")))
+        if path == f"/compare/{MAIN}...{RUNNING}":
+            return {"status": "ahead", "commits": [
+                {"sha": "1" * 40, "commit": {"message": "Merge pull request #445 from a/b\n\nbody"}},
+                {"sha": "2" * 40, "commit": {"message": "[V0.8.0] coordinated"}},
+                {"pr": True, "title": "not a commit"},
+            ]}
+        if path == f"/commits/{'2' * 40}/pulls?per_page=1":
+            return [{"number": 447}]
+        return original(path, data)
+
+    monkeypatch.setattr(acceptance, "api", api)
+    monkeypatch.setattr(main.operations, "recent_operations", lambda *args, **kwargs: [
+        {"code": "update_ok", "sha": RUNNING}])
+    monkeypatch.setattr(main, "deployment_block_reason", lambda sha: "")
+    gate = main.release_notes(Response())["acceptance"]
+    assert gate["ready"] is True
+    assert gate["features_unavailable"] is False
+    assert gate["features"] == [
+        {"pr": 445, "title": "Merge pull request #445 from a/b"},
+        {"pr": 447, "title": "[V0.8.0] coordinated"},
+    ]
+    assert (f"/compare/{MAIN}...{RUNNING}", "core") in calls
+    assert all(consumer == "core" for path, consumer in calls if path.endswith("/pulls?per_page=1"))
+
+
+def test_release_notes_feature_failure_does_not_block_acceptance(github, monkeypatch):
+    from fastapi import Response
+    from app import main
+
+    original = acceptance.api
+
+    def api(path, data=None, **kwargs):
+        if path == f"/compare/{MAIN}...{RUNNING}":
+            raise acceptance.AcceptanceError("compare unavailable")
+        return original(path, data)
+
+    monkeypatch.setattr(acceptance, "api", api)
+    monkeypatch.setattr(main.operations, "recent_operations", lambda *args, **kwargs: [
+        {"code": "update_ok", "sha": RUNNING}])
+    monkeypatch.setattr(main, "deployment_block_reason", lambda sha: "")
+    gate = main.release_notes(Response())["acceptance"]
+    assert gate["ready"] is True
+    assert gate["features"] == []
+    assert gate["features_unavailable"] is True
+
+
+def test_release_notes_skips_compare_when_running_matches_main(github, monkeypatch):
+    from fastapi import Response
+    from app import main
+
+    refs, _, _, _ = github
+    refs["main"] = RUNNING
+    original = acceptance.api
+    compares = []
+
+    def api(path, data=None, **kwargs):
+        if path.startswith("/compare/"):
+            compares.append(path)
+        return original(path, data)
+
+    monkeypatch.setattr(acceptance, "api", api)
+    monkeypatch.setattr(main.operations, "recent_operations", lambda *args, **kwargs: [
+        {"code": "update_ok", "sha": RUNNING}])
+    monkeypatch.setattr(main, "deployment_block_reason", lambda sha: "")
+    gate = main.release_notes(Response())["acceptance"]
+    assert gate["features"] == []
+    assert gate["features_unavailable"] is False
+    assert compares == []
+
+
+def test_acceptance_page_drops_unsafe_feature_rows(monkeypatch):
+    from app import main
+
+    projected = main.project_acceptance_features({"features": [
+        {"pr": True, "title": "bad\nsecond line"},
+        {"pr": 1, "title": ""},
+        {"pr": 4, "title": "\nkept-later"},
+        {"pr": 12, "title": "   "},
+        {"pr": 12, "title": "kept"},
+        {"pr": "9", "title": "text only"},
+        {"pr": 10_000_000, "title": "too large"},
+    ]})
+    assert projected == {"features": [
+        {"pr": None, "title": "bad"},
+        {"pr": 12, "title": "kept"},
+        {"pr": None, "title": "text only"},
+        {"pr": None, "title": "too large"},
+    ], "features_unavailable": False}
+    assert main.project_acceptance_features({"features_unavailable": True, "features": [
+        {"pr": 1, "title": "hidden"},
+    ]}) == {"features": [], "features_unavailable": True}
 
 
 def test_features_resolve_pull_requests_for_coordinator_commits(monkeypatch):
@@ -515,3 +641,48 @@ def test_features_resolve_pull_requests_for_coordinator_commits(monkeypatch):
     monkeypatch.setattr(acc, "api", fake_api)
     result = acc.features("b" * 40, "c" * 40)
     assert result["features"] == [{"pr": 77, "title": "[V0.8.0] some coordinated change"}]
+
+
+def test_forge_provider_defaults_to_github_and_maps_gitea(monkeypatch):
+    monkeypatch.delenv("APP_FORGE_BASE_URL", raising=False)
+    monkeypatch.delenv("APP_FORGE_PROVIDER", raising=False)
+    assert acceptance.forge_base() == "https://api.github.com"
+    assert acceptance.forge_provider() == "github"
+    headers = acceptance.forge_headers("ghp_x")
+    assert headers["Authorization"] == "Bearer ghp_x"
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    assert acceptance.forge_provider() == "gitea"
+    headers = acceptance.forge_headers("gitea-token")
+    assert headers["Authorization"] == "token gitea-token"
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "github")
+    assert acceptance.forge_provider() == "github"
+
+
+def test_forge_base_rejects_an_invalid_value(monkeypatch):
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "ftp://evil")
+    with pytest.raises(acceptance.AcceptanceError, match="FORGE-CONFIG"):
+        acceptance.forge_base()
+
+
+def test_status_state_reads_both_dialects():
+    assert acceptance.status_state({"state": "success"}) == "success"
+    assert acceptance.status_state({"status": "failure"}) == "failure"
+    assert acceptance.status_state({"status": "pending", "state": None}) == "pending"
+    assert acceptance.status_state(None) is None
+
+
+def test_gitea_ancestry_uses_the_local_history(monkeypatch):
+    import subprocess
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    calls = {}
+
+    def fake_run(args, **kwargs):
+        calls["args"] = args
+        return subprocess.CompletedProcess(args=args, returncode=0)
+
+    monkeypatch.setattr(acceptance.subprocess, "run", fake_run)
+    assert acceptance.contains("a" * 40, "b" * 40) is True
+    assert "merge-base" in calls["args"]
+    assert "--is-ancestor" in calls["args"]

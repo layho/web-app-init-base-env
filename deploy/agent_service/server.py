@@ -85,7 +85,7 @@ HOST_ROUTES = {
     ("POST", "/v1/notifications/channels/test"): ("application", notify_channels.test_send, ("channel",)),
     ("POST", "/v1/notifications/read"): ("application", notifications.mark_read, ("sequence",)),
     ("GET", "/v1/notifications/subscriptions"): ("application", notifications.list_subscriptions, ()),
-    ("PUT", "/v1/notifications/subscriptions"): ("application", notifications.set_subscription, ("event", "enabled", "quiet_start", "quiet_end", "digest")),
+    ("PUT", "/v1/notifications/subscriptions"): ("application", notifications.set_subscription, ("event", "enabled", "quiet_start", "quiet_end", "digest", "digest_hour")),
     ("GET", "/v1/delivery/status"): ("application", macci.delivery_status, ()),
     ("POST", "/v1/delivery/accept"): ("application", macci.accept_delivery, ("merge",)),
     ("POST", "/v1/delivery/report"): ("application", macci.report_delivery, ("merge", "state")),

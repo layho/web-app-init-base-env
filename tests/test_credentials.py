@@ -117,3 +117,47 @@ def test_notification_slots_are_not_probed_against_github(test_vault):
         urllib.request.build_opener = original
     assert result["verified"] == "stored"
     assert calls == []
+
+
+def test_gitea_provider_accepts_a_40_hex_token(monkeypatch):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    c.store("web_pat", "a" * 40, 0, "test")
+    status = c.status("web_pat")["web_pat"]
+    assert status["generation"] == 1
+    with pytest.raises(c.CredentialError):
+        c.store("forge_pat", "ghp_not_a_gitea_token", 0, "test")
+
+
+def test_gitea_verify_probes_the_configured_forge(monkeypatch, test_vault):
+    import json as json_module
+    import urllib.request
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    c.store("macci_pat", "b" * 40, 0, "test")
+    seen = {}
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, limit):
+            return json_module.dumps({"login": "layho"}).encode()
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            seen["url"] = request.full_url
+            seen["auth"] = request.headers.get("Authorization")
+            return FakeResponse()
+
+    original = c.build_opener
+    c.build_opener = lambda *a, **k: FakeOpener()
+    try:
+        result = c.verify("macci_pat", [])
+    finally:
+        c.build_opener = original
+    assert result["verified"] == "authenticated"
+    assert seen["url"] == "http://127.0.0.1:3000/api/v1/user"
+    assert seen["auth"] == "token " + "b" * 40

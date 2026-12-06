@@ -9,6 +9,56 @@
 | C2 会话与通知 | Unix Socket 上启动、停止和恢复真实 Agent Service，验证停机不可用、消息跨进程持久化、分页游标和已结束租约拒绝。两次独立通知进程共享临时 SQLite，验证结果未知持久化、凭据代次更新、重复入队去重和取消后不再投递。 | 通知发送端为模拟，未联系真实供应商。会话检测使用同一台宿主的隔离进程。 |
 | C3 生成应用 | 真实 app-init 生成器、独立 SQLite、应用健康入口、Git 追踪的业务模块保持、真实监听端口占用与避让、生成元数据与双环境规划。 | 双环境生成契约当前预期失败。未开通数据库实例、域名或公网路由。 |
 
+## C4 首批仓库服务适配
+
+基于 Preview `aedce9670ed52078a6642fd3bb805e38d02a2dc0`。新增 `app/forge_provider.py` 提供受信的实例、仓库、环境、凭据引用与 HTTPS origin 绑定，以及仓库读取、Issue 分页和单次 Issue 发送。GitHub 经既有 Clash 路由与预算。Gitea 兼容客户端直连已配置的 HTTPS origin；私有 CA 由受信装配入口传入。调用者仍须执行现有业务授权和协议验证。[C4 规范](https://github.com/layho/web-app-init-base-env/issues/310#issuecomment-7451645028) · [Gitea API](https://docs.gitea.com/development/api-usage/) · [GitHub Issue API](https://docs.github.com/en/rest/issues/issues)
+
+读请求限定重试次数、退避预算和单次连接超时，并尊重限流窗口。下一页和 Issue 链接依据原绑定生成。写调用至多发送一次；失败区分未发送、被拒绝和结果未知。即使截断响应可解析为 JSON，声明长度与实际字节不一致仍视为结果未知。接线方须复用业务 outbox 保存操作和可信身份，结果未知后先读取核对。关键读取直接请求 provider。
+
+| 调用面 | 现有入口与接线缺口 |
+| --- | --- |
+| Web 与反馈验收 | `app/github_budget.py`、`app/release_acceptance.py`、`app/feedback_delivery.py`。首批复用预算 transport，Web 写路径仍用现有实现，#313 验收幂等由原负责人处理。 |
+| Agent 与 MacCI | `deploy/agent_service/project.py` 的 `gh` 调用以及 `deploy/macci/runner.py` 的 REST/运行副本。待原负责人接线，并保留精确候选证据门禁。 |
+| 合并发布与更新器 | `deploy/macci/merge_preview.py`、`publish_main.py`、`deploy/macmini/manage.sh`。Git HTTPS/SSH 和安装副本仍使用原实现。 |
+| 派生安装、升级与制品 | `deploy/app-init/app_init.py`、`bootstrap.sh`、`upgrade_pr.py`、`upgrade_runtime_auto.py`。显式文件清单和宿主副本摘要须随实际接线更新，raw/codeload 和 Git 传输留待接入。 |
+
+macOS 命令 `TMPDIR=/private/tmp python -m pytest -q tests/integration_v080/test_forge_provider_contract.py tests/test_github_proxy.py tests/test_release_acceptance.py`，52 项通过。真实公开 GitHub 仓库经 Clash 读取成功，默认分支为 `main`。Gitea 契约由真实本机 TLS 与合成 API 测试，覆盖证书错误、重定向、429/503、截断响应、响应丢失后读回和写后不重发。实际 Gitea 版本、认证和真实写路径仍待获准测试仓库验证。首批未切换生产消费者或安装运行时。
+
+### C4 候选读取补充
+
+GitHub 候选读取绑定仓库和目标分支，要求开放且可合并的 PR，核对测试合成提交的有序父提交、树 SHA 以及来源和基线的当前 ref。来源分支在查询间移动或被删除时拒绝旧候选。它只返回本次以非缓存 HTTP 获取的证据，正式队列仍需在执行前后复核候选和可信回执。当前 Gitea 路线明确返回候选能力不可用，待获准实例验证等价证据后接入。[GitHub PR API](https://docs.github.com/en/rest/pulls/pulls) · [Git ref API](https://docs.github.com/en/rest/git/refs)
+
+候选的 PR、合成对象与两个 ref 共用一份 12 秒读取预算。各阶段与重试只用剩余时间，迟到或不完整的读结果不会作为有效候选。底层 socket 仍有自己的单次空闲超时，不把读取预算视为强制终止底层 DNS 或套接字的机制。相同专项命令已通过 63 项。经 Clash 匿名读取真实 #457 得到 Head `878e7be563cdcb3f6ff9a6031fb4a6acf9cc7dd9`、Base `aedce9670ed52078a6642fd3bb805e38d02a2dc0`、Merge `079d62007b7dbe18ca41808f5ff6caa9046dcf29` 与 Tree `29999fd6bcfb518deb79cb96958ba435a7945587`。
+
+### Gitea P0 实机与迁移工具
+
+本机安装的 Gitea 28.4.0 经 `127.0.0.1:3000` 正常响应，匿名用户接口返回 401。公网域名默认连接一度超时，随后匿名 IPv4 HTTPS 检查返回相同版本与 200，外部身份尚未验证。Forge 客户端在明确受信配置时使用精确 IPv4 回环 HTTP，展示链接仍使用独立 HTTPS origin；回环失败不会自动切到公网或代理。
+
+在既有专用仓中自动完成 Issue #5、PR #6、评论、真实 Git 拉取、归档后的 pytest、状态写入与读回、隔离 Preview 分支切换、验收记录与隔离 Main 推进。Head `3d558d491f99d82b431dcc83a126d44363d5845e`、Base `b8875f3a9195e0dad4ddb79fa3695ebb5fe336c7`、Merge `e20d4390c8acd6e3c708aca043e6055887bed454`、Tree `d0a3c71e39a6ce042034f52877a6878dee84f4ce`。两个临时发布分支末端 SHA 相同。状态使用专用测试 context，验收是隔离 fixture；正式 MacCI、真实宿主 Web 发布与用户功能验收仍待接线。同一实例 Swagger 与实测均确认状态写请求使用 `state`，响应对象使用 `status`。
+
+专项命令 `TMPDIR=/private/tmp python -m pytest -q tests/integration_v080/test_forge_provider_contract.py tests/integration_v080/test_forge_migration_tool.py tests/integration_v080/test_gitea_host_delivery.py tests/test_github_proxy.py` 为 27 通过、1 个真实环境用例默认跳过；另以 `V080_GITEA_REAL_TEST=1` 执行该环境用例并成功。
+
+以下命令在仓库根目录执行，目录和凭据由操作员提供。源镜像、目标镜像和测试恢复目录均应独立；凭据文件必须是同一账户所有且为私有普通文件。
+
+```sh
+python -m scripts.forge_migration dry-run SOURCE_BARE TARGET_BARE
+python -m scripts.forge_migration plan-refs SOURCE_BARE TARGET_BARE
+python -m scripts.forge_migration backup SOURCE_BARE NEW_BACKUP_DIR
+python -m scripts.forge_migration verify BACKUP_DIR
+python -m scripts.forge_migration restore BACKUP_DIR NEW_RESTORE_BARE
+python -m scripts.forge_migration dry-run SOURCE_BARE NEW_RESTORE_BARE
+python -m scripts.forge_migration metadata BINDING_JSON TOKEN_FILE NEW_METADATA_JSON
+python -m scripts.forge_migration metadata-dry-run SOURCE_METADATA TARGET_METADATA IDENTITY_MAP
+```
+
+真实专用 Gitea 仓执行了备份、SHA-256 校验、恢复和 Git 对账，7 个 refs 完全一致。真实 API 导出保留 Issue/PR/评论、标签、Release 与 PR head 状态中的源编号、作者和证据。元数据对账验证映射文件的 `schema`（1）、`source`、`target`，以及 `actors`（登录名到登录名）和 `records`（各资源的源编号到目标编号）；只输出差异字段和 ID。独立记录附件内容、LFS、Review 线程、其他提交状态与运行时租约/outbox 尚未归档；元数据工具没有远端导入功能。
+
+`plan-refs` 用源裸仓提交图证明快进，区分新增 refs、目标独有 refs、受保护历史 PR refs 与需阻塞复核的分歧或标签变化。它只输出预期旧 SHA 和候选 SHA，不执行推送。用 GitHub `1d76153b` / `1dc3658a` 和 Gitea `30223614` / `e1f4b053` 的精确对象创建临时裸仓，只核对 Main/Preview 时两者均可快进。尚未检查全部 refs 的祖先计划，也未授权更新实际镜像。
+
+元数据对账同时要求开放 PR 的来源与目标分支名称、SHA 一致，并按已归档顺序核对 PR Head 的状态、上下文、描述和映射后的作者。状态存在但格式无效、回执顺序变化或作者无法映射时返回差异。
+
+正式切换仍受不一致的源目标阻塞。取样 GitHub Main/Preview 为 `1d76153b` / `0f06d424`，Gitea 镜像为 `30223614` / `e1f4b053`。集中窗口前须完成所有待迁移对象的范围确认、编号和身份映射、源目标一致性检查、旧写入及租约/outbox 排空、运行时配置与数据库备份、正式 MacCI/Preview 隔离演练。恢复仅在新写入端暂停并对账后重新指定唯一权威端。实际仓库没有切换。
+
 ## 可复现命令
 
 在独立 worktree 中使用项目 Python 环境。浏览器测试需要本机 Playwright 与 Chromium，并先构建前端；缺少前提时 pytest 显示 skip。原生 Mac 测试在非 Darwin 平台显式 skip。正式 MacCI 继续使用既有无网络入口。
@@ -47,3 +97,11 @@ macOS 15.7.4 arm64，Python 3.12.16，Node 25.8.1。离线 npm 安装、前端�
 - A/B 使用授权的 macOS 验收账户和服务维护窗口，采集实际服务身份、回滚前后 checkout、运行及前端 SHA、数据库隔离、回执和健康。W09/W10 权限操作由宿主负责人执行。
 - A/B 使用获准的通知测试目标及最小权限凭据取得真实外部投递与失败恢复证据；需要第二台独立获准宿主才能验收双机。降级状态和模拟发送均保留实际标记。
 - UI 原件差异核对依赖获准提供的冻结设计原件。正式测试及部署继续以精确候选的 MacCI 回执和宿主运行证据为准。
+
+## W07 工作包证据投影
+
+在 macOS Chromium 以本地管理员测试账户登录隔离 Web，验证八项工作包在任务树显示“待合并”。原子更新测试快照并刷新后，同一批任务显示“已合并 · 待部署确认”，关联 PR、未知责任人和未结项状态继续保留。本机浏览器、工作包契约及通知 API 组合回归为 17 通过、1 个严格预期失败，前端类型检查与构建通过。测试使用独立 SQLite 与快照。
+
+按 [#279 P0 Review](https://github.com/layho/web-app-init-base-env/issues/279#issuecomment-7451869350) 补真实 `pr_tracking.collect` → `unified_tasks` 的隔离回归。一个合并 PR 可显式关联多个 Issue；无关联任务保持独立，PR 提交者和测试状态不生成 Issue 负责人或领取时间。
+
+在 #459 归档 `0f9f6b57dc01c06652c81e275f2e6eb569951a17` 复现同仓库 URL 在首次扫描关联到 313、复用精确 MacCI 成功的增量扫描却丢失关联。相同输入含跨仓库 URL，作用域必须在两条路径校验。临时归档验证两条路径传入仓库后，新增及已有测试 84 通过；生产模块由 [#459 原负责人](https://github.com/layho/web-app-init-base-env/pull/459#issuecomment-7452101145) 接手。当前正式 Preview 基线上的同仓库限定测试为严格预期失败，修复进入基线后撤掉标记。

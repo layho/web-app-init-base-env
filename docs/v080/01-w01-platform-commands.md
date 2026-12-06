@@ -67,3 +67,13 @@ test_platform_registry.py 失败。
 
 - Linux 真实支持矩阵（发行版/架构）尚未确认，systemctl 路径待对应实机验证；
 - 其余 100+ 已登记调用点未逐行迁移到适配器，属于后续工作包逐步收敛范围（本包不重写维护入口）。
+
+
+## 新增调用点（V0.8.0 队列死锁修复）
+
+`deploy/macci/runner.py::advance_preview_before_test` 以 `subprocess.run([sys.executable, str(coordinator)], capture_output=...)` 同步运行预览协调器作为测试前置（本地 Python 进程，非外部平台命令），已注册至平台调用点基线。
+
+
+## 新增调用点（Gitea 迁移）
+
+`app/release_acceptance.py::contains` 在 Gitea provider 下用本地 `git merge-base --is-ancestor` 判定祖先（可信本地路径，不访问外网），已登记平台调用点基线。
