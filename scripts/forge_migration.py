@@ -1,0 +1,295 @@
+"""Read, back up and verify Git data before moving a repository's authority."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+from tempfile import NamedTemporaryFile
+
+from app.platform_adapter import CommandFailure, run
+
+
+BUNDLE = "repository.bundle"
+MANIFEST = "manifest.json"
+OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+
+
+class MigrationError(RuntimeError):
+    pass
+
+
+def git(folder, *args):
+    command = ["git", "-c", "core.hooksPath=/dev/null", "-C", str(folder), *args]
+    env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR") if key in os.environ}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0",
+               GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", LANG="C")
+    try:
+        result = run(command, env=env, timeout=240)
+    except CommandFailure:
+        raise MigrationError("git operation failed: " + args[0]) from None
+    return result.stdout
+
+
+def refs_from(text):
+    refs = {}
+    for line in text.splitlines():
+        sha, separator, ref = line.partition(" ")
+        if ref == "HEAD":
+            continue
+        if not separator or not ref.startswith("refs/") or not OBJECT_ID.fullmatch(sha) or ref in refs:
+            raise MigrationError("invalid or ambiguous ref inventory")
+        refs[ref] = sha
+    return refs
+
+
+def inventory(repo):
+    if git(repo, "rev-parse", "--is-bare-repository").strip() != "true":
+        raise MigrationError("requires an independent bare mirror")
+    if git(repo, "rev-parse", "--is-shallow-repository").strip() != "false":
+        raise MigrationError("shallow mirror cannot prove complete history")
+    if (repo / "objects/info/alternates").exists() or any((repo / "objects/pack").glob("*.promisor")):
+        raise MigrationError("mirror must contain its own complete objects")
+    return {
+        "head": git(repo, "symbolic-ref", "HEAD").strip(),
+        "format": git(repo, "rev-parse", "--show-object-format").strip(),
+        "refs": refs_from(git(repo, "for-each-ref", "--format=%(objectname) %(refname)", "refs/")),
+    }
+
+
+def checksum(file):
+    with file.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def compare(source, target):
+    old, new = inventory(source), inventory(target)
+    diffs = {
+        ref: {"source": old["refs"].get(ref), "target": new["refs"].get(ref)}
+        for ref in sorted(old["refs"].keys() | new["refs"].keys())
+        if old["refs"].get(ref) != new["refs"].get(ref)
+    }
+    return {"equal": old == new, "source_head": old["head"], "target_head": new["head"],
+            "source_format": old["format"], "target_format": new["format"], "different_refs": diffs}
+
+
+def backup(repo, destination):
+    original = inventory(repo)
+    if not original["refs"] or original["head"] not in original["refs"]:
+        raise MigrationError("mirror has no usable default branch")
+    git(repo, "fsck", "--full", "--no-dangling")
+    destination.mkdir(mode=0o700)
+    bundle = (destination / BUNDLE).resolve()
+    git(repo, "bundle", "create", str(bundle), "--all")
+    bundle.chmod(0o600)
+    if (refs_from(git(repo, "bundle", "list-heads", str(bundle))) != original["refs"]
+            or inventory(repo) != original):
+        raise MigrationError("source refs moved during backup; incomplete backup has no manifest")
+    record = {"schema": 1, "git": original, "bundle_sha256": checksum(bundle)}
+    with (destination / MANIFEST).open("x", encoding="utf-8") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        json.dump(record, stream, sort_keys=True, indent=2)
+        stream.write("\n")
+    return record
+
+
+def verify(directory):
+    bundle = directory / BUNDLE
+    manifest = directory / MANIFEST
+    if not directory.is_dir() or any(path.is_symlink() or not path.is_file() for path in (bundle, manifest)):
+        raise MigrationError("backup bundle and manifest must be regular files")
+    record = json.loads(manifest.read_text(encoding="utf-8"))
+    if not isinstance(record, dict) or record.get("schema") != 1 or checksum(bundle) != record.get("bundle_sha256"):
+        raise MigrationError("backup checksum or schema mismatch")
+    saved = record.get("git")
+    if (not isinstance(saved, dict) or not isinstance(saved.get("refs"), dict)
+            or saved.get("format") not in {"sha1", "sha256"} or not isinstance(saved.get("head"), str)
+            or not saved["head"].startswith("refs/heads/") or saved["head"] not in saved["refs"]
+            or refs_from(git(directory, "bundle", "list-heads", str(bundle.resolve()))) != saved["refs"]):
+        raise MigrationError("backup ref inventory mismatch")
+    return record
+
+
+def restore(directory, destination):
+    record = verify(directory)
+    saved = record["git"]
+    destination.mkdir(mode=0o700)
+    git(destination, "init", "--bare", "--object-format=" + saved["format"])
+    bundle = str((directory / BUNDLE).resolve())
+    git(destination, "bundle", "verify", bundle)
+    git(destination, "fetch", "--no-tags", bundle, "refs/*:refs/*")
+    git(destination, "symbolic-ref", "HEAD", saved["head"])
+    git(destination, "fsck", "--full", "--no-dangling")
+    if inventory(destination) != saved:
+        raise MigrationError("restored refs differ from the backup inventory")
+    return {"restored": True, "refs": len(saved["refs"]), "bundle_sha256": record["bundle_sha256"]}
+
+
+def archive_metadata(config, token_file, output):
+    from app.forge_provider import Binding, Credential, ForgeError, ForgeProvider
+
+    if output.exists() or output.is_symlink():
+        raise MigrationError("metadata archive already exists")
+    binding = Binding(**json.loads(config.read_text(encoding="utf-8")))
+    fd = os.open(token_file, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, encoding="utf-8") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077 or not 1 <= info.st_size <= 1024):
+            raise MigrationError("unsafe metadata credential file")
+        token = stream.read().strip()
+    provider = ForgeProvider(binding, Credential(binding, token), consumer="core")
+    requests = 0
+
+    def pages(resource, subject=None):
+        nonlocal requests
+        rows = []
+        seen = set()
+        for page in range(1, 101):
+            requests += 1
+            if requests > 500:
+                raise MigrationError("archive request budget exhausted")
+            batch, more = provider.archive_page(resource, page, subject=subject)
+            for row in batch:
+                key = row.get("number") if resource in {"issues", "pulls"} else row.get("id")
+                if type(key) is not int or key <= 0 or key in seen:
+                    raise MigrationError("archive paging returned invalid or repeated record IDs")
+                seen.add(key)
+            rows.extend(batch)
+            if not more:
+                return rows
+        raise MigrationError("archive page limit exhausted")
+
+    try:
+        provider.repository()
+        raw_issues = pages("issues")
+        pulls = pages("pulls")
+        pr_numbers = {row["number"] for row in pulls}
+        issues = [row for row in raw_issues if row["number"] not in pr_numbers and row.get("pull_request") is None]
+        comments = {number: pages("comments", number)
+                    for number in sorted({row["number"] for row in raw_issues} | pr_numbers)}
+        heads = {row["head"]["sha"] for row in pulls if isinstance(row.get("head"), dict)
+                 and isinstance(row["head"].get("sha"), str) and OBJECT_ID.fullmatch(row["head"]["sha"])}
+        statuses = {sha: pages("statuses", sha) for sha in sorted(heads)}
+        archive = {"schema": 1, "source": {"instance": binding.instance, "repository": binding.repository,
+                                            "environment": binding.environment, "kind": binding.kind},
+                   "issues": issues, "pulls": pulls, "comments": comments, "statuses_by_pull_head": statuses,
+                   "labels": pages("labels"), "releases": pages("releases"),
+                   "not_archived": ["attachment bytes", "LFS objects", "review threads",
+                                    "statuses on non-PR commits", "runtime leases and outboxes"]}
+    except ForgeError as error:
+        raise MigrationError("forge metadata input failed: " + error.code) from None
+    # Write private metadata only after all paginated reads completed. Keep
+    # raw stable IDs and authors for explicit mapping, not automatic replay.
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent) as stream:
+        json.dump(archive, stream, ensure_ascii=False, sort_keys=True)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+        os.link(stream.name, output)
+    return {"issues": len(issues), "pulls": len(pulls), "comments": sum(map(len, comments.values())),
+            "status_heads": len(statuses), "sha256": checksum(output), "not_archived": archive["not_archived"]}
+
+
+METADATA_FIELDS = {
+    "issues": ("title", "body", "state"),
+    "pulls": ("title", "body", "state"),
+    "comments": ("body",),
+    "labels": ("name", "description", "color"),
+    "releases": ("tag_name", "name", "body", "draft", "prerelease"),
+}
+
+
+def metadata_rows(document, collection):
+    key = "number" if collection in {"issues", "pulls"} else "id"
+    if collection == "comments":
+        pairs = ((row, int(parent)) for parent, comments in document[collection].items() for row in comments)
+    else:
+        pairs = ((row, None) for row in document[collection])
+    result = {}
+    for row, parent in pairs:
+        identifier = row[key]
+        if type(identifier) is not int or identifier <= 0 or identifier in result:
+            raise MigrationError("metadata has invalid or duplicate record IDs")
+        result[identifier] = (row, parent)
+    return result
+
+
+def compare_metadata(source, target, identity_map):
+    """Check an explicit mapping without publishing it or replaying messages."""
+    old, new, mapping = [json.loads(path.read_text(encoding="utf-8")) for path in (source, target, identity_map)]
+    if (old["schema"] != 1 or new["schema"] != 1 or mapping["schema"] != 1
+            or old["source"] != mapping["source"] or new["source"] != mapping["target"]):
+        raise MigrationError("metadata map endpoints do not match the archives")
+    actors = mapping["actors"]
+    records = mapping["records"]
+    if (not isinstance(actors, dict) or not isinstance(records, dict)
+            or any(not isinstance(target_actor, str) or not target_actor for target_actor in actors.values())):
+        raise MigrationError("metadata map must contain explicit actors and record mappings")
+    differences = []
+    for collection, fields in METADATA_FIELDS.items():
+        old_rows = metadata_rows(old, collection)
+        new_rows = metadata_rows(new, collection)
+        links = records.get(collection, {})
+        if (not isinstance(links, dict) or any(type(target_id) is not int or target_id <= 0 for target_id in links.values())
+                or len(set(links.values())) != len(links)):
+            raise MigrationError("metadata map record targets must be unique positive IDs")
+        for source_id, (old_row, parent) in old_rows.items():
+            target_id = links.get(str(source_id))
+            if target_id not in new_rows:
+                differences.append({"kind": collection, "source_id": source_id, "fields": ["target_mapping"]})
+                continue
+            new_row, target_parent = new_rows[target_id]
+            changed = [name for name in fields if old_row.get(name) != new_row.get(name)]
+            for account_key in ("user", "author"):
+                author = (old_row.get(account_key) or {}).get("login")
+                if author is not None and (
+                    author not in actors or actors[author] != (new_row.get(account_key) or {}).get("login")
+                ):
+                    changed.append(account_key)
+            if collection == "comments":
+                parent_id = str(parent)
+                mapped_parent = records.get("issues", {}).get(parent_id, records.get("pulls", {}).get(parent_id))
+                if target_parent != mapped_parent:
+                    changed.append("parent")
+            if changed:
+                differences.append({"kind": collection, "source_id": source_id, "fields": changed})
+        if stale_links := sorted(set(links) - {str(identifier) for identifier in old_rows}):
+            differences.append({"kind": collection, "stale_source_ids": stale_links})
+        if unexplained := sorted(new_rows.keys() - set(links.values())):
+            differences.append({"kind": collection, "unmapped_target_ids": unexplained})
+    return {"equal": not differences, "differences": differences,
+            "not_compared": ["commit status evidence", "binary attachments", "LFS objects", "runtime state"]}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, action, paths in (
+        ("inventory", inventory, ("mirror",)),
+        ("dry-run", compare, ("source", "target")),
+        ("backup", backup, ("mirror", "directory")),
+        ("verify", verify, ("directory",)),
+        ("restore", restore, ("directory", "new_bare_repository")),
+        ("metadata", archive_metadata, ("binding_json", "token_file", "new_archive")),
+        ("metadata-dry-run", compare_metadata, ("source_archive", "target_archive", "identity_map")),
+    ):
+        command = commands.add_parser(name)
+        for path in paths:
+            command.add_argument(path, type=Path)
+        command.set_defaults(action=action, paths=paths)
+    args = parser.parse_args(argv)
+    try:
+        result = args.action(*(getattr(args, name) for name in args.paths))
+    except (MigrationError, OSError, TypeError, ValueError, KeyError, AttributeError) as error:
+        print(f"migration: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    return 1 if args.command in {"dry-run", "metadata-dry-run"} and not result["equal"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
