@@ -214,6 +214,17 @@ class ForgeProvider:
             raise ForgeError("invalid_response")
         return tuple(self._commit_status(row) for row in raw)
 
+    def archive_branch(self, branch):
+        if not _branch(branch):
+            raise ValueError("invalid archive branch")
+        raw, _ = self._request("/branches/" + quote(branch, safe=""))
+        row = _fields(raw)
+        commit = _fields(row.get("commit"))
+        sha = commit.get("id" if self.binding.kind == "gitea" else "sha")
+        if row.get("name") != branch or not _sha(sha):
+            raise ForgeError("invalid_response")
+        return sha
+
     def archive_pull(self, number):
         if type(number) is not int or number <= 0:
             raise ValueError("invalid archive pull number")
