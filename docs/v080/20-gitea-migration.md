@@ -62,4 +62,25 @@
 
 - GitHub connector 无法访问本地 Gitea；Gitea = 本机服务，外部只能经 `https://git.layho.com`（Cloudflare 隧道）访问。
 - 协作最小路径（待接通验证）：为外部 Agent 建独立 Gitea 用户 + 最小 scope token（repo:issue/PR/comment 读写），仅限指定仓库；操作记录留存 #310/#313。
+
+## 7) 在途交付只读对账
+
+```sh
+python -m scripts.forge_runtime_audit AGENT_DB MACCI_DB MACCI_OUTBOX PREVIEW_JOURNAL REPO PROJECT preview
+```
+
+输入应为当前维护窗口内受控备份的私有独立 SQLite 快照、隔离的 MacCI outbox 副本，以及该仓专用的 Preview 日志库。遇到 SQLite sidecar、未知关键表或范围不匹配时退出 2。存在排队/租约任务、未确认事件或回执、交付槽、待投递状态或未决定的 Preview 推送时退出 1。退出 0 只表示四类快照中未观察到这些阻塞，需要通过已停写的源权威端和目标 ref 补核实际结果。MacCI 数据以仓库为粒度保守计入，不能当成用户环境级凭据授权。
+
+输出仅供恢复和对账，包含候选四元组及投递方向，省略租约值、token、详细日志和业务正文。旧 journal 或 outbox 未提供 Tree 时记录为 `null`，不能用该部分记录满足正式测试门禁。工具不持有跨服务事务，也不代替暂停领取、清空队列、验收映射或 Main 的独立发布对账。
+
+## 8) 附件字节归档与恢复
+
+```sh
+python -m scripts.forge_attachments backup SOURCE_MANIFEST DOWNLOADS NEW_ARCHIVE
+python -m scripts.forge_attachments restore ARCHIVE NEW_RESTORE_DIR EXPECTED_MANIFEST_SHA256
+```
+
+清单为 `{"schema":1,"attachments":[{"id":"asset-18","origin":"owner/repo/issue/7/asset/18","size":36}]}`。按清单 ID 命名已下载的本地文件。可加入原始 `sha256`，供备份交叉核验。工具禁止从清单下载网址，必须通过已受信 forge 入口取证；避免在清单中放凭据或带签名链接。记录备份返回的清单 SHA-256，恢复时以其核验完整清单及每份附件。失败后使用新目录重试。
+
+Gitea 28.4.0 专用仓 Issue #5 已通过原生 API 写入测试附件，再经受信回环下载 36 字节、归档及逐字节恢复。此证据覆盖隔离仓附件迁移；GitHub 历史 Issue/PR 内嵌附件完整盘点和生产目标读回仍待核验。
 - 未接通前 GitHub 协作记录保留，任务不失联。
