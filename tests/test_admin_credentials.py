@@ -74,3 +74,14 @@ def test_password_rotation_updates_the_database_only(db, monkeypatch):
     assert ac.authenticate(db, "admin", PASSWORD) is False
     with pytest.raises(ac.CredentialError, match="does not match"):
         ac.change_password(db, PASSWORD, "third-long-password")
+
+
+def test_is_pull_request_row_distinguishes_dialects():
+    from app.forge_provider import ForgeError, is_pull_request_row
+    assert is_pull_request_row({"number": 1}) is False          # GitHub ordinary
+    assert is_pull_request_row({"number": 2, "pull_request": None}) is False  # Gitea ordinary
+    assert is_pull_request_row({"number": 3, "pull_request": {"url": "x"}}) is True
+    with pytest.raises(ForgeError):
+        is_pull_request_row({"number": 4, "pull_request": "bad"})
+    with pytest.raises(ForgeError):
+        is_pull_request_row(None)

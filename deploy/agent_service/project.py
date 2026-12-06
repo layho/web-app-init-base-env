@@ -12,6 +12,8 @@ import sys
 import time
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .client import RequestError, ServiceUnavailable, request
 from .macci import SHA
@@ -103,18 +105,80 @@ def ancestor(checkout, older, newer):
     return result.returncode == 0
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    """Never follow a forge redirect (a redirected write is not this write)."""
+
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        return None
+
+
 class Forge:
     """Operate on the single repository bound to the project configuration."""
 
     def __init__(self, repo, *, budget_connection=None):
         self.repo = repository(repo)
         self.owner = self.repo.split("/", 1)[0]
-        self.remote = f"https://github.com/{self.repo}.git"
+        provider = os.getenv("APP_FORGE_PROVIDER", "").strip().lower()
+        base = os.getenv("APP_FORGE_BASE_URL", "https://api.github.com").strip().rstrip("/")
+        if provider not in {"github", "gitea"}:
+            provider = "gitea" if "gitea" in base.lower() else "github"
+        if provider == "gitea":
+            root = base[:-len("/api/v1")] if base.endswith("/api/v1") else base
+            self.remote = f"{root}/{self.repo}.git"
+        else:
+            self.remote = f"https://github.com/{self.repo}.git"
         self.budget_connection = budget_connection
+        self.forge_provider = provider
+        self.api_origin = (base if provider == "gitea"
+                           else "https://api.github.com")
 
     def api(self, path, *fields):
+        if self.forge_provider == "gitea":
+            return self._gitea_api(path, fields)
         from app.github_budget import gh_json
         return gh_json(path, fields, connection=self.budget_connection)
+
+    def _gitea_api(self, path, fields):
+        """Translate the gh-style call into a direct loopback REST request.
+
+        Only read paths and single-PR/comment writes are used, so the mapping
+        stays explicit: --method chooses GET/POST, repeated -f are the query
+        parameters (GET) or the JSON body (POST)."""
+        method, params = "GET", {}
+        iterator = iter(fields)
+        for token in iterator:
+            if token == "--method":
+                method = next(iterator).upper()
+            elif token == "-f":
+                key, _, value = next(iterator).partition("=")
+                params[key] = value
+            else:
+                raise ProjectError("unsupported forge argument")
+        token = (os.getenv("APP_FORGE_TOKEN", "").strip()
+                 or os.getenv("APP_GITHUB_TOKEN", "").strip()
+                 or os.getenv("APP_GITHUB_PR_TOKEN", "").strip())
+        if not token:
+            raise ProjectError("forge token is not configured")
+        url = self.api_origin + "/" + path
+        body = None
+        if method == "GET":
+            if params:
+                url += "?" + urlencode(params)
+        else:
+            body = json.dumps(params, ensure_ascii=True).encode()
+        request = Request(url, data=body, method=method,
+                          headers={"Authorization": "token " + token,
+                                   "Content-Type": "application/json",
+                                   "User-Agent": "base-agent-project"})
+        opener = build_opener(ProxyHandler({}), _NoRedirect())
+        try:
+            with opener.open(request, timeout=20) as reply:
+                raw = reply.read(4 * 1024 * 1024 + 1)
+        except HTTPError as error:
+            raise ProjectError(f"forge rejected request: {error.code}") from None
+        if len(raw) > 4 * 1024 * 1024:
+            raise ProjectError("forge response exceeds the limit")
+        return json.loads(raw) if raw else None
 
     def pull(self, number):
         return self.api(f"repos/{self.repo}/pulls/{number}")

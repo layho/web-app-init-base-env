@@ -709,3 +709,50 @@ def test_stale_open_pr_does_not_claim_waiting_for_test():
     row = development_tasks.unified_tasks([], {"prs": [pr], "stale": True})[0]
     assert row["delivery_status"] == "测试及交付状态同步异常 · 待核实"
     assert row["test_state"] == "unknown"
+
+
+def test_issue_url_follows_the_configured_forge(monkeypatch):
+    from app.forge_provider import issue_web_url
+    monkeypatch.delenv("APP_FORGE_PROVIDER", raising=False)
+    monkeypatch.delenv("APP_FORGE_BASE_URL", raising=False)
+    assert issue_web_url("a/b", 5) == "https://github.com/a/b/issues/5"
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    assert issue_web_url("a/b", 5) == "http://127.0.0.1:3000/a/b/issues/5"
+
+
+def test_null_pull_request_issue_is_a_task():
+    from app import development_tasks
+    task = development_tasks.parse_issue(
+        {"number": 5, "state": "open", "pull_request": None, "title": "任务",
+         "body": "", "labels": []}, "a/b")
+    assert task is not None and task["number"] == 5
+    assert development_tasks.parse_issue(
+        {"number": 6, "state": "open", "pull_request": {"url": "x"}, "title": "PR",
+         "body": "", "labels": []}, "a/b") is None
+
+
+def test_git_remote_url_follows_the_forge(monkeypatch):
+    from app.forge_provider import git_remote_url
+    monkeypatch.delenv("APP_FORGE_PROVIDER", raising=False)
+    monkeypatch.delenv("APP_FORGE_BASE_URL", raising=False)
+    assert git_remote_url("a/b") == "https://github.com/a/b.git"
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    assert git_remote_url("a/b") == "http://127.0.0.1:3000/a/b.git"
+    with pytest.raises(ValueError):
+        git_remote_url("../../etc")
+
+
+def test_upgrade_source_url_is_provider_aware(monkeypatch):
+    import importlib, sys
+    sys.path.insert(0, "deploy/app-init")
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    import upgrade_pr
+    importlib.reload(upgrade_pr)
+    assert upgrade_pr.SOURCE_URL == "http://127.0.0.1:3000/layho/web-app-init-base-env.git"
+    monkeypatch.delenv("APP_FORGE_PROVIDER")
+    monkeypatch.delenv("APP_FORGE_BASE_URL")
+    importlib.reload(upgrade_pr)
+    assert upgrade_pr.SOURCE_URL == "https://github.com/layho/web-app-init-base-env.git"
