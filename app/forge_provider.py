@@ -24,6 +24,8 @@ INSTANCE = re.compile(r"[a-z0-9-]{1,64}")
 AUTHORITY = re.compile(r"(?:[A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])(?::[0-9]{1,5})?")
 SHA = re.compile(r"[0-9a-f]{40}")
 MAX_RESPONSE = 2_000_000
+REQUEST_BUDGET_SECONDS = 12
+SOCKET_TIMEOUT_SECONDS = 5
 
 
 class ForgeError(RuntimeError):
@@ -173,7 +175,8 @@ class ForgeProvider:
         if type(number) is not int or number <= 0 or not _branch(base_branch):
             raise ValueError("invalid pull request or base branch")
 
-        pull, _ = self._request(f"/pulls/{number}")
+        deadline = time.monotonic() + REQUEST_BUDGET_SECONDS
+        pull, _ = self._request(f"/pulls/{number}", deadline=deadline)
         repo = self.binding.repository
         pull = _fields(pull)
         head = _fields(pull.get("head"))
@@ -186,20 +189,20 @@ class ForgeProvider:
                 or any(_fields(side.get("repo")).get("full_name") != repo for side in (head, base))
                 or not all(_sha(value) for value in (head_sha, base_sha, merge_sha))):
             raise ForgeError("candidate_unavailable")
-        commit, _ = self._request(f"/git/commits/{merge_sha}")
+        commit, _ = self._request(f"/git/commits/{merge_sha}", deadline=deadline)
         commit = _fields(commit)
         parents = commit.get("parents")
         tree = _fields(commit.get("tree")).get("sha")
         if (commit.get("sha") != merge_sha or not _sha(tree) or not isinstance(parents, list)
                 or [_fields(parent).get("sha") for parent in parents] != [base_sha, head_sha]):
             raise ForgeError("candidate_unavailable")
-        self._verify_candidate_ref(head_branch, head_sha)
-        self._verify_candidate_ref(base_branch, base_sha)
+        self._verify_candidate_ref(head_branch, head_sha, deadline)
+        self._verify_candidate_ref(base_branch, base_sha, deadline)
         return TestCandidate((self.binding.instance, repo, "pull", number), head_sha, base_sha, merge_sha, tree)
 
-    def _verify_candidate_ref(self, branch, sha):
+    def _verify_candidate_ref(self, branch, sha, deadline):
         try:
-            current, _ = self._request("/git/ref/heads/" + quote(branch, safe="/"))
+            current, _ = self._request("/git/ref/heads/" + quote(branch, safe="/"), deadline=deadline)
         except ForgeError as error:
             if error.code == "not_found":
                 raise ForgeError("candidate_changed") from None
@@ -222,11 +225,14 @@ class ForgeProvider:
                      f"{self.binding.web_origin}/{repo}/issues/{number}", row["title"],
                      row.get("body") or "", author if isinstance(author, str) else None, row["state"])
 
-    def _request(self, suffix, data=None):
+    def _request(self, suffix, data=None, *, deadline=None):
         write = data is not None
-        deadline = time.monotonic() + 12
+        if deadline is None:
+            deadline = time.monotonic() + REQUEST_BUDGET_SECONDS
         attempts = 1 if write else 3
         for attempt in range(attempts):
+            if time.monotonic() >= deadline:
+                raise ForgeError("timeout")
             req = Request(self.binding.api_origin + "/repos/" + self.binding.repository + suffix,
                           method="POST" if write else "GET",
                           data=json.dumps(data).encode() if write else None,
@@ -235,11 +241,11 @@ class ForgeProvider:
             if self._credential is not None:
                 scheme = "Bearer" if self.binding.kind == "github" else "token"
                 req.add_unredirected_header("Authorization", f"{scheme} {self._credential.token}")
-            timeout = min(5, deadline - time.monotonic())
-            if timeout <= 0:
-                raise ForgeError("timeout")
             try:
-                return self._open(req, timeout)
+                result = self._open(req, deadline)
+                if not write and time.monotonic() >= deadline:
+                    raise ForgeError("timeout")
+                return result
             except ForgeError as error:
                 if attempt + 1 == attempts or error.code not in {
                     "dns", "connect", "transport", "timeout", "upstream", "rate_limited",
@@ -251,11 +257,14 @@ class ForgeProvider:
                     raise
                 time.sleep(delay)
 
-    def _open(self, req, timeout):
+    def _open(self, req, deadline):
         write = req.get_method() == "POST"
         unknown = "unknown" if write else "not_sent"
 
         def connect(outbound):
+            timeout = min(SOCKET_TIMEOUT_SECONDS, deadline - time.monotonic())
+            if timeout <= 0:
+                raise ForgeError("timeout")
             return self._opener.open(outbound, timeout=timeout)
 
         try:

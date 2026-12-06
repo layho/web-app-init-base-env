@@ -28,7 +28,7 @@ macOS 命令 `TMPDIR=/private/tmp python -m pytest -q tests/integration_v080/tes
 
 GitHub 候选读取绑定仓库和目标分支，要求开放且可合并的 PR，核对测试合成提交的有序父提交、树 SHA 以及来源和基线的当前 ref。来源分支在查询间移动或被删除时拒绝旧候选。它只返回本次以非缓存 HTTP 获取的证据，正式队列仍需在执行前后复核候选和可信回执。当前 Gitea 路线明确返回候选能力不可用，待获准实例验证等价证据后接入。[GitHub PR API](https://docs.github.com/en/rest/pulls/pulls) · [Git ref API](https://docs.github.com/en/rest/git/refs)
 
-相同专项命令已通过 62 项。经 Clash 匿名读取真实 #457 得到 Head `878e7be563cdcb3f6ff9a6031fb4a6acf9cc7dd9`、Base `aedce9670ed52078a6642fd3bb805e38d02a2dc0`、Merge `079d62007b7dbe18ca41808f5ff6caa9046dcf29` 与 Tree `29999fd6bcfb518deb79cb96958ba435a7945587`。
+候选的 PR、合成对象与两个 ref 共用一份 12 秒读取预算。各阶段与重试只用剩余时间，迟到或不完整的读结果不会作为有效候选。底层 socket 仍有自己的单次空闲超时，不把读取预算视为强制终止底层 DNS 或套接字的机制。相同专项命令已通过 63 项。经 Clash 匿名读取真实 #457 得到 Head `878e7be563cdcb3f6ff9a6031fb4a6acf9cc7dd9`、Base `aedce9670ed52078a6642fd3bb805e38d02a2dc0`、Merge `079d62007b7dbe18ca41808f5ff6caa9046dcf29` 与 Tree `29999fd6bcfb518deb79cb96958ba435a7945587`。
 
 ## 可复现命令
 

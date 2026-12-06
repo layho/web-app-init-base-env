@@ -253,3 +253,39 @@ def test_gitea_does_not_substitute_unverified_test_merge(local_forge):
     with pytest.raises(forge.ForgeError, match="capability_unavailable"):
         forge.ForgeProvider(binding, tls=tls).test_candidate(12, "preview")
     assert requests == []
+
+
+def test_candidate_stops_when_a_response_spends_the_shared_budget(monkeypatch):
+    binding = forge.Binding("github-01", "github", "isolated/sample", "preview", "fixture-token", "https://github.com")
+    monkeypatch.setenv("BASE_GITHUB_PROXY", "http://127.0.0.1:7897")
+    monkeypatch.setenv("BASE_GITHUB_BUDGET_ENABLED", "false")
+    provider = forge.ForgeProvider(binding)
+    elapsed = [0]
+    timeouts = []
+    monkeypatch.setattr(forge.time, "monotonic", lambda: elapsed[0])
+    repo = {"full_name": "isolated/sample"}
+    head, base, merge, tree = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+    payloads = iter([
+        {"number": 12, "state": "open", "merged": False, "mergeable": True, "merge_commit_sha": merge,
+         "head": {"ref": "topic", "sha": head, "repo": repo},
+         "base": {"ref": "preview", "sha": base, "repo": repo}},
+        {"sha": merge, "parents": [{"sha": base}, {"sha": head}], "tree": {"sha": tree}},
+        {"ref": "refs/heads/topic", "object": {"type": "commit", "sha": head}},
+        {"ref": "refs/heads/preview", "object": {"type": "commit", "sha": base}},
+    ])
+
+    @contextmanager
+    def connect(outbound, *, timeout):
+        timeouts.append(timeout)
+        # The socket timeout is an idle limit. A peer can deliver bytes and
+        # still exhaust the operation deadline before returning a full body.
+        elapsed[0] += 5
+        response = io.BytesIO(json.dumps(next(payloads)).encode())
+        response.status = 200
+        response.headers = {}
+        yield response
+
+    monkeypatch.setattr(provider._opener, "open", connect)
+    with pytest.raises(forge.ForgeError, match="timeout"):
+        provider.test_candidate(12, "preview")
+    assert timeouts == [5, 5, 2]
