@@ -356,18 +356,32 @@ def retry_failure_delivery(number, head, base):
     return {"state": "requested"}
 
 
-def explicit_issue_refs(body):
-    """Recognize explicit Issue references only; not generic unlabelled #numbers."""
+def explicit_issue_refs(body, repository=None):
+    """Explicit local Issue references, including Chinese labels and lists."""
     if not isinstance(body, str):
         return []
-    # GitHub standard closing keywords or deliberate issue/task labels.
+    # Require a reference marker and scope qualified references to this repo.
+    ref = (r"(?:https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/"
+           r"|(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#)([1-9][0-9]{0,6})\b")
+    label = (r"(?im)(?:\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|relates?\s+to|"
+             r"related(?:\s+to)?|issues?|tasks?)\b|关联(?:任务|需求|issues?)?)"
+             r"\s*[:：]?\s*")
     found = set()
-    for match in re.finditer(
-            r"(?im)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|relates?\s+to|"
-            r"related(?:\s+to)?|issue|task|关联(?:任务|需求|issue))\s*:?\s*"
-            r"(?:https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/)?#?([1-9][0-9]{0,6})\b",
-            body[:40000]):
-        found.add(int(match.group(1)))
+    text = body[:40000]
+    for match in re.finditer(label, text):
+        pos = match.end()
+        while True:
+            item = re.match(ref, text[pos:], re.I)
+            if not item:
+                break
+            remote = item[1] or item[2]
+            if not remote or (repository and remote.casefold() == repository.casefold()):
+                found.add(int(item[3]))
+            pos += item.end()
+            separator = re.match(r"[ \t]*(?:[,，、/]|及|和|and\b)[ \t]*", text[pos:], re.I)
+            if not separator:
+                break
+            pos += separator.end()
     return sorted(found)
 
 
@@ -532,7 +546,7 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
             # Historical success is display evidence, never merge authority.
             # Manual refresh bypasses this cache.
             rows.append({**old, "observed_at": observed_at, "title": str(pr.get("title", ""))[:300],
-                         "linked_issues": explicit_issue_refs(pr.get("body"))})
+                         "linked_issues": explicit_issue_refs(pr.get("body"), repo)})
             continue
         statuses = github("GET", prefix + "/commits/" + head + "/statuses?per_page=100")
         if not isinstance(statuses, list):
@@ -583,7 +597,7 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
                      "created_at": pr.get("created_at"), "github_updated_at": pr.get("updated_at"),
                      "url": "https://github.com/" + repo + "/pull/" + str(number),
                      "owner": str((pr.get("user") or {}).get("login") or "未指定")[:100],
-                     "linked_issues": explicit_issue_refs(pr.get("body")),
+                     "linked_issues": explicit_issue_refs(pr.get("body"), repo),
                      "head": head, "base": base, "head_branch": pr["head"].get("ref"),
                      "base_branch": pr["base"].get("ref"), "test": test, "log": log,
                      "head_status": head_status_diagnostic(statuses),

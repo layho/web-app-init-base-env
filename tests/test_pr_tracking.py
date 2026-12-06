@@ -424,3 +424,12 @@ def test_exact_outbox_retry_uses_existing_sender_not_test_runner(tmp_path, monke
     test["failure_report"]={"run_id":run,"failures":[]}
     assert p.retry_failure_delivery(19,H,B)=={"state":"delivered"}
     assert path.is_file()
+
+
+def test_explicit_work_package_reference_lists_and_repository_scope():
+    assert p.explicit_issue_refs("关联 #310 / #301 / #313", "owner/repo") == [301, 310, 313]
+    assert p.explicit_issue_refs("关联任务：#306、#307", "owner/repo") == [306, 307]
+    assert p.explicit_issue_refs("Refs #42, owner/repo#43, other/repo#44", "owner/repo") == [42, 43]
+    assert p.explicit_issue_refs("Issue: https://github.com/other/repo/issues/42", "owner/repo") == []
+    assert p.explicit_issue_refs("Issue: https://github.com/owner/repo/issues/42", "owner/repo") == [42]
+    assert p.explicit_issue_refs("task 42; unrelated #99", "owner/repo") == []
