@@ -846,3 +846,46 @@ def test_current_rollback_snapshot_must_be_fresh_and_match_live_hold():
                          ("host_id", "elsewhere"), ("active_healthy", False),
                          ("attempt_finished", "older-attempt"), ("transaction", ""), ("state", "unknown")):
         assert not m.rollback_observation_matches({**observation, field: wrong}, target, B, D, event, 120)
+
+
+class PreflightToleranceTests(unittest.TestCase):
+    def test_blocked_coordinator_is_not_a_failed_preflight(self):
+        import importlib.util
+        import subprocess
+        from pathlib import Path
+        from unittest.mock import patch
+        source = Path(__file__).resolve().parent / "runner.py"
+        spec = importlib.util.spec_from_file_location("macci_runner_preflight", source)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        def finish(payload, code):
+            def run(args, timeout, **kwargs):
+                kwargs["stdout"].write(payload)
+                kwargs["stdout"].flush()
+                if code:
+                    raise subprocess.CalledProcessError(code, args)
+            return run
+
+        import io
+        from contextlib import redirect_stdout
+        blocked = b"PR #1: preview gate blocked: exact_test_receipt_missing"
+        with redirect_stdout(io.StringIO()) as gate, patch.object(
+                module, "run_process_group", side_effect=finish(blocked, 1)):
+            self.assertTrue(module.advance_preview_before_test())
+        self.assertIn("preview gate blocked", gate.getvalue())
+        self.assertNotIn("defer new candidate", gate.getvalue())
+        waiting = b"Preview coordinator blocked"
+        with patch.object(module, "run_process_group", side_effect=finish(waiting, 1)):
+            self.assertTrue(module.advance_preview_before_test())
+        with redirect_stdout(io.StringIO()) as crashed, patch.object(
+                module, "run_process_group", side_effect=finish(b"Traceback", 1)):
+            self.assertFalse(module.advance_preview_before_test())
+        self.assertIn("Traceback", crashed.getvalue())
+        self.assertIn("defer new candidate", crashed.getvalue())
+        with patch.object(module, "run_process_group", side_effect=finish(b"", 0)):
+            self.assertTrue(module.advance_preview_before_test())
+        with redirect_stdout(io.StringIO()) as timed, patch.object(
+                module, "run_process_group", side_effect=subprocess.TimeoutExpired("coordinator", 1)):
+            self.assertFalse(module.advance_preview_before_test())
+        self.assertIn("defer new candidate", timed.getvalue())

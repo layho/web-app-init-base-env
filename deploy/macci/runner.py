@@ -1652,16 +1652,63 @@ def run_process_group(args, timeout, **popen_kwargs):
             pass
 
 
+def _preflight_output(log_path):
+    if log_path is None:
+        return b""
+    try:
+        return log_path.read_bytes()
+    except OSError:
+        return b""
+
+
+def _preflight_note(output):
+    text = output.decode("utf-8", errors="replace").strip()
+    if text:
+        print(text[-400:], flush=True)
+
+
 def advance_preview_before_test():
-    """Drain an already-authorized Preview integration before spending another test."""
+    """Drain an already-authorized Preview integration before spending another test.
+
+    The coordinator exits non-zero for its normal 'gate blocked' verdicts
+    (a waiting candidate is a routine state, not a failed preflight). Only an
+    unreadable/absent coordinator or an unrecognized failure defers the test;
+    otherwise refusing to test here deadlocks the queue (missing receipt ->
+    blocked coordinator -> no dispatch -> missing receipt)."""
     coordinator = Path(__file__).resolve().with_name("merge_preview.py")
+    log_path = None
     try:
         from merge_preview import COORDINATOR_TIMEOUT_SECONDS
-        run_process_group([sys.executable, str(coordinator)], COORDINATOR_TIMEOUT_SECONDS)
-    except (OSError, subprocess.SubprocessError):
+        # A pipe plus wait() can fill and stall the coordinator. Keep the log
+        # on disk, and keep this session on the worker reap list.
+        temporary = NamedTemporaryFile(prefix="preview-preflight-", suffix=".log", delete=False)
+        log_path = Path(temporary.name)
+        temporary.close()
+        with log_path.open("w+b") as log:
+            run_process_group(
+                [sys.executable, str(coordinator)],
+                COORDINATOR_TIMEOUT_SECONDS,
+                stdout=log,
+                stderr=log,
+            )
+        return True
+    except subprocess.CalledProcessError:
+        output = _preflight_output(log_path)
+        _preflight_note(output)
+        if b"Preview coordinator blocked" in output or b"preview gate" in output:
+            return True
         print("Preview integration preflight unavailable; defer new candidate", flush=True)
         return False
-    return True
+    except (OSError, subprocess.SubprocessError):
+        _preflight_note(_preflight_output(log_path))
+        print("Preview integration preflight unavailable; defer new candidate", flush=True)
+        return False
+    finally:
+        if log_path is not None:
+            try:
+                log_path.unlink()
+            except OSError:
+                pass
 
 
 @contextmanager
@@ -1671,11 +1718,19 @@ def preview_test_guard(enabled):
         yield True
         return
     with (ROOT / "preview-merge.lock").open("a") as stream:
-        try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield False
-            return
+        # The scheduled coordinator holds this lock for a few seconds every
+        # minute; a single non-blocking attempt phase-locks the worker into
+        # deferring forever. Wait a bounded window instead of losing the race.
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(0.5)
         yield True
 
 

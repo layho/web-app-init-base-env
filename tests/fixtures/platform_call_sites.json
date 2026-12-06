@@ -31,6 +31,7 @@
   "result = subprocess.run([\"/bin/launchctl\", \"kickstart\", f\"gui/{os.getuid()}/com.layho.macci-receipt-delivery\"],"
  ],
  "app/release_acceptance.py": [
+  "result = subprocess.run(",
   "subprocess.run([\"/bin/chmod\", \"+a\", f\"user:{name} allow read\", str(path)],"
  ],
  "app/verify.py": [
