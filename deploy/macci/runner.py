@@ -549,9 +549,8 @@ def test_candidate(repo, pr, log, progress=lambda phase: None, *, token=None):
             return 'success', merge, 'passed'
         except (OSError, subprocess.SubprocessError, RuntimeError, tarfile.TarError) as exc:
             print(type(exc).__name__, str(exc), file=log, flush=True)
-            if phase == 'test' and isinstance(exc, subprocess.CalledProcessError):
-                phase = {41: 'pytest', 42: 'compile', 43: 'frontend'}.get(exc.returncode, phase)
-            return 'failure', merge, phase + '-failed'
+            state, detail = candidate_failure(phase, exc)
+            return state, merge, detail
         finally:
             if docker is not None:
                 for cmd in (['rm', '-f', job], ['image', 'rm', image]):
@@ -559,6 +558,30 @@ def test_candidate(repo, pr, log, progress=lambda phase: None, *, token=None):
                         subprocess.run(docker + cmd, stdout=log, stderr=log, timeout=30, env=docker_env)
                     except (OSError, subprocess.SubprocessError):
                         pass
+
+def candidate_failure(phase, exc):
+    """A moving merge ref is not one of the three terminal fetch failures.
+
+    Transport errors stay fetch-failed. A parent or candidate mismatch is
+    ref-changed, which the next tick may test again.
+    """
+    if phase == "fetch" and isinstance(exc, RuntimeError):
+        return "error", "ref-changed"
+    if phase == "test" and isinstance(exc, subprocess.CalledProcessError):
+        phase = {41: "pytest", 42: "compile", 43: "frontend"}.get(exc.returncode, phase)
+    return "failure", phase + "-failed"
+
+
+def github_backoff(exc):
+    """Stop a receipt batch on a rate or abuse response. Do not read the body."""
+    code = getattr(exc, "code", None)
+    if code not in (403, 429):
+        return False
+    close = getattr(exc, "close", None)
+    if close is not None:
+        close()
+    return True
+
 
 REPORT_MARKER = "[MACCI_REPORT] "
 REPORT_PHASES = {"setup-failed","fetch-failed","context-failed","dependencies-failed",
@@ -1088,6 +1111,24 @@ def deployment_events(raw):
     return reports
 
 
+def latest_deployment_events(events):
+    """Keep the newest terminal event for each candidate in this window.
+
+    Repeated schema-gate retries of one SHA must not each post a status and
+    search issues. A later update_ok for that SHA supersedes those failures.
+    """
+    chosen = {}
+    order = []
+    for row in events:
+        sha = row.get("candidate")
+        if not isinstance(sha, str):
+            continue
+        if sha not in chosen:
+            order.append(sha)
+        chosen[sha] = row
+    return [chosen[sha] for sha in order]
+
+
 def pending_preview_manual_requests(now=None):
     """Read only service-owned, short-lived requests from the pinned Preview channel."""
     target = preview_target()
@@ -1287,7 +1328,7 @@ def report_base_deployments(token):
         print("Deployment journal delivery unavailable; will retry",flush=True)
         return False
     delivered=True
-    for row in deployment_events(raw)[-12:]:
+    for row in latest_deployment_events(deployment_events(raw)[-12:]):
         sha=row["candidate"]
         # Status is scoped to the immutable candidate. No merge authority.
         state="success" if row["code"]=="update_ok" else "failure"
@@ -1300,7 +1341,10 @@ def report_base_deployments(token):
             if not existing or (existing.get("description")!=detail and
                 str(existing.get("description","")).rsplit(" at=",1)[-1]<=row["finished"]):
                 api(token,f"/repos/{repo}/statuses/{sha}",{"state":state,"context":DEPLOY_CONTEXT,"description":detail})
-        except (OSError,ValueError,KeyError,TypeError):
+        except (OSError,ValueError,KeyError,TypeError) as exc:
+            if github_backoff(exc):
+                print("Deployment delivery paused for GitHub backoff; will retry", flush=True)
+                return False
             delivered=False
             print("Deployment status delivery pending; will retry",flush=True)
         if state!="failure":
@@ -1319,7 +1363,10 @@ def report_base_deployments(token):
             if not found:
                 body="[BASE-DEPLOY_FAILURE] "+json.dumps({"schema":1,"candidate_sha":sha,**row},sort_keys=True,separators=(",",":"))
                 api(token,f"/repos/{repo}/issues",{"title":title,"body":body})
-        except (OSError,ValueError,KeyError,TypeError):
+        except (OSError,ValueError,KeyError,TypeError) as exc:
+            if github_backoff(exc):
+                print("Deployment delivery paused for GitHub backoff; will retry", flush=True)
+                return False
             delivered=False
             print("Deployment failure issue delivery pending; will retry",flush=True)
     return delivered
@@ -1588,7 +1635,8 @@ def deliver_pending_reports(token):
         except BlockingIOError:
             if attempt + 1 == RECEIPT_LOCK_ATTEMPTS:
                 print(f'Receipt lock still held after {RECEIPT_LOCK_ATTEMPTS} attempts; delivery deferred', flush=True)
-                return False
+                # None: a peer is delivering. This is not an empty queue and not a lost receipt.
+                return None
             time.sleep(RECEIPT_LOCK_PAUSE)
         except (OSError, ValueError) as exc:
             print(f'Receipt delivery lock unavailable ({type(exc).__name__}); retry next tick', flush=True)
@@ -1808,7 +1856,8 @@ def _test_locked(args, token):
     # Receipt-only invocations never acquire the test worker lock.
     delivered = deliver_pending_reports(token)
     if args.receipts_only:
-        return 0 if delivered else 1
+        # False is an undelivered receipt. None means another sender holds the lock.
+        return 1 if delivered is False else 0
     try:
         with (lock() if args.lock_fd is None else inherited_lock(args.lock_fd)):
             try:
@@ -1929,12 +1978,16 @@ def _test_locked(args, token):
                         if binding is not None:
                             if state == "success" and merge != expected_merge:
                                 state, detail = "error", "ref-changed"
-                            managed.persist({
-                                **binding, "run_id": run_id, "state": state, "phase": detail,
-                                "started_at": int(started), "finished_at": max(int(started), int(time.time())),
-                                "failures": diagnostic if detail != "ref-changed" else [],
-                            })
-                            deliver_pending_reports(token)
+                            # resolve treats a stored row as finished, so a moving ref is not stored.
+                            if detail != "ref-changed":
+                                managed.persist({
+                                    **binding, "run_id": run_id, "state": state, "phase": detail,
+                                    "started_at": int(started), "finished_at": max(int(started), int(time.time())),
+                                    "failures": diagnostic,
+                                })
+                                deliver_pending_reports(token)
+                            else:
+                                print(f'PR #{pr["number"]}: merge ref moved; retry next tick', flush=True)
                         else:
                             try:
                                 latest = api(token, f'/repos/{repo}/pulls/{pr["number"]}')

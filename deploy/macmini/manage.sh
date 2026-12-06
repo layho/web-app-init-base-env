@@ -627,7 +627,8 @@ fetch_with_retry() {
 }
 finish_update() {
   local rc="$1"
-  if test "$rc" != 0; then
+  # An empty failure name means the branch already recorded its own outcome.
+  if test "$rc" != 0 && test -n "${UPDATE_FAILURE:-}"; then
     record_operation "$UPDATE_FAILURE" "$UPDATE_SHA" "${UPDATE_DETAIL:-}"
   fi
   rmdir "$LOCK" 2>/dev/null || true
@@ -755,7 +756,12 @@ update() {
   if ! check_schema; then
     record_operation update_blocked "$new"
     log "Schema gate blocked $new; back up DB and apply reviewed migration manually"
-    rollback "$old" "$new" retryable; exit 1
+    # A completed rollback is a migration wait, not a deployment failure.
+    # A failed rollback keeps the terminal code so one receipt is filed.
+    if rollback "$old" "$new" retryable; then
+      UPDATE_FAILURE=
+    fi
+    exit 1
   fi
   UPDATE_FAILURE=update_test_build_failed
   record_operation update_test_build "$new"

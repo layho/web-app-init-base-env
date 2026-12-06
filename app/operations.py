@@ -104,7 +104,7 @@ def request_update(target: str):
 UPDATE_PROGRESS = {"update_fetch_retry", "update_started", "update_candidate", "update_dependencies", "update_test_build", "update_restarting"}
 UPDATE_TERMINAL = {"update_ok", "update_no_change", "update_held", "update_preflight_failed",
                    "update_fetch_failed", "update_dependencies_failed", "update_schema_failed",
-                   "update_test_build_failed", "update_restart_failed"}
+                   "update_blocked", "update_test_build_failed", "update_restart_failed"}
 
 
 def deploy_status(running_sha):

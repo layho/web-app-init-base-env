@@ -200,6 +200,46 @@ class RunnerTests(unittest.TestCase):
                     self.assertEqual((saved["state"], saved["phase"]), ("success", "passed"))
                     self.assertIs(saved["terminal_pending"], True)
 
+    def test_managed_ref_change_does_not_occupy_the_slot(self):
+        from contextlib import ExitStack, nullcontext
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            token = root / "github-token"
+            token.write_text("a" * 40)
+            token.chmod(0o600)
+            candidate = pr()
+            candidate["head"]["ref"] = "agent/task-1"
+            candidate["user"] = {"login": "layho"}
+
+            def api(_, path, data=None):
+                if "/pulls?" in path:
+                    return [candidate]
+                if "/statuses?" in path:
+                    return []
+                return candidate
+
+            managed = Mock()
+            managed.routes = {REPO: {}}
+            managed.resolve.return_value = {"repository": REPO, "pr": 14, "head": HEAD, "base": BASE, "merge": MERGE, "tree": "d" * 40, "project": "p", "environment": "preview", "task": "t"}
+            for name, value in {"ROOT": root, "REPOS": {REPO: {"preview"}}, "ISOLATED": False}.items():
+                stack.enter_context(patch.object(runner, name, value))
+            for name, value in {
+                "token_file": token, "lock": nullcontext(), "deliver_pending_reports": True,
+                "docker_command": None, "pending_preview_manual_requests": {},
+                "current_candidate": (HEAD, BASE, MERGE), "ManagedReceipts": managed,
+                "Progress": nullcontext(Mock()), "finish_progress": None,
+            }.items():
+                stack.enter_context(patch.object(runner, name, return_value=value))
+            stack.enter_context(patch.object(runner, "api", side_effect=api))
+            stack.enter_context(patch.object(runner.subprocess, "run"))
+            stack.enter_context(patch.object(runner, "run_process_group"))
+            stack.enter_context(patch("sys.argv", ["runner.py"]))
+            stack.enter_context(patch.object(runner, "advance_preview_before_test", return_value=True))
+            stack.enter_context(patch.object(runner, "test_candidate", return_value=("error", None, "ref-changed")))
+            self.assertEqual(runner.main(), 1)
+            managed.persist.assert_not_called()
+
     def test_managed_fallback_is_limited_to_foundation_owner_ordinary_branches(self):
         candidate = pr()
         candidate["head"]["ref"] = "codex/fix"
@@ -362,6 +402,8 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(runner.completed([status(result='pytest-failed')], BASE, MERGE))
         self.assertTrue(runner.completed([status('success', 'passed')], BASE, MERGE))
         self.assertFalse(runner.completed([status('pending'), status('success', 'passed')], BASE, MERGE))
+        drifted = status(state='error', result='ref-changed')
+        self.assertFalse(runner.completed([drifted, drifted, drifted], BASE, MERGE))
 
     def test_merge_ref_fetch_retries_only_transport_failure(self):
         import io
@@ -713,13 +755,98 @@ class ReceiptAvailabilityTests(unittest.TestCase):
                  patch.object(runner, "flush_reports") as flush, \
                  patch.object(runner.time, "sleep") as pause:
                 with runner.receipt_lock():
-                    runner.deliver_pending_reports("fake")
+                    self.assertIsNone(runner.deliver_pending_reports("fake"))
                 self.assertEqual(pause.call_count, runner.RECEIPT_LOCK_ATTEMPTS - 1)
                 deploy.assert_not_called()
                 flush.assert_not_called()
                 runner.deliver_pending_reports("fake")
                 deploy.assert_called_once_with("fake")
                 flush.assert_called_once_with("fake")
+
+    def test_receipts_only_yields_when_peer_holds_the_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            token = root / "github-token"
+            token.write_text("a" * 40)
+            token.chmod(0o600)
+            with patch.object(runner, "ROOT", root), \
+                 patch.object(runner, "token_file", return_value=token), \
+                 patch.object(runner, "report_base_deployments") as deploy, \
+                 patch.object(runner, "flush_reports") as flush, \
+                 patch.object(runner, "docker_command") as docker, \
+                 patch.object(runner.time, "sleep"), \
+                 patch("sys.argv", ["runner.py", "--receipts-only"]):
+                with runner.receipt_lock():
+                    self.assertEqual(runner.main(), 0)
+                deploy.assert_not_called()
+                flush.assert_not_called()
+                docker.assert_not_called()
+
+    def test_fetch_drift_does_not_consume_the_fetch_failure_budget(self):
+        state, detail = runner.candidate_failure("fetch", RuntimeError("Candidate SHA changed before testing"))
+        self.assertEqual((state, detail), ("error", "ref-changed"))
+        state, detail = runner.candidate_failure("fetch", subprocess.CalledProcessError(128, ["git"]))
+        self.assertEqual((state, detail), ("failure", "fetch-failed"))
+        state, detail = runner.candidate_failure("test", subprocess.CalledProcessError(41, ["docker"]))
+        self.assertEqual((state, detail), ("failure", "pytest-failed"))
+
+    def test_later_success_supersedes_repeated_schema_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            evidence = Path(preview_target(root)["evidence_dir"])
+            journal = evidence / "operations.tsv"
+            journal.write_text("\n".join([
+                f"2026-12-06T12:26:19Z\tupdate_started\t{BASE}",
+                f"2026-12-06T12:26:20Z\tupdate_candidate\t{HEAD}",
+                f"2026-12-06T12:26:21Z\trollback_ok\t{BASE}",
+                f"2026-12-06T12:26:22Z\tupdate_schema_failed\t{HEAD}",
+                f"2026-12-06T12:31:22Z\tupdate_started\t{BASE}",
+                f"2026-12-06T12:31:23Z\tupdate_candidate\t{HEAD}",
+                f"2026-12-06T12:31:24Z\trollback_ok\t{BASE}",
+                f"2026-12-06T12:31:25Z\tupdate_schema_failed\t{HEAD}",
+                f"2026-12-06T12:59:28Z\tupdate_started\t{BASE}",
+                f"2026-12-06T12:59:29Z\tupdate_candidate\t{HEAD}",
+                f"2026-12-06T12:59:30Z\tupdate_ok\t{HEAD}",
+            ]) + "\n")
+            journal.chmod(0o600)
+            posted = []
+
+            def api(token, endpoint, data=None):
+                if endpoint.endswith("/statuses?per_page=100"):
+                    return []
+                posted.append((endpoint, None if data is None else data.get("state")))
+                return {}
+
+            with patch.object(runner, "preview_target", return_value=preview_target(root)), \
+                 patch.object(runner, "api", side_effect=api):
+                self.assertTrue(runner.report_base_deployments("fake"))
+            self.assertEqual(posted, [(f"/repos/{REPO}/statuses/{HEAD}", "success")])
+
+    def test_github_backoff_stops_before_the_next_candidate(self):
+        from urllib.error import HTTPError
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            evidence = Path(preview_target(root)["evidence_dir"])
+            journal = evidence / "operations.tsv"
+            journal.write_text("\n".join([
+                f"2026-11-25T00:00:00Z\tupdate_started\t{BASE}",
+                f"2026-11-25T00:00:01Z\tupdate_candidate\t{HEAD}",
+                f"2026-11-25T00:00:02Z\tupdate_preflight_failed\t{HEAD}",
+                f"2026-11-25T00:00:03Z\tupdate_started\t{BASE}",
+                f"2026-11-25T00:00:04Z\tupdate_candidate\t{MERGE}",
+                f"2026-11-25T00:00:05Z\tupdate_preflight_failed\t{MERGE}",
+            ]) + "\n")
+            journal.chmod(0o600)
+            calls = []
+
+            def api(token, endpoint, data=None):
+                calls.append(endpoint)
+                raise HTTPError(endpoint, 403, "Forbidden", {}, None)
+
+            with patch.object(runner, "preview_target", return_value=preview_target(root)), \
+                 patch.object(runner, "api", side_effect=api):
+                self.assertFalse(runner.report_base_deployments("fake"))
+            self.assertEqual(calls, [f"/repos/{REPO}/commits/{HEAD}/statuses?per_page=100"])
 
     def test_unsafe_receipt_lock_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
