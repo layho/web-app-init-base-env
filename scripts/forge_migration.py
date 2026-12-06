@@ -164,20 +164,27 @@ def restore(directory, destination):
     return {"restored": True, "refs": len(saved["refs"]), "bundle_sha256": record["bundle_sha256"]}
 
 
-def archive_metadata(config, token_file, output):
-    from app.forge_provider import Binding, Credential, ForgeError, ForgeProvider
+def archive_provider(config, token_file, output):
+    from app.forge_provider import Binding, Credential, ForgeProvider
 
     if output.exists() or output.is_symlink():
         raise MigrationError("metadata archive already exists")
     binding = Binding(**json.loads(config.read_text(encoding="utf-8")))
-    fd = os.open(token_file, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(token_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, encoding="utf-8") as stream:
         info = os.fstat(stream.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                 or info.st_mode & 0o077 or not 1 <= info.st_size <= 1024):
             raise MigrationError("unsafe metadata credential file")
         token = stream.read().strip()
-    provider = ForgeProvider(binding, Credential(binding, token), consumer="core")
+    return ForgeProvider(binding, Credential(binding, token), consumer="core")
+
+
+def archive_source(binding):
+    return {key: getattr(binding, key) for key in ("instance", "repository", "environment", "kind")}
+
+
+def archive_pages(provider):
     requests = 0
 
     def pages(resource, subject=None):
@@ -199,6 +206,25 @@ def archive_metadata(config, token_file, output):
                 return rows
         raise MigrationError("archive page limit exhausted")
 
+    return pages
+
+
+def write_metadata(output, archive):
+    # Publish a private file atomically only after all paginated reads complete.
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent) as stream:
+        json.dump(archive, stream, ensure_ascii=False, sort_keys=True)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+        os.link(stream.name, output)
+    return checksum(output)
+
+
+def archive_metadata(config, token_file, output):
+    from app.forge_provider import ForgeError
+
+    provider = archive_provider(config, token_file, output)
+    pages = archive_pages(provider)
     try:
         provider.repository()
         raw_issues = pages("issues")
@@ -210,24 +236,45 @@ def archive_metadata(config, token_file, output):
         heads = {row["head"]["sha"] for row in pulls if isinstance(row.get("head"), dict)
                  and isinstance(row["head"].get("sha"), str) and OBJECT_ID.fullmatch(row["head"]["sha"])}
         statuses = {sha: pages("statuses", sha) for sha in sorted(heads)}
-        archive = {"schema": 1, "source": {"instance": binding.instance, "repository": binding.repository,
-                                            "environment": binding.environment, "kind": binding.kind},
+        archive = {"schema": 1, "source": archive_source(provider.binding),
                    "issues": issues, "pulls": pulls, "comments": comments, "statuses_by_pull_head": statuses,
                    "labels": pages("labels"), "releases": pages("releases"),
                    "not_archived": ["attachment bytes", "LFS objects", "review threads",
                                     "statuses on non-PR commits", "runtime leases and outboxes"]}
     except ForgeError as error:
         raise MigrationError("forge metadata input failed: " + error.code) from None
-    # Write private metadata only after all paginated reads completed. Keep
-    # raw stable IDs and authors for explicit mapping, not automatic replay.
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent) as stream:
-        json.dump(archive, stream, ensure_ascii=False, sort_keys=True)
-        stream.write("\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-        os.link(stream.name, output)
     return {"issues": len(issues), "pulls": len(pulls), "comments": sum(map(len, comments.values())),
-            "status_heads": len(statuses), "sha256": checksum(output), "not_archived": archive["not_archived"]}
+            "status_heads": len(statuses), "sha256": write_metadata(output, archive),
+            "not_archived": archive["not_archived"]}
+
+
+def archive_reviews(config, token_file, output, pull):
+    from app.forge_provider import ForgeError
+
+    provider = archive_provider(config, token_file, output)
+    pages = archive_pages(provider)
+    try:
+        provider.repository()
+        initial = provider.archive_pull(pull)
+        reviews = pages("reviews", pull)
+        comments = {}
+        comment_ids = set()
+        for review in reviews:
+            review_id = review["id"]
+            rows = pages("review_comments", (pull, review_id))
+            for row in rows:
+                if row.get("pull_request_review_id", review_id) != review_id or row["id"] in comment_ids:
+                    raise MigrationError("review comment identity does not match its collection")
+                comment_ids.add(row["id"])
+            comments[review_id] = rows
+        if provider.archive_pull(pull) != initial or pages("reviews", pull) != reviews:
+            raise MigrationError("pull or review list changed during archive")
+    except ForgeError as error:
+        raise MigrationError("forge review archive failed: " + error.code) from None
+    archive = {"schema": 1, "source": archive_source(provider.binding), "pull": initial,
+               "reviews": reviews, "comments_by_review": comments}
+    return {"pull": pull, "reviews": len(reviews), "comments": len(comment_ids),
+            "sha256": write_metadata(output, archive)}
 
 
 METADATA_FIELDS = {
@@ -350,11 +397,12 @@ def main(argv=None):
         ("verify", verify, ("directory",)),
         ("restore", restore, ("directory", "new_bare_repository")),
         ("metadata", archive_metadata, ("binding_json", "token_file", "new_archive")),
+        ("review-metadata", archive_reviews, ("binding_json", "token_file", "new_archive", "pull")),
         ("metadata-dry-run", compare_metadata, ("source_archive", "target_archive", "identity_map")),
     ):
         command = commands.add_parser(name)
         for path in paths:
-            command.add_argument(path, type=Path)
+            command.add_argument(path, type=int if path == "pull" else Path)
         command.set_defaults(action=action, paths=paths)
     args = parser.parse_args(argv)
     try:
