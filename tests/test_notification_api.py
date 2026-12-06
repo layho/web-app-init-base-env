@@ -260,3 +260,20 @@ def test_messages_proxy_degrades_when_the_agent_lacks_the_api(client, monkeypatc
     page = client.get("/api/sessions/messages?execution=7", headers=headers)
     assert page.status_code == 200
     assert page.json()["available"] is False and page.json()["reason"] == "HTTPException"
+
+
+def test_execution_history_forwards_the_list_flag(client, monkeypatch):
+    login(client)
+    seen = {}
+
+    def call(scope, endpoint, data=None, *, allow_list=False):
+        seen.update(scope=scope, endpoint=endpoint, data=data, allow_list=allow_list)
+        return [{"execution": 10, "task": "t", "state": "completed"}]
+
+    monkeypatch.setattr("app.agent_pool.scope_available", lambda scope: True)
+    monkeypatch.setattr("app.agent_pool.call", call)
+    response = client.get("/api/executions?limit=10")
+    assert response.status_code == 200
+    assert response.json()["available"] is True
+    assert seen == {"scope": "application", "endpoint": "execution/history",
+                    "data": {"limit": 10}, "allow_list": True}
