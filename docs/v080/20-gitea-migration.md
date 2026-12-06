@@ -78,6 +78,8 @@ python -m scripts.forge_cutover apply SOURCE_BARE PLAN_JSON APPROVED_PLAN_SHA256
 
 脚本在干净临时裸库中拉取精确对象，先只读确认目标旧值，再让 Git 检查实际推送协商返回的旧值，通过一次普通原子推送更新所列 refs 并读回。返回 `already_applied` 表示目标已经等于计划。结果未知时保留清单并只读对账，禁止盲目重试。实机演练使用专用仓的两个临时分支，原子创建、重复执行与快进均通过。
 
+导入当前任务使用 `python -m scripts.forge_active_import ACTIVE_PLAN_JSON APPROVED_PLAN_SHA256 GITEA_BINDING_JSON GITEA_TOKEN_FILE NEW_MAPPING_JSON`。清单含 `schema: 1`、源/目标仓 `source`/`target` 和 `items`。每项写明 `kind`（`issue` 或 `pull`）、原 `number`、`title`、`body`，PR 再提供 `head`/`base` 的 `ref`、`sha`。完成后输出来源到目标的实际编号映射。重新执行用相同计划和新的结果路径，工具复验已有记录，不重复创建。请求发出前会在计划旁写待决记录；远端结果未知且找不到唯一匹配标记时停止，保留待决记录。启用前仍需授权映射负责人、来源标签和正式回执，导入不会复制历史审批或把任务自动加入运行队列。
+
 4. 通过已有安装/运行时配置接口切换 Agent、Web、MacCI、Preview 更新器和 Main 发布器，逐一核对可信接口和运行配置，再启用唯一 Gitea 调度写入端。用已映射任务实测登录、领取、真实回执和部署 SHA。此处需要 A/B 的实际配置契约和可信部署材料；ref 工具的成功只确认 Git refs。
 5. 验证未通过时先暂停 Gitea 写入端并保存任何新工作。只有在新写入、在途 PR 及实际运行候选全部对账后，才用既有可信入口恢复旧配置和唯一源端调度。保留目标 refs 和历史，生产回滚不靠逆向改写 Git 历史。
 - 未接通前 GitHub 协作记录保留，任务不失联。
