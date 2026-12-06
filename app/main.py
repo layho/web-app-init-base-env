@@ -233,7 +233,11 @@ def notifications_read(sequence: int, response: Response):
     response.headers["Cache-Control"] = "no-store"
     if not agent_pool.scope_available("application"):
         raise HTTPException(503, "当前实例未配置 Agent 服务权限")
-    return agent_pool.call("application", "notifications/read", {"sequence": sequence})
+    try:
+        return agent_pool.call("application", "notifications/read", {"sequence": sequence})
+    except (RequestError, ServiceUnavailable, HTTPException) as error:
+        # An agent that does not serve this API must not leak its own detail.
+        raise HTTPException(503, "Agent 服务暂不可用：" + type(error).__name__) from None
 
 
 @app.put("/api/notifications/subscriptions", dependencies=[Depends(authorize)])
