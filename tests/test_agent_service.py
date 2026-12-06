@@ -1176,3 +1176,16 @@ def test_token_roles_cannot_cross_scopes(service):
     with pytest.raises(RequestError) as read_error:
         call("sessions", token=worker, after=0, limit=1)
     assert read_error.value.status in {401, 403, 404}
+
+
+def test_forge_config_defaults_and_maps_gitea(monkeypatch):
+    from deploy.agent_service import github as gh
+    monkeypatch.delenv("APP_FORGE_BASE_URL", raising=False)
+    monkeypatch.delenv("APP_FORGE_PROVIDER", raising=False)
+    assert gh.forge_config() == ("https://api.github.com", "github")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    assert gh.forge_config() == ("http://127.0.0.1:3000/api/v1", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "not-a-url")
+    with pytest.raises(RuntimeError, match="invalid forge base"):
+        gh.forge_config()
