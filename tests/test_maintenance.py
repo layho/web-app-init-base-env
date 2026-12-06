@@ -334,6 +334,10 @@ def test_authorize_prepares_state_before_the_service_boots(tmp_path, monkeypatch
     monkeypatch.setattr(m, "policy_path", lambda root: tmp_path / "missing-policy")
     monkeypatch.setattr(m, "read_policy", lambda root: {})
     monkeypatch.setattr(m, "STATE_ROOT", tmp_path / "state")
+    runtime_root = tmp_path / "runtime"
+    (runtime_root / "app").mkdir(parents=True)
+    (runtime_root / "app" / "__init__.py").write_text("", encoding="utf-8")
+    monkeypatch.setattr(m, "AGENT_RUNTIME_ROOT", runtime_root)
     monkeypatch.setattr(m, "_artifact", lambda root, files=None: ("a" * 64, None))
     monkeypatch.setattr(m, "agent_install", object())
     def fake_health(*a, **k):
