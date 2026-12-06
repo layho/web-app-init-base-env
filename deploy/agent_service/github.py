@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import stat
 from urllib.error import HTTPError
@@ -28,17 +29,42 @@ def utc_stamp(value):
     return value.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def forge_config():
+    """Resolve the issue source forge. A local Gitea stays on its trusted
+    loopback and never consumes the GitHub budget."""
+    base = os.getenv("APP_FORGE_BASE_URL", "https://api.github.com").strip().rstrip("/")
+    if not re.fullmatch(r"https?://[A-Za-z0-9.:_-]+(?:/[A-Za-z0-9._/-]*)?", base):
+        raise RuntimeError("invalid forge base url")
+    provider = os.getenv("APP_FORGE_PROVIDER", "").strip().lower()
+    if provider not in {"github", "gitea"}:
+        provider = "gitea" if "gitea" in base.lower() else "github"
+    return base, provider
+
+
 def github_page(repo, parameters, token, *, budget_connection=None):
     repo_path = "/".join(quote(part, safe="") for part in repo.split("/"))
-    url = f"https://api.github.com/repos/{repo_path}/issues?{urlencode(parameters)}"
-    headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    base, provider = forge_config()
+    url = f"{base}/repos/{repo_path}/issues?{urlencode(parameters)}"
+    if provider == "gitea":
+        headers = {"Accept": "application/json"}
+        if token:
+            headers["Authorization"] = f"token {token}"
+    else:
+        headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
     opener = build_opener(ProxyHandler({}), NoRedirect())
-    with open_github(Request(url, headers=headers), lambda outbound: opener.open(outbound, timeout=20),
-                     consumer="source", connection=budget_connection) as reply:
+    outbound = lambda request: opener.open(request, timeout=20)
+    context = (outbound if provider == "gitea"
+               else lambda request: open_github(request, outbound, consumer="source",
+                                                connection=budget_connection))
+    with context(Request(url, headers=headers)) as reply:
         data = reply.read(MAX_PAGE_BYTES + 1)
-        has_next = 'rel="next"' in reply.headers.get("Link", "")
+        if provider == "gitea":
+            total = reply.headers.get("X-Total-Count", "")
+            has_next = (total.isdigit() and int(total) > int(parameters.get("page", 1)) * PAGE_SIZE)
+        else:
+            has_next = 'rel="next"' in reply.headers.get("Link", "")
     if len(data) > MAX_PAGE_BYTES:
         raise RuntimeError("GitHub Issues page exceeds the configured response limit")
     issues = json.loads(data)

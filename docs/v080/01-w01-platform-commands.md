@@ -37,6 +37,7 @@ tests/test_platform_registry.py 强制：新增未登记的 subprocess/os 调用
 | codesign / sysctl | agent_service/install、preview_observer | Darwin 专用；已登记 |
 | docker info / docker buildx ls | app/network_center.py | 固定 argv、无 shell、超时 4 秒；只读查询本地 daemon 与 builder。缺失或退出码 127 记为未配置，不创建 builder，不改 daemon 代理，命令输出正文不入库 |
 | git merge-tree / commit-tree / rev-parse | deploy/macci/merge_refresh.py | 固定 argv，仅在 GitHub merge ref 与当前 preview 不一致时重建精确提交；冲突返回空，不把祖先当作成功 |
+| git fetch / push 进程组 | deploy/macci/merge_preview.py、runner.py、publish_main.py、merge_application.py | 只有网络 git 单独成会话。协调器、主分支发布器和派生应用发布器在 SIGTERM 时回收已记录的会话；装不下的 fetch/push 不启动。本地 git 与 Docker 构建/测试留在调用方进程组，超时只结束直接子进程 |
 
 完整调用点基线：tests/fixtures/platform_call_sites.json（生成自 app/、deploy/、scripts/，
 排除测试文件；键为规范化后的调用行内容而非行号，上游合并的行位移不产生噪音，新增/删除/编辑
@@ -71,7 +72,7 @@ test_platform_registry.py 失败。
 
 ## 新增调用点（V0.8.0 队列死锁修复）
 
-`deploy/macci/runner.py::advance_preview_before_test` 以 `subprocess.run([sys.executable, str(coordinator)], capture_output=...)` 同步运行预览协调器作为测试前置（本地 Python 进程，非外部平台命令），已注册至平台调用点基线。
+`deploy/macci/runner.py::advance_preview_before_test` 用已登记的 `run_process_group` 在独立会话中运行已安装的预览协调器，超时取协调器共享预算。预检传入 `check=False`，标准输出和标准错误写入独立临时文件后再读取结论。退出码为 0，或文本含 `Preview coordinator blocked` 或 `preview gate` 时视为正常等待并继续测试；超时、崩溃或其他非零退出才推迟新候选。成功后的协调器触发仍使用默认 `check=True`，把任何错误当作可重试，不把等待态当成触发成功。
 
 
 ## 新增调用点（Gitea 迁移）

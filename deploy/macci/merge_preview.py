@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -19,7 +20,7 @@ import time
 from tempfile import TemporaryDirectory
 from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
 from urllib.parse import urlsplit
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 REPO = "layho/web-app-init-base-env"
 OWNER = "layho"
@@ -688,7 +689,156 @@ def authorization(token, number):
     return head, base, merge, required
 
 
-def git(folder, *args):
+# One candidate may refresh a stale merge ref, fetch that ref, refetch the
+# exact head, and push. The same advance can still start one later candidate.
+# Network calls keep their full single-call budget; a call that no longer fits
+# is not started. The runner waits past this budget and signals the process
+# group so a git child cannot outlive the coordinator.
+GIT_TIMEOUT_SECONDS = 240
+LOCAL_GIT_TIMEOUT_SECONDS = 30
+MERGE_TREE_SECONDS = 60
+_NETWORK_GIT = {"fetch", "push"}
+# Stale merge: refresh, merge fetch, exact head, refresh again after the 60s
+# cache, then push. A candidate is not started unless all of those still fit.
+GIT_CALLS_PER_CANDIDATE = 5
+CANDIDATES_PER_ADVANCE = 2
+COORDINATOR_BUDGET_SECONDS = (
+    GIT_TIMEOUT_SECONDS * GIT_CALLS_PER_CANDIDATE * CANDIDATES_PER_ADVANCE
+    + LOCAL_GIT_TIMEOUT_SECONDS * 4
+    + MERGE_TREE_SECONDS * CANDIDATES_PER_ADVANCE)
+COORDINATOR_TIMEOUT_SECONDS = COORDINATOR_BUDGET_SECONDS + 60
+_GIT_VERBS = {"cat-file", "diff", "fetch", "init", "ls-tree", "merge-base", "push", "rev-parse", "show"}
+_advance_deadline = None
+_git_groups = []
+
+
+def _safe_output_line(exc):
+    output = getattr(exc, "output", None)
+    if output is None:
+        output = getattr(exc, "stderr", None)
+    if isinstance(output, bytes):
+        output = output.decode(errors="replace")
+    if not isinstance(output, str) or not output.strip():
+        return ""
+    line = output.strip().splitlines()[0][:120]
+    lowered = line.lower()
+    if "@" in line or "://" in line or any(word in lowered for word in ("gho_", "github_pat", "bearer", "token")):
+        return ""
+    return line
+
+
+def failure_detail(exc):
+    """Status code, git verb, and one safe git line. Never a remote, path, or token."""
+    detail = type(exc).__name__
+    code = exc.code if isinstance(exc, HTTPError) and type(exc.code) is int else None
+    if code is not None:
+        detail += f" {code}"
+    cmd = getattr(exc, "cmd", None)
+    if isinstance(cmd, (list, tuple)):
+        verbs = [part for part in cmd if isinstance(part, str) and part in _GIT_VERBS]
+        if verbs:
+            detail += " " + verbs[0]
+    line = _safe_output_line(exc)
+    if line:
+        detail += " " + line
+    return detail
+
+
+def begin_advance_budget():
+    global _advance_deadline
+    _advance_deadline = time.monotonic() + COORDINATOR_BUDGET_SECONDS
+
+
+def _clear_advance_budget():
+    global _advance_deadline
+    _advance_deadline = None
+    _git_groups.clear()
+
+
+class GitCallRefused(subprocess.SubprocessError):
+    """The shared budget cannot finish this call, so no process was started."""
+
+    def __init__(self, args):
+        self.cmd = ("git", *args)
+        super().__init__("shared budget cannot finish this git call")
+
+
+def _git_timeout(args):
+    verb = args[0] if args else ""
+    budget = GIT_TIMEOUT_SECONDS if verb in _NETWORK_GIT else LOCAL_GIT_TIMEOUT_SECONDS
+    if _advance_deadline is None:
+        return budget
+    remaining = _advance_deadline - time.monotonic()
+    if verb in _NETWORK_GIT and remaining < GIT_TIMEOUT_SECONDS:
+        raise GitCallRefused(args)
+    if remaining < 1:
+        raise GitCallRefused(args)
+    return min(budget, remaining)
+
+
+def _network_budget_fits(calls):
+    if _advance_deadline is None:
+        return True
+    return _advance_deadline - time.monotonic() >= calls * GIT_TIMEOUT_SECONDS
+
+
+def _another_candidate_fits():
+    """Do not open a candidate that cannot finish a stale refresh and a push."""
+    return _network_budget_fits(GIT_CALLS_PER_CANDIDATE)
+
+
+def push_outcome_unknown(exc):
+    """True only when a push process may have reached the remote.
+
+    A call that never started, a fetch, and a finished non-force rejection
+    are known. They must not block the journal or the next candidate.
+    """
+    if isinstance(exc, GitCallRefused) or definitive_push_rejection(exc):
+        return False
+    cmd = getattr(exc, "cmd", None)
+    if not isinstance(cmd, (list, tuple)):
+        return False
+    return any(part == "push" for part in cmd if isinstance(part, str))
+
+
+def candidate_error_stops_advance(exc, journal):
+    """Reconcile an unknown push before another candidate is allowed to push."""
+    if push_outcome_unknown(exc):
+        return True
+    return journal is not None and bool(journal.pending())
+
+
+def _kill_process_group(pid):
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def _reap_git_groups():
+    for pid in list(_git_groups):
+        _kill_process_group(pid)
+
+
+def _stop_for_runner(signum, _frame):
+    _reap_git_groups()
+    raise SystemExit(1)
+
+
+def _stop_git_child(proc, detach):
+    if detach:
+        _kill_process_group(proc.pid)
+        return
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+
+
+def git(folder, *args, accepted_timeout=None):
     if __package__:
         from .runner import github_git_ssh
     else:
@@ -696,10 +846,41 @@ def git(folder, *args):
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0",
            "GIT_SSH_COMMAND": github_git_ssh(),
            "GIT_CONFIG_NOSYSTEM": "1"}
-    # Never pass a GitHub token as a command argument.
-    return subprocess.check_output(
-        ["git", "-c", "core.hooksPath=/dev/null", "-C", str(folder), *args],
-        env=env, text=True, stderr=subprocess.STDOUT, timeout=90).strip()
+    # Never pass a GitHub token as a command argument. Only a network git
+    # call leaves this process group: its timeout must reap index-pack, and
+    # the caller's SIGTERM handler reaps the session recorded in _git_groups.
+    # Local git stays here so a service stop kills it with the caller.
+    verb = args[0] if args else ""
+    detach = verb in _NETWORK_GIT
+    timeout = accepted_timeout if accepted_timeout is not None else _git_timeout(args)
+    cmd = ["git", "-c", "core.hooksPath=/dev/null", "-C", str(folder), *args]
+    # Do not block SIGTERM across Popen: the child would inherit the mask and
+    # ignore the timeout signal. Record the pid on the next line.
+    proc = subprocess.Popen(
+        cmd, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        start_new_session=detach)
+    if detach:
+        _git_groups.append(proc.pid)
+    try:
+        try:
+            output, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            _stop_git_child(proc, detach)
+            output, _ = proc.communicate()
+            exc.output = output
+            raise
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, cmd, output=output)
+        return (output or "").strip()
+    finally:
+        if proc.poll() is None:
+            _stop_git_child(proc, detach)
+            proc.wait()
+        if detach:
+            try:
+                _git_groups.remove(proc.pid)
+            except ValueError:
+                pass
 
 
 def bind_tested_commit(folder, number, base, head, merge):
@@ -805,23 +986,31 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
         # Push the exact tested commit, not PR head or a moving merge ref.
         # Non-force push protects concurrent divergent preview updates; branch rules
         # still apply. A failed push must never be retried with force.
+        changed_files = None
+        if journal is not None and managed_queue:
+            # --no-renames includes both sides of a rename. NUL separation
+            # preserves paths with spaces; invalid paths cannot match a reservation.
+            changed_files=git(folder,"diff","--no-renames","--name-only","-z",base,merge).split("\0")
+            changed_files=[p for p in changed_files if p]
+            from preview_journal import ReservationBlocked
+            try:
+                journal.stage(number,head,base,changed_files)
+            except ReservationBlocked as exc:
+                print(f"PR #{number}: reservation deferred: {exc}",flush=True)
+                return False
+        if not _network_budget_fits(1):
+            # prepare() records PENDING. A push that never starts must not, or
+            # reconcile blocks every later advance while preview is still the base.
+            print(f"PR #{number}: push deferred; shared budget cannot finish it", flush=True)
+            return False
+        # Admit this push once. prepare() can block on sqlite; a second check
+        # after that row exists would leave PENDING with no child to reconcile.
+        push_timeout = _git_timeout(("push",))
         if journal is not None:
-            # Persist exact authorized candidate before any remote side effect.
-            changed_files = None
-            if managed_queue:
-                # --no-renames includes both sides of a rename. NUL separation
-                # preserves paths with spaces; invalid paths cannot match a reservation.
-                changed_files=git(folder,"diff","--no-renames","--name-only","-z",base,merge).split("\0")
-                changed_files=[p for p in changed_files if p]
-                from preview_journal import ReservationBlocked
-                try:
-                    journal.stage(number,head,base,changed_files)
-                except ReservationBlocked as exc:
-                    print(f"PR #{number}: reservation deferred: {exc}",flush=True)
-                    return False
             journal.prepare(number, head, base, merge, changed_files=changed_files)
         try:
-            git(folder, "push", "--porcelain", REMOTE, merge + ":" + TARGET)
+            git(folder, "push", "--porcelain", REMOTE, merge + ":" + TARGET,
+                accepted_timeout=push_timeout)
         except subprocess.CalledProcessError as exc:
             if journal is not None and definitive_push_rejection(exc):
                 actual=api(token,"/branches/preview")["commit"]["sha"]
@@ -874,6 +1063,52 @@ def read_token():
         return token
 
 
+def _advance_locked(token, args):
+    journal = None
+    managed_queue = os.getenv("MACCI_MANAGED_QUEUE") == "1"
+    active_version = os.getenv("MACCI_ACTIVE_VERSION","")
+    active_pr = os.getenv("MACCI_ACTIVE_PR","")
+    if managed_queue and not re.fullmatch(r"[1-9][0-9]{0,9}",active_pr):
+        raise ValueError("managed mode requires explicit active candidate PR")
+    if (managed_queue or os.getenv("MACCI_INTEGRATION_JOURNAL") == "1") and not args.dry_run:
+        from preview_journal import PreviewJournal
+        journal = PreviewJournal(ROOT / ("integration-queue.sqlite3" if managed_queue else "preview-integration.sqlite3"))
+        # Never dispatch another push while an earlier outcome is unknown.
+        if not journal.reconcile(lambda: api(token, "/branches/preview")["commit"]["sha"]):
+            print("Preview coordinator blocked: unresolved integration journal", flush=True)
+            return 1
+    if managed_queue and journal is not None:
+        journal.initialize_version(active_version)
+        prepared=journal.prepared()
+        if prepared is not None:
+            # Only a closed PR can be automatically cancelled here.
+            # An amended or Draft PR retains its reservation for review.
+            match=re.fullmatch(r"pr-([1-9][0-9]*)",prepared["id"])
+            if match:
+                current=api(token,"/pulls/"+match.group(1))
+                if current.get("number")==int(match.group(1)) and current.get("state")=="closed" and current.get("merged") is False:
+                    journal.cancel_prepared(prepared["id"],prepared["head"],prepared["base"])
+    prs = all_pages(token, "/pulls?state=open&base=preview&sort=created&direction=asc")
+    for pr in prs:
+        number = pr.get("number")
+        if type(number) is not int or number <= 0 or pr.get("draft") is not False:
+            continue
+        if managed_queue and number!=int(active_pr):
+            continue
+        if not _another_candidate_fits():
+            print("Preview coordinator: shared budget reserved the remaining candidates", flush=True)
+            return 0
+        try:
+            if merge_one(token, number, args.dry_run, journal=journal, managed_queue=managed_queue):
+                return 0  # New base requires fresh tests for following PRs.
+        except (ValueError, KeyError, TypeError, OSError, URLError, subprocess.SubprocessError, sqlite3.Error) as exc:
+            print(f"PR #{number}: gate/push blocked: {failure_detail(exc)}", flush=True)
+            if candidate_error_stops_advance(exc, journal):
+                return 1  # A possibly completed push must be reconciled on the next tick.
+            # Known pre-push failures must not starve later independent candidates.
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
@@ -886,48 +1121,15 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return 0
-            journal = None
-            managed_queue = os.getenv("MACCI_MANAGED_QUEUE") == "1"
-            active_version = os.getenv("MACCI_ACTIVE_VERSION","")
-            active_pr = os.getenv("MACCI_ACTIVE_PR","")
-            if managed_queue and not re.fullmatch(r"[1-9][0-9]{0,9}",active_pr):
-                raise ValueError("managed mode requires explicit active candidate PR")
-            if (managed_queue or os.getenv("MACCI_INTEGRATION_JOURNAL") == "1") and not args.dry_run:
-                from preview_journal import PreviewJournal
-                journal = PreviewJournal(ROOT / ("integration-queue.sqlite3" if managed_queue else "preview-integration.sqlite3"))
-                # Never dispatch another push while an earlier outcome is unknown.
-                if not journal.reconcile(lambda: api(token, "/branches/preview")["commit"]["sha"]):
-                    print("Preview coordinator blocked: unresolved integration journal", flush=True)
-                    return 1
-            if managed_queue and journal is not None:
-                journal.initialize_version(active_version)
-                prepared=journal.prepared()
-                if prepared is not None:
-                    # Only a closed PR can be automatically cancelled here.
-                    # An amended or Draft PR retains its reservation for review.
-                    match=re.fullmatch(r"pr-([1-9][0-9]*)",prepared["id"])
-                    if match:
-                        current=api(token,"/pulls/"+match.group(1))
-                        if current.get("number")==int(match.group(1)) and current.get("state")=="closed" and current.get("merged") is False:
-                            journal.cancel_prepared(prepared["id"],prepared["head"],prepared["base"])
-            prs = all_pages(token, "/pulls?state=open&base=preview&sort=created&direction=asc")
-            for pr in prs:
-                number = pr.get("number")
-                if type(number) is not int or number <= 0 or pr.get("draft") is not False:
-                    continue
-                if managed_queue and number!=int(active_pr):
-                    continue
-                try:
-                    if merge_one(token, number, args.dry_run, journal=journal, managed_queue=managed_queue):
-                        return 0  # New base requires fresh tests for following PRs.
-                except (ValueError, KeyError, TypeError, OSError, URLError, subprocess.SubprocessError, sqlite3.Error) as exc:
-                    print(f"PR #{number}: gate/push blocked: {type(exc).__name__}", flush=True)
-                    if journal is not None and journal.pending():
-                        return 1  # A possibly completed push must be reconciled on the next tick.
-                    # Known pre-push failures must not starve later independent candidates.
-            return 0
+            previous_term = signal.signal(signal.SIGTERM, _stop_for_runner)
+            begin_advance_budget()
+            try:
+                return _advance_locked(token, args)
+            finally:
+                _clear_advance_budget()
+                signal.signal(signal.SIGTERM, previous_term)
     except (ValueError, KeyError, TypeError, OSError, URLError, subprocess.SubprocessError, sqlite3.Error) as exc:
-        print(f"Preview coordinator blocked: {type(exc).__name__}", flush=True)
+        print(f"Preview coordinator blocked: {failure_detail(exc)}", flush=True)
         return 1
 
 

@@ -4,6 +4,7 @@ The web service intentionally has no Contents-write or PR-merge credential.
 """
 from datetime import datetime, timezone
 import fcntl
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import sys
 import time
 from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, Request, build_opener, HTTPRedirectHandler, ProxyHandler
 
 from .github_budget import BudgetDeferred, TrustStoreUnavailable, describe_transport_failure, json_read, trusted_https_context
@@ -34,21 +36,49 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 FORGE_DEFAULT = "https://api.github.com"
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _loopback_forge(value):
+    """True only for plain HTTP on a loopback host. Other bases stay rejected."""
+    # urlsplit drops tabs and treats an empty ? or # as absent. Reject the
+    # raw text so the base we keep is the URL that will be requested.
+    if any(ord(ch) < 33 or ord(ch) == 127 or ch in "?#" for ch in value):
+        return False
+    try:
+        parsed = urlsplit(value)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return False
+    path = parsed.path or ""
+    if host == "::1":
+        expected = f"[::1]:{port}"
+    else:
+        expected = f"{host}:{port}"
+    return (parsed.scheme == "http" and host in _LOOPBACK_HOSTS
+            and port is not None and 1 <= port <= 65535
+            and parsed.netloc == expected
+            and parsed.username is None and parsed.password is None
+            and not parsed.query and not parsed.fragment
+            and ".." not in path.split("/")
+            and (path in ("", "/") or re.fullmatch(r"/[A-Za-z0-9._/-]*", path) is not None))
 
 
 def forge_base():
-    """Release REST base; a local Gitea goes through its trusted loopback path."""
+    """Release REST base. Only the GitHub default or a loopback Gitea is accepted."""
     value = os.getenv("APP_FORGE_BASE_URL", FORGE_DEFAULT).strip().rstrip("/")
-    if not re.fullmatch(r"https?://[A-Za-z0-9.:_-]+(?:/[A-Za-z0-9._/-]*)?", value):
-        raise AcceptanceError("GH-FORGE-CONFIG：forge 基址无效")
-    return value
+    if value == FORGE_DEFAULT or _loopback_forge(value):
+        return value
+    raise AcceptanceError("GH-FORGE-CONFIG：forge 基址无效")
 
 
 def forge_provider():
     explicit = os.getenv("APP_FORGE_PROVIDER", "").strip().lower()
     if explicit in {"github", "gitea"}:
         return explicit
-    return "gitea" if "gitea" in forge_base().lower() else "github"
+    value = os.getenv("APP_FORGE_BASE_URL", FORGE_DEFAULT).strip().rstrip("/")
+    return "gitea" if _loopback_forge(value) else "github"
 
 
 def forge_headers(token):
@@ -119,18 +149,33 @@ def github(path, data=None, *, consumer="delivery"):
     token = github_token()
     if not token:
         raise AcceptanceError("GH-TOKEN-MISSING：运行服务未配置 GitHub Token")
-    request = Request(forge_base() + path,
+    base = forge_base()
+    loopback = _loopback_forge(base)
+    provider = forge_provider()
+    if loopback and provider != "gitea":
+        raise AcceptanceError("GH-FORGE-CONFIG：本地 forge 必须声明 gitea")
+    if not loopback and (base != FORGE_DEFAULT or provider != "github"):
+        raise AcceptanceError("GH-FORGE-CONFIG：forge 基址无效")
+    request = Request(base + path,
                       data=json.dumps(data).encode() if data is not None else None,
                       headers=forge_headers(token))
     # Only idempotent GET requests may be replayed. A POST might have
     # succeeded remotely even if the response was lost.
     delays = (0.5, 1.0) if data is None else ()
-    try:
-        handler = HTTPSHandler(context=trusted_https_context())
-    except TrustStoreUnavailable as exc:
-        raise AcceptanceError(describe_transport_failure(exc)) from None
+    handler = None
+    if not loopback:
+        try:
+            handler = HTTPSHandler(context=trusted_https_context())
+        except TrustStoreUnavailable as exc:
+            raise AcceptanceError(describe_transport_failure(exc)) from None
     for attempt in range(len(delays) + 1):
         try:
+            if loopback:
+                # The GitHub route rejects this host and would send the token
+                # through the Clash listener. Loopback stays on the machine.
+                opener = build_opener(ProxyHandler({}), NoRedirect())
+                with opener.open(request, timeout=8) as response:
+                    return json.load(response)
             opener = build_opener(ProxyHandler({}), NoRedirect(), handler)
             return json_read(request, lambda outbound: opener.open(outbound, timeout=8),
                              consumer=consumer, critical=consumer == "delivery")
@@ -149,7 +194,7 @@ def github(path, data=None, *, consumer="delivery"):
             if retryable and delays:
                 reason += "；已尝试 " + str(attempt + 1) + " 次"
             raise AcceptanceError(reason) from None
-        except (URLError, OSError, ValueError) as exc:
+        except (URLError, OSError, ValueError, HTTPException) as exc:
             reason = describe_transport_failure(exc)
             if attempt < len(delays):
                 time.sleep(delays[attempt])
@@ -258,15 +303,21 @@ def contains(ancestor, descendant):
     if ancestor == descendant:
         return True
     if forge_provider() == "gitea":
-        # Gitea's compare has no status/merge-base facts; use the local
-        # checkout's history (the deployment tree) for the ancestry question.
+        # Gitea compare has no merge-base status. Exit 1 is the only negative
+        # answer; a missing object or a timeout must not look like "not published".
+        if not valid_sha(ancestor) or not valid_sha(descendant):
+            raise AcceptanceError("GH-ANCESTRY：无法确认提交祖先关系")
         try:
             result = subprocess.run(
                 ["git", "-C", str(Path(__file__).resolve().parents[1]), "merge-base", "--is-ancestor",
                  ancestor, descendant], capture_output=True, timeout=15)
         except (OSError, subprocess.SubprocessError):
+            raise AcceptanceError("GH-ANCESTRY：无法确认提交祖先关系") from None
+        if result.returncode == 1:
             return False
-        return result.returncode == 0
+        if result.returncode != 0:
+            raise AcceptanceError("GH-ANCESTRY：无法确认提交祖先关系")
+        return True
     comparison = api(f"/compare/{ancestor}...{descendant}")
     return comparison.get("status") in {"ahead", "identical"}
 
