@@ -9,23 +9,36 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from urllib.parse import urlencode
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 class ActionsError(RuntimeError):
     pass
 
 
+class NoRedirect(HTTPRedirectHandler):
+    """A redirected read is a different forge; refuse to follow it."""
+
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        return None
+
+
 def _config():
+    """Trusted binding: a fixed loopback Gitea API and an explicit repository.
+
+    The origin is never configurable through an arbitrary URL and there is no
+    GitHub token fallback: a misconfigured deployment fails closed."""
     base = os.getenv("APP_GITEA_API", "http://127.0.0.1:3000/api/v1").strip().rstrip("/")
-    token = (os.getenv("APP_FORGE_TOKEN", "").strip()
-             or os.getenv("APP_GITHUB_FEEDBACK_TOKEN", "").strip())
+    if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}/api/v1", base):
+        raise ActionsError("Gitea API must be the trusted loopback origin")
+    token = os.getenv("APP_FORGE_TOKEN", "").strip()
     if not token:
         raise ActionsError("Gitea token is not configured")
     repository = os.getenv("APP_ACTIONS_REPOSITORY", "").strip()
-    if not repository:
-        raise ActionsError("APP_ACTIONS_REPOSITORY is not configured")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        raise ActionsError("APP_ACTIONS_REPOSITORY must name one trusted repository")
     return base, token, repository
 
 
@@ -36,7 +49,7 @@ def _get(path, params=None):
         url += "?" + urlencode(params)
     request = Request(url, headers={"Authorization": "token " + token,
                                     "Accept": "application/json"})
-    opener = build_opener(ProxyHandler({}))
+    opener = build_opener(ProxyHandler({}), NoRedirect())
     try:
         with opener.open(request, timeout=20) as reply:
             raw = reply.read(4 * 1024 * 1024 + 1)
@@ -76,7 +89,7 @@ def job_logs(job_id):
     base, token, repository = _config()
     url = f"{base}/repos/{repository}/actions/jobs/{int(job_id)}/logs"
     request = Request(url, headers={"Authorization": "token " + token})
-    opener = build_opener(ProxyHandler({}))
+    opener = build_opener(ProxyHandler({}), NoRedirect())
     try:
         with opener.open(request, timeout=30) as reply:
             return reply.read(8 * 1024 * 1024).decode("utf-8", "replace")
@@ -89,7 +102,7 @@ def statuses(sha):
     base, token, repository = _config()
     url = f"{base}/repos/{repository}/commits/{sha}/statuses"
     request = Request(url, headers={"Authorization": "token " + token})
-    opener = build_opener(ProxyHandler({}))
+    opener = build_opener(ProxyHandler({}), NoRedirect())
     try:
         with opener.open(request, timeout=20) as reply:
             raw = reply.read(2 * 1024 * 1024 + 1)

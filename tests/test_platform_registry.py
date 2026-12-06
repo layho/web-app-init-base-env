@@ -71,3 +71,24 @@ def test_actions_client_is_read_only_and_provider_scoped():
     source = Path(module.__file__).read_text()
     assert '"POST"' not in source and '"DELETE"' not in source and '"PUT"' not in source
     assert module._config  # provider-scoped through the environment
+
+
+def test_actions_client_fails_closed_without_trusted_binding(monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location(
+        "actions_client2", Path(__file__).resolve().parents[1] / "deploy/gitea-actions/actions_client.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setenv("APP_FORGE_TOKEN", "x" * 40)
+    monkeypatch.setenv("APP_ACTIONS_REPOSITORY", "a/b")
+    monkeypatch.setenv("APP_GITEA_API", "https://evil.example/api/v1")
+    with pytest.raises(module.ActionsError, match="trusted loopback"):
+        module._config()
+    monkeypatch.setenv("APP_GITEA_API", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setenv("APP_ACTIONS_REPOSITORY", "../etc/passwd")
+    with pytest.raises(module.ActionsError, match="trusted repository"):
+        module._config()
+    monkeypatch.delenv("APP_FORGE_TOKEN")
+    with pytest.raises(module.ActionsError, match="token is not configured"):
+        module._config()
