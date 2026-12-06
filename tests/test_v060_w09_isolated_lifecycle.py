@@ -69,12 +69,12 @@ RESERVED_SHA256 = {
     # Host service console and its regression tests are included in generated apps.
     "deploy/app-init/app_init.py": "985b98bd4dbe0660b7139157bf8c229a23a5ec146877cfe49fb0c9846b7051a6",
     "deploy/app-init/upgrade_plan.py": "6f228711c2e0e317ded455ec51ae487f1d2ff45a2dd7f3a29111b23d09fa6765",
-    "deploy/app-init/upgrade_pr.py": "45795ff245d4c814a5dd01f3db8258834f7ad2aedb47ead5108f5a98efcca7f6",
-    "deploy/app-init/upgrade_scheduler.py": "d6daf44484d962c9e4273db57b12571cf64d935637ab1430b0c22f952a3ae9a9",
+    "deploy/app-init/upgrade_pr.py": "502384611e7afb7e4599b074f73d19d108d115783cbb3d2ca47d2e93f996e29a",
+    "deploy/app-init/upgrade_scheduler.py": "e0286d6fba41357de3f22c74aea729ea8f9fec4127660e0551ad0444a36d6a86",
     "deploy/app-init/upgrade_auto_merge.py": "295f0b277e2d523b58fa5da641e1e226e0bfea72e85e96d1f4db7942f85f270e",
     "deploy/app-init/upgrade_runtime_auto.py": "8f91cce655b4d53019a6a4369634f1daa63899235ce266cf59cf37a0c71039e0",
     # Reviewed W09-A protected maintenance service entry point.
-    "deploy/app-init/maintenance.py": "b2645a9f1c2817dd9c6e38a80d30b3fac4c2c2049eabd05dde7ac125a323ebb2",
+    "deploy/app-init/maintenance.py": "e76c304d151aedf478d35eb1b4a6f7e08af07254de429404f3cdb66be2dd6999",
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
     "app/foundation_version.py": "b5f98906b51bad9bc4de9756c9f7c3378ea6dec0ee74675135578ba1a713e697",
     # Login calls effective_password_hash() so only the 09:25:42 override can retire.

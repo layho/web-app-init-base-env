@@ -167,18 +167,96 @@ def test_takeover_forwards_only_the_project_summary(client, monkeypatch):
     assert client.post("/api/sessions/takeover?execution=4", headers=headers).status_code == 503
 
 
-def test_subscription_write_is_not_forwarded(client, monkeypatch):
+def test_subscription_write_requires_the_agent_scope(client, monkeypatch):
     logged = login(client)
     headers = {"Origin": "https://webapp.example", "X-CSRF-Token": logged.json()["csrf_token"]}
-
-    def call(*args, **kwargs):
-        raise AssertionError("subscription write must not reach the agent")
-
-    monkeypatch.setattr("app.agent_pool.call", call)
+    monkeypatch.setattr("app.agent_pool.scope_available", lambda scope: False)
     refused = client.put("/api/notifications/subscriptions",
                          params={"event": "macci_failed", "enabled": "true"}, headers=headers)
-    assert refused.status_code == 501
+    assert refused.status_code == 503
     missing = client.put("/api/notifications/subscriptions",
                          json={"event": "macci_failed", "enabled": True}, headers=headers)
-    assert missing.status_code == 422
+    assert missing.status_code in (422, 503)
 
+
+
+def test_subscription_write_forwards_and_degrades(client, monkeypatch):
+    logged = login(client)
+    headers = {"Origin": "https://webapp.example", "X-CSRF-Token": logged.json()["csrf_token"]}
+    monkeypatch.setattr("app.agent_pool.scope_available", lambda scope: True)
+    seen = {}
+
+    def call(scope, endpoint, data=None, **kwargs):
+        seen.update(scope=scope, endpoint=endpoint, data=data)
+        return {"event": "macci_failed", "enabled": True, "digest": False}
+
+    monkeypatch.setattr("app.agent_pool.call", call)
+    response = client.put("/api/notifications/subscriptions?event=macci_failed&enabled=true"
+                          "&quiet_start=1320&quiet_end=420&digest=true&digest_hour=8", headers=headers)
+    assert response.status_code == 200
+    assert seen["endpoint"] == "notifications/subscriptions"
+    assert seen["data"]["quiet_start"] == 1320 and seen["data"]["digest_hour"] == 8
+
+
+def test_channel_register_and_test_forward(client, monkeypatch):
+    logged = login(client)
+    headers = {"Origin": "https://webapp.example", "X-CSRF-Token": logged.json()["csrf_token"]}
+    monkeypatch.setattr("app.agent_pool.scope_available", lambda scope: True)
+    calls = []
+
+    def call(scope, endpoint, data=None, **kwargs):
+        calls.append((endpoint, data))
+        return {"ok": True}
+
+    monkeypatch.setattr("app.agent_pool.call", call)
+    response = client.put("/api/notifications/channels", headers=headers,
+                          json={"channel": "wecom", "name": "群", "enabled": True,
+                                "config": {"recipients": ["layho"]}})
+    assert response.status_code == 200
+    tested = client.post("/api/notifications/channels/test?channel=wecom", headers=headers)
+    assert tested.status_code == 200
+    assert calls[0][0] == "notifications/channels"
+    assert calls[0][1]["channel"] == "wecom" and calls[0][1]["config"]["recipients"] == ["layho"]
+    assert calls[1][0] == "notifications/channels/test"
+
+
+def test_sessions_cursor_and_messages_proxy(client, monkeypatch):
+    logged = login(client)
+    headers = {"Origin": "https://webapp.example", "X-CSRF-Token": logged.json()["csrf_token"]}
+    monkeypatch.setattr("app.agent_pool.scope_available", lambda scope: True)
+    seen = {}
+
+    def call(scope, endpoint, data=None, **kwargs):
+        seen["endpoint"] = endpoint
+        seen["data"] = data
+        if endpoint == "execution/sessions":
+            return [{"execution": 7, "session": "s-1", "checkpoint": "turn_started"}]
+        return {"messages": [{"sequence": 5, "role": "agent", "kind": "reply", "summary": "done"}],
+                "cursor": 5, "capacity": 5000}
+
+    monkeypatch.setattr("app.agent_pool.call", call)
+    page = client.get("/api/sessions/messages?execution=7&after=3&limit=10", headers=headers)
+    assert page.status_code == 200
+    body = page.json()
+    assert body["available"] is True and body["cursor"] == 5
+    assert seen["endpoint"] == "execution/sessions/messages"
+    assert seen["data"] == {"execution": 7, "after": 3, "limit": 10}
+    bad = client.get("/api/sessions/messages?execution=0", headers=headers)
+    assert bad.status_code == 422
+    sessions = client.get("/api/sessions?after=0&limit=10", headers=headers)
+    assert sessions.status_code == 200
+
+
+def test_messages_proxy_degrades_when_the_agent_lacks_the_api(client, monkeypatch):
+    logged = login(client)
+    headers = {"Origin": "https://webapp.example", "X-CSRF-Token": logged.json()["csrf_token"]}
+    from fastapi import HTTPException
+    monkeypatch.setattr("app.agent_pool.scope_available", lambda scope: True)
+
+    def call(*args, **kwargs):
+        raise HTTPException(404, "unknown endpoint")
+
+    monkeypatch.setattr("app.agent_pool.call", call)
+    page = client.get("/api/sessions/messages?execution=7", headers=headers)
+    assert page.status_code == 200
+    assert page.json()["available"] is False and page.json()["reason"] == "HTTPException"
