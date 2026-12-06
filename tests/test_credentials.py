@@ -1,4 +1,5 @@
 """W09-B1 credential vault tests: CAS generations, consumers, rollback, revocation."""
+import json
 import os
 import sys
 from pathlib import Path
@@ -117,3 +118,16 @@ def test_notification_slots_are_not_probed_against_github(test_vault):
         urllib.request.build_opener = original
     assert result["verified"] == "stored"
     assert calls == []
+
+
+def test_public_status_is_redacted_and_web_readable(test_vault, tmp_path):
+    c.store("web_pat", TOKEN, 0, "admin")
+    projection = c.public_status()
+    slot = next(item for item in projection["slots"] if item["slot"] == "web_pat")
+    assert slot["generation"] == 1 and slot["configured"] is True
+    assert "digest" not in json.dumps(projection)
+    assert TOKEN not in json.dumps(projection)
+    target = tmp_path / "status.json"
+    c.write_public_status(target)
+    assert oct(target.stat().st_mode & 0o777) == "0o644"
+    assert "digest" not in target.read_text()

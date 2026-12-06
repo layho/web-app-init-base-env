@@ -252,6 +252,34 @@ def notifications_subscription(event: str, enabled: bool, quiet_start: int = 0, 
 
 
 
+@app.get("/api/v1/account/credentials", dependencies=[Depends(authorize)])
+def account_credentials(response: Response):
+    """Redacted trusted-credential metadata for the settings page.
+
+    The projection is written by the trusted entry tooling; the web never
+    reads secrets, the vault registry or any credential file itself."""
+    response.headers["Cache-Control"] = "no-store"
+    path = Path(os.getenv("APP_CREDENTIAL_STATUS_FILE",
+                          "/private/var/db/base-credential-status/status.json"))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"available": False, "slots": []}
+    slots = data.get("slots") if isinstance(data, dict) else None
+    if not isinstance(slots, list):
+        return {"available": False, "slots": []}
+    safe = []
+    for item in slots[:32]:
+        if not isinstance(item, dict) or not isinstance(item.get("slot"), str):
+            continue
+        safe.append({"slot": item["slot"][:40],
+                     "generation": item.get("generation") if type(item.get("generation")) is int else 0,
+                     "verified": str(item.get("verified", "unknown"))[:40],
+                     "disabled": bool(item.get("disabled")),
+                     "configured": bool(item.get("configured"))})
+    return {"available": True, "provider": str(data.get("provider", "github"))[:20], "slots": safe}
+
+
 @app.get("/api/v1/account/settings", dependencies=[Depends(authorize)])
 def account_settings(response: Response):
     response.headers["Cache-Control"] = "no-store"
