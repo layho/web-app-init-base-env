@@ -22,7 +22,21 @@ import upgrade_plan as planner
 import ownership_preflight
 
 FOUNDATION = "layho/web-app-init-base-env"
-SOURCE_URL = "https://github.com/" + FOUNDATION + ".git"
+
+
+def _source_url():
+    """Foundation git URL on the configured trusted forge (GitHub default)."""
+    try:
+        import sys as _sys
+        if str(_sys.path[0]) not in ("", "."):
+            pass
+        from app.forge_provider import git_remote_url
+        return git_remote_url(FOUNDATION)
+    except Exception:
+        return "https://github.com/" + FOUNDATION + ".git"
+
+
+SOURCE_URL = _source_url()
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
 DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z")

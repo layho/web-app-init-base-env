@@ -69,7 +69,7 @@ RESERVED_SHA256 = {
     # Host service console and its regression tests are included in generated apps.
     "deploy/app-init/app_init.py": "4537d3e8c3981de19da6cb7956ce8d5fed8b8c2f1ac376858495456f0e347a69",
     "deploy/app-init/upgrade_plan.py": "6f228711c2e0e317ded455ec51ae487f1d2ff45a2dd7f3a29111b23d09fa6765",
-    "deploy/app-init/upgrade_pr.py": "502384611e7afb7e4599b074f73d19d108d115783cbb3d2ca47d2e93f996e29a",
+    "deploy/app-init/upgrade_pr.py": "929cdafaaa7f16c979d89b37e00fe8a4c56aa007892c18a868f09535a4aa2954",
     "deploy/app-init/upgrade_scheduler.py": "e0286d6fba41357de3f22c74aea729ea8f9fec4127660e0551ad0444a36d6a86",
     "deploy/app-init/upgrade_auto_merge.py": "295f0b277e2d523b58fa5da641e1e226e0bfea72e85e96d1f4db7942f85f270e",
     "deploy/app-init/upgrade_runtime_auto.py": "8f91cce655b4d53019a6a4369634f1daa63899235ce266cf59cf37a0c71039e0",

@@ -58,6 +58,23 @@ def issue_web_url(repository, number):
     return f"https://github.com/{repository}/issues/{int(number)}"
 
 
+def git_remote_url(repository):
+    """Git transport URL of a repository on the configured trusted forge.
+
+    GitHub keeps HTTPS (the caller's existing credential handling); a local
+    Gitea uses its loopback origin so the fetch never leaves the host."""
+    provider = os.getenv("APP_FORGE_PROVIDER", "").strip().lower()
+    base = os.getenv("APP_FORGE_BASE_URL", "https://api.github.com").strip().rstrip("/")
+    if provider not in {"github", "gitea"}:
+        provider = "gitea" if "gitea" in base.lower() else "github"
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository or ""):
+        raise ValueError("invalid repository name")
+    if provider == "gitea":
+        root = base[:-len("/api/v1")] if base.endswith("/api/v1") else base
+        return f"{root}/{repository}.git"
+    return f"https://github.com/{repository}.git"
+
+
 class ForgeError(RuntimeError):
     """A sanitized failure. The outcome describes the disposition of a write."""
 
