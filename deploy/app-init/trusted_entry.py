@@ -87,6 +87,15 @@ def disable(module, socket_path, slot, reason):
     return response.get("result") or {}
 
 
+def _publish_status():
+    """Refresh the redacted, web-readable credential projection."""
+    target = os.getenv("CREDENTIAL_STATUS_FILE", "/private/var/db/base-credential-status/status.json")
+    try:
+        credentials.write_public_status(target)
+    except (OSError, ValueError, credentials.CredentialError):
+        pass
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="trusted-entry", add_help=True)
     parser.add_argument("command", choices=("status", "store", "disable"))
@@ -109,6 +118,7 @@ def main(argv=None):
         raise SystemExit("socket path is not a socket")
     try:
         if args.command == "status":
+            _publish_status()
             print(json.dumps(status(module, socket_path, args.slot), sort_keys=True))
         elif args.command == "store":
             print(json.dumps(store(module, socket_path, args.slot, args.source,

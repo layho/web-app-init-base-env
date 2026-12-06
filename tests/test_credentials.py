@@ -1,4 +1,5 @@
 """W09-B1 credential vault tests: CAS generations, consumers, rollback, revocation."""
+import json
 import os
 import sys
 from pathlib import Path

@@ -164,3 +164,29 @@ def test_notification_read_write_degrades_without_leaking(plain_client, monkeypa
     detail = response.json()["detail"]
     assert "unknown endpoint" not in detail
     assert "Agent 服务暂不可用" in detail
+
+
+def test_credential_metadata_endpoint_is_redacted(plain_client, tmp_path, monkeypatch):
+    import json as json_module
+    projection = tmp_path / "status.json"
+    projection.write_text(json_module.dumps({
+        "schema": 1, "provider": "gitea",
+        "slots": [{"slot": "macci_pat", "generation": 2, "source": "admin",
+                   "verified": "authenticated", "disabled": False, "configured": True,
+                   "digest": "never-expose-me"}]}), encoding="utf-8")
+    monkeypatch.setenv("APP_CREDENTIAL_STATUS_FILE", str(projection))
+    response = plain_client.get("/api/v1/account/credentials")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["available"] is True and body["provider"] == "gitea"
+    assert body["slots"] == [{"slot": "macci_pat", "generation": 2,
+                              "verified": "authenticated", "disabled": False,
+                              "configured": True}]
+    assert "never-expose-me" not in response.text
+
+
+def test_credential_endpoint_reports_unavailable_without_projection(plain_client, monkeypatch):
+    monkeypatch.setenv("APP_CREDENTIAL_STATUS_FILE", "/nonexistent/status.json")
+    response = plain_client.get("/api/v1/account/credentials")
+    assert response.status_code == 200
+    assert response.json() == {"available": False, "slots": []}

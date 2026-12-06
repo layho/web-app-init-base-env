@@ -230,6 +230,33 @@ def store(slot, value, expected_generation, source):
         raise CredentialError(f"activation failed: {error}") from None
 
 
+def public_status():
+    """Redacted slot projection for the web UI: names, generations, health and
+    provider only — never a secret, a path or a digest."""
+    data = read_registry()
+    provider = str(os.getenv("APP_FORGE_PROVIDER", "")).strip().lower() or "github"
+    return {"schema": 1, "provider": provider,
+            "slots": [{"slot": name,
+                       "generation": entry["generation"],
+                       "source": str(entry.get("source", ""))[:120],
+                       "verified": str(entry.get("verified", "unknown"))[:40],
+                       "disabled": bool(entry.get("disabled")),
+                       "configured": bool(entry["generation"])}
+                      for name, entry in sorted(data["slots"].items())]}
+
+
+def write_public_status(path):
+    """Publish the redacted projection to a web-readable file (0644)."""
+    target = Path(path)
+    target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    staged = target.parent / ("." + target.name + "." + os.urandom(6).hex())
+    staged.write_text(json.dumps(public_status(), ensure_ascii=False, sort_keys=True),
+                      encoding="utf-8")
+    os.chmod(staged, 0o644)
+    os.replace(staged, target)
+    return {"written": str(target)}
+
+
 def verify(slot, consumers):
     """Real read-only probe for GitHub PAT slots; notification secrets are
     verified by their channel test delivery, never by a GitHub probe."""
