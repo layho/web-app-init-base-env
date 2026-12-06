@@ -105,7 +105,7 @@ def executions_history(response: Response, limit: int = 50):
     if not agent_pool.scope_available("application"):
         return {"available": False, "executions": []}
     try:
-        rows = agent_pool.call("application", "execution/history", {"limit": limit})
+        rows = agent_pool.call("application", "execution/history", {"limit": limit}, allow_list=True)
     except (RequestError, ServiceUnavailable, HTTPException) as error:
         return {"available": False, "executions": [], "reason": type(error).__name__}
     if not isinstance(rows, list):
