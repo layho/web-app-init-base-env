@@ -32,9 +32,9 @@ def local_forge(tmp_path, monkeypatch):
         def reply(self, status, payload, **headers):
             data = json.dumps(payload).encode()
             self.send_response(status)
+            headers.setdefault("Content-Length", str(len(data)))
             for name, value in headers.items():
                 self.send_header(name, value)
-            self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
 
@@ -65,6 +65,8 @@ def local_forge(tmp_path, monkeypatch):
                 return self.reply(503, {})
             if modes["write"] == "unconfirmed":
                 return self.reply(200, row)
+            if modes["write"] == "truncated":
+                return self.reply(201, row, **{"Content-Length": "4096"})
             return self.reply(201, row)
 
         def log_message(self, *_):
@@ -140,7 +142,7 @@ def test_redirect_scope_rate_limit_and_tls_fail_closed(local_forge):
     assert len(requests) == 6
 
 
-@pytest.mark.parametrize("mode, status", [("server-error", 503), ("unconfirmed", 200)])
+@pytest.mark.parametrize("mode, status", [("server-error", 503), ("unconfirmed", 200), ("truncated", 201)])
 def test_unconfirmed_write_is_never_resent(local_forge, mode, status):
     binding, tls, requests, modes = local_forge
     modes["write"] = mode

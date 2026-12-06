@@ -13,7 +13,7 @@
 
 基于 Preview `aedce9670ed52078a6642fd3bb805e38d02a2dc0`。新增 `app/forge_provider.py` 提供受信的实例、仓库、环境、凭据引用与 HTTPS origin 绑定，以及仓库读取、Issue 分页和单次 Issue 发送。GitHub 经既有 Clash 路由与预算。Gitea 兼容客户端直连已配置的 HTTPS origin；私有 CA 由受信装配入口传入。调用者仍须执行现有业务授权和协议验证。[C4 规范](https://github.com/layho/web-app-init-base-env/issues/310#issuecomment-7451645028) · [Gitea API](https://docs.gitea.com/development/api-usage/) · [GitHub Issue API](https://docs.github.com/en/rest/issues/issues)
 
-读请求限定重试次数、退避预算和单次连接超时，并尊重限流窗口。下一页和 Issue 链接依据原绑定生成。写调用至多发送一次；失败区分未发送、被拒绝和结果未知。接线方须复用业务 outbox 保存操作和可信身份，结果未知后先读取核对。关键读取直接请求 provider。
+读请求限定重试次数、退避预算和单次连接超时，并尊重限流窗口。下一页和 Issue 链接依据原绑定生成。写调用至多发送一次；失败区分未发送、被拒绝和结果未知。即使截断响应可解析为 JSON，声明长度与实际字节不一致仍视为结果未知。接线方须复用业务 outbox 保存操作和可信身份，结果未知后先读取核对。关键读取直接请求 provider。
 
 | 调用面 | 现有入口与接线缺口 |
 | --- | --- |
@@ -22,7 +22,7 @@
 | 合并发布与更新器 | `deploy/macci/merge_preview.py`、`publish_main.py`、`deploy/macmini/manage.sh`。Git HTTPS/SSH 和安装副本仍使用原实现。 |
 | 派生安装、升级与制品 | `deploy/app-init/app_init.py`、`bootstrap.sh`、`upgrade_pr.py`、`upgrade_runtime_auto.py`。显式文件清单和宿主副本摘要须随实际接线更新，raw/codeload 和 Git 传输留待接入。 |
 
-macOS 命令 `TMPDIR=/private/tmp python -m pytest -q tests/integration_v080/test_forge_provider_contract.py tests/test_github_proxy.py tests/test_release_acceptance.py`，51 项通过。真实公开 GitHub 仓库经 Clash 读取成功，默认分支为 `main`。Gitea 契约由真实本机 TLS 与合成 API 测试，覆盖证书错误、重定向、429/503、响应丢失后读回和写后不重发。实际 Gitea 版本、认证和真实写路径仍待获准测试仓库验证。首批未切换生产消费者或安装运行时。
+macOS 命令 `TMPDIR=/private/tmp python -m pytest -q tests/integration_v080/test_forge_provider_contract.py tests/test_github_proxy.py tests/test_release_acceptance.py`，52 项通过。真实公开 GitHub 仓库经 Clash 读取成功，默认分支为 `main`。Gitea 契约由真实本机 TLS 与合成 API 测试，覆盖证书错误、重定向、429/503、截断响应、响应丢失后读回和写后不重发。实际 Gitea 版本、认证和真实写路径仍待获准测试仓库验证。首批未切换生产消费者或安装运行时。
 
 ## 可复现命令
 
