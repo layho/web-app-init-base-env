@@ -33,6 +33,9 @@ EXTERNAL_SLOTS = ("web_pat", "forge_pat", "macci_pat",
                   "notify_smtp", "notify_wecom", "notify_webhook")
 INTERNAL_SLOTS = ("controller", "application", "executor", "macci_scoped")
 TOKEN = re.compile(r"\A(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\Z")
+# A local Gitea access token is exactly 40 lowercase hex characters; the
+# provider is explicit configuration, never guessed from the value.
+GITEA_TOKEN = re.compile(r"\A[0-9a-f]{40}\Z")
 GITHUB_SLOTS = ("web_pat", "forge_pat", "macci_pat")
 NOTIFY_VALUE = re.compile(r"\A[^\x00-\x1f\x7f]{8,2048}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
@@ -164,7 +167,11 @@ def store(slot, value, expected_generation, source):
     if slot not in EXTERNAL_SLOTS:
         raise CredentialError("slot is not an external PAT slot")
     value = str(value).strip()
-    pattern = TOKEN if slot in GITHUB_SLOTS else NOTIFY_VALUE
+    if slot in GITHUB_SLOTS:
+        provider = str(os.getenv("APP_FORGE_PROVIDER", "")).strip().lower()
+        pattern = GITEA_TOKEN if provider == "gitea" else TOKEN
+    else:
+        pattern = NOTIFY_VALUE
     if not pattern.fullmatch(value):
         raise CredentialError("token format is invalid")
     data = read_registry()
@@ -239,10 +246,18 @@ def verify(slot, consumers):
         entry["verified"] = "stored"
         write_registry(data)
         return {"slot": slot, "generation": entry["generation"], "verified": "stored"}
-    request = Request("https://api.github.com/user",
-                      headers={"Authorization": "Bearer " + secret,
-                               "Accept": "application/vnd.github+json",
-                               "User-Agent": "base-credential-verify"})
+    provider = str(os.getenv("APP_FORGE_PROVIDER", "")).strip().lower()
+    base = str(os.getenv("APP_FORGE_BASE_URL", "https://api.github.com")).strip().rstrip("/")
+    if provider == "gitea":
+        request = Request(base + "/user",
+                          headers={"Authorization": "token " + secret,
+                                   "Accept": "application/json",
+                                   "User-Agent": "base-credential-verify"})
+    else:
+        request = Request(base + "/user",
+                          headers={"Authorization": "Bearer " + secret,
+                                   "Accept": "application/vnd.github+json",
+                                   "User-Agent": "base-credential-verify"})
     try:
         opener = build_opener(ProxyHandler({}))
         with opener.open(request, timeout=20) as response:
