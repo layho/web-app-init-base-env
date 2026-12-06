@@ -499,3 +499,19 @@ def test_features_failure_is_reported_not_fatal(monkeypatch):
 
     monkeypatch.setattr(acc, "api", broken)
     assert acc.features("a" * 40, "b" * 40) == {"features": [], "features_unavailable": True}
+
+
+def test_features_resolve_pull_requests_for_coordinator_commits(monkeypatch):
+    acc = acceptance
+    commits = [{"sha": "a" * 40, "commit": {"message": "[V0.8.0] some coordinated change"}}]
+
+    def fake_api(path, *args, **kwargs):
+        if path.startswith("/compare/"):
+            return {"commits": commits}
+        if "/commits/" in path and path.endswith("/pulls?per_page=1"):
+            return [{"number": 77}]
+        raise AssertionError(path)
+
+    monkeypatch.setattr(acc, "api", fake_api)
+    result = acc.features("b" * 40, "c" * 40)
+    assert result["features"] == [{"pr": 77, "title": "[V0.8.0] some coordinated change"}]

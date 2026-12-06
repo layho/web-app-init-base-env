@@ -194,6 +194,18 @@ def features(baseline, candidate):
         title = text.splitlines()[0][:160] if text else ""
         match = re.search(r"Merge pull request #([0-9]{1,7})\b", title) or re.search(r"\(#([0-9]{1,7})\)", title)
         number = int(match[1]) if match else None
+        sha = commit.get("sha")
+        if number is None and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha):
+            # Coordinator merges name the head sha, not the pull request; ask
+            # GitHub which pull request the commit belongs to (bounded).
+            try:
+                related = api(f"/commits/{sha}/pulls?per_page=1")
+                if isinstance(related, list) and related and isinstance(related[0], dict):
+                    candidate = related[0].get("number")
+                    if type(candidate) is int and candidate > 0:
+                        number = candidate
+            except (AcceptanceError, KeyError, TypeError, OSError):
+                number = None
         key = number if number is not None else title
         if key in seen:
             continue
