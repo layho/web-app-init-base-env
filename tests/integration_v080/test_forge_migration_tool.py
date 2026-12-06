@@ -97,3 +97,40 @@ def test_metadata_archive_preserves_comments_and_ids_in_private_file(tmp_path, m
     assert "synthetic" not in path.read_text()
     with pytest.raises(tool.MigrationError, match="already exists"):
         tool.archive_metadata(config, token, path)
+
+
+def test_metadata_dry_run_requires_bound_number_actor_and_comment_parent(tmp_path, capsys):
+    source_id = {"kind": "github", "instance": "old", "repository": "fixture/sample", "environment": "preview"}
+    target_id = {"kind": "gitea", "instance": "new", "repository": "fixture/sample", "environment": "preview"}
+    old = tmp_path / "old.json"
+    new = tmp_path / "new.json"
+    mapping = tmp_path / "map.json"
+
+    def catalog(identity, number, comment, actor, *, comment_parent=None):
+        row = {"user": {"login": actor}, "body": "same payload"}
+        return {"schema": 1, "source": identity, "issues": [{**row, "number": number, "title": "Fixture",
+                                                              "state": "open"}],
+                "comments": {str(comment_parent or number): [{**row, "id": comment}]},
+                "pulls": [], "labels": [], "releases": []}
+
+    old.write_text(json.dumps(catalog(source_id, 2, 100, "old-user")))
+    new.write_text(json.dumps(catalog(target_id, 7, 900, "new-user")))
+    bindings = {"schema": 1, "source": source_id, "target": target_id, "actors": {"old-user": "new-user"},
+                "records": {"issues": {"2": 7}, "comments": {"100": 900}}}
+    mapping.write_text(json.dumps(bindings))
+    assert tool.main(["metadata-dry-run", str(old), str(new), str(mapping)]) == 0
+    assert json.loads(capsys.readouterr().out)["equal"] is True
+
+    new.write_text(json.dumps(catalog(target_id, 7, 900, "wrong-user", comment_parent=8)))
+    assert tool.main(["metadata-dry-run", str(old), str(new), str(mapping)]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["differences"] == [
+        {"kind": "issues", "source_id": 2, "fields": ["user"]},
+        {"kind": "comments", "source_id": 100, "fields": ["user", "parent"]},
+    ]
+    assert "same payload" not in str(result)
+
+    bindings["target"] = {**target_id, "instance": "wrong-target"}
+    mapping.write_text(json.dumps(bindings))
+    with pytest.raises(tool.MigrationError, match="endpoints"):
+        tool.compare_metadata(old, new, mapping)

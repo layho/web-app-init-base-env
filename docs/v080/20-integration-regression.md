@@ -47,9 +47,10 @@ python -m scripts.forge_migration verify BACKUP_DIR
 python -m scripts.forge_migration restore BACKUP_DIR NEW_RESTORE_BARE
 python -m scripts.forge_migration dry-run SOURCE_BARE NEW_RESTORE_BARE
 python -m scripts.forge_migration metadata BINDING_JSON TOKEN_FILE NEW_METADATA_JSON
+python -m scripts.forge_migration metadata-dry-run SOURCE_METADATA TARGET_METADATA IDENTITY_MAP
 ```
 
-真实专用 Gitea 仓执行了备份、SHA-256 校验、恢复和 Git 对账，7 个 refs 完全一致。真实 API 导出保留 Issue/PR/评论、标签、Release 与 PR head 状态中的源编号、作者和证据。独立记录附件内容、LFS、Review 线程、其他提交状态与运行时租约/outbox 尚未归档；不可由该元数据工具直接导入远端。
+真实专用 Gitea 仓执行了备份、SHA-256 校验、恢复和 Git 对账，7 个 refs 完全一致。真实 API 导出保留 Issue/PR/评论、标签、Release 与 PR head 状态中的源编号、作者和证据。元数据对账验证映射文件的 `schema`（1）、`source`、`target`，以及 `actors`（登录名到登录名）和 `records`（各资源的源编号到目标编号）；只输出差异字段和 ID。独立记录附件内容、LFS、Review 线程、其他提交状态与运行时租约/outbox 尚未归档；元数据工具没有远端导入功能。
 
 正式切换仍受不一致的源目标阻塞。取样 GitHub Main/Preview 为 `1d76153b` / `0f06d424`，Gitea 镜像为 `30223614` / `e1f4b053`。集中窗口前须完成所有待迁移对象的范围确认、编号和身份映射、源目标一致性检查、旧写入及租约/outbox 排空、运行时配置与数据库备份、正式 MacCI/Preview 隔离演练。恢复仅在新写入端暂停并对账后重新指定唯一权威端。实际仓库没有切换。
 

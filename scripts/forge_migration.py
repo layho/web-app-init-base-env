@@ -194,6 +194,77 @@ def archive_metadata(config, token_file, output):
             "status_heads": len(statuses), "sha256": checksum(output), "not_archived": archive["not_archived"]}
 
 
+METADATA_FIELDS = {
+    "issues": ("title", "body", "state"),
+    "pulls": ("title", "body", "state"),
+    "comments": ("body",),
+    "labels": ("name", "description", "color"),
+    "releases": ("tag_name", "name", "body", "draft", "prerelease"),
+}
+
+
+def metadata_rows(document, collection):
+    key = "number" if collection in {"issues", "pulls"} else "id"
+    if collection == "comments":
+        pairs = ((row, int(parent)) for parent, comments in document[collection].items() for row in comments)
+    else:
+        pairs = ((row, None) for row in document[collection])
+    result = {}
+    for row, parent in pairs:
+        identifier = row[key]
+        if type(identifier) is not int or identifier <= 0 or identifier in result:
+            raise MigrationError("metadata has invalid or duplicate record IDs")
+        result[identifier] = (row, parent)
+    return result
+
+
+def compare_metadata(source, target, identity_map):
+    """Check an explicit mapping without publishing it or replaying messages."""
+    old, new, mapping = [json.loads(path.read_text(encoding="utf-8")) for path in (source, target, identity_map)]
+    if (old["schema"] != 1 or new["schema"] != 1 or mapping["schema"] != 1
+            or old["source"] != mapping["source"] or new["source"] != mapping["target"]):
+        raise MigrationError("metadata map endpoints do not match the archives")
+    actors = mapping["actors"]
+    records = mapping["records"]
+    if (not isinstance(actors, dict) or not isinstance(records, dict)
+            or any(not isinstance(target_actor, str) or not target_actor for target_actor in actors.values())):
+        raise MigrationError("metadata map must contain explicit actors and record mappings")
+    differences = []
+    for collection, fields in METADATA_FIELDS.items():
+        old_rows = metadata_rows(old, collection)
+        new_rows = metadata_rows(new, collection)
+        links = records.get(collection, {})
+        if (not isinstance(links, dict) or any(type(target_id) is not int or target_id <= 0 for target_id in links.values())
+                or len(set(links.values())) != len(links)):
+            raise MigrationError("metadata map record targets must be unique positive IDs")
+        for source_id, (old_row, parent) in old_rows.items():
+            target_id = links.get(str(source_id))
+            if target_id not in new_rows:
+                differences.append({"kind": collection, "source_id": source_id, "fields": ["target_mapping"]})
+                continue
+            new_row, target_parent = new_rows[target_id]
+            changed = [name for name in fields if old_row.get(name) != new_row.get(name)]
+            for account_key in ("user", "author"):
+                author = (old_row.get(account_key) or {}).get("login")
+                if author is not None and (
+                    author not in actors or actors[author] != (new_row.get(account_key) or {}).get("login")
+                ):
+                    changed.append(account_key)
+            if collection == "comments":
+                parent_id = str(parent)
+                mapped_parent = records.get("issues", {}).get(parent_id, records.get("pulls", {}).get(parent_id))
+                if target_parent != mapped_parent:
+                    changed.append("parent")
+            if changed:
+                differences.append({"kind": collection, "source_id": source_id, "fields": changed})
+        if stale_links := sorted(set(links) - {str(identifier) for identifier in old_rows}):
+            differences.append({"kind": collection, "stale_source_ids": stale_links})
+        if unexplained := sorted(new_rows.keys() - set(links.values())):
+            differences.append({"kind": collection, "unmapped_target_ids": unexplained})
+    return {"equal": not differences, "differences": differences,
+            "not_compared": ["commit status evidence", "binary attachments", "LFS objects", "runtime state"]}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -204,6 +275,7 @@ def main(argv=None):
         ("verify", verify, ("directory",)),
         ("restore", restore, ("directory", "new_bare_repository")),
         ("metadata", archive_metadata, ("binding_json", "token_file", "new_archive")),
+        ("metadata-dry-run", compare_metadata, ("source_archive", "target_archive", "identity_map")),
     ):
         command = commands.add_parser(name)
         for path in paths:
@@ -212,11 +284,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         result = args.action(*(getattr(args, name) for name in args.paths))
-    except (MigrationError, OSError, TypeError, ValueError) as error:
+    except (MigrationError, OSError, TypeError, ValueError, KeyError, AttributeError) as error:
         print(f"migration: {error}", file=sys.stderr)
         return 2
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
-    return 1 if args.command == "dry-run" and not result["equal"] else 0
+    return 1 if args.command in {"dry-run", "metadata-dry-run"} and not result["equal"] else 0
 
 
 if __name__ == "__main__":
