@@ -515,3 +515,48 @@ def test_features_resolve_pull_requests_for_coordinator_commits(monkeypatch):
     monkeypatch.setattr(acc, "api", fake_api)
     result = acc.features("b" * 40, "c" * 40)
     assert result["features"] == [{"pr": 77, "title": "[V0.8.0] some coordinated change"}]
+
+
+def test_forge_provider_defaults_to_github_and_maps_gitea(monkeypatch):
+    monkeypatch.delenv("APP_FORGE_BASE_URL", raising=False)
+    monkeypatch.delenv("APP_FORGE_PROVIDER", raising=False)
+    assert acceptance.forge_base() == "https://api.github.com"
+    assert acceptance.forge_provider() == "github"
+    headers = acceptance.forge_headers("ghp_x")
+    assert headers["Authorization"] == "Bearer ghp_x"
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    assert acceptance.forge_provider() == "gitea"
+    headers = acceptance.forge_headers("gitea-token")
+    assert headers["Authorization"] == "token gitea-token"
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "github")
+    assert acceptance.forge_provider() == "github"
+
+
+def test_forge_base_rejects_an_invalid_value(monkeypatch):
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "ftp://evil")
+    with pytest.raises(acceptance.AcceptanceError, match="FORGE-CONFIG"):
+        acceptance.forge_base()
+
+
+def test_status_state_reads_both_dialects():
+    assert acceptance.status_state({"state": "success"}) == "success"
+    assert acceptance.status_state({"status": "failure"}) == "failure"
+    assert acceptance.status_state({"status": "pending", "state": None}) == "pending"
+    assert acceptance.status_state(None) is None
+
+
+def test_gitea_ancestry_uses_the_local_history(monkeypatch):
+    import subprocess
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    calls = {}
+
+    def fake_run(args, **kwargs):
+        calls["args"] = args
+        return subprocess.CompletedProcess(args=args, returncode=0)
+
+    monkeypatch.setattr(acceptance.subprocess, "run", fake_run)
+    assert acceptance.contains("a" * 40, "b" * 40) is True
+    assert "merge-base" in calls["args"]
+    assert "--is-ancestor" in calls["args"]
