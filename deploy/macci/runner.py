@@ -1490,14 +1490,28 @@ def configure_isolated_route(path, repo):
 
 
 def advance_preview_before_test():
-    """Drain an already-authorized Preview integration before spending another test."""
+    """Drain an already-authorized Preview integration before spending another test.
+
+    The coordinator exits non-zero for its normal 'gate blocked' verdicts
+    (a waiting candidate is a routine state, not a failed preflight). Only an
+    unreadable/absent coordinator or an unrecognized failure defers the test;
+    otherwise refusing to test here deadlocks the queue (missing receipt ->
+    blocked coordinator -> no dispatch -> missing receipt)."""
     coordinator = Path(__file__).resolve().with_name("merge_preview.py")
     try:
-        subprocess.run([sys.executable, str(coordinator)], check=True, timeout=180)
+        result = subprocess.run([sys.executable, str(coordinator)],
+                                capture_output=True, timeout=180)
     except (OSError, subprocess.SubprocessError):
         print("Preview integration preflight unavailable; defer new candidate", flush=True)
         return False
-    return True
+    if result.returncode == 0:
+        return True
+    output = (result.stdout or b"") + (result.stderr or b"")
+    if b"Preview coordinator blocked" in output or b"preview gate" in output:
+        # The coordinator ran correctly and reported a normal waiting state.
+        return True
+    print("Preview integration preflight unavailable; defer new candidate", flush=True)
+    return False
 
 
 @contextmanager

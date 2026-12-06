@@ -582,3 +582,27 @@ def test_current_rollback_snapshot_must_be_fresh_and_match_live_hold():
                          ("host_id", "elsewhere"), ("active_healthy", False),
                          ("attempt_finished", "older-attempt"), ("transaction", ""), ("state", "unknown")):
         assert not m.rollback_observation_matches({**observation, field: wrong}, target, B, D, event, 120)
+
+
+class PreflightToleranceTests(unittest.TestCase):
+    def test_blocked_coordinator_is_not_a_failed_preflight(self):
+        import importlib.util
+        from pathlib import Path
+        source = Path(__file__).resolve().parent / "runner.py"
+        spec = importlib.util.spec_from_file_location("macci_runner_preflight", source)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        import subprocess
+        from unittest.mock import patch
+        blocked = subprocess.CompletedProcess(
+            args=["coordinator"], returncode=1,
+            stdout=b"PR #1: preview gate blocked: exact_test_receipt_missing", stderr=b"")
+        with patch.object(module.subprocess, "run", return_value=blocked):
+            self.assertTrue(module.advance_preview_before_test())
+        crashed = subprocess.CompletedProcess(args=["coordinator"], returncode=1,
+                                              stdout=b"", stderr=b"Traceback")
+        with patch.object(module.subprocess, "run", return_value=crashed):
+            self.assertFalse(module.advance_preview_before_test())
+        ok = subprocess.CompletedProcess(args=["coordinator"], returncode=0, stdout=b"", stderr=b"")
+        with patch.object(module.subprocess, "run", return_value=ok):
+            self.assertTrue(module.advance_preview_before_test())
