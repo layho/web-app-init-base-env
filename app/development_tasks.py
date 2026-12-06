@@ -242,8 +242,27 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
             stage = "验收不通过 · 待修复"
         else:
             stage = "代码已部署 · 待验收确认"
+        # Linked code proves activity, not completion of the entire requirement.
+        status = task.get("status", "未记录开发状态")
+        if (not task.get("issue_missing") and task.get("issue_state") != "closed"
+                and status in {"未记录开发状态", "待开发"} and linked):
+            if tracking.get("stale"):
+                status = "开发中"
+                stage = "已有关联代码 · 最新交付状态待核实"
+            elif not active:
+                status = "待开发"
+            elif stage in {"关联代码存在冲突", "关联代码测试失败", "测试回执已发 · 等待修复",
+                           "部署失败", "验收不通过 · 待修复"}:
+                status = "受阻"
+            elif all(p.get("merge_state") == "merged" and p.get("published_in_main") for p in active):
+                status = "开发中"
+            elif all(p.get("merge_state") == "merged" for p in active):
+                status = "待验收"
+            else:
+                status = "开发中"
         result.append({
             **task, "key": "issue-" + str(number), "source": "issue",
+            "status": status,
             "pr_number": None, "pr_numbers": [p["number"] for p in linked],
             "prs": [pr_detail(p) for p in linked], "owner": task.get("owner") or "未指定",
             "delivery_status": stage,
