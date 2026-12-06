@@ -1207,3 +1207,30 @@ def test_execution_history_lists_real_rows_only(service):
         project = "hist"; environment = "preview"
     assert ex.history(db, Principal(), limit=5) == []
     db.close()
+
+
+def test_project_forge_gitea_api_translates_gh_style_calls(monkeypatch):
+    import json as json_module
+    from urllib.request import Request
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setenv("APP_FORGE_TOKEN", "t" * 40)
+    from deploy.agent_service import project as project_module
+    forge = project_module.Forge("layho/demo")
+    seen = {}
+    class Reply:
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def read(self, *args): return json_module.dumps([{"number": 1}]).encode()
+    class Opener:
+        def open(self, request, timeout=None):
+            seen["url"] = request.full_url
+            seen["method"] = request.get_method()
+            seen["body"] = request.data
+            return Reply()
+    monkeypatch.setattr(project_module, "build_opener", lambda *a: Opener(), raising=False)
+    rows = forge.find("task/x")
+    assert rows == {"number": 1}
+    assert seen["url"] == ("http://127.0.0.1:3000/api/v1/repos/layho/demo/pulls"
+                           "?state=open&head=layho%3Atask%2Fx")
+    assert seen["method"] == "GET"

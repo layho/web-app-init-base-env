@@ -88,7 +88,7 @@ MAINTENANCE_FILES = (
     "deploy/agent_service/macos_executor.py",
     "deploy/app-init/credentials.py",
 )
-MAINTENANCE_DIGEST = "71654c5a661863bcf273aeda2225910669858beb295e6286bccd86a079121ea4"
+MAINTENANCE_DIGEST = "0c835e3ee08c32ef38e653bdc541b251c0f341687cfe23b63dc86e5d23563b71"
 PLIST_DIGEST = "b02ddb47cda9f22f46f9ca6bd2f49b66ebd3c5b57834e9869533197eb758b2a0"
 
 
