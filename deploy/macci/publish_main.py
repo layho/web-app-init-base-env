@@ -133,6 +133,10 @@ def ancestor(folder, older, newer):
 
 
 def write_api(token, path, method, payload):
+    from runner import forge_target, gitea_api
+    kind, origin = forge_target()
+    if kind == "gitea":
+        return gitea_api(token, origin, "/repos/" + m.REPO + path, payload, method)
     request = Request("https://api.github.com/repos/" + m.REPO + path,
                       method=method, data=json.dumps(payload).encode(),
                       headers={"Authorization": "Bearer " + token,

@@ -157,6 +157,10 @@ def _sibling(name):
 
 
 def api(token, path):
+    from runner import forge_target, gitea_api
+    kind, origin = forge_target()
+    if kind == "gitea":
+        return gitea_api(token, origin, "/repos/" + REPO + path)
     url = "https://api.github.com/repos/" + REPO + path
     headers = {"Authorization": "Bearer " + token,
                "Accept": "application/vnd.github+json", "User-Agent": "macci-preview-merge"}
@@ -359,14 +363,16 @@ def advisory_only(statuses, base, merge):
 
 
 def all_pages(token, path):
+    from runner import list_page_size, order_created, page_complete
+    size = list_page_size()
     result = []
     for page in range(1, 11):
-        batch = api(token, path + ("&" if "?" in path else "?") + f"per_page=100&page={page}")
+        batch = api(token, path + ("&" if "?" in path else "?") + f"per_page={size}&page={page}")
         if not isinstance(batch, list):
             raise ValueError("Invalid GitHub list")
         result.extend(batch)
-        if len(batch) < 100:
-            return result
+        if page_complete(batch, len(result), size):
+            return order_created(path, result)
     # Refuse truncated histories: an unseen newer revocation must not be ignored.
     raise ValueError("GitHub pagination limit exceeded")
 

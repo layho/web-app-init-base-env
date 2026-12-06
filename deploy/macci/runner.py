@@ -90,7 +90,174 @@ def github_git_ssh():
     return "ssh -o BatchMode=yes -o HostName=ssh.github.com -o Port=443 -o " + tunnel
 
 
+_LOOPBACK_ORIGIN = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})\Z")
+
+
+def forge_target():
+    """Unset keeps GitHub. Gitea is only an explicit IPv4 loopback origin."""
+    raw = os.environ.get("MACCI_FORGE_API", "")
+    if raw == "":
+        return "github", "https://api.github.com"
+    match = _LOOPBACK_ORIGIN.fullmatch(raw)
+    if match is None or not 1 <= int(match.group(1)) <= 65535:
+        raise ValueError("MacCI forge API must be GitHub or an explicit IPv4 loopback origin")
+    return "gitea", raw + "/api/v1"
+
+
+_GITEA_PAGE_CAP = 50
+
+
+class _GiteaPage(list):
+    """A Gitea list plus the server's X-Total-Count. A short page can still be partial."""
+
+    __slots__ = ("total",)
+
+    def __init__(self, items, total):
+        super().__init__(items)
+        self.total = total
+
+
+def list_page_size():
+    """GitHub pages hold 100. This Gitea caps a page at 50 and will not say so."""
+    return _GITEA_PAGE_CAP if forge_target()[0] == "gitea" else 100
+
+
+def page_complete(batch, seen, requested):
+    """A full requested page is not the end when the server reported a larger total."""
+    if not isinstance(batch, list):
+        raise ValueError("Invalid GitHub list")
+    total = getattr(batch, "total", None)
+    if isinstance(total, int):
+        return seen >= total
+    return len(batch) < requested
+
+
+def order_created(path, rows):
+    """Gitea ignores GitHub sort=created. Restore that order after the full read."""
+    if forge_target()[0] != "gitea" or not isinstance(path, str) or "?" not in path:
+        return rows
+    query = {}
+    for piece in path.split("?", 1)[1].split("&"):
+        key, sep, value = piece.partition("=")
+        if sep == "=" and key not in query:
+            query[key] = value
+    if query.get("sort") != "created" or query.get("direction") not in {"asc", "desc"}:
+        return rows
+    stamped = []
+    for row in rows:
+        created = row.get("created_at") if isinstance(row, dict) else None
+        if not isinstance(created, str) or created == "":
+            raise ValueError("Invalid Gitea list order")
+        stamped.append((created, row))
+    stamped.sort(key=lambda item: item[0], reverse=query["direction"] == "desc")
+    return [row for _, row in stamped]
+
+
+def _gitea_query(query, pulls):
+    kept = []
+    direction = None
+    created_sort = False
+    for piece in query.split("&"):
+        if piece == "":
+            continue
+        key, sep, value = piece.partition("=")
+        if sep != "=":
+            raise ValueError("invalid Gitea path")
+        if key == "per_page":
+            key = "limit"
+        if key == "limit":
+            if not value.isdigit() or int(value) < 1:
+                raise ValueError("invalid Gitea path")
+            kept.append("limit=" + str(min(int(value), _GITEA_PAGE_CAP)))
+            continue
+        if key == "direction":
+            if value not in {"asc", "desc"}:
+                raise ValueError("invalid Gitea path")
+            direction = value
+            continue
+        if key == "sort" and value == "created":
+            created_sort = True
+            continue
+        if key == "base" and pulls:
+            # Gitea filters pull lists with base_branch. base is ignored.
+            if not re.fullmatch(r"[A-Za-z0-9_./-]{1,200}", value):
+                raise ValueError("invalid Gitea path")
+            kept.append("base_branch=" + value)
+            continue
+        kept.append(piece)
+    # Pull lists understand sort=oldest. Issue lists do not, so callers also reorder.
+    if created_sort and direction == "asc":
+        kept.append("sort=oldest")
+    return "&".join(kept)
+
+
+def _gitea_path(path):
+    """Keep a same-origin /repos path. A compare ref may contain three dots."""
+    if not isinstance(path, str) or "://" in path or not path.startswith("/repos/") or "\\" in path:
+        raise ValueError("invalid Gitea path")
+    bare, separator, query = path.partition("?")
+    parts = bare.split("/")
+    if parts[0] != "" or any(part in {"", ".", ".."} for part in parts[1:]):
+        raise ValueError("invalid Gitea path")
+    if separator:
+        query = _gitea_query(query, bare.endswith("/pulls"))
+    return bare + separator + query
+
+
+def gitea_api(token, origin, path, data=None, method=None):
+    """Call loopback Gitea with the token header and with proxying disabled.
+
+    A successful merge answers 200 with an empty body. That is None, not an error.
+    """
+    if origin != forge_target()[1]:
+        raise ValueError("invalid Gitea path")
+    request = Request(
+        origin + _gitea_path(path),
+        data=None if data is None else json.dumps(data).encode(),
+        method="POST" if method is None and data is not None else (method or "GET"),
+        headers={"Authorization": "token " + token, "Accept": "application/json",
+                 "Content-Type": "application/json", "User-Agent": "macmini-pr-tests"})
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    with opener.open(request, timeout=20) as response:
+        encoded = response.read(2_000_001)
+        headers = getattr(response, "headers", None)
+        total_header = headers.get("X-Total-Count") if headers is not None else None
+    if len(encoded) > 2_000_000:
+        raise ValueError("Gitea response is too large")
+    if not encoded.strip():
+        return None
+    parsed = json.loads(encoded)
+    if isinstance(parsed, list) and isinstance(total_header, str) and total_header.isdigit():
+        return _GiteaPage(parsed, int(total_header))
+    return parsed
+
+
+def merge_pull(token, repo, number):
+    """Merge one pull through the forge's own merge route."""
+    if (not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}", repo)
+            or any(part in {".", ".."} for part in repo.split("/"))):
+        raise ValueError("invalid repository")
+    if type(number) is not int or number <= 0:
+        raise ValueError("invalid pull")
+    kind, origin = forge_target()
+    path = f"/repos/{repo}/pulls/{number}/merge"
+    if kind == "gitea":
+        # Gitea 28.4.0 accepts the JSON field "do", not the Go name.
+        return gitea_api(token, origin, path, {"do": "merge"}, "POST")
+    request = Request("https://api.github.com" + path, data=json.dumps({"merge_method": "merge"}).encode(),
+                      method="PUT", headers={"Authorization": "Bearer " + token,
+                                             "Accept": "application/vnd.github+json",
+                                             "Content-Type": "application/json",
+                                             "User-Agent": "macmini-pr-tests"})
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    with github_open(request, lambda outbound: opener.open(outbound, timeout=30)) as response:
+        return json.load(response)
+
+
 def api(token, path, data=None):
+    kind, origin = forge_target()
+    if kind == "gitea":
+        return gitea_api(token, origin, path, data)
     url = 'https://api.github.com' + path
     headers = {'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json',
                'Content-Type': 'application/json', 'User-Agent': 'macmini-pr-tests'}
@@ -856,14 +1023,17 @@ def flush_reports(token):
             endpoint=f"/repos/{report['repository']}/issues/{report['pr']}/comments"
             body=REPORT_MARKER+json.dumps(public_report,sort_keys=True,separators=(",",":"))
             found=report.get("state") == "success"
+            seen = 0
+            size = list_page_size()
             for page in (range(1,11) if not found else (1,)):
                 if found:
                     break
-                comments=api(token,endpoint+f"?per_page=100&page={page}")
+                comments=api(token,endpoint+f"?per_page={size}&page={page}")
+                seen += len(comments) if isinstance(comments, list) else 0
                 if any(c.get("body")==body and c.get("author_association")=="OWNER" for c in comments):
                     found=True
                     break
-                if len(comments)<100:
+                if page_complete(comments, seen, size):
                     break
             else:
                 raise ValueError("Report dedup pagination limit")
@@ -1373,10 +1543,13 @@ def report_base_deployments(token):
             # Stable event identity: a lost acknowledgement cannot create another issue.
             title=f"[BASE-DEPLOY-FAILURE {sha}]"
             found=None
+            seen = 0
+            size = list_page_size()
             for page in range(1,11):
-                issues=api(token,f"/repos/{repo}/issues?state=all&per_page=100&page={page}")
+                issues=api(token,f"/repos/{repo}/issues?state=all&per_page={size}&page={page}")
+                seen += len(issues) if isinstance(issues, list) else 0
                 found=next((i for i in issues if i.get("title")==title and "pull_request" not in i and (i.get("user") or {}).get("login")=="layho"),None)
-                if found or len(issues)<100:
+                if found or page_complete(issues, seen, size):
                     break
             else:
                 raise ValueError("Deployment failure issue pagination exhausted")
@@ -1893,11 +2066,18 @@ def _test_locked(args, token):
                     prs = [api(token, f'/repos/{repo}/pulls/{args.pr}')]
                 else:
                     prs = []
+                    seen = 0
+                    size = list_page_size()
+                    query = "/pulls?state=open&sort=created&direction=asc"
                     for page in range(1, 11):
-                        batch = api(token, f'/repos/{repo}/pulls?state=open&sort=created&direction=asc&per_page=100&page={page}')
+                        batch = api(token, f'/repos/{repo}{query}&per_page={size}&page={page}')
                         prs.extend(batch)
-                        if len(batch) < 100:
+                        seen += len(batch) if isinstance(batch, list) else 0
+                        if page_complete(batch, seen, size):
                             break
+                    else:
+                        raise ValueError("Open pull pagination limit exceeded")
+                    prs = order_created(query, prs)
                     if repo == "layho/web-app-init-base-env":
                         numbers = {pr.get("number") for pr in prs}
                         for number in sorted({number for number, _, _ in manual_requests}):
