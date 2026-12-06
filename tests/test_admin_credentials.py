@@ -1,0 +1,76 @@
+"""Database-backed single-administrator credentials: diagnosis, idempotent
+migration, DB-only login and password rotation."""
+import os
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+from app import admin_credentials as ac
+from app.auth import hash_password
+from app.db import Base
+
+PASSWORD = "correct-horse-battery"
+NEW_PASSWORD = "another-long-password"
+HASH = hash_password(PASSWORD)
+
+
+@pytest.fixture
+def db(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'cred.db'}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        yield session
+    engine.dispose()
+
+
+def test_diagnose_reports_empty_before_migration(db, monkeypatch):
+    monkeypatch.setenv("APP_ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("APP_ADMIN_PASSWORD_HASH", HASH)
+    state = ac.diagnose(db)
+    assert state["state"] == "empty" and state["blocked"] is False
+    assert HASH not in str(state)
+
+
+def test_migration_is_idempotent_and_db_becomes_authoritative(db, monkeypatch):
+    monkeypatch.setenv("APP_ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("APP_ADMIN_PASSWORD_HASH", HASH)
+    first = ac.migrate(db)
+    assert first["migrated"] is True
+    second = ac.migrate(db)
+    assert second["migrated"] is False
+    assert ac.diagnose(db)["state"] == "in_sync"
+    assert ac.authenticate(db, "admin", PASSWORD) is True
+    assert ac.authenticate(db, "admin", "wrong-password-value") is False
+    assert ac.verify(db)["ok"] is True
+
+
+def test_existing_database_row_is_never_overwritten(db, monkeypatch):
+    monkeypatch.setenv("APP_ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("APP_ADMIN_PASSWORD_HASH", HASH)
+    ac.migrate(db)
+    monkeypatch.setenv("APP_ADMIN_PASSWORD_HASH", hash_password("different-password-x"))
+    state = ac.diagnose(db)
+    assert state["state"] == "diverged"
+    with pytest.raises(ac.CredentialError):
+        ac.migrate(db)
+    assert ac.authenticate(db, "admin", PASSWORD) is True  # the DB wins
+
+
+def test_missing_hash_blocks_the_migration(db, monkeypatch):
+    monkeypatch.setenv("APP_ADMIN_USERNAME", "admin")
+    monkeypatch.delenv("APP_ADMIN_PASSWORD_HASH", raising=False)
+    with pytest.raises(ac.CredentialError, match="no effective"):
+        ac.migrate(db)
+
+
+def test_password_rotation_updates_the_database_only(db, monkeypatch):
+    monkeypatch.setenv("APP_ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("APP_ADMIN_PASSWORD_HASH", HASH)
+    ac.migrate(db)
+    result = ac.change_password(db, PASSWORD, NEW_PASSWORD)
+    assert result["rotated"] is True
+    assert ac.authenticate(db, "admin", NEW_PASSWORD) is True
+    assert ac.authenticate(db, "admin", PASSWORD) is False
+    with pytest.raises(ac.CredentialError, match="does not match"):
+        ac.change_password(db, PASSWORD, "third-long-password")

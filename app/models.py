@@ -15,6 +15,21 @@ class AdminSession(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
+class AdminUser(Base):
+    """Single-administrator credential row; the database is the only source.
+
+    slot is fixed to 1 with a database CHECK (and a unique username) so a
+    second administrator cannot be created by accident; id is the stable
+    identity used by sessions and audit records."""
+    __tablename__ = "admin_users"
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True)
+    slot: Mapped[int] = mapped_column(Integer, unique=True, nullable=False, default=1)
+    username: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(512), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
 class UserFeedback(Base):
     __tablename__ = "user_feedback"
     id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True)

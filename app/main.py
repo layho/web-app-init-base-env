@@ -95,6 +95,24 @@ def public_branding(response: Response):
         raise HTTPException(503, "应用名称暂不可用") from None
 
 
+@app.get("/api/executions", dependencies=[Depends(authorize)])
+def executions_history(response: Response, limit: int = 50):
+    """Read-only real execution records for the application's own project."""
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise HTTPException(422, "参数无效")
+    if not agent_pool.scope_available("application"):
+        return {"available": False, "executions": []}
+    try:
+        rows = agent_pool.call("application", "execution/history", {"limit": limit})
+    except (RequestError, ServiceUnavailable, HTTPException) as error:
+        return {"available": False, "executions": [], "reason": type(error).__name__}
+    if not isinstance(rows, list):
+        raise HTTPException(503, "执行记录格式未知")
+    return {"available": True, "executions": rows}
+
+
 @app.get("/api/sessions", dependencies=[Depends(authorize)])
 def sessions_activity(response: Response, after: int = 0, limit: int = 50):
     from . import agent_pool
