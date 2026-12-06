@@ -42,6 +42,7 @@ GitHub 候选读取绑定仓库和目标分支，要求开放且可合并的 PR�
 
 ```sh
 python -m scripts.forge_migration dry-run SOURCE_BARE TARGET_BARE
+python -m scripts.forge_migration plan-refs SOURCE_BARE TARGET_BARE
 python -m scripts.forge_migration backup SOURCE_BARE NEW_BACKUP_DIR
 python -m scripts.forge_migration verify BACKUP_DIR
 python -m scripts.forge_migration restore BACKUP_DIR NEW_RESTORE_BARE
@@ -51,6 +52,10 @@ python -m scripts.forge_migration metadata-dry-run SOURCE_METADATA TARGET_METADA
 ```
 
 真实专用 Gitea 仓执行了备份、SHA-256 校验、恢复和 Git 对账，7 个 refs 完全一致。真实 API 导出保留 Issue/PR/评论、标签、Release 与 PR head 状态中的源编号、作者和证据。元数据对账验证映射文件的 `schema`（1）、`source`、`target`，以及 `actors`（登录名到登录名）和 `records`（各资源的源编号到目标编号）；只输出差异字段和 ID。独立记录附件内容、LFS、Review 线程、其他提交状态与运行时租约/outbox 尚未归档；元数据工具没有远端导入功能。
+
+`plan-refs` 用源裸仓提交图证明快进，区分新增 refs、目标独有 refs、受保护历史 PR refs 与需阻塞复核的分歧或标签变化。它只输出预期旧 SHA 和候选 SHA，不执行推送。用 GitHub `1d76153b` / `1dc3658a` 和 Gitea `30223614` / `e1f4b053` 的精确对象创建临时裸仓，只核对 Main/Preview 时两者均可快进。尚未检查全部 refs 的祖先计划，也未授权更新实际镜像。
+
+元数据对账同时要求开放 PR 的来源与目标分支名称、SHA 一致，并按已归档顺序核对 PR Head 的状态、上下文、描述和映射后的作者。状态存在但格式无效、回执顺序变化或作者无法映射时返回差异。
 
 正式切换仍受不一致的源目标阻塞。取样 GitHub Main/Preview 为 `1d76153b` / `0f06d424`，Gitea 镜像为 `30223614` / `e1f4b053`。集中窗口前须完成所有待迁移对象的范围确认、编号和身份映射、源目标一致性检查、旧写入及租约/outbox 排空、运行时配置与数据库备份、正式 MacCI/Preview 隔离演练。恢复仅在新写入端暂停并对账后重新指定唯一权威端。实际仓库没有切换。
 

@@ -61,6 +61,30 @@ def test_restore_refuses_a_tampered_bundle_before_creating_destination(source, t
     assert not restored.exists()
 
 
+def test_ref_plan_classifies_safe_moves_and_refuses_unverified_overwrites(source, tmp_path, capsys):
+    target = tmp_path / "target.git"
+    tool.git(tmp_path, "clone", "--mirror", str(source), str(target))
+    before = tool.inventory(source)
+    main, preview = (before["refs"]["refs/heads/" + branch] for branch in ("main", "preview"))
+    tool.git(target, "update-ref", "refs/heads/preview", main)
+    tool.git(target, "update-ref", "refs/heads/retained", main)
+    tool.git(target, "update-ref", "refs/tags/v0.8.0", main)
+    tool.git(target, "update-ref", "-d", "refs/pull/1/head")
+    tool.git(source, "update-ref", "refs/heads/new", preview)
+    assert tool.main(["plan-refs", str(source), str(target)]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert {row["ref"]: row["action"] for row in result["actions"]} == {
+        "refs/heads/new": "create", "refs/heads/preview": "fast_forward",
+        "refs/heads/retained": "preserve_target", "refs/pull/1/head": "archive_only",
+        "refs/tags/v0.8.0": "blocked_changed_tag",
+    }
+    assert tool.inventory(target)["refs"]["refs/heads/preview"] == main
+
+    tool.git(target, "update-ref", "refs/heads/main", preview)
+    result = tool.plan_refs(source, target)
+    assert {row["ref"]: row["action"] for row in result["actions"]}["refs/heads/main"] == "blocked_divergent"
+
+
 def test_metadata_archive_preserves_comments_and_ids_in_private_file(tmp_path, monkeypatch):
     from app import forge_provider
 
@@ -111,7 +135,7 @@ def test_metadata_dry_run_requires_bound_number_actor_and_comment_parent(tmp_pat
         return {"schema": 1, "source": identity, "issues": [{**row, "number": number, "title": "Fixture",
                                                               "state": "open"}],
                 "comments": {str(comment_parent or number): [{**row, "id": comment}]},
-                "pulls": [], "labels": [], "releases": []}
+                "pulls": [], "labels": [], "releases": [], "statuses_by_pull_head": {}}
 
     old.write_text(json.dumps(catalog(source_id, 2, 100, "old-user")))
     new.write_text(json.dumps(catalog(target_id, 7, 900, "new-user")))
@@ -134,3 +158,32 @@ def test_metadata_dry_run_requires_bound_number_actor_and_comment_parent(tmp_pat
     mapping.write_text(json.dumps(bindings))
     with pytest.raises(tool.MigrationError, match="endpoints"):
         tool.compare_metadata(old, new, mapping)
+
+
+def test_metadata_refuses_displaced_open_pull_and_foreign_receipt(tmp_path):
+    old, new, mapping = (tmp_path / name for name in ("github.json", "gitea.json", "map.json"))
+    source = {"kind": "github", "instance": "github", "repository": "fixture/sample", "environment": "preview"}
+    target = {**source, "kind": "gitea", "instance": "gitea"}
+    head, base = "a" * 40, "b" * 40
+
+    def archive(identity, number, ref, state_key, author):
+        return {"schema": 1, "source": identity, "issues": [], "comments": {}, "labels": [], "releases": [],
+                "pulls": [{"number": number, "state": "open", "head": {"ref": "topic", "sha": head},
+                           "base": {"ref": "preview", "sha": ref}}],
+                "statuses_by_pull_head": {head: [
+                    {state_key: "success", "context": "fixture/test", "description": "isolated",
+                     "creator": {"login": author}},
+                ]}}
+
+    old.write_text(json.dumps(archive(source, 3, base, "state", "source-ci")))
+    new.write_text(json.dumps(archive(target, 6, base, "status", "target-ci")))
+    mapping.write_text(json.dumps({"schema": 1, "source": source, "target": target,
+                                   "records": {"pulls": {"3": 6}}, "actors": {"source-ci": "target-ci"}}))
+    assert tool.compare_metadata(old, new, mapping)["equal"]
+
+    new.write_text(json.dumps(archive(target, 6, "c" * 40, "status", "different-ci")))
+    result = tool.compare_metadata(old, new, mapping)
+    assert result["differences"] == [
+        {"kind": "pulls", "source_id": 3, "fields": ["base"]},
+        {"kind": "statuses", "head": head, "fields": ["receipt_evidence"]},
+    ]
