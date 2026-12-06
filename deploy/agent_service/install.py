@@ -42,8 +42,12 @@ SERVICE_DIRECTORIES = (
 )
 GROK_MODULE = "deploy/agent_service/grok.py"
 BUDGET_MODULE = "deploy/agent_service/budget.py"
+QUOTA_MODULE = "deploy/agent_service/codex_quota.py"
 PRE_BUDGET_FILES = tuple(name for name in FILES if name not in {BUDGET_MODULE, "app/github_budget.py"})
 LEGACY_FILES = tuple(name for name in PRE_BUDGET_FILES if name != GROK_MODULE)
+# A validated generation created before the quota module was added carries the
+# same inventory minus that one file; its directory name is its original digest.
+PRE_QUOTA_FILES = tuple(name for name in FILES if name != QUOTA_MODULE)
 
 
 def artifact(source, inventory=FILES):
@@ -118,13 +122,27 @@ def activate(root, version, restart, verify):
             if not re.fullmatch(r"[0-9a-f]{64}", str(target)):
                 raise ValueError("existing runtime selection cannot be verified")
             directory = root / target
-            inventory = FILES
+            # The generation was written with exactly the inventory of its
+            # release; try the documented historical inventories, then the
+            # files of the current inventory that are actually present (the
+            # digest still has to equal the directory name, so a missing or
+            # extra file cannot be verified).
+            candidates = [FILES]
             if not os.path.lexists(directory / BUDGET_MODULE):
-                inventory = PRE_BUDGET_FILES if os.path.lexists(directory / GROK_MODULE) else LEGACY_FILES
-            observed = artifact(directory, inventory)[0]
-            if observed != str(target):
-                raise ValueError("existing runtime selection cannot be verified")
-            return target
+                candidates.append(PRE_BUDGET_FILES if os.path.lexists(directory / GROK_MODULE)
+                                  else LEGACY_FILES)
+            elif not os.path.lexists(directory / QUOTA_MODULE):
+                candidates.append(PRE_QUOTA_FILES)
+            candidates.append(tuple(name for name in FILES
+                                    if os.path.lexists(directory / name)))
+            for inventory in candidates:
+                try:
+                    observed = artifact(directory, inventory)[0]
+                except (OSError, ValueError):
+                    continue
+                if observed == str(target):
+                    return target
+            raise ValueError("existing runtime selection cannot be verified")
         if link.exists():
             raise ValueError("refusing to replace an unmanaged runtime path")
         return None

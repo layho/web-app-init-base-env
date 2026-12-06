@@ -259,10 +259,29 @@ def _restart_service(component):
             "detail": (result.stderr or "")[-200:]}
 
 
+def _selected_runtime():
+    """The runtime root holds numbered generations; the selected one is the
+    current symlink target, and only that tree can be verified."""
+    current = AGENT_RUNTIME_ROOT / "current"
+    try:
+        target = current.readlink() if current.is_symlink() else None
+    except OSError:
+        target = None
+    text = str(target) if target is not None else ""
+    if not re.fullmatch(r"[0-9a-f]{64}", text):
+        text = Path(text).name if text else ""
+    if not re.fullmatch(r"[0-9a-f]{64}", text):
+        raise MaintenanceError("agent runtime selection cannot be verified")
+    return current, text
+
+
 def _runtime_digest_check(policy):
     if agent_install is None or _artifact is None:
         raise MaintenanceError("trusted agent installer unavailable")
-    observed = _artifact(AGENT_RUNTIME_ROOT)[0]
+    selected, target = _selected_runtime()
+    observed = _artifact(selected)[0]
+    if observed != target:
+        raise MaintenanceError("agent runtime generation does not match its selection")
     expected = policy["trusted_digests"].get("agent-runtime")
     if not expected or observed != expected:
         raise MaintenanceError("agent runtime digest does not match the authorized policy")
@@ -663,7 +682,8 @@ def authorize(authorized_uids, admin_uid, source=Path(".")):
         raise MaintenanceError("authorization requires the administrator identity")
     if agent_install is None or _artifact is None:
         raise MaintenanceError("trusted agent installer unavailable")
-    agent_digest = _artifact(AGENT_RUNTIME_ROOT)[0]
+    selected, _target = _selected_runtime()
+    agent_digest = _artifact(selected)[0]
     stage_maintenance(source, maintenance_digest(source))
     policy = default_policy(authorized_uids, admin_uid)
     policy["trusted_digests"] = {
