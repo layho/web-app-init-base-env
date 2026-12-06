@@ -103,9 +103,10 @@ def sessions_activity(response: Response):
         return {"available": False, "sessions": []}
     try:
         rows = agent_pool.call("application", "execution/sessions", allow_list=True)
-    except (RequestError, ServiceUnavailable) as error:
+    except (RequestError, ServiceUnavailable, HTTPException) as error:
         # An agent that does not serve this API is unavailable, not an
-        # "unknown endpoint" surfaced to the browser.
+        # "unknown endpoint" surfaced to the browser. agent_pool translates an
+        # agent 404/400/409/413 into HTTPException, so both forms are handled.
         return {"available": False, "sessions": [], "reason": type(error).__name__}
     if not isinstance(rows, list):
         raise HTTPException(503, "会话记录格式未知")
@@ -120,7 +121,7 @@ def sessions_takeover(execution: int, response: Response):
         raise HTTPException(503, "当前实例未配置 Agent 服务权限")
     try:
         body = agent_pool.call("application", "execution/sessions/takeover", {"execution": execution})
-    except (RequestError, ServiceUnavailable) as error:
+    except (RequestError, ServiceUnavailable, HTTPException) as error:
         raise HTTPException(503, "Agent 服务暂不可用：" + type(error).__name__) from None
     if not isinstance(body, dict):
         raise HTTPException(503, "接管摘要格式未知")
@@ -201,7 +202,7 @@ def notifications_list(response: Response):
     try:
         messages = agent_pool.call("application", "notifications", allow_list=True)
         subscriptions = agent_pool.call("application", "notifications/subscriptions", allow_list=True)
-    except (RequestError, ServiceUnavailable) as error:
+    except (RequestError, ServiceUnavailable, HTTPException) as error:
         return {"available": False, "messages": [], "subscriptions": [],
                 "subscription_updates": "unsupported", "reason": type(error).__name__}
     if not isinstance(messages, list) or not isinstance(subscriptions, list):
@@ -219,7 +220,7 @@ def notification_channels(response: Response):
         return {"available": False, "channels": []}
     try:
         rows = public_channels(agent_pool.call("application", "notifications/channels"))
-    except (RequestError, ServiceUnavailable) as error:
+    except (RequestError, ServiceUnavailable, HTTPException) as error:
         return {"available": False, "channels": [], "reason": type(error).__name__}
     except ValueError:
         raise HTTPException(503, "通知渠道状态格式未知") from None

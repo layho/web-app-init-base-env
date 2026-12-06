@@ -115,3 +115,28 @@ def test_agent_that_lacks_the_api_degrades_to_unavailable(plain_client, monkeypa
     payload = notifications.json()
     assert payload["available"] is False and payload["messages"] == []
     assert payload["reason"] == "RequestError"
+
+
+def test_agent_proxy_http_exception_also_degrades(plain_client, monkeypatch):
+    """agent_pool translates an agent 404/409 into HTTPException; the read
+    paths must degrade that form too, not leak the detail."""
+    from fastapi import HTTPException
+    import app.agent_pool as pool
+
+    class AgentWithoutApi:
+        @staticmethod
+        def scope_available(scope):
+            return True
+
+        @staticmethod
+        def call(scope, endpoint, data=None, **kwargs):
+            raise HTTPException(404, "unknown endpoint")
+
+    monkeypatch.setattr(pool, "scope_available", AgentWithoutApi.scope_available)
+    monkeypatch.setattr(pool, "call", AgentWithoutApi.call)
+    sessions = plain_client.get("/api/sessions")
+    assert sessions.status_code == 200
+    assert sessions.json()["available"] is False
+    notifications = plain_client.get("/api/notifications")
+    assert notifications.status_code == 200
+    assert notifications.json()["available"] is False
