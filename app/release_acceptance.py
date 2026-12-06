@@ -172,6 +172,38 @@ def test_evidence(candidate):
     return {"test_head": head, "test_base": base, "tested_merge": match[2], "tree": commit["tree"]["sha"]}
 
 
+def features(baseline, candidate):
+    """Aggregate the effective changes between the published Main and the
+    accepted candidate, by pull request. Bounded; never blocks acceptance on
+    a transient compare failure (reported as unavailable instead)."""
+    try:
+        comparison = api(f"/compare/{baseline}...{candidate}")
+    except (AcceptanceError, KeyError, TypeError, OSError):
+        return {"features": [], "features_unavailable": True}
+    commits = comparison.get("commits") if isinstance(comparison, dict) else None
+    if not isinstance(commits, list):
+        return {"features": [], "features_unavailable": True}
+    seen, items = set(), []
+    for commit in commits:
+        if not isinstance(commit, dict):
+            continue
+        message = commit.get("commit") or {}
+        text = message.get("message") if isinstance(message, dict) else None
+        if not isinstance(text, str):
+            continue
+        title = text.splitlines()[0][:160] if text else ""
+        match = re.search(r"Merge pull request #([0-9]{1,7})\b", title) or re.search(r"\(#([0-9]{1,7})\)", title)
+        number = int(match[1]) if match else None
+        key = number if number is not None else title
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append({"pr": number, "title": title})
+        if len(items) >= 50:
+            break
+    return {"features": items}
+
+
 def contains(ancestor, descendant):
     if ancestor == descendant:
         return True
@@ -360,7 +392,8 @@ def submit(sha, version, deployed):
         title = f"[BASE-ACCEPTANCE {sha}]"
         payload = "[BASE_ACCEPTANCE] " + json.dumps(
             {"schema": 1, "candidate_sha": sha, "expected_main_sha": main,
-             "version": version, **evidence}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+             "version": version, **evidence, **features(main, sha)},
+            sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         found = find_issue(title, payload)
         if ref("preview") != sha or ref("main") != main:
             raise AcceptanceError("发布基线发生变化，请刷新并重新验收")

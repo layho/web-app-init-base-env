@@ -61,7 +61,8 @@ def test_acceptance_records_tested_exact_version_once(github):
     payload = json.loads(issues[0]["body"].split(" ", 1)[1])
     assert payload == {"schema": 1, "candidate_sha": RUNNING, "expected_main_sha": MAIN,
                        "version": "0.1.2", "test_head": HEAD, "test_base": BASE,
-                       "tested_merge": MERGE, "tree": TREE}
+                       "tested_merge": MERGE, "tree": TREE,
+                       "features": [], "features_unavailable": True}
     assert acceptance.submit(RUNNING, "0.1.2", True)["issue"] == 91
     assert len(issues) == 1
     refs["main"] = RUNNING
@@ -476,3 +477,25 @@ def test_receipt_reader_acl_skipped_without_target(tmp_path, monkeypatch, github
     acceptance.RECEIPTS.mkdir(parents=True, exist_ok=True)
     acceptance.save_receipt("a" * 40, {"issue": 7})
     assert runs == []
+
+
+def test_features_are_aggregated_by_pull_request_and_bounded(github, monkeypatch):
+    acc = acceptance
+    commits = [{"commit": {"message": "Merge pull request #101 from a/x\n\nbody"}} for _ in range(3)]
+    commits += [{"commit": {"message": "Merge pull request #102 from a/y"}}]
+    commits += [{"commit": {"message": "chore: direct commit (#103)"}}]
+    monkeypatch.setattr(acc, "api", lambda path, *a, **k: {"commits": commits})
+    result = acc.features("a" * 40, "b" * 40)
+    numbers = [item["pr"] for item in result["features"]]
+    assert numbers == [101, 102, 103]
+    assert all(isinstance(item["title"], str) and len(item["title"]) <= 160 for item in result["features"])
+
+
+def test_features_failure_is_reported_not_fatal(monkeypatch):
+    acc = acceptance
+
+    def broken(*args, **kwargs):
+        raise acc.AcceptanceError("unavailable")
+
+    monkeypatch.setattr(acc, "api", broken)
+    assert acc.features("a" * 40, "b" * 40) == {"features": [], "features_unavailable": True}
