@@ -546,7 +546,7 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
             # Historical success is display evidence, never merge authority.
             # Manual refresh bypasses this cache.
             rows.append({**old, "observed_at": observed_at, "title": str(pr.get("title", ""))[:300],
-                         "linked_issues": explicit_issue_refs(pr.get("body"))})
+                         "linked_issues": explicit_issue_refs(pr.get("body"), repo)})
             continue
         statuses = github("GET", prefix + "/commits/" + head + "/statuses?per_page=100")
         if not isinstance(statuses, list):
