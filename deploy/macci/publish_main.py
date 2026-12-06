@@ -228,26 +228,37 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        token = m.read_token()
-        with (m.ROOT / "main-publish.lock").open("a") as lock:
+        # The preview coordinator fetches through the same proxy. Skip this
+        # tick instead of starting a second full pack.
+        with (m.ROOT / "preview-merge.lock").open("a") as preview_lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(preview_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return 0
-            issues = m.all_pages(token, "/issues?state=open&sort=created&direction=asc")
-            for issue in issues:
-                if parse(issue) is None:
-                    continue
-                number = issue["number"]
-                try:
-                    if publish_one(token, number, args.dry_run):
-                        return 0
-                except (OSError, URLError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-                    print(f"Acceptance #{number}: blocked: {m.failure_detail(exc)}", flush=True)
-            return 0
+            return _publish_locked(args)
     except (OSError, URLError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         print(f"Main publisher blocked: {m.failure_detail(exc)}", flush=True)
         return 1
+
+
+def _publish_locked(args):
+    token = m.read_token()
+    with (m.ROOT / "main-publish.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        issues = m.all_pages(token, "/issues?state=open&sort=created&direction=asc")
+        for issue in issues:
+            if parse(issue) is None:
+                continue
+            number = issue["number"]
+            try:
+                if publish_one(token, number, args.dry_run):
+                    return 0
+            except (OSError, URLError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                print(f"Acceptance #{number}: blocked: {m.failure_detail(exc)}", flush=True)
+        return 0
 
 
 if __name__ == "__main__":

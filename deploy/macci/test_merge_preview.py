@@ -569,6 +569,11 @@ def test_failure_detail_keeps_status_and_git_verb_only():
         ["git", "-C", "/tmp/secret", "fetch", "--no-tags", "git@github.com:layho/web-app-init-base-env.git"],
         m.GIT_TIMEOUT_SECONDS)
     assert m.failure_detail(expired) == "TimeoutExpired fetch"
+    expired.output = "fatal: the remote end hung up unexpectedly\n"
+    assert m.failure_detail(expired) == "TimeoutExpired fetch fatal: the remote end hung up unexpectedly"
+    leaked = subprocess.CalledProcessError(128, ["git", "fetch", "git@github.com:layho/private.git"])
+    leaked.output = "fatal: unable to access 'https://user:token@github.com/private'"
+    assert m.failure_detail(leaked) == "CalledProcessError fetch"
     denied = HTTPError("https://api.github.com/rate", 403, "limit", hdrs=None, fp=None)
     assert m.failure_detail(denied) == "HTTPError 403"
 

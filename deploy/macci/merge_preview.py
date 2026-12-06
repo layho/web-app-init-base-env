@@ -693,8 +693,23 @@ COORDINATOR_TIMEOUT_SECONDS = GIT_TIMEOUT_SECONDS + 60
 _GIT_VERBS = {"cat-file", "diff", "fetch", "init", "ls-tree", "merge-base", "push", "rev-parse", "show"}
 
 
+def _safe_output_line(exc):
+    output = getattr(exc, "output", None)
+    if output is None:
+        output = getattr(exc, "stderr", None)
+    if isinstance(output, bytes):
+        output = output.decode(errors="replace")
+    if not isinstance(output, str) or not output.strip():
+        return ""
+    line = output.strip().splitlines()[0][:120]
+    lowered = line.lower()
+    if "@" in line or "://" in line or any(word in lowered for word in ("gho_", "github_pat", "bearer", "token")):
+        return ""
+    return line
+
+
 def failure_detail(exc):
-    """Status code and git verb only. Never the remote, path, or response body."""
+    """Status code, git verb, and one safe git line. Never a remote, path, or token."""
     detail = type(exc).__name__
     code = exc.code if isinstance(exc, HTTPError) and type(exc.code) is int else None
     if code is not None:
@@ -704,6 +719,9 @@ def failure_detail(exc):
         verbs = [part for part in cmd if isinstance(part, str) and part in _GIT_VERBS]
         if verbs:
             detail += " " + verbs[0]
+    line = _safe_output_line(exc)
+    if line:
+        detail += " " + line
     return detail
 
 
