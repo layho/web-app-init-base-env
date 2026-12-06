@@ -140,3 +140,27 @@ def test_agent_proxy_http_exception_also_degrades(plain_client, monkeypatch):
     notifications = plain_client.get("/api/notifications")
     assert notifications.status_code == 200
     assert notifications.json()["available"] is False
+
+
+def test_notification_read_write_degrades_without_leaking(plain_client, monkeypatch):
+    from fastapi import HTTPException
+    import app.agent_pool as pool
+
+    class AgentWithoutApi:
+        @staticmethod
+        def scope_available(scope):
+            return True
+
+        @staticmethod
+        def call(scope, endpoint, data=None, **kwargs):
+            raise HTTPException(404, "unknown endpoint")
+
+    monkeypatch.setattr(pool, "scope_available", AgentWithoutApi.scope_available)
+    monkeypatch.setattr(pool, "call", AgentWithoutApi.call)
+    response = plain_client.post("/api/notifications/read?sequence=1",
+                                 headers={"Origin": "https://webapp.example",
+                                          "X-CSRF-Token": plain_client.get("/api/session").json().get("csrf_token", "")})
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert "unknown endpoint" not in detail
+    assert "Agent 服务暂不可用" in detail
