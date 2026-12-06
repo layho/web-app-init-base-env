@@ -251,8 +251,11 @@ class ForgeProvider:
                 if response.status != (201 if write else 200):
                     raise ForgeError("invalid_response", status=response.status, outcome=unknown)
                 encoded = response.read(MAX_RESPONSE + 1)
-                if len(encoded) > MAX_RESPONSE:
-                    raise ForgeError("invalid_response", outcome=unknown)
+                length = response.headers.get("Content-Length")
+                if (len(encoded) > MAX_RESPONSE or length is not None and (
+                    not re.fullmatch(r"[0-9]{1,7}", length) or int(length) != len(encoded)
+                )):
+                    raise ForgeError("invalid_response", status=response.status, outcome=unknown)
                 return json.loads(encoded), response.headers.get("Link", "")
         except BudgetDeferred as error:
             raise ForgeError("budget_deferred", retry_at=error.retry_at) from None
