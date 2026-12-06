@@ -30,6 +30,29 @@ GitHub 候选读取绑定仓库和目标分支，要求开放且可合并的 PR�
 
 候选的 PR、合成对象与两个 ref 共用一份 12 秒读取预算。各阶段与重试只用剩余时间，迟到或不完整的读结果不会作为有效候选。底层 socket 仍有自己的单次空闲超时，不把读取预算视为强制终止底层 DNS 或套接字的机制。相同专项命令已通过 63 项。经 Clash 匿名读取真实 #457 得到 Head `878e7be563cdcb3f6ff9a6031fb4a6acf9cc7dd9`、Base `aedce9670ed52078a6642fd3bb805e38d02a2dc0`、Merge `079d62007b7dbe18ca41808f5ff6caa9046dcf29` 与 Tree `29999fd6bcfb518deb79cb96958ba435a7945587`。
 
+### Gitea P0 实机与迁移工具
+
+本机安装的 Gitea 28.4.0 经 `127.0.0.1:3000` 正常响应，匿名用户接口返回 401。公网域名默认连接一度超时，随后匿名 IPv4 HTTPS 检查返回相同版本与 200，外部身份尚未验证。Forge 客户端在明确受信配置时使用精确 IPv4 回环 HTTP，展示链接仍使用独立 HTTPS origin；回环失败不会自动切到公网或代理。
+
+在既有专用仓中自动完成 Issue #5、PR #6、评论、真实 Git 拉取、归档后的 pytest、状态写入与读回、隔离 Preview 分支切换、验收记录与隔离 Main 推进。Head `3d558d491f99d82b431dcc83a126d44363d5845e`、Base `b8875f3a9195e0dad4ddb79fa3695ebb5fe336c7`、Merge `e20d4390c8acd6e3c708aca043e6055887bed454`、Tree `d0a3c71e39a6ce042034f52877a6878dee84f4ce`。两个临时发布分支末端 SHA 相同。状态使用专用测试 context，验收是隔离 fixture；正式 MacCI、真实宿主 Web 发布与用户功能验收仍待接线。同一实例 Swagger 与实测均确认状态写请求使用 `state`，响应对象使用 `status`。
+
+专项命令 `TMPDIR=/private/tmp python -m pytest -q tests/integration_v080/test_forge_provider_contract.py tests/integration_v080/test_forge_migration_tool.py tests/integration_v080/test_gitea_host_delivery.py tests/test_github_proxy.py` 为 27 通过、1 个真实环境用例默认跳过；另以 `V080_GITEA_REAL_TEST=1` 执行该环境用例并成功。
+
+以下命令在仓库根目录执行，目录和凭据由操作员提供。源镜像、目标镜像和测试恢复目录均应独立；凭据文件必须是同一账户所有且为私有普通文件。
+
+```sh
+python -m scripts.forge_migration dry-run SOURCE_BARE TARGET_BARE
+python -m scripts.forge_migration backup SOURCE_BARE NEW_BACKUP_DIR
+python -m scripts.forge_migration verify BACKUP_DIR
+python -m scripts.forge_migration restore BACKUP_DIR NEW_RESTORE_BARE
+python -m scripts.forge_migration dry-run SOURCE_BARE NEW_RESTORE_BARE
+python -m scripts.forge_migration metadata BINDING_JSON TOKEN_FILE NEW_METADATA_JSON
+```
+
+真实专用 Gitea 仓执行了备份、SHA-256 校验、恢复和 Git 对账，7 个 refs 完全一致。真实 API 导出保留 Issue/PR/评论、标签、Release 与 PR head 状态中的源编号、作者和证据。独立记录附件内容、LFS、Review 线程、其他提交状态与运行时租约/outbox 尚未归档；不可由该元数据工具直接导入远端。
+
+正式切换仍受不一致的源目标阻塞。取样 GitHub Main/Preview 为 `1d76153b` / `0f06d424`，Gitea 镜像为 `30223614` / `e1f4b053`。集中窗口前须完成所有待迁移对象的范围确认、编号和身份映射、源目标一致性检查、旧写入及租约/outbox 排空、运行时配置与数据库备份、正式 MacCI/Preview 隔离演练。恢复仅在新写入端暂停并对账后重新指定唯一权威端。实际仓库没有切换。
+
 ## 可复现命令
 
 在独立 worktree 中使用项目 Python 环境。浏览器测试需要本机 Playwright 与 Chromium，并先构建前端；缺少前提时 pytest 显示 skip。原生 Mac 测试在非 Darwin 平台显式 skip。正式 MacCI 继续使用既有无网络入口。

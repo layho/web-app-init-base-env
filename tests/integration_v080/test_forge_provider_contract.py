@@ -255,6 +255,16 @@ def test_gitea_does_not_substitute_unverified_test_merge(local_forge):
     assert requests == []
 
 
+@pytest.mark.parametrize("origin", [
+    "http://127.0.0.1:3000/path", "http://localhost:3000", "http://127.0.0.1:0",
+    "http://127.0.0.1:3000@external.invalid", "https://127.0.0.1:3000",
+])
+def test_gitea_cleartext_binding_requires_exact_ipv4_loopback(origin):
+    with pytest.raises(ValueError, match="loopback"):
+        forge.Binding("gitea-01", "gitea", "fixture/sample", "preview", "fixture-token",
+                      "https://git.example.invalid", loopback_origin=origin)
+
+
 def test_candidate_stops_when_a_response_spends_the_shared_budget(monkeypatch):
     binding = forge.Binding("github-01", "github", "isolated/sample", "preview", "fixture-token", "https://github.com")
     monkeypatch.setenv("BASE_GITHUB_PROXY", "http://127.0.0.1:7897")

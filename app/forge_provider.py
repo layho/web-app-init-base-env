@@ -47,6 +47,7 @@ class Binding:
     environment: str
     credential_ref: str
     web_origin: str
+    loopback_origin: str | None = None
 
     def __post_init__(self):
         parts = self.repository.split("/")
@@ -55,6 +56,11 @@ class Binding:
                 or self.environment not in {"main", "preview", "standalone"}
                 or not INSTANCE.fullmatch(self.credential_ref)):
             raise ValueError("invalid repository service binding")
+        if self.loopback_origin is not None:
+            local = urlsplit(self.loopback_origin)
+            if (self.kind != "gitea" or not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", self.loopback_origin)
+                    or local.port is None or local.port == 0):
+                raise ValueError("invalid Gitea loopback origin")
         if self.kind == "github" and self.web_origin == "https://github.com":
             return
         parsed = urlsplit(self.web_origin)
@@ -68,7 +74,9 @@ class Binding:
 
     @property
     def api_origin(self):
-        return "https://api.github.com" if self.kind == "github" else self.web_origin + "/api/v1"
+        if self.kind == "github":
+            return "https://api.github.com"
+        return (self.loopback_origin or self.web_origin) + "/api/v1"
 
 
 @dataclass(frozen=True)
@@ -100,6 +108,14 @@ class TestCandidate:
     base: str
     merge: str
     tree: str
+
+
+@dataclass(frozen=True)
+class CommitStatus:
+    context: str
+    state: str
+    description: str
+    author: str | None
 
 
 def _sha(value):
@@ -160,13 +176,94 @@ class ForgeProvider:
         return tuple(self._issue(row) for row in raw if row.get("pull_request") is None), page + 1 if more else None
 
     def create_issue_once(self, title, body):
-        if self._credential is None:
-            raise ForgeError("credential_required")
+        self._require_credential()
         if (not isinstance(title, str) or not title.strip() or len(title) > 256
                 or not isinstance(body, str) or len(body) > 65536):
             raise ValueError("invalid issue")
         raw, _ = self._request("/issues", {"title": title, "body": body})
         return self._issue(raw, outcome="unknown")
+
+    def comment_once(self, number, body):
+        self._require_credential()
+        if type(number) is not int or number <= 0 or not isinstance(body, str) or not 1 <= len(body) <= 65536:
+            raise ValueError("invalid issue comment")
+        raw, _ = self._request(f"/issues/{number}/comments", {"body": body})
+        identifier = _fields(raw).get("id")
+        if type(identifier) is not int or identifier <= 0:
+            raise ForgeError("invalid_response", outcome="unknown")
+        return identifier
+
+    def create_pull_once(self, *, head, base, title, body=""):
+        self._require_credential()
+        if (not _branch(head) or not _branch(base) or head == base or not isinstance(title, str)
+                or not title.strip() or len(title) > 256 or not isinstance(body, str) or len(body) > 65536):
+            raise ValueError("invalid pull request")
+        raw, _ = self._request("/pulls", {"head": head, "base": base, "title": title, "body": body})
+        number = _fields(raw).get("number")
+        if type(number) is not int or number <= 0:
+            raise ForgeError("invalid_response", outcome="unknown")
+        return number
+
+    def commit_statuses(self, sha, *, page=1, limit=30):
+        if not _sha(sha) or type(page) is not int or page < 1 or type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("invalid commit status query")
+        size = "per_page" if self.binding.kind == "github" else "limit"
+        path = f"/commits/{sha}/statuses?" + urlencode({"page": page, size: limit})
+        raw, _ = self._request(path)
+        if not isinstance(raw, list) or len(raw) > limit:
+            raise ForgeError("invalid_response")
+        return tuple(self._commit_status(row) for row in raw)
+
+    def archive_page(self, resource, page, *, subject=None):
+        """Read-only lossless source metadata for an operator's migration snapshot."""
+        paths = {"issues": "/issues", "pulls": "/pulls", "labels": "/labels", "releases": "/releases"}
+        if resource in paths and subject is None:
+            path = paths[resource]
+        elif resource == "comments" and type(subject) is int and subject > 0:
+            path = f"/issues/{subject}/comments"
+        elif resource == "statuses" and _sha(subject):
+            path = f"/commits/{subject}/statuses"
+        else:
+            raise ValueError("invalid archive resource or subject")
+        if type(page) is not int or page < 1:
+            raise ValueError("invalid archive page")
+        size = "per_page" if self.binding.kind == "github" else "limit"
+        query = {"page": page, size: 20}
+        if resource in {"issues", "pulls"}:
+            query["state"] = "all"
+        rows, link = self._request(path + "?" + urlencode(query))
+        if not isinstance(rows, list) or len(rows) > 20 or any(not isinstance(row, dict) for row in rows):
+            raise ForgeError("invalid_response")
+        more = bool(re.search(r'\brel\s*=\s*"next"', link)) if link else (
+            self.binding.kind == "gitea" and len(rows) == 20)
+        return rows, more
+
+    def set_status_once(self, sha, context, state, description):
+        self._require_credential()
+        if (not _sha(sha) or not isinstance(context, str) or not 1 <= len(context) <= 100
+                or state not in {"pending", "success", "failure", "error"}
+                or not isinstance(description, str) or len(description) > 140):
+            raise ValueError("invalid commit status")
+        # Gitea's CreateStatusOption takes state; CommitStatus returns status.
+        raw, _ = self._request(f"/statuses/{sha}", {"state": state, "context": context, "description": description})
+        result = self._commit_status(raw, outcome="unknown")
+        if (result.context, result.state, result.description) != (context, state, description):
+            raise ForgeError("invalid_response", outcome="unknown")
+        return result
+
+    def _require_credential(self):
+        if self._credential is None:
+            raise ForgeError("credential_required")
+
+    def _commit_status(self, data, *, outcome="not_sent"):
+        row = _fields(data)
+        state = row.get("state" if self.binding.kind == "github" else "status")
+        creator = _fields(row.get("creator")).get("login")
+        description = row.get("description")
+        if (not isinstance(row.get("context"), str) or description is not None and not isinstance(description, str)
+                or not isinstance(state, str)):
+            raise ForgeError("invalid_response", outcome=outcome)
+        return CommitStatus(row["context"], state, description or "", creator if isinstance(creator, str) else None)
 
     def test_candidate(self, number, base_branch):
         """Read a GitHub preview snapshot. Callers still gate actions on freshness and receipts."""
