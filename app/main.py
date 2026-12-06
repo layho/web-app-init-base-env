@@ -96,9 +96,11 @@ def public_branding(response: Response):
 
 
 @app.get("/api/sessions", dependencies=[Depends(authorize)])
-def sessions_activity(response: Response):
+def sessions_activity(response: Response, after: int = 0, limit: int = 50):
     from . import agent_pool
     response.headers["Cache-Control"] = "no-store"
+    if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 200:
+        raise HTTPException(422, "游标参数无效")
     if not agent_pool.scope_available("application"):
         return {"available": False, "sessions": []}
     try:
@@ -111,6 +113,26 @@ def sessions_activity(response: Response):
     if not isinstance(rows, list):
         raise HTTPException(503, "会话记录格式未知")
     return {"available": True, "sessions": rows}
+
+
+@app.get("/api/sessions/messages", dependencies=[Depends(authorize)])
+def sessions_messages(execution: int, after: int = 0, limit: int = 50, response: Response = None):
+    """Cursor continued reading of one execution's public event stream."""
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if type(execution) is not int or execution <= 0 or type(after) is not int or after < 0 \
+            or type(limit) is not int or not 1 <= limit <= 200:
+        raise HTTPException(422, "参数无效")
+    if not agent_pool.scope_available("application"):
+        return {"available": False, "messages": [], "cursor": after}
+    try:
+        page = agent_pool.call("application", "execution/sessions/messages",
+                               {"execution": execution, "after": after, "limit": limit})
+    except (RequestError, ServiceUnavailable, HTTPException) as error:
+        return {"available": False, "messages": [], "cursor": after, "reason": type(error).__name__}
+    if not isinstance(page, dict):
+        raise HTTPException(503, "会话消息格式未知")
+    return {"available": True, **page}
 
 
 @app.post("/api/sessions/takeover", dependencies=[Depends(authorize)])
@@ -227,6 +249,41 @@ def notification_channels(response: Response):
     return {"available": True, "channels": rows}
 
 
+class ChannelUpsert(BaseModel):
+    channel: str
+    name: str = ""
+    enabled: bool = True
+    config: dict = Field(default_factory=dict)
+
+
+@app.put("/api/notifications/channels", dependencies=[Depends(authorize)])
+def notifications_channel_upsert(body: ChannelUpsert, response: Response):
+    """Register or edit one delivery channel; secrets are never part of config."""
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/channels",
+                               {"channel": body.channel, "name": body.name,
+                                "config": body.config, "enabled": body.enabled})
+    except (RequestError, ServiceUnavailable, HTTPException) as error:
+        raise HTTPException(503, "渠道登记失败：" + type(error).__name__) from None
+
+
+@app.post("/api/notifications/channels/test", dependencies=[Depends(authorize)])
+def notifications_channel_test(channel: str, response: Response = None):
+    """Ask the service to send one real test notification to the channel."""
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/channels/test", {"channel": channel})
+    except (RequestError, ServiceUnavailable, HTTPException) as error:
+        raise HTTPException(503, "渠道测试失败：" + type(error).__name__) from None
+
+
 @app.post("/api/notifications/read", dependencies=[Depends(authorize)])
 def notifications_read(sequence: int, response: Response):
     from . import agent_pool
@@ -242,11 +299,21 @@ def notifications_read(sequence: int, response: Response):
 
 @app.put("/api/notifications/subscriptions", dependencies=[Depends(authorize)])
 def notifications_subscription(event: str, enabled: bool, quiet_start: int = 0, quiet_end: int = 0,
-                               digest: bool = False, response: Response = None):
-    # This origin must not forward the write.
-    del event, enabled, quiet_start, quiet_end, digest
+                               digest: bool = False, digest_hour: int = 9, response: Response = None):
+    """Forward one subscription change to the notification service.
+
+    The agent validates the event, the quiet window and the digest hour; an
+    unavailable service answers 503 with the error class, never a fake 200."""
+    from . import agent_pool
     response.headers["Cache-Control"] = "no-store"
-    raise HTTPException(501, "订阅变更未接通：公共通知服务尚未提供当前传输可调用的写入接口")
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/subscriptions",
+                               {"event": event, "enabled": enabled, "quiet_start": quiet_start,
+                                "quiet_end": quiet_end, "digest": digest, "digest_hour": digest_hour})
+    except (RequestError, ServiceUnavailable, HTTPException) as error:
+        raise HTTPException(503, "Agent 服务暂不可用：" + type(error).__name__) from None
 
 
 
@@ -389,6 +456,45 @@ def deployment_block_reason(sha):
     return ""
 
 
+def project_acceptance_features(aggregated):
+    """Keep the acceptance page on the aggregator's facts, nothing else."""
+    if not isinstance(aggregated, dict) or aggregated.get("features_unavailable") is True:
+        return {"features": [], "features_unavailable": True}
+    raw = aggregated.get("features")
+    if not isinstance(raw, list):
+        return {"features": [], "features_unavailable": True}
+    items = []
+    for row in raw[:50]:
+        if not isinstance(row, dict):
+            continue
+        title = row.get("title")
+        if not isinstance(title, str):
+            continue
+        lines = title.splitlines()
+        title = (lines[0] if lines else "")[:160].strip()
+        if not title:
+            continue
+        number = row.get("pr")
+        if type(number) is not int or not 0 < number < 10_000_000:
+            number = None
+        items.append({"pr": number, "title": title})
+    return {"features": items, "features_unavailable": False}
+
+
+def acceptance_feature_list(acceptance, running_sha):
+    """Project the existing Main-to-candidate list. Failure stays non-blocking."""
+    if not acceptance.get("enabled"):
+        return {"features": [], "features_unavailable": False}
+    main = acceptance.get("main_sha")
+    if not release_acceptance.valid_sha(running_sha) or not release_acceptance.valid_sha(main):
+        return {"features": [], "features_unavailable": True}
+    if running_sha == main:
+        return {"features": [], "features_unavailable": False}
+    # Refreshing the page must not spend the critical delivery budget submit() uses.
+    return project_acceptance_features(
+        release_acceptance.features(main, running_sha, consumer="core"))
+
+
 def candidate_update_details(running_sha):
     """Immutable merge-SHA metadata; version notes must not masquerade as PR changes."""
     if os.getenv("APP_BASE_PREVIEW") != "1" or not pr_tracking.valid_sha(running_sha):
@@ -487,7 +593,8 @@ def release_notes(response: Response):
         "deployments": deployments,
         "candidate_mode": os.getenv("APP_BASE_PREVIEW") == "1",
         "candidate_updates": updates,
-        "acceptance": {**acceptance, **readiness, "ready": readiness["ready"] and acceptance.get("state") == "not_requested" and "is_published" in acceptance},
+        "acceptance": {**acceptance, **readiness, **acceptance_feature_list(acceptance, running_sha),
+                       "ready": readiness["ready"] and acceptance.get("state") == "not_requested" and "is_published" in acceptance},
     }
 
 

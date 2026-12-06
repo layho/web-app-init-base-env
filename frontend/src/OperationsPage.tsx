@@ -12,7 +12,7 @@ export type ReleaseHistory = {
   running_sha: string
   releases: ReleaseNote[]
   deployments: Operation[]
-  acceptance?: { enabled: boolean; state: 'unavailable' | 'not_requested' | 'queued' | 'published' | 'blocked' | 'unknown' | 'rejected'; attachments?: {id:string;url:string}[]; issue?: number | null; ready?: boolean; reason?: string; preview_sha?: string; main_sha?: string; is_published?: boolean }
+  acceptance?: { enabled: boolean; state: 'unavailable' | 'not_requested' | 'queued' | 'published' | 'blocked' | 'unknown' | 'rejected'; attachments?: {id:string;url:string}[]; issue?: number | null; ready?: boolean; reason?: string; preview_sha?: string; main_sha?: string; is_published?: boolean; features?: {pr?: unknown; title?: unknown}[]; features_unavailable?: boolean; baseline_carried?: boolean }
 }
 type QueueJob = { id:string; state:string; head:string|null; base:string|null; created:number|null; expires:number|null }
 type QueueEvent = { seq:number; job:string; event:string; at:number|null }
@@ -196,6 +196,51 @@ export function releaseListRows(data:ReleaseHistory|null):ReleaseListRow[] {
   return rows.sort((a,b)=>Number(Boolean(b.current))-Number(Boolean(a.current)) || (Date.parse(b.at??'')||0)-(Date.parse(a.at??'')||0))
 }
 
+export function acceptanceConfirmationError(confirm: {sha: string; version: string} | null, data: ReleaseHistory | null, canAccept: boolean) {
+  if (!confirm || !canAccept || data?.running_sha !== confirm.sha || data?.version !== confirm.version) {
+    return '运行版本或候选状态已变化，请刷新后重新验收'
+  }
+  return null
+}
+
+export function acceptanceFeatures(data: ReleaseHistory | null) {
+  const raw = Array.isArray(data?.acceptance?.features) ? data.acceptance.features : []
+  const unavailable = data?.acceptance?.features_unavailable === true
+  const items: {pr: number | null; title: string}[] = []
+  if (!unavailable) {
+    for (const row of raw.slice(0, 50)) {
+      if (!row || typeof row !== 'object') continue
+      const title = typeof row.title === 'string' ? row.title.split('\n')[0].slice(0, 160).trim() : ''
+      if (!title) continue
+      const pr = typeof row.pr === 'number' && Number.isInteger(row.pr) && row.pr > 0 && row.pr < 10000000 ? row.pr : null
+      items.push({pr, title})
+    }
+  }
+  return {items, unavailable, capped: !unavailable && raw.length >= 50}
+}
+
+function FeatureInventory({data}:{data:ReleaseHistory}) {
+  const acceptance = data.acceptance
+  if (!acceptance?.enabled) return null
+  const view = acceptanceFeatures(data)
+  const main = typeof acceptance.main_sha === 'string' && /^[0-9a-f]{40}$/.test(acceptance.main_sha) ? acceptance.main_sha : ''
+  const running = /^[0-9a-f]{40}$/.test(data.running_sha) ? data.running_sha : ''
+  const same = Boolean(main && running && main === running)
+  return <Card size="small" title="自 Main 起的累计功能">
+    {acceptance.baseline_carried && <Alert style={{marginBottom:8}} type="info" showIcon message="先前验收已因发布基线变化结转，可对当前运行候选重新验收。" />}
+    {view.unavailable ? <Alert type="warning" showIcon message="累计功能清单暂时无法取得。正式提交时会重新汇总；未取得清单不代表没有变更。" /> :
+      same ? <Typography.Text type="secondary">当前运行与 Main 一致，没有待发布的累计功能。</Typography.Text> :
+      <Flex vertical gap={8}>
+        <Typography.Text type="secondary">清单对比已发布 Main {main ? main.slice(0, 10) : '未记录'} 与当前运行 {running ? running.slice(0, 10) : '未记录'}。尚未部署的更新 Preview 不计入。</Typography.Text>
+        {view.items.length === 0 ? <Typography.Text type="secondary">对比未列出可展示的变更。</Typography.Text> : <List size="small" dataSource={view.items} renderItem={item => <List.Item>
+          {item.pr ? <Typography.Link href={'https://github.com/layho/web-app-init-base-env/pull/' + item.pr} target="_blank" rel="noreferrer">PR #{item.pr}</Typography.Link> : <Tag>无 PR 编号</Tag>}
+          <Typography.Text style={{overflowWrap:'anywhere'}}>{item.title}</Typography.Text>
+        </List.Item>} />}
+        {view.capped && <Typography.Text type="secondary">仅展示前 50 项。</Typography.Text>}
+      </Flex>}
+  </Card>
+}
+
 export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: RefreshProps & { data: ReleaseHistory | null; onAccept: (sha: string, version: string) => Promise<void>; onReject:(sha:string,version:string,reason:string,screenshots:string[])=>Promise<void> }) {
   const [releaseQuery,setReleaseQuery] = useState('')
   const [deployment, setDeployment] = useState<Operation | null>(null)
@@ -216,9 +261,10 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
     setConfirm({ sha: data.running_sha, version: data.version })
   }
   async function confirmAcceptance() {
-    if (!confirm || accepting || !canAccept || data?.running_sha !== confirm.sha || data?.version !== confirm.version) {
+    const drift = acceptanceConfirmationError(confirm, data, canAccept)
+    if (drift || !confirm) {
       setConfirm(null)
-      setAcceptError('运行版本或候选状态已变化，请刷新后重新验收')
+      setAcceptError(drift || '运行版本或候选状态已变化，请刷新后重新验收')
       return
     }
     setAccepting(true)
@@ -258,6 +304,8 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
       <Card size="small"><Typography.Text type="secondary">Main 正式发布</Typography.Text><Typography.Title level={4} style={{margin:'4px 0'}}>{evidence.main===evidence.running&&data?'v'+data.version:data?.versions_by_sha?.[evidence.main]?'v'+data.versions_by_sha[evidence.main]:'正式 SHA'}</Typography.Title><Typography.Text code copyable={evidence.main!=='未记录'}>{evidence.main}</Typography.Text></Card>
     </div>
     {gateWarning&&<Alert type="warning" showIcon message={'当前页面暂不可验收：'+(acceptance?.reason||'正在核对运行候选，请刷新')} />}
+    {acceptError&&<Alert type="error" showIcon message={acceptError} />}
+    {data?.acceptance?.enabled && <FeatureInventory data={data} />}
     <Modal title="提交验收不通过" open={rejectTarget!==null} onCancel={()=>{if(!rejecting)setRejectTarget(null)}} confirmLoading={rejecting} okText="提交不通过" cancelText="取消"
       okButtonProps={{danger:true,disabled:!canReject||reason.trim().length<5}} onOk={async()=>{
         if(!data||!canReject||rejecting||!rejectTarget||data.running_sha!==rejectTarget.sha||data.version!==rejectTarget.version){setRejectError('候选已变化，请重新打开验收窗口');return}
@@ -276,6 +324,7 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
       <Typography.Paragraph>{acceptance?.is_published ? "确认已体验当前正式运行版本，仅补录功能验收，不重复发布。" : "确认已体验以下候选版本，授权将该版本发布至正式 main 分支。系统会再次核验测试结果和分支 SHA。"}</Typography.Paragraph>
       <Typography.Paragraph strong>v{confirm?.version}</Typography.Paragraph>
       <Typography.Paragraph code style={{ overflowWrap: 'anywhere' }}>{confirm?.sha}</Typography.Paragraph>
+      {data && confirm && <FeatureInventory data={data} />}
       {acceptError && <Alert type="error" showIcon message={acceptError} />}
     </Modal>
     <Card size="small" title="版本与部署列表">
