@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import subprocess
 from tempfile import TemporaryDirectory
@@ -235,7 +236,13 @@ def main():
                 fcntl.flock(preview_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return 0
-            return _publish_locked(args)
+            # Network git is its own session. This handler reaps it when
+            # launchd stops the publisher; otherwise the push outlives the job.
+            previous = signal.signal(signal.SIGTERM, m._stop_for_runner)
+            try:
+                return _publish_locked(args)
+            finally:
+                signal.signal(signal.SIGTERM, previous)
     except (OSError, URLError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         print(f"Main publisher blocked: {m.failure_detail(exc)}", flush=True)
         return 1

@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -258,32 +259,128 @@ def verify_parents(output, head, base):
     return fields[0]
 
 
-def run(args, log, timeout=300, **kwargs):
+def coordinator_module():
+    """The process running merge_preview.py as a script is __main__, not the imported copy."""
+    import sys
+    main = sys.modules.get("__main__")
+    if main is not None and getattr(main, "_advance_deadline", None) is not None:
+        return main
+    loaded = sys.modules.get("merge_preview")
+    if loaded is not None and getattr(loaded, "_advance_deadline", None) is not None:
+        return loaded
+    return None
+
+
+_fetch_groups = []
+
+
+def _wait_pids(pids, seconds):
+    """Wait until these children exit. Return the ones still alive."""
+    pending = set(pids)
+    deadline = time.monotonic() + seconds
+    while pending and time.monotonic() < deadline:
+        finished = set()
+        for pid in pending:
+            try:
+                waited, _ = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                finished.add(pid)
+                continue
+            if waited:
+                finished.add(pid)
+        pending -= finished
+        if pending:
+            time.sleep(0.05)
+    return pending
+
+
+def _stop_fetch_sessions(signum, _frame):
+    """SIGTERM first so the coordinator can reap its own git sessions."""
+    pids = list(_fetch_groups)
+    for pid in pids:
+        _signal_process_group(pid, signal.SIGTERM)
+    for pid in _wait_pids(pids, 5):
+        _signal_process_group(pid, signal.SIGKILL)
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+    raise SystemExit(1)
+
+
+def run(args, log, timeout=300, *, own_session=False, **kwargs):
     print('+', ' '.join(args), file=log, flush=True)
-    return subprocess.run(args, check=True, timeout=timeout, stdout=log, stderr=log, **kwargs)
+    # Network git owns a session so a timeout can reap index-pack without
+    # signaling this process. Docker stays in this group so the worker can reap it.
+    # Do not block SIGTERM across Popen. The child inherits that mask and then
+    # ignores the timeout signal. Record the pid immediately after spawn.
+    coord = coordinator_module() if own_session else None
+    tracked = None
+    proc = subprocess.Popen(args, stdout=log, stderr=log, start_new_session=own_session, **kwargs)
+    if own_session:
+        tracked = coord._git_groups if coord is not None else _fetch_groups
+        tracked.append(proc.pid)
+    try:
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if own_session:
+                _signal_process_group(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    _signal_process_group(proc.pid, signal.SIGKILL)
+                    proc.wait()
+            else:
+                proc.kill()
+                proc.wait()
+            raise
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, args)
+        return subprocess.CompletedProcess(args, 0)
+    finally:
+        try:
+            if own_session and proc.poll() is None:
+                _signal_process_group(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=2)
+        except (OSError, ChildProcessError, subprocess.TimeoutExpired):
+            pass
+        if tracked is not None:
+            try:
+                tracked.remove(proc.pid)
+            except ValueError:
+                pass
+
+
+def _default_git_timeout():
+    from merge_preview import GIT_TIMEOUT_SECONDS
+    return GIT_TIMEOUT_SECONDS
 
 
 def refresh_candidate_merge(repo, number, branch, base, head, *, token=None):
     """One bounded rebuild of the live base and this head. Cached by the pair and TTL."""
-    import io
     def build():
         try:
-            log = io.StringIO()
             with TemporaryDirectory(prefix='macci-refresh-') as folder:
                 gitdir = Path(folder) / 'repo.git'
-                run(['git', 'init', '--bare', str(gitdir)], log)
-                env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0'}
-                github_fetch(gitdir, repo, [
-                    f'refs/heads/{branch}:refs/refresh/base',
-                    f'refs/pull/{number}/head:refs/refresh/head',
-                ], log, env, token=token, depth=False)
+                with (Path(folder) / 'refresh.log').open('w') as log:
+                    run(['git', 'init', '--bare', str(gitdir)], log)
+                    env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0'}
+                    github_fetch(gitdir, repo, [
+                        f'refs/heads/{branch}:refs/refresh/base',
+                        f'refs/pull/{number}/head:refs/refresh/head',
+                    ], log, env, token=token, depth=False)
                 tips = subprocess.check_output(
                     ['git', '-C', str(gitdir), 'rev-parse', 'refs/refresh/base', 'refs/refresh/head'],
                     text=True, timeout=30).split()
                 if tips != [base, head]:
                     return None
                 return merge_refresh.deterministic_merge(gitdir, base, head)
-        except (OSError, subprocess.SubprocessError, RuntimeError):
+        except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+            # A budget refusal is not a merge result. Caching it would hide
+            # the deferral as a parent mismatch for the whole TTL.
+            if type(exc).__name__ == "GitCallRefused":
+                raise
             return None
     return merge_refresh.cached_merge(repo, base, head, build)
 
@@ -347,11 +444,16 @@ def github_fetch(gitdir, repo, refspecs, log, env, *, token=None, depth=True):
         command.append('--depth=2')
     command.append(remote)
     command.extend(refspecs)
+    coord = coordinator_module()
+    timeout = coord.GIT_TIMEOUT_SECONDS if coord is not None else _default_git_timeout()
     for attempt in range(3):
+        if coord is not None and not coord._network_budget_fits(1):
+            raise coord.GitCallRefused(("fetch",))
         try:
-            run(command, log, timeout=120, env=env)
+            run(command, log, timeout=timeout, env=env, own_session=True)
             return
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            _release_fetch_lock(gitdir)
             if attempt == 2:
                 raise
             # A timeout is a transport failure too; keep the exact ref and
@@ -359,6 +461,25 @@ def github_fetch(gitdir, repo, refspecs, log, env, *, token=None, depth=True):
             print('Merge ref fetch unavailable; bounded retry', attempt + 1,
                   type(exc).__name__, file=log, flush=True)
             time.sleep(2 * (attempt + 1))
+
+
+def _release_fetch_lock(gitdir):
+    # A killed fetch can leave either lock. Only a regular file with one link is removed.
+    for name in ("shallow.lock", "packed-refs.lock"):
+        _unlink_regular_lock(Path(gitdir) / name)
+
+
+def _unlink_regular_lock(lock):
+    try:
+        info = lock.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return
+    try:
+        lock.unlink()
+    except FileNotFoundError:
+        return
 
 
 def fetch_merge_ref(gitdir, repo, number, log, env, *, token=None):
@@ -1489,12 +1610,54 @@ def configure_isolated_route(path, repo):
     ROOT, REPOS, ISOLATED = path, {repo: {"preview"}}, True
 
 
+def _signal_process_group(pid, sig):
+    try:
+        os.killpg(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
+
+
+def run_process_group(args, timeout, **popen_kwargs):
+    """Run args in its own session. A timeout or worker SIGTERM reaps that session."""
+    proc = subprocess.Popen(args, start_new_session=True, **popen_kwargs)
+    _fetch_groups.append(proc.pid)
+    try:
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _signal_process_group(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                _signal_process_group(proc.pid, signal.SIGKILL)
+                proc.wait()
+            raise
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, args)
+    finally:
+        try:
+            if proc.poll() is None:
+                _signal_process_group(proc.pid, signal.SIGTERM)
+                if _wait_pids([proc.pid], 5):
+                    _signal_process_group(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=2)
+        except (OSError, ChildProcessError, subprocess.TimeoutExpired):
+            pass
+        try:
+            _fetch_groups.remove(proc.pid)
+        except ValueError:
+            pass
+
+
 def advance_preview_before_test():
     """Drain an already-authorized Preview integration before spending another test."""
     coordinator = Path(__file__).resolve().with_name("merge_preview.py")
     try:
         from merge_preview import COORDINATOR_TIMEOUT_SECONDS
-        subprocess.run([sys.executable, str(coordinator)], check=True, timeout=COORDINATOR_TIMEOUT_SECONDS)
+        run_process_group([sys.executable, str(coordinator)], COORDINATOR_TIMEOUT_SECONDS)
     except (OSError, subprocess.SubprocessError):
         print("Preview integration preflight unavailable; defer new candidate", flush=True)
         return False
@@ -1573,6 +1736,14 @@ def main():
         token = private_receipt_file(path, 512).decode("ascii").strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{20,300}", token):
         raise SystemExit("Invalid credential format")
+    previous_term = signal.signal(signal.SIGTERM, _stop_fetch_sessions)
+    try:
+        return _test_locked(args, token)
+    finally:
+        signal.signal(signal.SIGTERM, previous_term)
+
+
+def _test_locked(args, token):
     # Receipt-only invocations never acquire the test worker lock.
     delivered = deliver_pending_reports(token)
     if args.receipts_only:
@@ -1725,7 +1896,7 @@ def main():
                         coordinator = Path(__file__).resolve().with_name("merge_preview.py")
                         try:
                             from merge_preview import COORDINATOR_TIMEOUT_SECONDS
-                            subprocess.run([sys.executable, str(coordinator)], check=True, timeout=COORDINATOR_TIMEOUT_SECONDS)
+                            run_process_group([sys.executable, str(coordinator)], COORDINATOR_TIMEOUT_SECONDS)
                         except (OSError, subprocess.SubprocessError):
                             print("Preview integration trigger failed; scheduled coordinator can retry", flush=True)
                     print(f'{state}: {logfile}', flush=True)

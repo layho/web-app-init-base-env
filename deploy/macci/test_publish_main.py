@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -31,6 +32,22 @@ class PublishTests(unittest.TestCase):
                     self.assertEqual(p.main(), 0)
             finally:
                 held.close()
+
+    def test_publisher_installs_the_git_reaper_and_restores_it(self):
+        import sys
+        seen = {}
+
+        def locked(args):
+            seen["handler"] = signal.getsignal(signal.SIGTERM)
+            return 0
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(p.m, "ROOT", root), patch.object(p, "_publish_locked", locked), \
+                 patch.object(sys, "argv", ["publish_main.py"]):
+                self.assertEqual(p.main(), 0)
+        self.assertIs(seen["handler"], p.m._stop_for_runner)
+        self.assertIsNot(signal.getsignal(signal.SIGTERM), p.m._stop_for_runner)
 
     def test_owner_exact_issue(self):
         self.assertEqual(p.parse(issue()),DATA)

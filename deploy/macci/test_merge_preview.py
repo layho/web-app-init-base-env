@@ -2,11 +2,15 @@
 import json
 import base64
 import os
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+import pytest
 import merge_preview as m
 
 B, H, C, D = "b"*40, "a"*40, "c"*40, "d"*40
@@ -580,13 +584,248 @@ def test_failure_detail_keeps_status_and_git_verb_only():
 
 def test_git_timeout_is_the_slow_fetch_budget(monkeypatch):
     monkeypatch.setattr("runner.github_git_ssh", lambda: "ssh -o BatchMode=yes")
+    seen = []
 
-    def fake_output(*_args, **kwargs):
-        return str(kwargs["timeout"])
+    class Proc:
+        pid = 424242
+        returncode = 0
 
-    monkeypatch.setattr(subprocess, "check_output", fake_output)
-    assert m.git("/tmp/unused", "rev-parse", "HEAD") == str(m.GIT_TIMEOUT_SECONDS)
-    assert m.COORDINATOR_TIMEOUT_SECONDS > m.GIT_TIMEOUT_SECONDS
+        def communicate(self, timeout=None):
+            seen.append(timeout)
+            return "ok\n", None
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: Proc())
+    assert m.git("/tmp/unused", "rev-parse", "HEAD") == "ok"
+    assert m.git("/tmp/unused", "fetch", "--no-tags") == "ok"
+    assert seen == [m.LOCAL_GIT_TIMEOUT_SECONDS, m.GIT_TIMEOUT_SECONDS]
+    assert m.COORDINATOR_BUDGET_SECONDS >= m.GIT_TIMEOUT_SECONDS * m.GIT_CALLS_PER_CANDIDATE * m.CANDIDATES_PER_ADVANCE
+    assert m.GIT_CALLS_PER_CANDIDATE >= 3
+    assert m.CANDIDATES_PER_ADVANCE >= 2
+    assert m.COORDINATOR_TIMEOUT_SECONDS > m.COORDINATOR_BUDGET_SECONDS
+
+
+def test_network_git_does_not_start_when_the_shared_budget_cannot_finish_it(monkeypatch):
+    monkeypatch.setattr(m, "_advance_deadline", time.monotonic() + m.GIT_TIMEOUT_SECONDS - 1)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("started")))
+    try:
+        with pytest.raises(m.GitCallRefused) as caught:
+            m.git("/tmp/unused", "push", "--porcelain", "remote", "abc:refs/heads/preview")
+    finally:
+        m._clear_advance_budget()
+    assert not m.push_outcome_unknown(caught.value)
+    assert not m.candidate_error_stops_advance(caught.value, None)
+    refused = subprocess.CalledProcessError(
+        1, ["git", "push", "remote"],
+        output="!\tabc:refs/heads/preview\t[rejected] (non-fast-forward)\n")
+    assert m.definitive_push_rejection(refused)
+    assert not m.push_outcome_unknown(refused)
+    assert m.push_outcome_unknown(subprocess.TimeoutExpired(["git", "push", "remote"], 1))
+    assert not m.push_outcome_unknown(subprocess.TimeoutExpired(["git", "fetch"], 1))
+
+
+def test_definitive_push_rejection_still_reaches_the_next_candidate(monkeypatch, tmp_path):
+    monkeypatch.setattr(m, "ROOT", tmp_path)
+    monkeypatch.setattr(m, "read_token", lambda: "token")
+    monkeypatch.setattr(m, "all_pages", lambda token, path: [
+        {"number": 7, "draft": False}, {"number": 8, "draft": False}])
+    calls = []
+
+    def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
+        calls.append(number)
+        if number == 7:
+            raise subprocess.CalledProcessError(
+                1, ["git", "-C", "/tmp/unused", "push", "--porcelain", "remote"],
+                output="!\tabc:refs/heads/preview\t[rejected] (non-fast-forward)\n")
+        return False
+
+    monkeypatch.setattr(m, "merge_one", merge_one)
+    monkeypatch.setattr(sys, "argv", ["merge_preview.py"])
+    previous = signal.getsignal(signal.SIGTERM)
+    saved_umask = os.umask(0o022)
+    try:
+        assert m.main() == 0
+    finally:
+        os.umask(saved_umask)
+        signal.signal(signal.SIGTERM, previous)
+        m._clear_advance_budget()
+    assert calls == [7, 8]
+
+
+def test_only_network_git_leaves_the_caller_group(monkeypatch):
+    monkeypatch.setattr("runner.github_git_ssh", lambda: "ssh -o BatchMode=yes")
+    seen = []
+
+    class Proc:
+        pid = 77
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return "ok\n", None
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+    def popen(*args, **kwargs):
+        seen.append(kwargs.get("start_new_session"))
+        return Proc()
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    assert m.git("/tmp/unused", "rev-parse", "HEAD") == "ok"
+    assert m.git("/tmp/unused", "fetch", "--no-tags") == "ok"
+    assert seen == [False, True]
+    assert m._git_groups == []
+
+
+def test_prepare_delay_still_starts_the_admitted_push(monkeypatch):
+    monkeypatch.setattr(m, "_advance_deadline", time.monotonic() + m.GIT_TIMEOUT_SECONDS + 2)
+    monkeypatch.setattr(m, "authorization", lambda token, number: (H, B, C, "owner-continuous-preview"))
+    monkeypatch.setattr(m, "bind_tested_commit", lambda *args: None)
+    monkeypatch.setattr(m, "verify_candidate", lambda *args: None)
+    monkeypatch.setattr(m, "request_preview_update", lambda: False)
+    monkeypatch.setattr(m, "api", lambda token, path: {"commit": {"sha": C}, "merged": False})
+    order = []
+
+    def git(folder, *args, accepted_timeout=None):
+        order.append(args[0] if args else "")
+        if args and args[0] == "push":
+            assert accepted_timeout >= m.GIT_TIMEOUT_SECONDS
+            assert m._advance_deadline < time.monotonic()
+        return "ok"
+
+    monkeypatch.setattr(m, "git", git)
+    journal = Mock()
+
+    def prepare(*args, **kwargs):
+        order.append("prepare")
+        monkeypatch.setattr(m, "_advance_deadline", time.monotonic() - 5)
+
+    journal.prepare.side_effect = prepare
+    try:
+        assert m.merge_one("token", 7, journal=journal) is True
+    finally:
+        m._clear_advance_budget()
+    assert "prepare" in order and order[-1] == "push"
+    assert order.index("prepare") < order.index("push")
+
+
+def test_short_budget_does_not_record_a_push(monkeypatch):
+    monkeypatch.setattr(m, "_advance_deadline", time.monotonic() + 10)
+    gate = (H, B, C, "owner-continuous-preview")
+    monkeypatch.setattr(m, "authorization", lambda token, number: gate)
+    monkeypatch.setattr(m, "git", lambda folder, *args: "ok")
+    monkeypatch.setattr(m, "bind_tested_commit", lambda *args: None)
+    monkeypatch.setattr(m, "verify_candidate", lambda *args: None)
+    journal = Mock()
+    try:
+        assert m.merge_one("token", 7, journal=journal) is False
+    finally:
+        m._clear_advance_budget()
+    journal.prepare.assert_not_called()
+
+
+def test_unknown_push_stops_before_the_next_candidate(monkeypatch, tmp_path):
+    monkeypatch.setattr(m, "ROOT", tmp_path)
+    monkeypatch.setattr(m, "read_token", lambda: "token")
+    monkeypatch.setattr(m, "all_pages", lambda token, path: [
+        {"number": 7, "draft": False}, {"number": 8, "draft": False}])
+    calls = []
+
+    def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
+        calls.append(number)
+        if number == 7:
+            raise subprocess.TimeoutExpired(["git", "push", "remote"], m.GIT_TIMEOUT_SECONDS)
+        return False
+
+    monkeypatch.setattr(m, "merge_one", merge_one)
+    monkeypatch.setattr(sys, "argv", ["merge_preview.py"])
+    previous = signal.getsignal(signal.SIGTERM)
+    saved_umask = os.umask(0o022)
+    try:
+        assert m.main() == 1
+    finally:
+        os.umask(saved_umask)
+        signal.signal(signal.SIGTERM, previous)
+        m._clear_advance_budget()
+    assert calls == [7]
+
+
+def test_fetch_failure_still_reaches_the_next_candidate(monkeypatch, tmp_path):
+    monkeypatch.setattr(m, "ROOT", tmp_path)
+    monkeypatch.setattr(m, "read_token", lambda: "token")
+    monkeypatch.setattr(m, "all_pages", lambda token, path: [
+        {"number": 7, "draft": False}, {"number": 8, "draft": False}])
+    calls = []
+
+    def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
+        calls.append(number)
+        raise subprocess.TimeoutExpired(["git", "fetch", "remote"], m.GIT_TIMEOUT_SECONDS)
+
+    monkeypatch.setattr(m, "merge_one", merge_one)
+    monkeypatch.setattr(sys, "argv", ["merge_preview.py"])
+    previous = signal.getsignal(signal.SIGTERM)
+    saved_umask = os.umask(0o022)
+    try:
+        assert m.main() == 0
+    finally:
+        os.umask(saved_umask)
+        signal.signal(signal.SIGTERM, previous)
+        m._clear_advance_budget()
+    assert calls == [7, 8]
+
+
+def test_term_handler_reaps_the_git_session():
+    proc = subprocess.Popen(["sleep", "120"], start_new_session=True)
+    m._git_groups.append(proc.pid)
+    try:
+        with pytest.raises(SystemExit):
+            m._stop_for_runner(signal.SIGTERM, None)
+        assert proc.wait(timeout=2) != 0
+    finally:
+        m._git_groups.clear()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2)
+
+
+def test_git_timeout_reaps_the_grandchild(monkeypatch, tmp_path):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    child_file = tmp_path / "child"
+    fake = bindir / "git"
+    fake.write_text(
+        "#!/bin/sh\n"
+        "sleep 120 &\n"
+        "echo $! > \"$CHILD_PID\"\n"
+        "wait\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("CHILD_PID", str(child_file))
+    monkeypatch.setattr("runner.github_git_ssh", lambda: "ssh -o BatchMode=yes")
+    monkeypatch.setattr(m, "GIT_TIMEOUT_SECONDS", 1)
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            m.git(tmp_path, "fetch")
+        pid = int(child_file.read_text())
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        os.kill(pid, signal.SIGKILL)
+        raise AssertionError("grandchild still alive")
+    finally:
+        monkeypatch.setattr(m, "GIT_TIMEOUT_SECONDS", 240)
 
 
 def test_current_rollback_snapshot_must_be_fresh_and_match_live_hold():

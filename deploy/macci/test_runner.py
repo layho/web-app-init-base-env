@@ -1,11 +1,15 @@
 import json
-import tempfile
 import os
-from pathlib import Path
+import signal
 import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
 import tarfile
 import unittest
 from unittest.mock import patch
+import pytest
 import runner
 
 HEAD, BASE, MERGE = 'a'*40, 'b'*40, 'c'*40
@@ -156,6 +160,9 @@ class RunnerTests(unittest.TestCase):
                 coordinator = []
 
                 def run(args, **_):
+                    return None
+
+                def run_group(args, timeout):
                     if str(args[1]).endswith("merge_preview.py"):
                         with (root / "preview-merge.lock").open("a") as gate:
                             fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -175,6 +182,7 @@ class RunnerTests(unittest.TestCase):
                     stack.enter_context(patch.object(runner, name, return_value=value))
                 stack.enter_context(patch.object(runner, "api", side_effect=api))
                 stack.enter_context(patch.object(runner.subprocess, "run", side_effect=run))
+                stack.enter_context(patch.object(runner, "run_process_group", side_effect=run_group))
                 stack.enter_context(patch("sys.argv", ["runner.py"]))
                 preflight = stack.enter_context(patch.object(runner, "advance_preview_before_test", return_value=True))
                 test = stack.enter_context(patch.object(runner, "test_candidate",
@@ -844,16 +852,269 @@ class ProgressTerminalTests(unittest.TestCase):
             runner.reconcile_progress("fake",REPO,HEAD,BASE,MERGE,[{**receipt,"state":"pending"},receipt,progress])
             finish.assert_not_called()
 
-def test_coordinator_wait_covers_one_slow_fetch():
-    from unittest.mock import Mock
+def test_coordinator_wait_covers_the_shared_budget():
     import merge_preview as preview
     source = Path(runner.__file__).read_text()
-    assert source.count("timeout=COORDINATOR_TIMEOUT_SECONDS") == 2
     assert "timeout=180)" not in source
-    with patch.object(runner.subprocess, "run", return_value=Mock(returncode=0)) as run:
+    assert source.count("run_process_group(") >= 3
+    with patch.object(runner, "run_process_group") as run:
         assert runner.advance_preview_before_test() is True
-    assert run.call_args.kwargs["timeout"] == preview.COORDINATOR_TIMEOUT_SECONDS
-    assert preview.COORDINATOR_TIMEOUT_SECONDS > preview.GIT_TIMEOUT_SECONDS
+    assert run.call_args.args[1] == preview.COORDINATOR_TIMEOUT_SECONDS
+    assert preview.COORDINATOR_TIMEOUT_SECONDS > preview.COORDINATOR_BUDGET_SECONDS
+
+
+def test_script_deadline_blocks_a_fetch_that_cannot_finish(tmp_path, monkeypatch):
+    import merge_preview as preview
+    monkeypatch.setattr(preview, "_advance_deadline", time.monotonic() + 10)
+    monkeypatch.setattr(runner, "run", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("started")))
+    try:
+        with pytest.raises(preview.GitCallRefused):
+            with (tmp_path / "log").open("w") as handle:
+                runner.github_fetch(tmp_path, "layho/web-app-init-base-env", ["refs/pull/7/merge"], handle, {})
+    finally:
+        preview._clear_advance_budget()
+
+
+def test_running_script_deadline_is_the_fetch_budget(tmp_path, monkeypatch):
+    """merge_preview.py runs as __main__. Its deadline is not the imported copy."""
+    import sys
+    import types
+    import merge_preview as preview
+    monkeypatch.setattr(preview, "_advance_deadline", None)
+    script = types.ModuleType("macci_coordinator_script")
+    script._advance_deadline = time.monotonic() + 5
+    script._git_groups = []
+    script.GIT_TIMEOUT_SECONDS = preview.GIT_TIMEOUT_SECONDS
+
+    def fits(calls):
+        return False
+
+    class Refused(subprocess.SubprocessError):
+        def __init__(self, args):
+            self.cmd = ("git", *args)
+            super().__init__("shared budget cannot finish this git call")
+
+    script._network_budget_fits = fits
+    script.GitCallRefused = Refused
+    previous = sys.modules["__main__"]
+    sys.modules["__main__"] = script
+    monkeypatch.setattr(runner, "run", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("started")))
+    try:
+        with pytest.raises(Refused):
+            with (tmp_path / "log").open("w") as handle:
+                runner.github_fetch(tmp_path, "layho/web-app-init-base-env", ["refs/pull/7/merge"], handle, {})
+    finally:
+        sys.modules["__main__"] = previous
+
+
+def test_fetch_session_is_recorded_on_the_running_script(tmp_path, monkeypatch):
+    import sys
+    import types
+    import merge_preview as preview
+    script = types.ModuleType("macci_coordinator_script")
+    script._advance_deadline = time.monotonic() + 1000
+    seen = []
+
+    class Tracking(list):
+        def append(self, item):
+            seen.append(item)
+            super().append(item)
+
+    script._git_groups = Tracking()
+    previous = sys.modules["__main__"]
+    sys.modules["__main__"] = script
+
+    class Proc:
+        pid = 4242
+        returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda *args, **kwargs: Proc())
+    try:
+        with (tmp_path / "log").open("w") as handle:
+            runner.run(["git", "fetch"], handle, timeout=5, own_session=True)
+    finally:
+        sys.modules["__main__"] = previous
+    assert seen == [4242]
+    assert script._git_groups == []
+    assert 4242 not in preview._git_groups
+
+
+def test_budget_refusal_is_not_cached_as_a_failed_refresh(monkeypatch):
+    import merge_preview as preview
+    import merge_refresh
+    merge_refresh.clear_cache()
+
+    def boom(*args, **kwargs):
+        raise preview.GitCallRefused(("fetch",))
+
+    monkeypatch.setattr(runner, "github_fetch", boom)
+    with pytest.raises(preview.GitCallRefused):
+        runner.refresh_candidate_merge(
+            "layho/web-app-init-base-env", 7, "preview", "a" * 40, "b" * 40)
+    assert merge_refresh._CACHE == {}
+
+
+def test_coordinator_session_is_on_the_worker_reap_list(monkeypatch):
+    class Proc:
+        pid = 9090
+        returncode = 0
+
+        def wait(self, timeout=None):
+            assert 9090 in runner._fetch_groups
+            return 0
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda *args, **kwargs: Proc())
+    runner.run_process_group(["python", "merge_preview.py"], 5)
+    assert 9090 not in runner._fetch_groups
+
+
+def test_worker_term_reaps_a_fetch_session():
+    proc = subprocess.Popen(["sleep", "120"], start_new_session=True)
+    runner._fetch_groups.append(proc.pid)
+    try:
+        with pytest.raises(SystemExit):
+            runner._stop_fetch_sessions(signal.SIGTERM, None)
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            try:
+                os.kill(proc.pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        raise AssertionError("fetch session still alive")
+    finally:
+        try:
+            runner._fetch_groups.remove(proc.pid)
+        except ValueError:
+            pass
+        try:
+            os.kill(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def test_worker_term_lets_the_coordinator_reap_its_fetch(tmp_path):
+    grandchild = tmp_path / "grandchild"
+    script = tmp_path / "coordinator.py"
+    script.write_text(
+        "import os, signal, subprocess, sys, time\n"
+        "proc = subprocess.Popen(['sleep', '120'], start_new_session=True)\n"
+        "open(sys.argv[1], 'w').write(str(proc.pid))\n"
+        "def stop(signum, frame):\n"
+        "    os.killpg(proc.pid, signal.SIGKILL)\n"
+        "    raise SystemExit(0)\n"
+        "signal.signal(signal.SIGTERM, stop)\n"
+        "time.sleep(120)\n")
+    proc = subprocess.Popen([sys.executable, str(script), str(grandchild)], start_new_session=True)
+    deadline = time.time() + 2
+    while not grandchild.exists() and time.time() < deadline:
+        time.sleep(0.05)
+    runner._fetch_groups.append(proc.pid)
+    try:
+        with pytest.raises(SystemExit):
+            runner._stop_fetch_sessions(signal.SIGTERM, None)
+        pid = int(grandchild.read_text())
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        raise AssertionError("coordinator fetch still alive")
+    finally:
+        try:
+            runner._fetch_groups.remove(proc.pid)
+        except ValueError:
+            pass
+        for pid in (proc.pid, int(grandchild.read_text()) if grandchild.exists() else 0):
+            if not pid:
+                continue
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def test_direct_child_timeout_stays_in_the_parent_group(tmp_path):
+    with (tmp_path / "log").open("w") as handle:
+        with pytest.raises(subprocess.TimeoutExpired):
+            runner.run(["sleep", "30"], handle, timeout=0.2)
+    assert os.getpid() > 0
+
+
+def test_failed_merge_fetch_drops_the_shallow_lock(tmp_path):
+    import merge_preview as preview
+    gitdir = tmp_path / "repo.git"
+    gitdir.mkdir()
+    lock = gitdir / "shallow.lock"
+    lock.write_text("stale")
+    outside = tmp_path / "secret"
+    outside.write_text("no")
+    linked = tmp_path / "linked.git"
+    linked.mkdir()
+    (linked / "shallow.lock").symlink_to(outside)
+    log = tmp_path / "fetch.log"
+
+    def fail(args, log, timeout=300, **kwargs):
+        assert timeout == preview.GIT_TIMEOUT_SECONDS
+        raise subprocess.TimeoutExpired(args, timeout)
+
+    with patch.object(runner.time, "sleep"), patch.object(runner, "run", side_effect=fail):
+        with log.open("w") as handle:
+            with pytest.raises(subprocess.TimeoutExpired):
+                runner.github_fetch(
+                    gitdir, "layho/web-app-init-base-env", ["refs/pull/7/merge"], handle, {})
+    assert not lock.exists()
+    runner._release_fetch_lock(linked)
+    assert (linked / "shallow.lock").is_symlink()
+    assert outside.read_text() == "no"
+    text = log.read_text()
+    assert text.count("Merge ref fetch unavailable") == 2
+    assert "git@github.com:layho/web-app-init-base-env.git" not in text or "refs/pull/7/merge" in text
+
+
+def test_coordinator_timeout_reaps_a_grandchild(tmp_path):
+    child_file = tmp_path / "child"
+    script = tmp_path / "hold.py"
+    script.write_text(
+        "import os, signal, subprocess, sys, time\n"
+        "proc = subprocess.Popen(['sleep', '120'], start_new_session=True)\n"
+        "open(sys.argv[1], 'w').write(str(proc.pid))\n"
+        "def stop(signum, frame):\n"
+        "    os.killpg(proc.pid, signal.SIGKILL)\n"
+        "    raise SystemExit(1)\n"
+        "signal.signal(signal.SIGTERM, stop)\n"
+        "time.sleep(120)\n")
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            runner.run_process_group([sys.executable, str(script), str(child_file)], 1)
+        pid = int(child_file.read_text())
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        os.kill(pid, signal.SIGKILL)
+        raise AssertionError("grandchild still alive")
+    except Exception:
+        if child_file.exists():
+            try:
+                os.kill(int(child_file.read_text()), signal.SIGKILL)
+            except (ProcessLookupError, ValueError):
+                pass
+        raise
 
 
 if __name__ == "__main__":

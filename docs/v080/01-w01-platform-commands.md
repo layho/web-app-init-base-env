@@ -37,6 +37,7 @@ tests/test_platform_registry.py 强制：新增未登记的 subprocess/os 调用
 | codesign / sysctl | agent_service/install、preview_observer | Darwin 专用；已登记 |
 | docker info / docker buildx ls | app/network_center.py | 固定 argv、无 shell、超时 4 秒；只读查询本地 daemon 与 builder。缺失或退出码 127 记为未配置，不创建 builder，不改 daemon 代理，命令输出正文不入库 |
 | git merge-tree / commit-tree / rev-parse | deploy/macci/merge_refresh.py | 固定 argv，仅在 GitHub merge ref 与当前 preview 不一致时重建精确提交；冲突返回空，不把祖先当作成功 |
+| git fetch / push 进程组 | deploy/macci/merge_preview.py、runner.py、publish_main.py、merge_application.py | 只有网络 git 单独成会话。协调器、主分支发布器和派生应用发布器在 SIGTERM 时回收已记录的会话；装不下的 fetch/push 不启动。本地 git 与 Docker 构建/测试留在调用方进程组，超时只结束直接子进程 |
 
 完整调用点基线：tests/fixtures/platform_call_sites.json（生成自 app/、deploy/、scripts/，
 排除测试文件；键为规范化后的调用行内容而非行号，上游合并的行位移不产生噪音，新增/删除/编辑

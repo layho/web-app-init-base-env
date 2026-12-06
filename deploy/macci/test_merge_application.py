@@ -1,5 +1,8 @@
 """Offline regression for application-only main merge coordinator."""
 import json
+import signal
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 import merge_application as m
@@ -151,6 +154,22 @@ class ApplicationCliTests(unittest.TestCase):
             api.assert_called_once_with("test", REPO, "/pulls/7")
             pages.assert_not_called()
             merge.assert_called_once_with("test", REPO, 7, True)
+
+    def test_application_publisher_reaps_detached_git_on_stop(self):
+        seen = {}
+
+        def pages(*args, **kwargs):
+            seen["handler"] = signal.getsignal(signal.SIGTERM)
+            return []
+
+        with TemporaryDirectory() as temporary, \
+             patch.object(m, "ROOT", Path(temporary)), \
+             patch.object(m.base, "read_token", return_value="t" * 40), \
+             patch.object(m, "pages", side_effect=pages), \
+             patch("sys.argv", ["merge_application.py", "--repo", REPO]):
+            self.assertEqual(m.main(), 0)
+        self.assertIs(seen["handler"], m.base._stop_for_runner)
+        self.assertIsNot(signal.getsignal(signal.SIGTERM), m.base._stop_for_runner)
 
     def test_unknown_repo_rejected_before_reading_token(self):
         with patch.object(m.base, "read_token") as token, \

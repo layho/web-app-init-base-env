@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 from tempfile import TemporaryDirectory, NamedTemporaryFile
 from urllib.request import Request, build_opener, ProxyHandler
@@ -268,15 +269,20 @@ def main():
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
-        if args.reconcile_pr is not None:
-            return 0 if reconcile_one(token, args.repo, args.reconcile_pr, args.dry_run) else 1
-        prs = ([api(token, args.repo, f"/pulls/{args.pr}")] if args.pr is not None
-               else pages(token, args.repo, "/pulls?state=open&sort=created&direction=asc"))
-        for pr in prs:
-            if eligible(args.repo, pr) and merge_one(token, args.repo,
-                                                     pr["number"], args.dry_run):
-                return 0
-    return 0
+        # Network git is its own session. Reap it when launchd stops this job.
+        previous = signal.signal(signal.SIGTERM, base._stop_for_runner)
+        try:
+            if args.reconcile_pr is not None:
+                return 0 if reconcile_one(token, args.repo, args.reconcile_pr, args.dry_run) else 1
+            prs = ([api(token, args.repo, f"/pulls/{args.pr}")] if args.pr is not None
+                   else pages(token, args.repo, "/pulls?state=open&sort=created&direction=asc"))
+            for pr in prs:
+                if eligible(args.repo, pr) and merge_one(token, args.repo,
+                                                         pr["number"], args.dry_run):
+                    return 0
+            return 0
+        finally:
+            signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == "__main__":
