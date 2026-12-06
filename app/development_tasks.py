@@ -118,6 +118,13 @@ def pr_stage(pr: dict) -> tuple[str, str]:
     if merge == "draft":
         return "等待开发确认", "开发中"
     if merge == "merged":
+        accepted = (pr.get("acceptance") or {}).get("decision")
+        if accepted == "rejected":
+            return "验收不通过 · 待修复", "受阻"
+        if deploy == "failed":
+            return "部署失败", "受阻"
+        if accepted == "accepted":
+            return "验收通过 · 待正式发布", "待验收"
         if deploy == "running":
             return "当前版本运行中 · 待验收确认", "待验收"
         if deploy == "deployed":
