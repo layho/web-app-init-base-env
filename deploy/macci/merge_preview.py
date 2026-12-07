@@ -647,12 +647,15 @@ def _isolated_pr_integrated(token, candidate, head):
             continue
         if not _same_repo(pr, active_repo()):
             continue
-        if pr.get("state") == "closed" and pr.get("merged") is not True:
-            continue
+        # Foundation Preview is advanced by a direct tested push, not a forge
+        # merge, so delivered PRs are normally left open. A PR that was closed
+        # after delivery is still valid integration evidence here: the caller
+        # has already verified that the live Preview is exactly this candidate
+        # and that the exact Actions receipt/tree match this head.
         recorded = pr.get("merge_commit_sha")
         if pr.get("merged") is True and valid(recorded) and recorded != candidate:
             continue
-        if pr.get("merged") is True or pr.get("state") == "open":
+        if pr.get("merged") is True or pr.get("state") in {"open", "closed"}:
             return True
     return False
 
