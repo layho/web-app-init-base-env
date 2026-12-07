@@ -101,6 +101,32 @@ def valid_sha(value):
     return isinstance(value, str) and SHA.fullmatch(value) is not None
 
 
+def branch_contains_head(github, prefix, branch_sha, head, cache):
+    """True when the current branch already contains this PR head.
+
+    The pipeline advances Preview/Main by a tested direct push and leaves the
+    delivery PR open for provenance. Once that happens the old exact-candidate
+    receipt is tied to a previous base, so it must not be shown as a missing
+    test receipt: the PR is already delivered. Compare is read-only and its
+    result is cached for one scan.
+    """
+    if not valid_sha(branch_sha) or not valid_sha(head) or branch_sha == head:
+        return False
+    key = (branch_sha, head)
+    if key in cache:
+        return cache[key]
+    result = False
+    try:
+        row = github("GET", prefix + "/compare/" + branch_sha + "..." + head)
+        total = row.get("total_commits") if isinstance(row, dict) else None
+        status = row.get("status") if isinstance(row, dict) else None
+        result = (type(total) is int and total == 0) or status in {"behind", "identical"}
+    except (OSError, ValueError, KeyError, TypeError):
+        result = False
+    cache[key] = result
+    return result
+
+
 def _actions_rows(statuses):
     from app import release_acceptance
     rows = []
@@ -576,6 +602,7 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
     if not valid_sha(latest_sha):
         raise ValueError("Invalid current branch")
     rows = []
+    contained = {}
     cached = cached or {}
     for listing in prs:
         observed_at = datetime.now(timezone.utc).isoformat()
@@ -621,6 +648,8 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
             parents = [p["sha"] for p in commit["parents"]]
             # Closed PR base ref may advance. Use the actual merged parents.
             base = parents[0] if len(parents) == 2 and parents[1] == head and valid_sha(parents[0]) else None
+        delivered = (not merged and pr.get("state") == "open" and not pr.get("draft")
+                     and branch_contains_head(github, prefix, latest_sha, head, contained))
         if (merged and old.get("merge_sha") == merge and old.get("head") == head
                 and old.get("github_updated_at") == pr.get("updated_at")
                 and pr.get("updated_at") and old.get("base") == base
@@ -628,6 +657,7 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
             # Historical success is display evidence, never merge authority.
             # Manual refresh bypasses this cache.
             rows.append({**old, "observed_at": observed_at, "title": str(pr.get("title", ""))[:300],
+                         "delivered_preview": delivered,
                          "linked_issues": explicit_issue_refs(pr.get("body"))})
             continue
         statuses = github("GET", prefix + "/commits/" + head + "/statuses?per_page=100")
@@ -681,7 +711,8 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
                      "owner": str((pr.get("user") or {}).get("login") or "未指定")[:100],
                      "linked_issues": explicit_issue_refs(pr.get("body")),
                      "head": head, "base": base, "head_branch": pr["head"].get("ref"),
-                     "base_branch": pr["base"].get("ref"), "test": test, "log": log,
+                     "base_branch": pr["base"].get("ref"), "delivered_preview": delivered,
+                     "test": test, "log": log,
                      "head_status": head_status_diagnostic(statuses),
                      "merge_state": "merged" if merged else "closed" if pr.get("state") == "closed" else "draft" if pr.get("draft") else "open",
                      "merge_blocked": blocked,
