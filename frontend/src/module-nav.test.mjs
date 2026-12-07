@@ -30,4 +30,8 @@ test('the business-module page does not accept a registration or a secret', asyn
   assert.equal(page.includes('<Input'), false)
   assert.match(main, /key: 'modules', label: '业务模块'/)
   assert.match(main, /page === 'modules'/)
+  assert.match(main, /key: 'modules', label: '业务模块'.*hidden: true/)
+  assert.match(main, /key: 'logs', label: '运行诊断'.*hidden: true/)
+  const shell = await readFile(new URL('./WorkspaceShell.tsx', import.meta.url), 'utf8')
+  assert.match(shell, /label:collapsed\?null:"业务模块"/)
 })
