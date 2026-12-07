@@ -396,12 +396,19 @@ def description(base, merge=None, result='pending'):
 
 
 def commit_status_state(row):
-    """GitHub returns state. Gitea 28.4.0 returns that same value as status."""
+    """GitHub returns state. Gitea 28.4.0 returns that same value as status.
+
+    A null state must not hide a present status field.
+    """
     if not isinstance(row, dict):
         return None
-    if "state" in row:
-        return row.get("state")
-    return row.get("status")
+    state = row.get("state")
+    if isinstance(state, str) and state:
+        return state
+    status = row.get("status")
+    if isinstance(status, str) and status:
+        return status
+    return None
 
 
 def branch_commit_sha(branch):
@@ -1529,7 +1536,7 @@ def report_base_deployments(token):
         rollback_target=row["previous"] if row["rollback"]=="ok" else "unknown"
         detail=(row["detail"] or row["code"])+" rollback="+rollback_target+" at="+row["finished"]
         try:
-            statuses=api(token,f"/repos/{repo}/commits/{sha}/statuses?per_page=100")
+            statuses=api(token,f"/repos/{repo}/commits/{sha}/statuses?per_page={list_page_size()}")
             existing=next((s for s in statuses if s.get("context")==DEPLOY_CONTEXT and
                            (s.get("creator") or {}).get("login")=="layho"),None)
             if not existing or (existing.get("description")!=detail and
@@ -1552,7 +1559,7 @@ def report_base_deployments(token):
             for page in range(1,11):
                 issues=api(token,f"/repos/{repo}/issues?state=all&per_page={size}&page={page}")
                 seen += len(issues) if isinstance(issues, list) else 0
-                found=next((i for i in issues if i.get("title")==title and "pull_request" not in i and (i.get("user") or {}).get("login")=="layho"),None)
+                found=next((i for i in issues if isinstance(i, dict) and i.get("title")==title and not i.get("pull_request") and (i.get("user") or {}).get("login")=="layho"),None)
                 if found or page_complete(issues, seen, size):
                     break
             else:
@@ -1810,17 +1817,25 @@ RECEIPT_LOCK_ATTEMPTS = 5
 RECEIPT_LOCK_PAUSE = 0.4
 
 
-def deliver_pending_reports(token):
-    """Return true only when both channels report no outstanding delivery failure.
+def deliver_pending_reports(token, *, test_receipts=True):
+    """Return true only when every selected channel has no outstanding failure.
 
-    Another sender keeps the lock. Wait a bounded number of times and say why
-    delivery did not start. An unsafe lock is not retried.
+    The receipt sender retries deployment status and deployment-failure issues.
+    It does not post MacCI test statuses: Gitea Actions writes
+    delivery-ci/exact-candidate. The retired test worker can still pass
+    test_receipts=True. Another sender keeps the lock. Wait a bounded number
+    of times and say why delivery did not start. An unsafe lock is not retried.
     """
     for attempt in range(RECEIPT_LOCK_ATTEMPTS):
         try:
             with receipt_lock():
                 delivered = True
-                destinations = (flush_managed_receipts, flush_reports) if ISOLATED else (flush_managed_receipts, report_base_deployments, flush_reports)
+                if ISOLATED:
+                    destinations = (flush_managed_receipts, flush_reports) if test_receipts else ()
+                elif test_receipts:
+                    destinations = (flush_managed_receipts, report_base_deployments, flush_reports)
+                else:
+                    destinations = (report_base_deployments,)
                 for deliver in destinations:
                     try:
                         if deliver(token) is not True:
@@ -2054,7 +2069,8 @@ def main():
 
 def _test_locked(args, token):
     # Receipt-only invocations never acquire the test worker lock.
-    delivered = deliver_pending_reports(token)
+    # --receipts-only is the deployment sender. Test status stays with Actions.
+    delivered = deliver_pending_reports(token, test_receipts=not args.receipts_only)
     if args.receipts_only:
         # False is an undelivered receipt. None means another sender holds the lock.
         return 1 if delivered is False else 0

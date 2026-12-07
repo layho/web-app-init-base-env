@@ -41,6 +41,8 @@ def test_gitea_status_field_completes_the_same_candidate():
     assert runner.completed(rows[:2], BASE, MERGE) is False
     assert runner.completed(rows, BASE, MERGE) is True
     assert runner.commit_status_state({"state": "error", "status": "success"}) == "error"
+    assert runner.commit_status_state({"state": None, "status": "success"}) == "success"
+    assert runner.commit_status_state({"status": "failure"}) == "failure"
     assert runner.branch_commit_sha({"commit": {"id": HEAD}}) == HEAD
     assert runner.branch_commit_sha({"commit": {"sha": BASE, "id": HEAD}}) == BASE
 
@@ -738,7 +740,7 @@ class ReceiptAvailabilityTests(unittest.TestCase):
                  patch.object(runner, "test_candidate") as test, \
                  patch("sys.argv", ["runner.py", "--receipts-only"]):
                 self.assertEqual(runner.main(), 1)
-                flush.assert_called_once_with("a"*40)
+                flush.assert_not_called()
                 docker.assert_not_called()
                 test.assert_not_called()
 
@@ -758,7 +760,7 @@ class ReceiptAvailabilityTests(unittest.TestCase):
                 with runner.lock():
                     self.assertEqual(runner.main(), 0)
                 deploy.assert_called_once_with("a"*40)
-                flush.assert_called_once_with("a"*40)
+                flush.assert_not_called()
                 docker.assert_not_called()
 
     def test_concurrent_receipt_sender_defers_without_duplicate_delivery(self):
@@ -834,6 +836,47 @@ class ReceiptAvailabilityTests(unittest.TestCase):
                  patch.object(runner, "api", side_effect=api):
                 self.assertTrue(runner.report_base_deployments("fake"))
             self.assertEqual(posted, [(f"/repos/{REPO}/statuses/{HEAD}", "success")])
+
+    def test_gitea_null_pull_request_issue_is_the_deployment_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            evidence = Path(preview_target(root)["evidence_dir"])
+            journal = evidence / "operations.tsv"
+            journal.write_text("\n".join([
+                f"2026-11-25T00:00:00Z\tupdate_started\t{BASE}",
+                f"2026-11-25T00:00:01Z\tupdate_candidate\t{HEAD}",
+                f"2026-11-25T00:00:02Z\tupdate_preflight_failed\t{HEAD}",
+                f"2026-11-25T00:00:03Z\tupdate_started\t{BASE}",
+                f"2026-11-25T00:00:04Z\tupdate_candidate\t{MERGE}",
+                f"2026-11-25T00:00:05Z\tupdate_preflight_failed\t{MERGE}",
+            ]) + "\n")
+            journal.chmod(0o600)
+            head_detail = "update_preflight_failed rollback=unknown at=2026-11-25T00:00:02Z"
+            merge_detail = "update_preflight_failed rollback=unknown at=2026-11-25T00:00:05Z"
+            posted = []
+
+            def api(token, endpoint, data=None):
+                if data is not None:
+                    posted.append((endpoint, data.get("title")))
+                    return {}
+                if endpoint.endswith("/statuses?per_page=50"):
+                    sha = endpoint.split("/commits/")[1].split("/")[0]
+                    detail = head_detail if sha == HEAD else merge_detail
+                    return [{"context": runner.DEPLOY_CONTEXT, "state": None, "status": "failure",
+                             "description": detail, "creator": {"login": "layho"}}]
+                if "/issues?state=all&" in endpoint:
+                    return [
+                        {"title": f"[BASE-DEPLOY-FAILURE {HEAD}]", "pull_request": {"html_url": "http://127.0.0.1/pulls/1"}, "user": {"login": "layho"}},
+                        {"title": f"[BASE-DEPLOY-FAILURE {HEAD}]", "pull_request": None, "user": {"login": "layho"}},
+                        {"title": f"[BASE-DEPLOY-FAILURE {MERGE}]", "pull_request": {"html_url": "http://127.0.0.1/pulls/2"}, "user": {"login": "layho"}},
+                    ]
+                raise AssertionError(endpoint)
+
+            with patch.dict(os.environ, {"MACCI_FORGE_API": "http://127.0.0.1:3000"}), \
+                 patch.object(runner, "preview_target", return_value=preview_target(root)), \
+                 patch.object(runner, "api", side_effect=api):
+                self.assertTrue(runner.report_base_deployments("fake"))
+            self.assertEqual(posted, [(f"/repos/{REPO}/issues", f"[BASE-DEPLOY-FAILURE {MERGE}]")])
 
     def test_github_backoff_stops_before_the_next_candidate(self):
         from urllib.error import HTTPError

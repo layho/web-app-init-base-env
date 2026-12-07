@@ -426,15 +426,9 @@ def test_exact_outbox_retry_uses_existing_sender_not_test_runner(tmp_path, monke
     monkeypatch.setattr(platform,"system",lambda:"Darwin")
     monkeypatch.setattr(os,"getuid",lambda:folder.stat().st_uid)
     monkeypatch.setattr(subprocess,"run",lambda args,**kwargs:calls.append(args) or SimpleNamespace(returncode=0))
-    # The test environment may run as root; preserve the actual file-owner
-    # validation above and only simulate the non-root guard for invocation.
-    if os.getuid()!=0:
-        assert p.retry_failure_delivery(19,H,B)=={"state":"requested"}
-        assert calls==[["/bin/launchctl","kickstart",f"gui/{os.getuid()}/com.layho.macci-receipt-delivery"]]
-    else:
-        with pytest.raises(ValueError):
-            p.retry_failure_delivery(19,H,B)
-        assert not calls
+    with pytest.raises(ValueError, match="不再由部署回执服务"):
+        p.retry_failure_delivery(19,H,B)
+    assert calls==[]
     with pytest.raises(ValueError):
         p.retry_failure_delivery(19,"e"*40,B)
     cache["stale"]=True

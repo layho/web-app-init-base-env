@@ -6,10 +6,10 @@
 
 - 开发执行：Agent Service（部署/agent_service）按来源标签领取 Issue → 任务/PR/精确候选 →
   正式 MacCI → Preview 自动部署 → 用户验收 → Main 发布；责任 Agent 自查自修复。
-- 测试执行：MacCI runner（deploy/macci，`macmini/isolated-tests-v1`）只认精确候选与可信
-  创建者回执；Draft 默认跳过（W05 受控准入例外）。
+- 测试执行：Gitea Actions `delivery-ci` 写入 `delivery-ci/exact-candidate`。旧 MacCI 执行器
+  `com.layho.macci` 已移出默认服务列表，plist 与运行代次保留作回滚。
 - 发布执行：Main 发布器只按 OWNER 精确验收单发布；基线变更过期单以 [BASE_SUPERSEDED]
-  标记关闭（#336）；回执投递器幂等重试。
+  标记关闭（#336）。部署状态回执只重试 `macmini/deployment-v1` 与部署失败任务，不补发测试状态。
 - 维护执行：受保护维护服务（com.layho.base-maintenance，W09）固定白名单 + 一次授权；
   日常维护不依赖 sudo 缓存。
 
@@ -18,10 +18,10 @@
 | 逻辑任务 | launchd 标签 | 频率/触发 | 最近核验 |
 |---|---|---|---|
 | Agent poll/bridge/executor | com.layho.base-agent 系列 | 轮询+事件 | 以宿主对账为准 |
-| MacCI runner | com.layho.macci | 轮询/精确候选 | 以宿主对账为准 |
+| 旧 MacCI 执行器 | com.layho.macci | 未加载；已移出默认列表 | plist 保留作回滚 |
 | Preview 合并协调器 | com.layho.macci-preview-merge | 轮询 | 以宿主对账为准 |
 | Main 发布器 | com.layho.macci-main-publish | 60s | 2026-12-05 现场修复后恢复 |
-| 回执投递 | com.layho.macci-receipt-delivery | 60s | 以宿主对账为准 |
+| 部署状态回执 | com.layho.macci-receipt-delivery | 60s | 只重试部署状态；已安装代次在受审安装前仍是旧逻辑 |
 | Preview updater | com.layho.basepreview.updater | 300s | 2026-12-05 DEPLOY_OK 4eca4b25 |
 | 反馈同步 | com.layho.basepreview.feedback | 60s | 以宿主对账为准 |
 | Preview 观察者 | com.layho.basepreview.observer | 轮询 | 以宿主对账为准 |

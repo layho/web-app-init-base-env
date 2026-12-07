@@ -151,3 +151,22 @@ def test_mcp_audit_fail_closed_and_admin_visibility(client,monkeypatch,tmp_path)
     assert event["operation"]=="hostops_get_health"
     assert "token" not in event
     assert client.get(prefix+"/integration-audit?after="+str(audit_id)).json()["events"]==[]
+
+
+def test_resources_requires_session_and_returns_cache(client, monkeypatch):
+    calls = []
+
+    def current():
+        calls.append("sampled")
+        return {"schema": 1, "source": "darwin-host", "observed_at": "2026-12-07T00:00:00Z", "blocked": None}
+
+    monkeypatch.setattr(hostops.host_resources.sampler, "current", current)
+    denied = client.get("/api/hostops/v1/resources")
+    assert denied.status_code == 401
+    assert calls == []
+    monkeypatch.setattr(auth, "authorize_session", lambda *args: "admin")
+    body = client.get("/api/hostops/v1/resources")
+    assert body.status_code == 200
+    assert body.headers["cache-control"] == "no-store"
+    assert body.json()["source"] == "darwin-host"
+    assert calls == ["sampled"]

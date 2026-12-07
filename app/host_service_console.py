@@ -21,15 +21,28 @@ SERVICES = {
     "database": ("PostgreSQL 数据库", ("com.layho.basepreview.db",), None, None, ("com.layho.basepreview.db.out", "com.layho.basepreview.db.err")),
     "tunnel": ("Cloudflare Tunnel", ("com.cloudflare.cloudflared", "homebrew.mxcl.cloudflared", "com.cloudflare.cloudflared.service"), None, None, ()),
     "feedback": ("需求与反馈同步", ("com.layho.basepreview.feedback",), 60, "run", ("feedback.out.log", "feedback.err.log", "com.layho.basepreview.feedback.out", "com.layho.basepreview.feedback.err")),
-    "macci": ("旧 MacCI 执行器（已停用，CI 由 Gitea Actions 执行）", ("com.layho.macci",), None, "run", ("macci.log", "macci.stderr.log", "runner.log", "runner.stderr.log", "worker.log", "worker.stderr.log", "macci.out.log", "macci.err.log")),
     "preview": ("Preview 合并协调器", ("com.layho.macci-preview-merge",), 60, "run", ("preview-merge.log", "preview-merge.stderr.log")),
     "updater": ("Preview 部署更新器", ("com.layho.basepreview.updater",), 300, "run", ("update.out.log", "update.err.log", "com.layho.basepreview.updater.out", "com.layho.basepreview.updater.err")),
     "publish": ("Main 发布协调器", ("com.layho.macci-main-publish",), 60, "run", ("main-publish.log", "main-publish.stderr.log")),
-    "receipts": ("Gitea 回执发送器", ("com.layho.macci-receipt-delivery",), 60, "run", ("receipt-delivery.log", "receipt-delivery.stderr.log")),
+    "receipts": ("部署状态回执", ("com.layho.macci-receipt-delivery",), 60, "run", ("receipt-delivery.log", "receipt-delivery.stderr.log")),
     "agent-service": ("公共 Agent 服务", ("com.layho.base-agent",), None, "restart", ()),
     "hostops": ("HostOps Agent", ("com.layho.hostops.agent",), None, "restart", ("agent.log", "agent.stderr.log", "hostops.log", "hostops.stderr.log")),
 }
-RUNTIME_IDS = {"macci", "preview", "publish", "receipts"}
+# The unloaded com.layho.macci worker stays out of this list. Its plist and
+# runtime generation remain the rollback; Gitea Actions writes test status.
+RUNTIME_IDS = {"preview", "publish", "receipts"}
+DUTY = {
+    "web": "基座 Preview 站点。",
+    "database": "Preview 数据库。此处只诊断。",
+    "tunnel": "公网入口。此处只诊断。",
+    "feedback": "同步需求与反馈。",
+    "preview": "测试通过后合并到 Preview。不写 CI 测试状态。",
+    "updater": "把已合并的 Preview 部署到本机验收站点。",
+    "publish": "受权后的 Main 发布路径。未加载时不会自动发布。",
+    "receipts": "CI 测试状态由 Gitea Actions 写入 delivery-ci/exact-candidate。本服务只把 Preview 部署结果写成提交状态 macmini/deployment-v1，并在部署失败时补建任务；失败后下一轮自动重试。不跑测试、不合并、不发布 Main。",
+    "agent-service": "公共 Agent 服务。",
+    "hostops": "宿主运维代理。",
+}
 MAX_BYTES = 65536
 
 
@@ -246,7 +259,7 @@ def inventory_row(service_id):
     if service_id == "preview" and row["state"] == "not_visible":
         reason = "独立合并服务未加载；Gitea Actions 测试通过后直接触发合并，实际结果以 PR 回执为准"
     # Expose interval and log update time, not a fabricated last/next run timestamp.
-    return {"service_id": service_id, "name": name, "label": row["label"], "state": row["state"],
+    return {"service_id": service_id, "name": name, "duty": DUTY[service_id], "label": row["label"], "state": row["state"],
             "pid": row.get("pid"), "last_exit_code": row.get("last_exit_code"), "runs": row.get("runs"),
             "interval_seconds": row.get("interval_seconds") or (None if service_id == "preview" and row["state"] == "not_visible" else default_interval),
             "last_log_at": stamp(last) if last is not None else None,

@@ -134,9 +134,7 @@ function FailureReceiptPanel({row,stale,api,onRefresh}:{row:PRRecord;stale:boole
   const ref=useRef(api);ref.current=api
   const [detail,setDetail]=useState<FailureDetail|null>(null)
   const [error,setError]=useState('')
-  const [notice,setNotice]=useState('')
   const [loading,setLoading]=useState(false)
-  const [sending,setSending]=useState(false)
   const [revision,setRevision]=useState(0)
   const base=row.base
   const report=row.test.failure_report
@@ -148,21 +146,13 @@ function FailureReceiptPanel({row,stale,api,onRefresh}:{row:PRRecord;stale:boole
     ref.current.detail(row.number,row.head,base,controller.signal).then(value=>{if(!controller.signal.aborted)setDetail(value)}).catch(e=>{if(!controller.signal.aborted)setError(e instanceof Error?e.message:'读取失败日志失败')}).finally(()=>{if(!controller.signal.aborted)setLoading(false)})
     return()=>controller.abort()
   },[eligible,row.number,row.head,base,row.test.finished_at,report?.run_id,revision])
-  async function retry(){
-    if(!base||!eligible||sending||detail?.delivery!=='queued')return
-    setSending(true);setError('');setNotice('')
-    try{const result=await ref.current.retry(row.number,row.head,base);setNotice(result.state==='delivered'?'代码平台已确认回执送达':'已请求发送器重试；以代码平台上的实际回执为准。');setRevision(n=>n+1);onRefresh()}
-    catch(e){setError(e instanceof Error?e.message:'重新发送失败')}
-    finally{setSending(false)}
-  }
   const actual=detail?.report??report
-  const status=actual?'回执已发 · 等待修复':detail?.delivery==='queued'?'回执待发送 / 发送未确认':detail?.delivery==='missing'?'未找到待发送回执':detail?.delivery==='unavailable'?'回执队列不可读取':'回执尚未核实'
-  return <Card size="small" title="失败日志与回执" extra={<Space wrap><Button size="small" loading={loading} onClick={()=>{setRevision(n=>n+1);onRefresh()}}>刷新</Button><Button size="small" type="primary" loading={sending} disabled={!eligible||detail?.delivery!=='queued'} onClick={()=>void retry()}>重新发送</Button></Space>}>
+  const status=actual?'回执已发 · 等待修复':detail?.delivery==='queued'?'旧测试队列仍在，不再补发':detail?.delivery==='missing'?'未找到待发送回执':detail?.delivery==='unavailable'?'回执队列不可读取':'回执尚未核实'
+  return <Card size="small" title="失败日志与回执" extra={<Button size="small" loading={loading} onClick={()=>{setRevision(n=>n+1);onRefresh()}}>刷新</Button>}>
     <Flex vertical gap={8}>
       <Tag color={actual?'blue':'warning'}>{stale?'快照过期 · '+status:status}</Tag>
       {error&&<Alert type="error" showIcon message={error}/>}
-      {notice&&<Alert type="info" showIcon message={notice}/>}
-      <Typography.Text type="secondary">重新发送仅触发现有回执发送器，不会重新测试或改变合并门禁。已发送表示代码平台已有匹配回执，不代表 Agent 已领取。</Typography.Text>
+      <Typography.Text type="secondary">测试状态由 Gitea Actions 的 delivery-ci/exact-candidate 写入，不再由部署回执服务补发。下方只展示已匹配的失败诊断。部署失败的补发由部署回执服务自动重试。</Typography.Text>
       {actual&&<><Typography.Text type="secondary">运行 ID：{actual.run_id}</Typography.Text>{actual.failures.map((item,i)=><Typography.Text key={i} code>{item.file}{item.line?':'+item.line+':'+item.column:''}{item.test?'::'+item.test:''} · {item.category}</Typography.Text>)}</>}
       {detail?.log?.lines.length?<pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:320,overflow:'auto',margin:0}}>{detail.log.lines.join('\n')}</pre>:<Typography.Text type="secondary">{loading?'正在读取本次失败日志…':'未取得可核实的本次本机失败日志。'}</Typography.Text>}
       <Typography.Text type="secondary">只显示匹配当前测试的安全诊断字段（文件、行号、异常类别、有限断言与编译错误）；不展示凭据或任意原始文本。</Typography.Text>

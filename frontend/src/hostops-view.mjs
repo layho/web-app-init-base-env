@@ -31,3 +31,75 @@ export function diskView(disk) {
       Math.max(disk.used_bytes,disk.free_bytes) > disk.total_bytes) return null
   return {percent:Math.round(100*disk.used_bytes/disk.total_bytes),free:(disk.free_bytes/2**30).toFixed(1),total:(disk.total_bytes/2**30).toFixed(1)}
 }
+
+function finite(value) {
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
+function percentText(value) {
+  if (!finite(value) || value < 0 || value > 100) return null
+  return {text: value.toFixed(1) + '%', bar: Math.round(value)}
+}
+
+function rate(value) {
+  if (!finite(value) || value < 0) return null
+  if (value >= 1048576) return (value / 1048576).toFixed(1) + ' MiB/s'
+  if (value >= 1024) return (value / 1024).toFixed(1) + ' KiB/s'
+  return Math.round(value) + ' B/s'
+}
+
+export function resourceCards(sample) {
+  const reading = sample == null
+  const blocked = typeof sample?.blocked === 'string' && sample.blocked ? sample.blocked : ''
+  function card(label, part, accept) {
+    const fieldError = typeof part?.error === 'string' && part.error ? part.error : ''
+    const error = reading ? '正在读取宿主资源' : (fieldError || blocked)
+    if (error) return {label, value: error, percent: null, detail: '', failed: true}
+    const formatted = accept(part)
+    if (!formatted) return {label, value: '采样结果无效', percent: null, detail: '', failed: true}
+    return {label, value: formatted.value, percent: formatted.percent, detail: formatted.detail, failed: false}
+  }
+  return {
+    observedAt: typeof sample?.observed_at === 'string' ? sample.observed_at : null,
+    note: '采集来自本机 macOS 接口，不是 Docker',
+    cards: [
+      card('CPU 使用率', sample?.cpu, cpu => {
+        const pct = percentText(cpu.percent)
+        if (!pct) return null
+        return {value: pct.text, percent: pct.bar, detail: finite(cpu.cores) && cpu.cores > 0 ? cpu.cores + ' 核' : ''}
+      }),
+      card('内存使用', sample?.memory, mem => {
+        const pct = percentText(mem.percent)
+        if (!pct || !finite(mem.total_bytes) || !finite(mem.used_bytes) || mem.total_bytes <= 0 || mem.used_bytes < 0 || mem.used_bytes > mem.total_bytes) return null
+        return {value: pct.text, percent: pct.bar, detail: `已用 ${(mem.used_bytes/2**30).toFixed(1)} / ${(mem.total_bytes/2**30).toFixed(1)} GiB · 活动 + 联动 + 压缩器`}
+      }),
+      card('磁盘剩余', sample?.disk, disk => {
+        const view = diskView(disk)
+        if (!view || disk.path !== '/') return null
+        return {value: view.free + ' GiB', percent: view.percent, detail: `总容量 ${view.total} GiB · /`}
+      }),
+      card('系统负载', sample?.load, load => {
+        if (![load.one, load.five, load.fifteen].every(n => finite(n) && n >= 0)) return null
+        const cores = sample?.cpu?.cores
+        const percent = finite(cores) && cores > 0 ? Math.min(100, Math.round(100 * load.one / cores)) : null
+        const relative = finite(cores) && cores > 0 ? ` · 相对 ${cores} 核` : ''
+        return {value: Number(load.one).toFixed(2), percent, detail: `1/5/15 分钟 ${Number(load.one).toFixed(2)} / ${Number(load.five).toFixed(2)} / ${Number(load.fifteen).toFixed(2)}${relative}`}
+      }),
+      card('运行时间', sample?.uptime, up => {
+        if (!finite(up.seconds) || up.seconds < 0) return null
+        const whole = Math.floor(up.seconds)
+        const days = Math.floor(whole / 86400)
+        const hours = Math.floor((whole % 86400) / 3600)
+        const minutes = Math.floor((whole % 3600) / 60)
+        return {value: days ? `${days}天 ${hours}小时` : hours ? `${hours}小时 ${minutes}分` : `${minutes}分`, percent: null, detail: '自本次开机'}
+      }),
+      card('网络速率', sample?.network, net => {
+        const rx = rate(net.rx_bytes_per_sec)
+        const tx = rate(net.tx_bytes_per_sec)
+        if (!rx || !tx) return null
+        const names = Array.isArray(net.interfaces) ? net.interfaces.filter(name => typeof name === 'string') : []
+        return {value: `↓ ${rx} ↑ ${tx}`, percent: null, detail: names.length ? names.join(' ') : '物理网卡'}
+      }),
+    ],
+  }
+}

@@ -835,7 +835,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
           ]}/></Card>}
         </Space>
       ) : page === 'hostops' ? (
-        <HostOpsPage canManage={capabilities?.host_management === true} load={signal => api('/api/hostops/v1/hosts', {signal})} serviceApi={{
+        <HostOpsPage canManage={capabilities?.host_management === true} load={signal => api('/api/hostops/v1/hosts', {signal})} resources={signal => api('/api/hostops/v1/resources', {signal})} serviceApi={{
           list: signal=>api('/api/hostops/v1/local-services',{signal}),
           logs: (id,signal)=>api('/api/hostops/v1/local-services/'+encodeURIComponent(id)+'/logs',{signal}),
           action: (id,action)=>api('/api/hostops/v1/local-services/'+encodeURIComponent(id)+'/action',{method:'POST',body:JSON.stringify({action})},session.csrf_token),
