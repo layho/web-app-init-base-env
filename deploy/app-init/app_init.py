@@ -43,9 +43,20 @@ def git(path, *args, github_login=False):
     command = ["git", "-C", path]
     env = None
     if args[0] in {"clone", "fetch", "ls-remote", "push"}:
-        env = github_environment()
-        command += ["-c", "http.version=HTTP/1.1", "-c", "http.proxy=" + github_proxy_url()]
-        env["GIT_SSH_COMMAND"] = github_ssh_command()
+        if _forge_provider() == "gitea":
+            # Local Gitea is reached directly; GitHub proxy/SSH transports do
+            # not apply to a LAN/Loopback forge. The one-shot credential helper
+            # keeps the token out of the remote URL and repository config.
+            env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+            if env.get("APP_FORGE_TOKEN"):
+                command += [
+                    "-c", "credential.helper=",
+                    "-c", "credential.helper=!f() { echo username=x-access-token; echo password=${APP_FORGE_TOKEN}; }; f",
+                ]
+        else:
+            env = github_environment()
+            command += ["-c", "http.version=HTTP/1.1", "-c", "http.proxy=" + github_proxy_url()]
+            env["GIT_SSH_COMMAND"] = github_ssh_command()
     if github_login and _forge_provider() == "github":
         # The gh helper only serves GitHub; a Gitea deployment uses the
         # credential store configured by configure_service_git instead.
@@ -201,6 +212,12 @@ def copy_foundation(source, target, repository, title, domain, port, label):
             content = content.replace("Web App Foundation", html.escape(title))
         elif name in {"app/main.py", "tests/test_auth.py"}:
             content = content.replace('"Web App Foundation"', json.dumps(title, ensure_ascii=False))
+        if name == "tests/test_development_tasks.py":
+            # This assertion exercises the foundation's own deploy/app-init copy,
+            # which is intentionally not part of a generated application.
+            content = re.sub(
+                r"\ndef test_upgrade_source_url_is_provider_aware\(.*?(?=\ndef |\Z)",
+                "\n", content, flags=re.S)
         if name == "tests/test_auth.py":
             # Base acceptance rules differ from generated applications. Never copy
             # foundation-only release/workflow expectations into downstream tests.
@@ -334,6 +351,68 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def forge_remote(repository):
+    """Return the provider's Git remote URL for a repository."""
+    if _forge_provider() == "gitea":
+        parsed = urlsplit(_forge_api_base())
+        return f"{parsed.scheme}://{parsed.netloc}/{repository}.git"
+    return f"https://github.com/{repository}.git"
+
+
+def forge_web(repository):
+    if _forge_provider() == "gitea":
+        parsed = urlsplit(_forge_api_base())
+        return f"{parsed.scheme}://{parsed.netloc}/{repository}"
+    return f"https://github.com/{repository}"
+
+
+def forge_api(method, path, token, data=None, *, allow_missing=False):
+    """Call the configured forge API directly (no GitHub proxy for Gitea)."""
+    url = _forge_api_base() + path
+    headers = {"Accept": "application/json", "Authorization": "token " + token}
+    body = None
+    if data is not None:
+        body = json.dumps(data).encode()
+        headers["Content-Type"] = "application/json"
+    req = Request(url, data=body, headers=headers, method=method)
+    try:
+        with build_opener(ProxyHandler({})).open(req, timeout=20) as reply:
+            raw = reply.read()
+            return json.loads(raw) if raw else {}
+    except HTTPError:
+        if allow_missing:
+            return None
+        raise
+
+
+def forge_provider_identity(token):
+    data = forge_api("GET", "/user", token)
+    login = data.get("login") if isinstance(data, dict) else None
+    need(isinstance(login, str) and login, "无法读取代码平台当前账号")
+    return login
+
+
+def ensure_forge_repository(repository, token):
+    """Create a Gitea repository when the one-click target does not exist yet."""
+    if _forge_provider() != "gitea":
+        return
+    existing = forge_api("GET", "/repos/" + repository, token, allow_missing=True)
+    if existing is not None:
+        return
+    owner, name = repository.split("/", 1)
+    login = forge_provider_identity(token)
+    endpoint = "/user/repos" if login.lower() == owner.lower() else f"/orgs/{owner}/repos"
+    forge_api("POST", endpoint, token, {
+        "name": name, "private": True, "auto_init": False,
+        "default_branch": "main", "description": "应用基座初始化",
+    })
+    print(f"已创建代码平台仓库 {repository}", flush=True)
+
+
+def forge_issue_url(repository, number):
+    return f"{forge_web(repository)}/issues/{number}"
+
+
 def request(method, url, *, token=None, data=None, headers=None):
     request_headers = {"User-Agent": "application-initializer", **(headers or {})}
     if token:
@@ -464,6 +543,15 @@ def check_dependencies(install):
 LAUNCH_DAEMONS = Path("/Library/LaunchDaemons")
 
 
+def run_sudo(args):
+    """Interactive sudo by default; headless tests may provide a password."""
+    password = os.getenv("APP_INIT_SUDO_PASSWORD", "")
+    if password:
+        return subprocess.run(["/usr/bin/sudo", "-S", "-p", "", *args],
+                              input=password + "\n", text=True, check=False)
+    return subprocess.run(["sudo", *args], check=False)
+
+
 def install_job(root, label, args, *, interval=None, keepalive=False, watch=None):
     plist = LAUNCH_DAEMONS / f"{label}.plist"
     payload = {
@@ -497,14 +585,17 @@ def install_job(root, label, args, *, interval=None, keepalive=False, watch=None
         if active.returncode == 0:
             if not write_plist:
                 return
-            subprocess.run(["sudo", "launchctl", "bootout", f"system/{label}"], check=True)
+            installed = run_sudo(["launchctl", "bootout", f"system/{label}"])
+            need(installed.returncode == 0, "无法停止旧服务")
     if write_plist:
         with TemporaryDirectory() as directory:
             temporary = Path(directory) / "job.plist"
             temporary.write_bytes(expected)
-            subprocess.run(["sudo", "install", "-o", "root", "-g", "wheel", "-m", "644",
-                            temporary, plist], check=True)
-    subprocess.run(["sudo", "launchctl", "bootstrap", "system", plist], check=True)
+            installed = run_sudo(["install", "-o", "root", "-g", "wheel", "-m", "644",
+                                  str(temporary), str(plist)])
+            need(installed.returncode == 0, "无法安装系统服务配置")
+    bootstrapped = run_sudo(["launchctl", "bootstrap", "system", str(plist)])
+    need(bootstrapped.returncode == 0, "无法注册系统服务")
 
 
 def wait_for(description, check, timeout=120, *, error_log=None):
@@ -541,8 +632,10 @@ def public_request(method, url, *, data=None, headers=None):
         fields = {"Content-Type": "application/json", **(headers or {})}
         need(all("\r" not in v and "\n" not in v for v in fields.values()), "请求头格式异常")
         outgoing.write_text("".join(f"{k}: {v}\n" for k, v in fields.items()))
-        cmd = ["/usr/bin/curl", "--disable", "--silent", "--proto", "=https", "--max-time", "15",
-               "--dump-header", str(head), "--header", "@" + str(outgoing), "--request", method]
+        cmd = ["/usr/bin/curl", "--disable", "--silent", "--proto", "=https", "--max-time", "30",
+               "--retry", "3", "--retry-delay", "1", "--retry-all-errors",
+               "--noproxy", "*", "--dump-header", str(head), "--header", "@" + str(outgoing),
+               "--request", method]
         if data is not None:
             cmd += ["--data-binary", "@-"]
         response = subprocess.run([*cmd, url], input=json.dumps(data).encode() if data is not None else b"",
@@ -583,7 +676,7 @@ def verify_feedback(root, origin, headers, repository):
         feedback_id = int(receipt.read_text(encoding="utf-8"))
     else:
         result, _ = public_request("POST", f"{origin}/api/v1/feedback", headers=headers, data={
-            "category": "acceptance", "message": "应用初始化验收：检查 GitHub Issues 同步。",
+            "category": "acceptance", "message": "应用初始化验收：检查代码平台 Issues 同步。",
         })
         feedback_id = result["id"]
         receipt.write_text(str(feedback_id), encoding="utf-8")
@@ -599,8 +692,8 @@ def verify_feedback(root, origin, headers, repository):
                 return isinstance(synced, int) and synced > 0
         return False
 
-    wait_for("GitHub 反馈同步", check)
-    return f"https://github.com/{repository}/issues/{synced}"
+    wait_for("代码平台反馈同步", check)
+    return forge_issue_url(repository, synced)
 
 
 def deploy(root, meta, password, username, token, config):
@@ -613,13 +706,19 @@ def deploy(root, meta, password, username, token, config):
     env = {**os.environ, "APP_INIT_SYSTEM_SERVICE": "1", "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
            "GIT_TERMINAL_PROMPT": "0"}
     env.pop("SSH_AUTH_SOCK", None)
+    if _forge_provider() == "gitea":
+        env["NO_PROXY"] = "localhost,127.0.0.1,::1"
+        env["no_proxy"] = "localhost,127.0.0.1,::1"
     access = subprocess.run(["git", "-C", root, "ls-remote", "origin", f"refs/heads/{track}"],
                             env=env, capture_output=True, text=True)
     need(access.returncode == 0 and access.stdout,
          f"后台无法拉取 {track}，请检查仓库读权限和代理。HTTPS 模式的仓库令牌需要 Contents 读取权限")
     map_domain(config, domain, port)
     repository = meta["repository"]
-    request("GET", f"https://api.github.com/repos/{repository}/issues?per_page=1", token=token)
+    if _forge_provider() == "gitea":
+        forge_api("GET", "/repos/" + repository + "/issues?limit=1", token)
+    else:
+        request("GET", f"https://api.github.com/repos/{repository}/issues?per_page=1", token=token)
     logs = root / "logs"
     logs.mkdir(exist_ok=True)
     # Use an independent Unix socket directory with a short path.
@@ -655,6 +754,9 @@ def deploy(root, meta, password, username, token, config):
             "APP_ADMIN_PASSWORD_HASH": f"pbkdf2_sha256${rounds}${salt.hex()}${digest.hex()}",
             "APP_PUBLIC_ORIGIN": f"https://{domain}", "APP_COOKIE_SECURE": "true",
             "APP_ALLOW_LOCAL_DEV": "false", "APP_GITHUB_FEEDBACK_TOKEN": token,
+            "APP_FORGE_PROVIDER": _forge_provider(),
+            "APP_FORGE_BASE_URL": _forge_api_base(),
+            "APP_FORGE_TOKEN": token,
         })
 
     settings = root / ".env"
@@ -693,7 +795,12 @@ def verify_public(root, domain, sha, username, password, repository):
     try:
         issue = verify_feedback(root, origin, headers, repository)
     finally:
-        public_request("POST", f"{origin}/api/logout", data={}, headers=headers)
+        # Logout is best-effort; a slow first authenticated request must not
+        # turn a fully verified installation into a failed initialization.
+        try:
+            public_request("POST", f"{origin}/api/logout", data={}, headers=headers)
+        except RuntimeError:
+            pass
     print(f"PASS {origin} 登录、会话与运行 SHA {sha}；反馈验收 {issue}", flush=True)
 
 
@@ -900,6 +1007,7 @@ def main():
     parser.add_argument("--seed-only", action="store_true", help="仅在 GitHub 初始化仓库")
     parser.add_argument("--install-deps", action="store_true", help="用 Homebrew 安装缺失的部署依赖")
     parser.add_argument("--github-https", action="store_true", help="通过 GitHub 浏览器登录初始化仓库")
+    parser.add_argument("--gitea", action="store_true", help="使用本机 Gitea 初始化新应用")
     parser.add_argument("--host-preflight", action="store_true", help="只读检查当前宿主的平台、依赖及可用磁盘")
     parser.add_argument("--control-adapter", choices=["status", "plan", "record"], help="只运行隔离生命周期适配器")
     parser.add_argument("--plan", action="store_true", help="只读生成初始化计划与冲突检测，不写入")
@@ -907,8 +1015,11 @@ def main():
     parser.add_argument("--domain", help="计划模式正式域名（仅与 --plan 连用）")
     parser.add_argument("--title", help="计划模式应用显示名称（仅与 --plan 连用）")
     args = parser.parse_args()
+    if args.gitea:
+        os.environ.setdefault("APP_FORGE_PROVIDER", "gitea")
+        os.environ.setdefault("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
     if args.host_preflight:
-        if args.install_deps or args.seed_only or args.github_https or args.control_adapter or args.plan:
+        if args.install_deps or args.seed_only or args.github_https or args.gitea or args.control_adapter or args.plan:
             parser.error("--host-preflight must run alone")
         if args.repo or args.domain or args.title:
             parser.error("--repo/--domain/--title require --plan")
@@ -935,22 +1046,29 @@ def main():
         need(args.seed_only or (sys.platform == "darwin" and os.getuid() != 0), "完整初始化请用 macOS 的普通管理员账户运行")
         if not args.seed_only:
             check_dependencies(args.install_deps)
-        repo_name = input("GitHub 仓库 (owner/repo)：").strip()
+        interactive = sys.stdin.isatty()
+        def prompt(label, env_name, *, secret=False):
+            value = os.getenv(env_name, "")
+            if value:
+                return value
+            need(interactive, f"非交互初始化需要设置 {env_name}")
+            return getpass(label) if secret else input(label)
+        gitea = _forge_provider() == "gitea"
+        repo_name = prompt("代码平台仓库 (owner/repo)：" if gitea else "GitHub 仓库 (owner/repo)：", "APP_INIT_REPO").strip()
         need(re.fullmatch(REPO_PATTERN, repo_name), "仓库格式应为 owner/repo")
         repo_name = repo_name.lower()
         ssh_remote = f"git@github.com:{repo_name}.git"
         https_remote = f"https://github.com/{repo_name}.git"
+        remote = forge_remote(repo_name) if gitea else (https_remote if args.github_https else ssh_remote)
         root = application_directory(Path.home(), repo_name)
         apps = root.parent
         print(f"应用安装目录：{root}", flush=True)
         if root.exists():
-            remote = git(root, "remote", "get-url", "origin")
-            need(remote in (ssh_remote, https_remote), "本地应用仓库不匹配")
-        else:
-            remote = https_remote if args.github_https else ssh_remote
-            if args.github_https:
-                require_github_push(repo_name, args.install_deps)
-        domain = input("正式域名：").strip().lower()
+            existing_remote = git(root, "remote", "get-url", "origin")
+            need(existing_remote == remote, "本地应用仓库不匹配")
+        elif not args.seed_only and not gitea and args.github_https:
+            require_github_push(repo_name, args.install_deps)
+        domain = prompt("正式域名：", "APP_INIT_DOMAIN").strip().lower()
         need(re.fullmatch(DOMAIN_PATTERN, domain), "域名格式不正确")
         label = "com.appinit." + hashlib.sha256(repo_name.lower().encode()).hexdigest()[:12]
         title = repo_name.split("/")[1]
@@ -970,17 +1088,32 @@ def main():
         if not args.seed_only:
             config_path = Path.home() / ".config" / "app-init" / "cloudflare.json"
             config = load_cloudflare_config(config_path)
-            username = input("管理员用户名：").strip()
+            username = prompt("管理员用户名：", "APP_INIT_USERNAME").strip()
             need(0 < len(username) <= 128, "管理员用户名不能为空")
-            password = getpass("管理员密码（隐藏输入）：")
+            password = prompt("管理员密码（隐藏输入）：", "APP_INIT_PASSWORD", secret=True)
             need(12 <= len(password) <= 256, "密码须为 12–256 个字符")
-            permissions = "Issues 读写 + Contents 读取" if remote == https_remote else "Issues 读写"
-            token = getpass(f"目标仓库 GitHub Token（{permissions}，隐藏输入）：").strip()
+            if gitea:
+                token = (os.getenv("APP_FORGE_TOKEN", "").strip()
+                         or os.getenv("APP_GITHUB_FEEDBACK_TOKEN", "").strip()
+                         or prompt("目标仓库 Gitea Token（隐藏输入）：", "APP_INIT_TOKEN", secret=True)).strip()
+                need(re.fullmatch(r"[A-Za-z0-9_-]+", token), "仓库 Token 格式不正确")
+                os.environ["APP_FORGE_TOKEN"] = token
+                ensure_forge_repository(repo_name, token)
+                permissions = "仓库写权限 + Issues 读写"
+            else:
+                permissions = "Issues 读写 + Contents 读取" if remote == https_remote else "Issues 读写"
+                token = getpass(f"目标仓库 GitHub Token（{permissions}，隐藏输入）：").strip()
+                need(re.fullmatch(r"[A-Za-z0-9_-]+", token), "仓库 Token 格式不正确")
+        if args.seed_only and gitea:
+            token = (os.getenv("APP_FORGE_TOKEN", "").strip()
+                     or prompt("目标仓库 Gitea Token（隐藏输入）：", "APP_INIT_TOKEN", secret=True)).strip()
             need(re.fullmatch(r"[A-Za-z0-9_-]+", token), "仓库 Token 格式不正确")
+            os.environ["APP_FORGE_TOKEN"] = token
+            ensure_forge_repository(repo_name, token)
         with initialization_lock(apps / ".init-lock"):
             is_new_app = not root.exists()
             if is_new_app:
-                github_login = remote == https_remote
+                github_login = (not gitea) and remote == https_remote
                 refs = git(SOURCE, "ls-remote", remote, github_login=github_login)
                 port = find_port(18000 + int(label.rsplit(".", 1)[-1], 16) % 8000)
                 with TemporaryDirectory(prefix=".app-init-", dir=apps) as path:
@@ -995,9 +1128,11 @@ def main():
             need(git(root, "remote", "get-url", "origin") == remote, "本地应用仓库不匹配")
             configure_github_transport(root, remote)
             if args.seed_only:
-                print(f"已生成应用基座：https://github.com/{repo_name}")
+                print(f"已生成应用基座：{forge_web(repo_name)}")
             else:
-                if remote == https_remote:
+                if gitea:
+                    configure_service_git(root, repo_name, token, "")
+                elif remote == https_remote:
                     configure_service_git(root, repo_name, token, github_proxy_url())
                 sync_rollback_test_fix(root)
                 deploy(root, meta, password, username, token, config)

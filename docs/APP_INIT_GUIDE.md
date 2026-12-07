@@ -8,7 +8,9 @@ App-init 把一个空仓库初始化成独立运行、可登录、可反馈、�
 
 - 仅支持 macOS 原生宿主（Apple Silicon 与 Intel，标准 Homebrew 路径）；Linux 宿主延期，未交付。
 - 使用有管理权限的普通 macOS 用户运行，不要用 root 直接运行完整初始化。
-- 基座公开代码当前从 GitHub 获取；Gitea 为切换后的目标，尚未上线，见 [技术规范](APP_INIT_SPEC.md)。
+- **Gitea 单环境一键初始化已实现**：本机 Gitea 可自动创建空仓库、推送基座、安装本机服务、配置公网 HTTPS 并验证登录/反馈同步。
+- 双环境（独立 Preview/Main）、Gitea Actions Runner 自动开通、公共 Agent Service/通知服务自动接入仍待接线。
+- GitHub 路径保留用于历史迁移，不再是当前基座的主路径。
 
 ## 首次使用准备
 
@@ -26,16 +28,21 @@ App-init 把一个空仓库初始化成独立运行、可登录、可反馈、�
 把独立入口保存为 `~/bin/app-init` 后运行：
 
 ```bash
+# 本机 Gitea 新应用（推荐）
+bash ~/bin/app-init --gitea
+
+# 历史 GitHub 路径
 bash ~/bin/app-init
 ```
 
-入口先做网络与权限检查，再拉取基座并启动初始化。基座自身开发者也可以从本地副本运行内部入口：
+`--gitea` 入口检查本机 Gitea 可达后，提示输入有仓库写权限的 Gitea Token，拉取基座并启动初始化；新仓库由初始化器自动创建，不需要预先手工建仓库。
+
+基座开发者也可以从本地副本运行内部入口：
 
 ```bash
-bash deploy/app-init/app-init --install-deps
+APP_FORGE_PROVIDER=gitea APP_FORGE_BASE_URL=http://127.0.0.1:3000/api/v1 \
+APP_FORGE_TOKEN=... bash deploy/app-init/app-init --gitea
 ```
-
-内部入口默认使用 SSH 访问 GitHub；需要 HTTPS + 浏览器授权时追加 `--github-https`。
 
 ## 初始化交互与自动生成
 
