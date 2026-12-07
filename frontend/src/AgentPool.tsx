@@ -28,7 +28,7 @@ const environments = ['preview', 'main', 'standalone'].map(value => ({value}))
 const commandLabels: Record<string, string> = {
   capacity: '宿主并发', account: '账户额度', agent: '执行实例',
   application: '登记应用', authorization: '应用授权', source: '任务来源',
-  github_budget: 'GitHub 额度绑定',
+  github_budget: '接口凭据绑定',
 }
 const states: Record<string, string> = {
   pending: '待领取', leased: '执行中', completed: '已完成执行', failed: '执行失败', stopped: '已停止',
@@ -215,7 +215,7 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
           {title:'操作',render:(_,row)=><Button size="small" disabled={saving||!row.enrolled} onClick={()=>openEditor('authorization',{project:row.project,environment:row.environment,enabled:true},['project','environment'])}>授权实例</Button>},
         ]}/>
       </Card>
-      <Card title="任务来源" size="small" extra={<Space wrap><Button disabled={saving} onClick={()=>openEditor('github_budget')}>GitHub 额度绑定</Button><Button disabled={saving} onClick={()=>openEditor('source')}>添加来源</Button></Space>}>
+      <Card title="任务来源" size="small" extra={<Space wrap><Button disabled={saving} onClick={()=>openEditor('github_budget')}>接口凭据绑定</Button><Button disabled={saving} onClick={()=>openEditor('source')}>添加来源</Button></Space>}>
         <Table<Source> size="small" rowKey={row=>[row.project,row.environment,row.id].join('/')} scroll={{x:760}} dataSource={pool.sources} pagination={false} columns={[
           {title:'应用 / 环境',render:(_,row)=>[row.project,row.environment].join(' / ')},{title:'来源',dataIndex:'id'},{title:'类型',dataIndex:'kind'},{title:'地址',dataIndex:'location'},{title:'领取范围',dataIndex:'scope'},
           {title:'操作',render:(_,row)=><Button size="small" disabled={saving||!row.project||!row.environment} onClick={()=>openEditor('source',{project:row.project,environment:row.environment,source:row.id,kind:row.kind,location:row.location,scope:row.scope},['project','environment','source'])}>编辑</Button>},
@@ -239,10 +239,10 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
         {['source', 'authorization', 'application', 'github_budget'].includes(command) && scope}
         {command === 'github_budget' && <>
           <Form.Item name="consumer" label="调用方" rules={[{required:true}]}><Select options={['source','feedback','core','delivery','upgrade','macci'].map(value => ({value}))}/></Form.Item>
-          {field('subject', 'GitHub 额度主体')}
+          {field('subject', '接口凭据主体')}
           <Form.Item name="reserve" label="为交付预留的请求" rules={[{required:true}]}><InputNumber min={0} max={1000}/></Form.Item>
         </>}
-        {command === 'application' && field('repository', 'GitHub 仓库')}
+        {command === 'application' && field('repository', 'Gitea 仓库')}
         {command === 'authorization' && <Form.Item name="agent" label="实例" rules={[{required: true}]}>
           <Select disabled={editor.locked.includes('agent')} options={pool.agents.map(agent => ({value: agent.id, label: agent.id + (agent.enabled ? ' · 启用' : ' · 停用')}))} />
         </Form.Item>}
@@ -345,10 +345,10 @@ export function GitHubBudget({load}: {load: (signal: AbortSignal) => Promise<Bud
   return <Space direction="vertical" style={{width:'100%'}}>
     {unavailable && <Alert type="warning" message={state ? '额度状态暂不可用，显示最近记录' : '共享额度状态暂不可用'}/>}
     {!unavailable && state?.runtime === 'disabled' && <Alert type="warning" message="当前 Web 进程未启用共享额度"/>}
-    {!unavailable && state?.runtime === 'unbound' && <Alert type="warning" message={`当前 Web 调用缺少额度绑定（${state.missing?.join('、')}），相关 GitHub 请求会延后`}/>}
-    {!unavailable && state?.runtime === 'unavailable' && <Alert type="warning" message="当前 Web 进程无法核验额度配置，相关 GitHub 请求会延后"/>}
+    {!unavailable && state?.runtime === 'unbound' && <Alert type="warning" message={`当前 Web 调用缺少额度绑定（${state.missing?.join('、')}），相关 Gitea 请求会延后`}/>}
+    {!unavailable && state?.runtime === 'unavailable' && <Alert type="warning" message="当前 Web 进程无法核验额度配置，相关 Gitea 请求会延后"/>}
     {!unavailable && state?.runtime === 'enabled' && <Typography.Text type="success">当前 Web 进程已启用共享额度</Typography.Text>}
-    {!state?.windows.length && !unavailable && <Typography.Text type="secondary">当前实例暂无已登记的 GitHub 额度</Typography.Text>}
+    {!state?.windows.length && !unavailable && <Typography.Text type="secondary">当前实例暂无已登记的 接口凭据</Typography.Text>}
     {!!state?.windows.length && <Table<BudgetWindow> size="small" pagination={false} dataSource={state.windows}
       rowKey={row => [row.project,row.environment,row.consumer,row.bucket].join('/')} columns={[
         {title:'调用方', render: (_, row) => [row.project,row.consumer].filter(Boolean).join(' · ')},

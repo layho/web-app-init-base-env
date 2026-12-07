@@ -102,7 +102,7 @@ const labels: Record<string, string> = {
   rollback: '发布失败，已尝试回退',
   rollback_ok: '回滚后服务已恢复',
   rollback_failed: '回滚后服务未恢复',
-  feedback_ok: '反馈已同步到 GitHub',
+  feedback_ok: '反馈已同步到 Gitea',
   feedback_failed: '反馈同步失败',
 }
 
@@ -372,7 +372,7 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
           <Descriptions size="small" column={1} items={[{key:'test',label:'测试记录',children:selectedRow.update?.test_state==='success'?<Tag color="success">已报告通过</Tag>:selectedRow.update?.test_state==='failure'?<Tag color="error">失败</Tag>:'尚无匹配记录'},{key:'deployment',label:'本机部署',children:(data.deployments??[]).some(e=>e.sha===selectedRow.sha&&['update_ok','install_ok'].includes(e.code))?'本机健康检查通过':'未取得部署成功记录'}]}/>
           <Typography.Paragraph style={{margin:'8px 0 0'}}>请按本次 PR 的实际改动逐项验收。测试记录仅供查看，正式验收仍重新核验候选证据。</Typography.Paragraph>
         </Card></>}
-        {selected&&<><Card size="small" title="版本历史说明"><Typography.Paragraph>{selected.summary}</Typography.Paragraph><List size="small" dataSource={selected.changes??[]} renderItem={change=><List.Item>{change}</List.Item>}/></Card><Card size="small" title="测试与验收说明">{selected.validation_steps?.length?<ol>{selected.validation_steps.map((step,i)=><li key={i}>{step}</li>)}</ol>:null}<Typography.Paragraph>{selected.validation_note||selected.validation||'暂无验收说明'}</Typography.Paragraph>{safeReference(selected.reference_url)&&<Typography.Link href={safeReference(selected.reference_url)} target="_blank" rel="noreferrer">{safeReference(selected.reference_url)?.startsWith('https://github.com/') ? '查看 GitHub 记录' : '查看代码平台记录'}</Typography.Link>}</Card></>}
+        {selected&&<><Card size="small" title="版本历史说明"><Typography.Paragraph>{selected.summary}</Typography.Paragraph><List size="small" dataSource={selected.changes??[]} renderItem={change=><List.Item>{change}</List.Item>}/></Card><Card size="small" title="测试与验收说明">{selected.validation_steps?.length?<ol>{selected.validation_steps.map((step,i)=><li key={i}>{step}</li>)}</ol>:null}<Typography.Paragraph>{selected.validation_note||selected.validation||'暂无验收说明'}</Typography.Paragraph>{safeReference(selected.reference_url)&&<Typography.Link href={safeReference(selected.reference_url)} target="_blank" rel="noreferrer">{safeReference(selected.reference_url)?.startsWith('https://github.com/') ? '查看代码平台记录' : '查看代码平台记录'}</Typography.Link>}</Card></>}
         {selectedRow.sha&&<Card size="small" title="关联部署记录"><OperationTable records={(data?.deployments??[]).filter(row=>row.sha===selectedRow.sha)} loading={loading} onDetails={setDeployment}/></Card>}
       </Flex>}
     </Drawer>
@@ -388,7 +388,7 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
 }
 
 export function diagnosticCategory(code: string) {
-  if (/^feedback_/.test(code)) return 'GitHub / 反馈'
+  if (/^feedback_/.test(code)) return 'Gitea / 反馈'
   if (/test|build|compile/.test(code)) return '测试与构建'
   if (/rollback|restart|update_|install_/.test(code)) return '部署与恢复'
   if (/schema|startup|frontend/.test(code)) return '运行环境'
@@ -430,7 +430,7 @@ export function SystemLogPage({ data, loading, onRefresh, onOpenTasks }: Refresh
     <Card title="系统事件" extra={<Button onClick={onRefresh} loading={loading}>刷新</Button>}>
       <Space wrap style={{marginBottom:12}}>
         <Input.Search allowClear value={query} onChange={event=>setQuery(event.target.value)} placeholder="搜索事件、原因、SHA" style={{width:'min(260px,100%)'}} />
-        <Select value={category} onChange={setCategory} style={{minWidth:140}} options={['all','GitHub / 反馈','测试与构建','部署与恢复','运行环境','其他'].map(value=>({value,label:value==='all'?'全部类别':value}))}/>
+        <Select value={category} onChange={setCategory} style={{minWidth:140}} options={['all','Gitea / 反馈','测试与构建','部署与恢复','运行环境','其他'].map(value=>({value,label:value==='all'?'全部类别':value}))}/>
         <Select value={severity} onChange={setSeverity} style={{minWidth:120}} options={[{value:'all',label:'全部级别'},{value:'error',label:'失败'},{value:'warning',label:'警告'},{value:'success',label:'成功'},{value:'info',label:'信息'}]}/>
         <Typography.Text type="secondary">{filtered.length} / {events.length} 条</Typography.Text>
       </Space>

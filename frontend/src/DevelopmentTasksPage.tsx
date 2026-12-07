@@ -399,7 +399,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
   const recentPRs=[...(data?.pr_tracking?.prs??[])].filter(p=>Number.isFinite(Date.parse(p.test.finished_at??''))).sort((a,b)=>Date.parse(b.test.finished_at!)-Date.parse(a.test.finished_at!))
   const recentWindow=recentPRs.filter(p=>{const age=Date.now()-Date.parse(p.test.finished_at!);return age>=0&&age<=7*24*60*60*1000})
   const tasks = <Flex vertical gap={8} className="task-dashboard">
-      {cooling && retryAt && <Alert type="warning" showIcon message="GitHub API 冷却中，继续显示最近记录" description={'预计 ' + new Date(retryAt * 1000).toLocaleString() + ' 自动恢复同步'}/>}
+      {cooling && retryAt && <Alert type="warning" showIcon message="Gitea API 冷却中，继续显示最近记录" description={'预计 ' + new Date(retryAt * 1000).toLocaleString() + ' 自动恢复同步'}/>}
       {activeSync?.state==='failed'&&<Alert type="error" showIcon message="活跃任务同步失败 · 保留已有记录" description={activeSync.reason??'原因未记录'} action={<Button size="small" disabled={cooling} onClick={onRefresh}>重试同步</Button>}/>}
       {(sync?.state==='failed'||sync?.state==='interrupted')&&<Alert type="error" showIcon message="历史任务同步失败 · 保留已有记录" description={sync.reason??'同步中断，原因未记录'} action={<Button size="small" disabled={cooling} onClick={onRefresh}>重试同步</Button>}/>}
       <Drawer title="同步及异常诊断" open={diagnosticsOpen} onClose={()=>setDiagnosticsOpen(false)} width="min(460px,100vw)">
@@ -407,9 +407,9 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
       {sync && sync.state !== 'unknown' && <Alert showIcon
         type={sync.state === 'failed' || sync.state === 'interrupted' ? 'warning' : sync.state === 'success' ? 'success' : 'info'}
         message={syncing ? '后台同步中 · 可继续操作' : sync.state === 'success' ? '最近同步成功' : '同步未完成 · 保留已有记录'}
-        description={`阶段：${sync.phase ?? '等待领取'}；GitHub 请求：${sync.requests ?? 0}；耗时：${sync.elapsed_seconds ?? 0}秒${sync.reason ? '；原因：' + sync.reason : ''}`}/>}
+        description={`阶段：${sync.phase ?? '等待领取'}；Gitea 请求：${sync.requests ?? 0}；耗时：${sync.elapsed_seconds ?? 0}秒${sync.reason ? '；原因：' + sync.reason : ''}`}/>}
 
-      {sync?.token_health && Object.keys(sync.token_health).length > 0 && <Card size="small" className="task-health" title={<Button type="text" onClick={()=>setHealthOpen(!healthOpen)} aria-expanded={healthOpen || healthBad}>GitHub Token 健康检测 · {healthBad ? "存在异常" : sync?.token_health_checked_at ? "上次只读检测通过" : "历史检测记录"} {healthOpen || healthBad ? "▾" : "▸"}</Button>}>
+      {sync?.token_health && Object.keys(sync.token_health).length > 0 && <Card size="small" className="task-health" title={<Button type="text" onClick={()=>setHealthOpen(!healthOpen)} aria-expanded={healthOpen || healthBad}>Gitea 凭据健康检测 · {healthBad ? "存在异常" : sync?.token_health_checked_at ? "上次只读检测通过" : "历史检测记录"} {healthOpen || healthBad ? "▾" : "▸"}</Button>}>
         {(healthOpen || healthBad) && <>
         <Descriptions size="small" column={1} items={Object.entries(sync.token_health).map(([key, item])=>({
           key, label: ({identity:'REST 身份',rate_limit:'API 额度',repository:'仓库读取权限',graphql:'GraphQL 读取',issues:'Issues 接口',pulls:'Pull Requests 接口'} as Record<string,string>)[key] ?? key,
