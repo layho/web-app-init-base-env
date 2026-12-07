@@ -7,6 +7,34 @@ import pytest
 from scripts import activate_gitea as switch
 
 
+@pytest.mark.parametrize("drift", [None, "missing", "extra", "duplicate", "label", "offline", "disabled", "paged"])
+def test_repository_actions_roster_is_exact(drift):
+    expected = [
+        {"id": 4, "labels": [{"id": 0, "name": "v080-ci-container", "type": "custom"}]},
+        {"id": 6, "labels": [{"id": 0, "name": "v080-ci-offline", "type": "custom"}]},
+    ]
+    entries = [dict(row, status="online", disabled=False) for row in reversed(expected)]
+    if drift == "missing":
+        entries.pop()
+    elif drift == "extra":
+        entries.append(dict(entries[0], id=7))
+    elif drift == "duplicate":
+        entries[0]["id"] = 4
+    elif drift == "label":
+        entries[0]["labels"] = [{"name": "host"}]
+    elif drift == "offline":
+        entries[0]["status"] = "offline"
+    elif drift == "disabled":
+        entries[0]["disabled"] = True
+    response = {"runners": entries, "total_count": len(entries) + (drift == "paged")}
+    runners = switch.approved_runners({"actions_runners": expected})
+    if drift is None:
+        switch.verify_runners(runners, response)
+    else:
+        with pytest.raises(switch.Refused):
+            switch.verify_runners(runners, response)
+
+
 class Host:
     def __init__(self, files, fail):
         self.files = files
