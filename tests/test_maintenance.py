@@ -112,6 +112,8 @@ def test_serve_request_refusal_is_audited(tmp_path, monkeypatch):
 
 
 def test_dispatch_uses_fixed_registry_only(tmp_path, monkeypatch):
+    # CI containers have no local operator account; act as the fixture user.
+    monkeypatch.setattr(m, "_operator_uid", lambda: os.getuid())
     root = tmp_path / "state"
     make_policy(root, uids=[501])
     with pytest.raises(m.MaintenanceError, match="not in the restart whitelist"):
@@ -128,6 +130,7 @@ def test_dispatch_uses_fixed_registry_only(tmp_path, monkeypatch):
 
 
 def test_socket_roundtrip_identity_and_policy(tmp_path, monkeypatch):
+    monkeypatch.setattr(m, "_operator_uid", lambda: os.getuid())
     root = tmp_path / "state"
     make_policy(root, uids=[os.getuid()])
     # Unix socket paths are limited to ~104 bytes; deep pytest tmp dirs break
