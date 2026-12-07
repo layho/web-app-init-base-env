@@ -56,6 +56,27 @@ def enabled():
     return target() is not None
 
 
+def forge_web_root():
+    from app import release_acceptance
+    base = release_acceptance.forge_base().rstrip("/")
+    if base == "https://api.github.com":
+        return "https://github.com/"
+    if base.endswith("/api/v1"):
+        return base[:-len("/api/v1")].rstrip("/") + "/"
+    return base.rstrip("/") + "/"
+
+
+def sanitize_snapshot(data):
+    """Drop cached rows that belong to another forge (GitHub-era leftovers)."""
+    from app import release_acceptance
+    if release_acceptance.forge_provider() != "gitea" or not isinstance(data, dict):
+        return data
+    root = forge_web_root()
+    prs = [row for row in data.get("prs", [])
+           if isinstance(row, dict) and str(row.get("url", "")).startswith(root)]
+    return {**data, "prs": prs}
+
+
 def forge_pull_url(repo, number):
     from app import release_acceptance
     base = release_acceptance.forge_base().rstrip("/")
