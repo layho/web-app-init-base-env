@@ -70,7 +70,7 @@ RESERVED_SHA256 = {
     "deploy/app-init/app_init.py": "2e74d98f4b7d4d56557567c08f3fde4867715309599de93a0fc598f249f1a2ff",
     "deploy/app-init/upgrade_plan.py": "b68ec6d46dadd6996e82e7e5dabef9496e36569466e5c69c7d92a410ca949dd5",
     "deploy/app-init/upgrade_pr.py": "00995d827bd6630c153ed0ce1fe0125ea5bd9e90a94340eb876a84001cb4d02f",
-    "deploy/app-init/upgrade_scheduler.py": "a7c174e64c9611109fd08fb2f934acc58297419cf5197bed4255d0f750388bd8",
+    "deploy/app-init/upgrade_scheduler.py": "d50c19b99873d2b6083ed70e24640f29094c18976e7d7fc0a08ce7a9769d334c",
     "deploy/app-init/upgrade_auto_merge.py": "295f0b277e2d523b58fa5da641e1e226e0bfea72e85e96d1f4db7942f85f270e",
     "deploy/app-init/upgrade_runtime_auto.py": "7c32c3502ecd5f7691c79964759437c8b72e34e2e3d1e5b71e8d342257deffbe",
     # Reviewed W09-A protected maintenance service entry point.
