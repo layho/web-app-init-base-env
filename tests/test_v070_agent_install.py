@@ -402,3 +402,17 @@ def test_codex_repin_preserves_config_and_rejects_ambiguous_pin():
         retarget_codex_launcher(original + original, old, new)
     with pytest.raises(ValueError, match="does not pin"):
         retarget_codex_launcher(original, new, old)
+
+
+def test_pre_quota_generation_is_verifiable(monkeypatch, tmp_path):
+    """A validated generation created before the quota module existed keeps a
+    verifiable identity through the reduced historical inventory."""
+    import importlib.util
+    from pathlib import Path
+    source = Path(__file__).resolve().parents[1] / "deploy/agent_service/install.py"
+    spec = importlib.util.spec_from_file_location("agent_install_pre_quota", source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.QUOTA_MODULE in module.FILES
+    assert module.QUOTA_MODULE not in module.PRE_QUOTA_FILES
+    assert set(module.FILES) - set(module.PRE_QUOTA_FILES) == {module.QUOTA_MODULE}
