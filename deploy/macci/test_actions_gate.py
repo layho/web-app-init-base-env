@@ -63,6 +63,16 @@ def test_pin_is_a_sha256():
     assert all(character in "0123456789abcdef" for character in m.TRUSTED_WORKFLOW_SHA256)
 
 
+def test_formal_delivery_workflow_is_the_trusted_bytes():
+    raw = (Path(__file__).resolve().parents[2] / ".gitea/workflows/delivery-ci.yml").read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == m.TRUSTED_WORKFLOW_SHA256
+    text = raw.decode()
+    assert "delivery-ci/exact-candidate" in text
+    assert "GITHUB_BASE_REF" in text and "GITHUB_HEAD_REF" in text
+    assert "deterministic_merge" in text
+    assert "delivery-base" not in text and "c4-macci-full" not in text
+
+
 def test_github_gate_stays_closed_without_the_isolated_opt_in(monkeypatch):
     monkeypatch.delenv("MACCI_FORGE_API", raising=False)
     monkeypatch.delenv("MACCI_ISOLATED_REPO", raising=False)
