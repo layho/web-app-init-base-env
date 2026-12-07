@@ -224,12 +224,20 @@ def test_api_and_publisher_follow_the_selected_loopback(monkeypatch):
                       {"state": "success"}) == {"sent": True}
     import merge_preview
     import publish_main
+    with pytest.raises(ValueError):
+        merge_preview.api("local-token", "/pulls/7")
+    with pytest.raises(ValueError):
+        publish_main.write_api("local-token", "/issues/7/comments", "POST", {"body": "ok"})
+    monkeypatch.setenv("MACCI_ISOLATED_REPO", merge_preview.FOUNDATION_REPO)
     assert merge_preview.api("local-token", "/pulls/7") == {"sent": True}
     assert publish_main.write_api("local-token", "/issues/7/comments", "POST", {"body": "ok"}) == {"sent": True}
+    monkeypatch.setenv("MACCI_ISOLATED_REPO", merge_preview.ISOLATED_REPO)
+    assert merge_preview.api("local-token", "/pulls/8") == {"sent": True}
     assert calls[0][0].endswith("/statuses/" + "a" * 40)
     assert calls[0][1] == {"state": "success"}
-    assert calls[1][0] == "/repos/" + merge_preview.REPO + "/pulls/7"
-    assert calls[2] == ("/repos/" + merge_preview.REPO + "/issues/7/comments", {"body": "ok"}, "POST")
+    assert calls[1][0] == "/repos/" + merge_preview.FOUNDATION_REPO + "/pulls/7"
+    assert calls[2] == ("/repos/" + merge_preview.FOUNDATION_REPO + "/issues/7/comments", {"body": "ok"}, "POST")
+    assert calls[3][0] == "/repos/" + merge_preview.ISOLATED_REPO + "/pulls/8"
 
 
 def _gitea_token():

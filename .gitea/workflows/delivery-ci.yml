@@ -1,0 +1,93 @@
+name: delivery-ci
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  exact-candidate:
+    runs-on: host
+    timeout-minutes: 45
+    steps:
+      - name: Bind the actual PR head/base (trusted forge read)
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "${TOKEN:-}"
+          test -n "${GITHUB_BASE_REF:-}" && test -n "${GITHUB_HEAD_REF:-}"
+          owner="${GITHUB_REPOSITORY%%/*}"
+          base_repo="http://127.0.0.1:3000/${GITHUB_REPOSITORY}.git"
+          rm -rf "$RUNNER_TEMP/ci" && mkdir -p "$RUNNER_TEMP/ci"
+          git init -q --bare "$RUNNER_TEMP/ci/repo.git"
+          git -C "$RUNNER_TEMP/ci/repo.git" config http.extraHeader "Authorization: token ${TOKEN}"
+          git -C "$RUNNER_TEMP/ci/repo.git" fetch -q --no-tags "$base_repo" \
+            "+refs/heads/${GITHUB_BASE_REF}:refs/ci/base" \
+            "+refs/heads/${GITHUB_HEAD_REF}:refs/ci/head"
+          BASE_SHA=$(git -C "$RUNNER_TEMP/ci/repo.git" rev-parse refs/ci/base)
+          HEAD_SHA=$(git -C "$RUNNER_TEMP/ci/repo.git" rev-parse refs/ci/head)
+          test "$HEAD_SHA" = "$GITHUB_SHA" || { echo "PR head drifted from the event"; exit 1; }
+          echo "head=$HEAD_SHA base=$BASE_SHA"
+          echo "HEAD_SHA=$HEAD_SHA" >> "$GITHUB_ENV"
+          echo "BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
+      - name: Compose the deterministic merge with the trusted base code
+        run: |
+          set -euo pipefail
+          git -C "$RUNNER_TEMP/ci/repo.git" worktree add -q "$RUNNER_TEMP/ci/base" refs/ci/base
+          git -C "$RUNNER_TEMP/ci/repo.git" worktree add -q "$RUNNER_TEMP/ci/head" refs/ci/head
+          python3 - "$RUNNER_TEMP/ci" "$BASE_SHA" "$HEAD_SHA" <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, sys.argv[1] + "/base")
+          from deploy.macci import merge_refresh
+          folder = sys.argv[1] + "/repo.git"
+          merge = merge_refresh.deterministic_merge(folder, sys.argv[2], sys.argv[3])
+          if not merge:
+              print("the exact candidate pair does not merge cleanly")
+              sys.exit(1)
+          tree = subprocess.check_output(
+              ["git", "-C", folder, "rev-parse", merge + "^{tree}"], text=True).strip()
+          print(f"merge={merge} tree={tree}")
+          open(sys.argv[1] + "/quad.env", "w").write(f"MERGE_SHA={merge}\nTREE={tree}\n")
+          PY
+          . "$RUNNER_TEMP/ci/quad.env"
+          echo "MERGE_SHA=$MERGE_SHA" >> "$GITHUB_ENV"
+          echo "TREE=$TREE" >> "$GITHUB_ENV"
+      - name: Build the candidate image from the candidate Dockerfile (docker boundary)
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/ci/context" && mkdir -p "$RUNNER_TEMP/ci/context"
+          git -C "$RUNNER_TEMP/ci/repo.git" archive --format=tar "$MERGE_SHA" | tar -x -C "$RUNNER_TEMP/ci/context"
+          python3 - "$RUNNER_TEMP/ci/context" <<'PY'
+          import ast, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          tree = ast.parse((root / "deploy/macci/runner.py").read_text())
+          value = None
+          for node in tree.body:
+              if isinstance(node, ast.Assign) and any(
+                      isinstance(t, ast.Name) and t.id == "DOCKERFILE" for t in node.targets):
+                  value = ast.literal_eval(node.value)
+          assert value, "candidate Dockerfile definition missing"
+          (root / "Dockerfile").write_text(value)
+          PY
+          docker build --network host -f "$RUNNER_TEMP/ci/context/Dockerfile" \
+            -t "delivery-ci:${TREE}" "$RUNNER_TEMP/ci/context"
+      - name: Offline full test on the exact candidate tree
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --pids-limit 256 --memory 3g --cpus 2 \
+            -e DATABASE_URL=sqlite:////tmp/macmini-ci.sqlite3 \
+            "delivery-ci:${TREE}"
+      - name: Publish trusted test status bound to the run/job/quad
+        if: always()
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          conclusion="${{ job.status }}"
+          state=$([ "$conclusion" = "success" ] && echo success || echo failure)
+          description="run=${GITHUB_RUN_ID} job=${GITHUB_JOB} head=${HEAD_SHA:-none} base=${BASE_SHA:-none} merge=${MERGE_SHA:-none} tree=${TREE:-none}"
+          summary=$(python3 -c 'import json,sys; print(json.dumps({"state":sys.argv[1],"context":"delivery-ci/exact-candidate","description":sys.argv[2][:400]}))' "$state" "$description")
+          curl -sf -X POST -H "Authorization: token ${TOKEN}" -H "Content-Type: application/json" \
+            "http://127.0.0.1:3000/api/v1/repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}" \
+            -d "$summary"

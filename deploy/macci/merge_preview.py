@@ -32,8 +32,16 @@ REMOTE = "git@github.com:layho/web-app-init-base-env.git"
 # launchd sets neither variable. The repository and origin cannot be redirected.
 ISOLATED_ORIGIN = "http://127.0.0.1:3000"
 ISOLATED_REPO = "layho/v080-gitea-contract-test"
+FOUNDATION_REPO = "layho/web-app-init-base-env"
+# Production Gitea never reads the GitHub credential. Missing file blocks.
+GITEA_TOKEN = Path.home() / ".config/v080-gitea/token"
 ISOLATED_PREVIEW_DEFAULT = "c4-macci-full-base"
 ISOLATED_MAIN_DEFAULT = "c4-macci-full-main"
+# Explicit loopback repos only. The foundation repo uses its real branch names.
+_ISOLATED_REPOS = {
+    ISOLATED_REPO: (ISOLATED_PREVIEW_DEFAULT, ISOLATED_MAIN_DEFAULT),
+    FOUNDATION_REPO: ("preview", "main"),
+}
 ACTIONS_CONTEXT = "delivery-ci/exact-candidate"
 ACTIONS_JOB = "exact-candidate"
 # sha256 of the delivery-ci.yml that produced isolated Actions run 25.
@@ -71,18 +79,57 @@ def _safe_ref(value):
             and not value.endswith(".lock"))
 
 
-def isolated_drill():
-    """True only for Codex's loopback contract repo. Any other origin stays closed."""
-    if os.environ.get("MACCI_FORGE_API", "") != ISOLATED_ORIGIN:
-        return False
-    if os.environ.get("MACCI_ISOLATED_REPO", "") != ISOLATED_REPO:
-        return False
+def isolated_repo():
+    repo = os.environ.get("MACCI_ISOLATED_REPO", "")
+    if repo not in _ISOLATED_REPOS:
+        return None
+    return repo
+
+
+def forge_mode():
+    """Return github, isolated, or foundation. A partial pair raises before any write."""
+    api = os.environ.get("MACCI_FORGE_API", "")
+    repo = os.environ.get("MACCI_ISOLATED_REPO", "")
+    if api == "" and repo == "":
+        return "github"
+    if api != ISOLATED_ORIGIN or repo not in _ISOLATED_REPOS:
+        raise ValueError("incomplete forge configuration")
     try:
         from runner import forge_target
         kind, origin = forge_target()
-    except (ImportError, ValueError, OSError):
+    except (ImportError, ValueError, OSError) as exc:
+        raise ValueError("incomplete forge configuration") from exc
+    if kind != "gitea" or origin != ISOLATED_ORIGIN + "/api/v1":
+        raise ValueError("incomplete forge configuration")
+    if repo == FOUNDATION_REPO:
+        preview = os.environ.get("MACCI_ISOLATED_PREVIEW", "")
+        main_ref = os.environ.get("MACCI_ISOLATED_MAIN", "")
+        if preview not in {"", "preview"} or main_ref not in {"", "main"}:
+            raise ValueError("foundation ref is fixed")
+        return "foundation"
+    return "isolated"
+
+
+def isolated_drill():
+    """True only for the contract fixture. The production repository is not this drill."""
+    try:
+        return forge_mode() == "isolated"
+    except ValueError:
         return False
-    return kind == "gitea" and origin == ISOLATED_ORIGIN + "/api/v1"
+
+
+def foundation_gitea():
+    try:
+        return forge_mode() == "foundation"
+    except ValueError:
+        return False
+
+
+def gitea_transport():
+    try:
+        return forge_mode() in {"isolated", "foundation"}
+    except ValueError:
+        return False
 
 
 def _isolated_ref(env_name, default):
@@ -96,21 +143,24 @@ def branch_name(name):
     """GitHub keeps main and preview. The isolated drill maps those roles onto its refs."""
     if name not in {"main", "preview"}:
         raise ValueError("Unexpected branch")
-    if not isolated_drill():
+    if forge_mode() != "isolated":
         return name
+    preview_default, main_default = _ISOLATED_REPOS[ISOLATED_REPO]
     if name == "preview":
-        return _isolated_ref("MACCI_ISOLATED_PREVIEW", ISOLATED_PREVIEW_DEFAULT)
-    return _isolated_ref("MACCI_ISOLATED_MAIN", ISOLATED_MAIN_DEFAULT)
+        return _isolated_ref("MACCI_ISOLATED_PREVIEW", preview_default)
+    return _isolated_ref("MACCI_ISOLATED_MAIN", main_default)
 
 
 def active_repo():
-    return ISOLATED_REPO if isolated_drill() else REPO
+    if forge_mode() == "github":
+        return REPO
+    return isolated_repo()
 
 
 def remote_url():
-    if isolated_drill():
-        return ISOLATED_ORIGIN + "/" + ISOLATED_REPO + ".git"
-    return REMOTE
+    if forge_mode() == "github":
+        return REMOTE
+    return ISOLATED_ORIGIN + "/" + isolated_repo() + ".git"
 
 
 def target_ref():
@@ -229,10 +279,9 @@ def _sibling(name):
 
 
 def api(token, path):
-    from runner import forge_target, gitea_api
-    kind, origin = forge_target()
-    if kind == "gitea":
-        return gitea_api(token, origin, "/repos/" + active_repo() + path)
+    from runner import gitea_api
+    if forge_mode() != "github":
+        return gitea_api(token, ISOLATED_ORIGIN + "/api/v1", "/repos/" + active_repo() + path)
     url = "https://api.github.com/repos/" + REPO + path
     headers = {"Authorization": "Bearer " + token,
                "Accept": "application/vnd.github+json", "User-Agent": "macci-preview-merge"}
@@ -277,20 +326,24 @@ def _same_repo(pr, repo):
 
 def _isolated_eligible(pr):
     """Gitea omits GitHub merge and association fields. Do not treat that as owner proof."""
-    if not isolated_drill() or not isinstance(pr, dict):
+    if not gitea_transport() or not isinstance(pr, dict):
         return False
     preview = branch_name("preview")
     return (pr.get("state") == "open" and pr.get("draft") is False
             and pr.get("mergeable") is True
             and (pr.get("user") or {}).get("login") == OWNER
             and (pr.get("base") or {}).get("ref") == preview
-            and _same_repo(pr, ISOLATED_REPO)
+            and _same_repo(pr, active_repo())
             and type(pr.get("number")) is int and pr["number"] > 0
             and all(valid((pr.get(side) or {}).get("sha")) for side in ("head", "base")))
 
 
 def eligible(pr):
-    if isolated_drill():
+    try:
+        mode = forge_mode()
+    except ValueError:
+        return False
+    if mode != "github":
         return _isolated_eligible(pr)
     return (pr.get("state") == "open" and not pr.get("draft")
             and pr.get("mergeable") is True and pr.get("mergeable_state") in {"clean", "unstable"}
@@ -510,7 +563,7 @@ def _trusted_actions_run(token, run_id, head):
 
 def actions_receipt_reason(statuses, head, base, merge, tree, token):
     """Accept only the newest exact Actions status, then re-read the run and workflow bytes."""
-    if not isolated_drill():
+    if not gitea_transport():
         return "actions_receipt_missing"
     if not all(valid(value) for value in (head, base, merge, tree)):
         return "test_candidate_invalid"
@@ -575,7 +628,7 @@ def _isolated_pr_integrated(token, candidate, head):
             continue
         if (pr.get("head") or {}).get("sha") != head or (pr.get("base") or {}).get("ref") != preview:
             continue
-        if not _same_repo(pr, ISOLATED_REPO):
+        if not _same_repo(pr, active_repo()):
             continue
         if pr.get("state") == "closed" and pr.get("merged") is not True:
             continue
@@ -589,7 +642,7 @@ def _isolated_pr_integrated(token, candidate, head):
 
 def isolated_publish_evidence(token, data):
     """Re-check the isolated candidate after Preview holds it. A status claim is not enough."""
-    if not isolated_drill():
+    if not gitea_transport():
         return False
     candidate = data["candidate_sha"]
     parents = [data["test_base"], data["test_head"]]
@@ -974,7 +1027,7 @@ def gate_block(number, reason):
 
 
 def authorization(token, number):
-    if isolated_drill():
+    if forge_mode() != "github":
         return _isolated_authorization(token, number)
     pr = api(token, f"/pulls/{number}")
     if not eligible(pr):
@@ -1221,7 +1274,7 @@ def git(folder, *args, accepted_timeout=None):
     verb = args[0] if args else ""
     detach = verb in _NETWORK_GIT
     timeout = accepted_timeout if accepted_timeout is not None else _git_timeout(args)
-    if isolated_drill() and detach:
+    if detach and forge_mode() != "github":
         env = _isolated_git_env()
         cmd = ["git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
                "-c", "http.followRedirects=false", "-C", str(folder), *args]
@@ -1335,13 +1388,14 @@ def request_preview_update():
 
 
 def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
+    mode = forge_mode()
     gate = authorization(token, number)
     if gate is None:
         return False
     head, base, merge, required = gate
     with TemporaryDirectory(prefix="macci-preview-") as folder:
         git(folder, "init", "--bare")
-        if isolated_drill():
+        if mode != "github":
             preview_ref = branch_name("preview")
             git(folder, "fetch", "--no-tags", remote_url(),
                 f"refs/heads/{preview_ref}:refs/macci/base",
@@ -1415,8 +1469,8 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
             return True
         if journal is not None:
             journal.confirm(number, head, base, merge, actual)
-        if isolated_drill():
-            # The production Preview checkout is a different repository. Do not wake it.
+        if mode == "isolated":
+            # The contract fixture is a different repository. Do not wake production.
             print(f"PR #{number}: isolated preview advanced to tested SHA {merge}; production updater not signalled", flush=True)
             return True
         if request_preview_update():
@@ -1446,7 +1500,10 @@ def shared_token_path():
 
 
 def read_token():
-    path = shared_token_path() or ROOT / "github-token"
+    if forge_mode() == "foundation":
+        path = GITEA_TOKEN
+    else:
+        path = shared_token_path() or ROOT / "github-token"
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "r") as stream:
         info = os.fstat(stream.fileno())
