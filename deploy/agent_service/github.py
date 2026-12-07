@@ -41,9 +41,28 @@ def forge_config():
     return base, provider
 
 
-def github_page(repo, parameters, token, *, budget_connection=None):
-    repo_path = "/".join(quote(part, safe="") for part in repo.split("/"))
+def forge_for(kind=None):
+    """Pick the forge for one stored source kind.
+
+    A Gitea source always uses the configured loopback. A GitHub source keeps
+    the current forge while that forge is already Gitea, so installing this
+    poller before the stored kind is switched cannot send foundation issues
+    back to github.com.
+    """
     base, provider = forge_config()
+    if kind == "gitea":
+        provider = "gitea"
+    elif kind == "github" and provider != "gitea":
+        provider = "github"
+        base = "https://api.github.com"
+    if provider == "gitea" and not re.match(r"http://(?:127\.0\.0\.1|localhost)(?::[0-9]+)?(?:/|$)", base + "/"):
+        raise RuntimeError("gitea source requires the configured loopback forge")
+    return base, provider
+
+
+def github_page(repo, parameters, token, *, budget_connection=None, kind=None):
+    repo_path = "/".join(quote(part, safe="") for part in repo.split("/"))
+    base, provider = forge_for(kind)
     url = f"{base}/repos/{repo_path}/issues?{urlencode(parameters)}"
     if provider == "gitea":
         headers = {"Accept": "application/json"}
@@ -73,9 +92,9 @@ def github_page(repo, parameters, token, *, budget_connection=None):
     return issues, has_next
 
 
-def issue_url(repo, number):
+def issue_url(repo, number, kind=None):
     """Web URL of the issue on the configured trusted forge instance."""
-    base, provider = forge_config()
+    base, provider = forge_for(kind)
     if provider == "gitea":
         root = base[:-len("/api/v1")] if base.endswith("/api/v1") else base
         return f"{root}/{repo}/issues/{number}"
@@ -107,7 +126,7 @@ def event_from_issue(repo, source, issue):
     if not isinstance(title, str) or not isinstance(body, str):
         raise RuntimeError("unexpected GitHub Issue content")
     payload = {
-        "url": issue_url(repo, number),
+        "url": issue_url(repo, number, source.get("kind")),
         "title": title[:256],
         "body": body[:4200],
     }
@@ -122,7 +141,7 @@ def poll(socket, application_token, github_token=None, *, fetch=github_page, clo
     sources = call("sources")["sources"]
     counts = {}
     for source in sources:
-        if source["kind"] != "github":
+        if source["kind"] not in {"github", "gitea"} or not source.get("enabled", 1):
             continue
         # Overlap for equal timestamps and GitHub visibility delays. The service
         # returns the same durable event identity when a page is read again.
@@ -137,7 +156,8 @@ def poll(socket, application_token, github_token=None, *, fetch=github_page, clo
             parameters = {**query, "page": page}
             if fetch is github_page:
                 issues, has_next = fetch(source["location"], parameters, github_token,
-                                         budget_connection=(socket, application_token))
+                                         budget_connection=(socket, application_token),
+                                         kind=source["kind"])
             else:
                 issues, has_next = fetch(source["location"], parameters, github_token)
             for issue in issues:

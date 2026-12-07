@@ -82,4 +82,25 @@ python -m scripts.forge_cutover apply SOURCE_BARE PLAN_JSON APPROVED_PLAN_SHA256
 
 4. 通过已有安装/运行时配置接口切换 Agent、Web、MacCI、Preview 更新器和 Main 发布器，逐一核对可信接口和运行配置，再启用唯一 Gitea 调度写入端。用已映射任务实测登录、领取、真实回执和部署 SHA。此处需要 A/B 的实际配置契约和可信部署材料；ref 工具的成功只确认 Git refs。
 5. 验证未通过时先暂停 Gitea 写入端并保存任何新工作。只有在新写入、在途 PR 及实际运行候选全部对账后，才用既有可信入口恢复旧配置和唯一源端调度。保留目标 refs 和历史，生产回滚不靠逆向改写 Git 历史。
+
+## 7) 在途交付只读对账
+
+```sh
+python -m scripts.forge_runtime_audit AGENT_DB MACCI_DB MACCI_OUTBOX PREVIEW_JOURNAL REPO PROJECT preview
+```
+
+输入应为当前维护窗口内受控备份的私有独立 SQLite 快照、隔离的 MacCI outbox 副本，以及该仓专用的 Preview 日志库。遇到 SQLite sidecar、未知关键表或范围不匹配时退出 2。存在排队/租约任务、未确认事件或回执、交付槽、待投递状态或未决定的 Preview 推送时退出 1。退出 0 只表示四类快照中未观察到这些阻塞，需要通过已停写的源权威端和目标 ref 补核实际结果。MacCI 数据以仓库为粒度保守计入，不能当成用户环境级凭据授权。
+
+输出仅供恢复和对账，包含候选四元组及投递方向，省略租约值、token、详细日志和业务正文。旧 journal 或 outbox 未提供 Tree 时记录为 `null`，不能用该部分记录满足正式测试门禁。工具不持有跨服务事务，也不代替暂停领取、清空队列、验收映射或 Main 的独立发布对账。
+
+## 8) 附件字节归档与恢复
+
+```sh
+python -m scripts.forge_attachments backup SOURCE_MANIFEST DOWNLOADS NEW_ARCHIVE
+python -m scripts.forge_attachments restore ARCHIVE NEW_RESTORE_DIR EXPECTED_MANIFEST_SHA256
+```
+
+清单为 `{"schema":1,"attachments":[{"id":"asset-18","origin":"owner/repo/issue/7/asset/18","size":36}]}`。按清单 ID 命名已下载的本地文件。可加入原始 `sha256`，供备份交叉核验。工具禁止从清单下载网址，必须通过已受信 forge 入口取证；避免在清单中放凭据或带签名链接。记录备份返回的清单 SHA-256，恢复时以其核验完整清单及每份附件。失败后使用新目录重试。
+
+Gitea 28.4.0 专用仓 Issue #5 已通过原生 API 写入测试附件，再经受信回环下载 36 字节、归档及逐字节恢复。此证据覆盖隔离仓附件迁移；GitHub 历史 Issue/PR 内嵌附件完整盘点和生产目标读回仍待核验。
 - 未接通前 GitHub 协作记录保留，任务不失联。

@@ -1,21 +1,22 @@
 import { useEffect, useRef, useState } from 'react'
 import { RobotOutlined } from '@ant-design/icons'
-import { Alert, Button, Card, Drawer, Empty, Form, Input, InputNumber, Select, Space, Switch, Table, Tag, Typography } from 'antd'
+import { Alert, Button, Card, Drawer, Empty, Form, Input, InputNumber, Modal, Select, Space, Switch, Table, Tag, Typography } from 'antd'
 
 type Environment = 'preview' | 'main' | 'standalone'
 type Account = { id: string; concurrency: number }
 type Agent = { id: string; vendor: string; account: string; model: string | null; effort: string | null; enabled: number }
-type Application = { project: string; repository: string; environment: Environment; enrolled: number }
+type Application = { project: string; repository: string; environment: Environment; enrolled: number; suspended?: number }
 type Grant = { project: string; environment: Environment; agent: string }
-type Source = { id: string; kind: string; location: string; scope: string; project?: string; environment?: Environment }
+type Source = { id: string; kind: string; location: string; scope: string; enabled?: number; project?: string; environment?: Environment }
+type Audit = { at: string; project: string; environment: string; subject: string; action: string; detail: string }
 type Pool = { concurrency: number; accounts: Account[]; agents: Agent[]; applications: Application[];
-  grants: Grant[]; sources: Source[]; cooldowns: { account: string; until_epoch: number }[] }
+  grants: Grant[]; sources: Source[]; cooldowns: { account: string; until_epoch: number }[]; registration_audit?: Audit[] }
 type Execution = { id: number; task: string; state: string; agent: string | null; session: string | null; reason: string | null; heartbeat_at?: number | null; quota_retry_at?: number | null; quota_observed_at?: number | null; quota_windows?: {used_percent:number;window_minutes:number;resets_at:number}[] }
 type Project = { project: string; repository: string; environment: Environment; sources: Source[]; executions: Execution[];
   delivery: {merge: string; state: string} | null;
   logs: {sequence: number; execution: number; stage: string; timestamp: number}[] }
 type ProjectAction = {action: 'accept' | 'run' | 'instruction' | 'control'; values: Record<string, unknown>}
-type Change = { action: 'resources' | 'application' | 'authorization' | 'source' | 'github_budget'; values: Record<string, unknown> }
+type Change = { action: 'resources' | 'application' | 'authorization' | 'source' | 'source_control' | 'application_control' | 'github_budget'; values: Record<string, unknown> }
 export type AgentPoolApi = {
   pool: (signal: AbortSignal) => Promise<Pool>
   save: (change: Change) => Promise<Pool>
@@ -25,6 +26,9 @@ export type ApplicationAgentApi = {
   act: (change: ProjectAction) => Promise<unknown>
 }
 const environments = ['preview', 'main', 'standalone'].map(value => ({value}))
+const sourceKinds = ['gitea', 'github', 'feedback', 'custom'].map(value => ({value, label: {gitea:'Gitea', github:'GitHub', feedback:'反馈', custom:'自定义'}[value]}))
+const protectedApplication = (row: {project: string; repository?: string}) =>
+  row.project === 'base' || row.repository === 'layho/web-app-init-base-env' || row.project.toLowerCase().includes('panel')
 const commandLabels: Record<string, string> = {
   capacity: '宿主并发', account: '账户额度', agent: '执行实例',
   application: '登记应用', authorization: '应用授权', source: '任务来源',
@@ -162,6 +166,32 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
     }
   }
 
+  function submitControl(change: Change, success: string) {
+    const current = latest.current
+    if (!('save' in current) || writePending.current) return Promise.resolve()
+    setError(''); setNotice('')
+    writePending.current = true
+    revision.current++
+    setSaving(true)
+    return current.save(change).then(data => {
+      setPool(data)
+      setNotice(success)
+    }).catch(reason => {
+      setError(reason instanceof Error ? reason.message : '操作未完成。请核对是否仍有执行中的任务。')
+    }).finally(() => {
+      writePending.current = false
+      setSaving(false)
+    })
+  }
+
+  function confirmControl(title: string, content: string, change: Change, success: string) {
+    Modal.confirm({
+      title, content, okText: title.startsWith('删除') ? '删除' : '确认', cancelText: '取消',
+      okButtonProps: {danger: title.startsWith('删除')},
+      onOk: () => submitControl(change, success),
+    })
+  }
+
   async function act(change: ProjectAction) {
     const current = latest.current
     if (!('act' in current)) return
@@ -190,6 +220,7 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
   return <Space direction="vertical" size="middle" style={{width: '100%'}}>
     {!pool && !project && loaded && <Alert type="info" message="当前实例尚未连接已授权的 Agent 服务" />}
     {notice && <Alert type="success" showIcon message={notice} closable onClose={()=>setNotice('')}/>}
+    {error && <Alert type="error" showIcon message={error} closable onClose={()=>setError('')}/>}
     {pool && <>
       <Card title="宿主与账户并发" size="small" extra={<Button disabled={saving} onClick={()=>openEditor('capacity',{concurrency:pool.concurrency})}>调整宿主并发</Button>}>
         <Space wrap><Tag>宿主并发 {pool.concurrency}</Tag><Typography.Text type="secondary">账户与宿主并发共同限制任务执行数量。</Typography.Text></Space>
@@ -211,15 +242,39 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
       <Card title="应用授权" size="small" extra={<Button disabled={saving} onClick={()=>openEditor('application')}>登记应用</Button>}>
         <Table<Application> size="small" rowKey={row=>row.project+'/'+row.environment} scroll={{x:740}} dataSource={pool.applications} pagination={false} columns={[
           {title:'应用',dataIndex:'project'},{title:'仓库',dataIndex:'repository'},{title:'环境',dataIndex:'environment'},{title:'登记',dataIndex:'enrolled',render:v=>v?'已登记':'待登记'},
+          {title:'调度',dataIndex:'suspended',render:value=>value?<Tag>已停用</Tag>:<Tag color="success">启用</Tag>},
           {title:'授权实例',render:(_,row)=><Space wrap>{pool.grants.filter(g=>g.project===row.project&&g.environment===row.environment).map(g=><Tag key={g.agent}>{g.agent} <Button size="small" type="link" danger disabled={saving} onClick={()=>openEditor('authorization',{project:row.project,environment:row.environment,agent:g.agent,enabled:false},['project','environment','agent'])}>撤销</Button></Tag>)}{!pool.grants.some(g=>g.project===row.project&&g.environment===row.environment)&&'未授权'}</Space>},
-          {title:'操作',render:(_,row)=><Button size="small" disabled={saving||!row.enrolled} onClick={()=>openEditor('authorization',{project:row.project,environment:row.environment,enabled:true},['project','environment'])}>授权实例</Button>},
+          {title:'操作',render:(_,row)=><Space wrap>
+            <Button size="small" disabled={saving||!row.enrolled} onClick={()=>openEditor('authorization',{project:row.project,environment:row.environment,enabled:true},['project','environment'])}>授权实例</Button>
+            {!protectedApplication(row) && <>
+              <Button size="small" disabled={saving} onClick={()=>confirmControl(row.suspended?'启用应用':'停用应用', row.suspended?'恢复后需要重新登记该应用自己的凭据和授权。':'停用会撤销该应用的专属凭据、授权和调度，保留历史执行记录。', {action:'application_control', values:{project:row.project, environment:row.environment, action:row.suspended?'enable':'disable'}}, '应用状态已更新。')}>{row.suspended?'启用':'停用'}</Button>
+              <Button size="small" danger disabled={saving} onClick={()=>confirmControl('删除应用', '删除前会检查待领取和执行中的任务。历史执行与审计保留。不删除远端仓库，也不删除其他应用的共用凭据。', {action:'application_control', values:{project:row.project, environment:row.environment, action:'remove'}}, '应用已从当前列表移除，审计记录已保留。')}>删除</Button>
+            </>}
+          </Space>},
         ]}/>
       </Card>
       <Card title="任务来源" size="small" extra={<Space wrap><Button disabled={saving} onClick={()=>openEditor('github_budget')}>接口凭据绑定</Button><Button disabled={saving} onClick={()=>openEditor('source')}>添加来源</Button></Space>}>
-        <Table<Source> size="small" rowKey={row=>[row.project,row.environment,row.id].join('/')} scroll={{x:760}} dataSource={pool.sources} pagination={false} columns={[
-          {title:'应用 / 环境',render:(_,row)=>[row.project,row.environment].join(' / ')},{title:'来源',dataIndex:'id'},{title:'类型',dataIndex:'kind'},{title:'地址',dataIndex:'location'},{title:'领取范围',dataIndex:'scope'},
-          {title:'操作',render:(_,row)=><Button size="small" disabled={saving||!row.project||!row.environment} onClick={()=>openEditor('source',{project:row.project,environment:row.environment,source:row.id,kind:row.kind,location:row.location,scope:row.scope},['project','environment','source'])}>编辑</Button>},
+        <Table<Source> size="small" rowKey={row=>[row.project,row.environment,row.id].join('/')} scroll={{x:980}} dataSource={pool.sources} pagination={false} columns={[
+          {title:'应用 / 环境',render:(_,row)=>[row.project,row.environment].join(' / ')},{title:'来源',dataIndex:'id'},
+          {title:'类型',dataIndex:'kind',render:value=>sourceKinds.find(item=>item.value===value)?.label??value},
+          {title:'地址',dataIndex:'location'},{title:'领取范围',dataIndex:'scope'},
+          {title:'状态',dataIndex:'enabled',render:value=>value===0?<Tag>已停用</Tag>:<Tag color="success">启用</Tag>},
+          {title:'操作',render:(_,row)=>{
+            const scope={project:row.project,environment:row.environment,source:row.id}
+            const formal=protectedApplication({project:row.project??'', repository:row.location})
+            return <Space wrap>
+              <Button size="small" disabled={saving||!row.project||!row.environment} onClick={()=>openEditor('source',{...scope,kind:row.kind,location:row.location,scope:row.scope},['project','environment','source'])}>编辑</Button>
+              {row.kind==='github' && <Button size="small" disabled={saving||!row.project} onClick={()=>confirmControl('切换为 Gitea', '这会把该来源的存储类型改为 Gitea，轮询按这条记录访问 Gitea，而不是只改页面上的名称。', {action:'source_control', values:{...scope, action:'use_gitea'}}, '任务来源已切换为 Gitea。')}>切换为 Gitea</Button>}
+              {!formal && <>
+                <Button size="small" disabled={saving||!row.project} onClick={()=>confirmControl(row.enabled===0?'启用来源':'停用来源', '停用后不再从该来源领取新任务。已有执行记录保留。', {action:'source_control', values:{...scope, action:row.enabled===0?'enable':'disable'}}, '任务来源状态已更新。')}>{row.enabled===0?'启用':'停用'}</Button>
+                <Button size="small" danger disabled={saving||!row.project} onClick={()=>confirmControl('删除来源', '删除前会检查该来源是否仍有待领取或执行中的任务。历史事件保留。', {action:'source_control', values:{...scope, action:'remove'}}, '任务来源已删除，历史记录已保留。')}>删除</Button>
+              </>}
+            </Space>
+          }},
         ]}/>
+        {pool.registration_audit && pool.registration_audit.length>0 && <Table<Audit> size="small" title={()=>'登记审计'} rowKey={row=>[row.at,row.project,row.subject,row.action].join('/')} dataSource={pool.registration_audit} pagination={false} columns={[
+          {title:'时间',dataIndex:'at'},{title:'应用',render:(_,row)=>row.project+' / '+row.environment},{title:'对象',dataIndex:'subject'},{title:'动作',dataIndex:'action'},{title:'记录',dataIndex:'detail'},
+        ]}/>}
       </Card>
     </>}
     <Drawer title={commandLabels[command]??'Agent 配置'} width="min(460px,100vw)" open={Boolean(editor)} onClose={()=>{if(!saving)setEditor(null)}} maskClosable={!saving} keyboard={!saving} closable={!saving}>
@@ -249,7 +304,7 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
         {command === 'source' && <>
           {field('source', '来源标识')}
           <Form.Item name="kind" label="来源类型" rules={[{required: true}]}>
-            <Select options={['github','feedback','custom'].map(value => ({value}))} />
+            <Select options={sourceKinds} />
           </Form.Item>
           {field('location', '仓库或地址')}{field('scope', '领取标签或来源范围')}
         </>}

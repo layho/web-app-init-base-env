@@ -96,6 +96,26 @@ def _commit_id(commit):
     return value
 
 
+def _tree_sha(commit):
+    """GitHub exposes tree on the commit resource. Gitea nests it under commit."""
+    if isinstance(commit, dict):
+        nodes = [commit]
+        inner = commit.get("commit")
+        if isinstance(inner, dict):
+            nodes.append(inner)
+        for node in nodes:
+            tree = node.get("tree")
+            if isinstance(tree, dict):
+                value = tree.get("sha") or tree.get("id")
+            elif isinstance(tree, str):
+                value = tree
+            else:
+                value = None
+            if isinstance(value, str) and valid_sha(value):
+                return value
+    raise AcceptanceError("当前运行代码与测试通过的代码不一致")
+
+
 def forge_headers(token):
     provider = forge_provider()
     return {"Authorization": ("token " if provider == "gitea" else "Bearer ") + token,
@@ -306,9 +326,9 @@ def _legacy_evidence(commit, base, head, parents, statuses):
     if not match or match[1] != base:
         raise AcceptanceError("测试回执与候选基线不一致")
     tested = api(f"/git/commits/{match[2]}")
-    if [_commit_id(p) for p in tested["parents"]] != parents or _commit_id(tested["tree"]) != _commit_id(commit["tree"]):
+    if [_commit_id(p) for p in tested["parents"]] != parents or _tree_sha(tested) != _tree_sha(commit):
         raise AcceptanceError("当前运行代码与测试通过的代码不一致")
-    return {"test_head": head, "test_base": base, "tested_merge": match[2], "tree": _commit_id(commit["tree"])}
+    return {"test_head": head, "test_base": base, "tested_merge": match[2], "tree": _tree_sha(commit)}
 
 
 def _actions_evidence(candidate, commit, base, head, statuses):
@@ -337,7 +357,7 @@ def _actions_evidence(candidate, commit, base, head, statuses):
     tested = api(f"/git/commits/{desc_merge}")
     if [_commit_id(p) for p in tested["parents"]] != [base, head]:
         raise AcceptanceError("当前运行代码与测试通过的代码不一致")
-    if _commit_id(tested["tree"]) != desc_tree or _commit_id(commit["tree"]) != desc_tree:
+    if _tree_sha(tested) != desc_tree or _tree_sha(commit) != desc_tree:
         raise AcceptanceError("当前运行代码与测试通过的代码不一致")
     return {"test_head": head, "test_base": base, "tested_merge": desc_merge, "tree": desc_tree}
 

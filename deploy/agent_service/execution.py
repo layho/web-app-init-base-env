@@ -204,7 +204,8 @@ def from_source(db, principal, source, sequence):
     enabled = db.execute(
         """SELECT 1 FROM executor_autodevelop a JOIN sources s
            ON a.project=s.project AND a.environment=s.environment
-           WHERE a.project=? AND a.environment=? AND s.id=? AND s.kind='github'""",
+           WHERE a.project=? AND a.environment=? AND s.id=? AND s.enabled=1
+             AND s.kind IN ('github', 'gitea')""",
         (principal.project, principal.environment, source),
     ).fetchone()
     if enabled:
@@ -778,7 +779,7 @@ def feedback_activity(db, principal):
            LEFT JOIN macci_candidates c ON c.project=st.project AND c.environment=s.environment
                AND c.task=st.task AND c.current=1
            WHERE st.project=? AND s.environment=? AND s.environment='preview'
-             AND s.kind='github' AND s.scope='preview-demand' AND p.repository='layho/web-app-init-base-env'
+             AND s.kind IN ('github', 'gitea') AND s.scope='preview-demand' AND p.repository='layho/web-app-init-base-env'
            ORDER BY e.id DESC LIMIT 100""", (principal.project, principal.environment)
     ).fetchall()
     return {"feedback": [dict(row) for row in rows if row["external_id"].isascii() and row["external_id"].isdigit()]}
