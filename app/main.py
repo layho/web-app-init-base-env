@@ -466,6 +466,29 @@ def get_attachment(scope: str, key: str, attachment_id: str):
         raise HTTPException(404, "截图不存在") from None
     return Response(data, media_type="image/jpeg", headers={"Cache-Control":"private, no-store", "X-Content-Type-Options":"nosniff"})
 
+def gitea_issue_states(numbers):
+    """Fetch current forge states for real (non-legacy) feedback issues.
+
+    Legacy GitHub-era numbers must never be resolved through the Gitea forge:
+    the same number can belong to an unrelated Gitea issue.
+    """
+    result = {}
+    if not release_acceptance.enabled():
+        return result
+    for number in list(dict.fromkeys(numbers))[:100]:
+        if type(number) is not int or number <= 0:
+            continue
+        try:
+            row = release_acceptance.github(
+                f"/repos/{release_acceptance.REPO}/issues/{number}", consumer="delivery")
+        except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
+            continue
+        if isinstance(row, dict) and row.get("number") == number:
+            result[number] = {"state": row.get("state"),
+                             "closed_at": row.get("closed_at")}
+    return result
+
+
 @app.get("/api/v1/feedback", dependencies=[Depends(authorize)])
 def list_feedback(response: Response, db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
@@ -474,23 +497,97 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
     pr_cache = pr_tracking.snapshot() if pr_tracking.enabled() else {"prs": []}
     prs = pr_cache.get("prs", []) if not pr_cache.get("stale") else []
     execution = feedback_queue.execution_evidence()
-    return [{"delivery": feedback_delivery.timeline(feedback_delivery.with_execution({
-                 "created_at": x.created_at.isoformat() if x.created_at else None,
-                 "synced_at": x.synced_at.isoformat() if x.synced_at else None,
-                 "github_issue_number": x.github_issue_number,
-                 **feedback_progress.feedback_details(progress, x.id, x.github_issue_number)
-             }, execution.get(str(x.github_issue_number))), prs),
-             "id": x.id, "category": x.category, "message": x.message, "status": x.status,
-             "attachments": feedback_attachments.listing("feedback", x.id),
-             "github_issue_number": x.github_issue_number,
-             "issue_url": forge_page_url(x.github_issue_number, "issues"),
-             "pr_url": forge_page_url(
-                 feedback_progress.feedback_details(progress, x.id, x.github_issue_number).get("developer_pr"),
-                 "pulls"),
-             "created_at": x.created_at.isoformat() if x.created_at else None,
-             "synced_at": x.synced_at.isoformat() if x.synced_at else None,
-             **feedback_progress.feedback_details(progress, x.id, x.github_issue_number),
-             **({"overall_status": "draft"} if x.status == "draft" else {})} for x in rows]
+    try:
+        gitea_feedback = release_acceptance.forge_provider() == "gitea"
+    except (OSError, ValueError, TypeError):
+        gitea_feedback = False
+    issue_states = gitea_issue_states([
+        x.github_issue_number for x in rows
+        if isinstance(x.github_issue_number, int)
+        and not feedback_progress.feedback_details(progress, x.id, x.github_issue_number).get("legacy")])
+    result = []
+    for x in rows:
+        detail = feedback_progress.feedback_details(progress, x.id, x.github_issue_number)
+        legacy = bool(detail.get("legacy")) or detail.get("overall_status") == "legacy_migration_record"
+        activity = execution.get(str(x.github_issue_number))
+        feedback = {
+            "created_at": x.created_at.isoformat() if x.created_at else None,
+            "synced_at": x.synced_at.isoformat() if x.synced_at else None,
+            "github_issue_number": x.github_issue_number,
+            **detail,
+        }
+        if x.status == "draft":
+            feedback["overall_status"] = "draft"
+        feedback = feedback_delivery.with_execution(feedback, activity)
+        delivery = feedback_delivery.timeline(feedback, prs)
+        extra = {}
+        if x.status == "draft":
+            extra = {"phase_text": "草稿", "executor_label": "尚未提交",
+                     "next_trigger_label": "提交后进入同步队列"}
+        elif x.github_issue_number is None:
+            feedback["overall_status"] = "pending_sync"
+            extra = {"phase_text": "待同步到代码平台", "executor_label": "尚未进入 Agent 调度",
+                     "next_trigger_label": "等待反馈同步任务"}
+        elif not gitea_feedback:
+            # GitHub-era runtime keeps the comment-derived progress cache.
+            extra = {}
+        elif legacy:
+            extra = {"legacy": True,
+                     "issue_label": f"GitHub #{x.github_issue_number}（历史记录）",
+                     "issue_url": None,
+                     "phase_text": "已迁移的 GitHub 历史记录，不参与当前 Gitea 执行",
+                     "executor_label": "历史记录，不再调度",
+                     "next_trigger_label": "—（历史记录）"}
+        else:
+            observed = issue_states.get(x.github_issue_number) or {}
+            state = (activity or {}).get("state")
+            agent = (activity or {}).get("agent")
+            if observed.get("state") == "closed":
+                feedback["overall_status"] = "accepted"
+                if isinstance(observed.get("closed_at"), str):
+                    feedback["accepted_at"] = observed["closed_at"]
+                extra = {"phase_text": "已交付，Issue 已关闭",
+                         "executor_label": (f"{agent} · 执行完成" if agent else "已交付"),
+                         "next_trigger_label": "—（已结束）"}
+            elif state in ("leased", "started"):
+                feedback["overall_status"] = "in_progress"
+                extra = {"phase_text": "Agent 正在执行",
+                         "executor_label": f"{agent or 'agent'} · 执行中",
+                         "next_trigger_label": "执行器心跳中"}
+            elif state in ("pending", "claimed"):
+                feedback["overall_status"] = "claimed"
+                extra = {"phase_text": "已领取，等待执行",
+                         "executor_label": f"{agent or 'agent'} · 等待执行",
+                         "next_trigger_label": "Agent 调度轮询中"}
+            elif state == "completed":
+                feedback["overall_status"] = "submitted"
+                extra = {"phase_text": "开发完成，等待交付证据",
+                         "executor_label": f"{agent} · 执行完成" if agent else "执行完成",
+                         "next_trigger_label": "等待 CI / 合并 / 验收"}
+            else:
+                feedback["overall_status"] = "awaiting_claim"
+                extra = {"phase_text": "待 Agent 领取",
+                         "executor_label": "等待 Agent 领取",
+                         "next_trigger_label": "Agent poller 约每 60 秒轮询"}
+        delivery = {**delivery, **extra}
+        if extra.get("issue_url", "") is None:
+            issue_url = None
+        else:
+            issue_url = extra.get("issue_url") or forge_page_url(x.github_issue_number, "issues")
+        result.append({
+            "delivery": delivery,
+            "id": x.id, "category": x.category, "message": x.message, "status": x.status,
+            "attachments": feedback_attachments.listing("feedback", x.id),
+            "github_issue_number": x.github_issue_number,
+            "issue_url": issue_url,
+            "pr_url": forge_page_url(feedback.get("developer_pr"), "pulls"),
+            "created_at": x.created_at.isoformat() if x.created_at else None,
+            "synced_at": x.synced_at.isoformat() if x.synced_at else None,
+            **feedback,
+            **extra,
+            **({"overall_status": "draft"} if x.status == "draft" else {}),
+        })
+    return result
 
 def deployment_block_reason(sha):
     status = operations.deploy_status(sha)
