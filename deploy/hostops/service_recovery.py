@@ -18,7 +18,7 @@ from pathlib import Path
 
 from diagnostics import SERVICES, services
 
-RECOVERABLE = frozenset({"macci.runner", "macci.receipts"})
+RECOVERABLE = frozenset({"macci.receipts"})
 
 
 @contextmanager

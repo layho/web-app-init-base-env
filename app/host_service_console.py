@@ -63,12 +63,30 @@ def diagnostic_domains():
     """Read-only probes of fixed labels; never grant cross-user actions."""
     uid = os.getuid()
     domains = [f"gui/{uid}", "system", f"user/{uid}"]
+    candidates = set()
     try:
         console_uid = os.stat("/dev/console").st_uid
-        if console_uid > 0 and console_uid != uid:
-            domains.extend((f"gui/{console_uid}", f"user/{console_uid}"))
+        if console_uid > 0:
+            candidates.add(console_uid)
     except OSError:
         pass
+    # Preview services owned by the approved operator run in that user's GUI
+    # domain; the web service is a different uid and cannot read it otherwise.
+    for name in ("APP_OPERATOR_UID",):
+        try:
+            value = int(os.environ.get(name, ""))
+        except ValueError:
+            value = 0
+        if 0 < value < 2**32:
+            candidates.add(value)
+    try:
+        import pwd
+        candidates.add(pwd.getpwnam("layho").pw_uid)
+    except (KeyError, OSError):
+        pass
+    for candidate in sorted(candidates):
+        if candidate != uid:
+            domains.extend((f"gui/{candidate}", f"user/{candidate}"))
     return domains
 
 

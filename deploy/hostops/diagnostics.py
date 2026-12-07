@@ -13,11 +13,9 @@ import subprocess
 from datetime import datetime, timezone
 
 SERVICES = {
-    "macci.runner": "com.layho.macci",
     "macci.preview": "com.layho.macci-preview-merge",
     "macci.publish": "com.layho.macci-main-publish",
     "macci.receipts": "com.layho.macci-receipt-delivery",
-    "panel.merge": "com.layho.macci-app-main-panel",
 }
 OPERATIONS = frozenset({"host.health", "service.inventory", "agent.snapshot"})
 
