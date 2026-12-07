@@ -19,6 +19,11 @@ TRUSTED_INSTALLER_PIN = INSTALL_ROOT / "etc/macmini-pr-tests/runtime-installer.s
 ROOT = Path.home() / ".local/share/macmini-pr-tests"
 REQUIRED_EXISTING = ("runner.py", "merge_preview.py")
 NAMES = (*REQUIRED_EXISTING, "preview_journal.py")
+# These stay beside the dispatcher. A generation directory that contains any
+# other name is rejected by the lock-handoff reader, and launchd executes
+# publish_main.py directly rather than through a stub.
+COMPANIONS = ("merge_refresh.py", "github_read_cache.py", "publish_main.py")
+COMPANION_STATE = "runtime-companions.json"
 LOCKS = ("worker.lock", "preview-merge.lock", "main-publish.lock", "receipt-delivery.lock")
 MAX_MODULE_BYTES = 1024 * 1024
 
@@ -252,41 +257,163 @@ def activate_generation(root, desired):
     return candidate
 
 
+def companion_blobs(root):
+    store = root / "runtime-companions"
+    blobs = store / "blobs"
+    for path in (store, blobs):
+        if os.path.lexists(path):
+            if not owned_private(path, False):
+                raise ValueError("Unsafe companion store")
+        else:
+            path.mkdir(mode=0o700)
+    return blobs
+
+
+def store_companion_blob(root, body):
+    digest = hashlib.sha256(body).hexdigest()
+    path = companion_blobs(root) / digest
+    if os.path.lexists(path):
+        if not owned_private(path) or path.read_bytes() != body:
+            raise ValueError("Companion blob mismatch")
+    else:
+        replace_file(path, body)
+    return digest
+
+
+def save_companion_plan(root, new_generation, new_files, previous_generation):
+    """Record predecessor and candidate bytes before either file is replaced."""
+    if set(new_files) != set(COMPANIONS):
+        raise ValueError("Invalid companion set")
+    for generation in (new_generation, previous_generation):
+        if not re.fullmatch(r"[0-9a-f]{64}", generation):
+            raise ValueError("Invalid companion generation")
+    previous_entry = {}
+    for name in COMPANIONS:
+        path = root / name
+        if not os.path.lexists(path):
+            previous_entry[name] = None
+            continue
+        if not owned_private(path):
+            raise ValueError("Unsafe companion module: " + name)
+        previous_entry[name] = store_companion_blob(root, path.read_bytes())
+    new_entry = {}
+    for name in COMPANIONS:
+        body = new_files[name]
+        if not isinstance(body, (bytes, bytearray)) or not body:
+            raise ValueError("Invalid companion module: " + name)
+        new_entry[name] = store_companion_blob(root, bytes(body))
+    state = {"generations": {previous_generation: previous_entry, new_generation: new_entry}}
+    replace_file(root / COMPANION_STATE, json.dumps(state, sort_keys=True).encode("ascii"))
+    sync_directory(root)
+
+
+def read_companion_state(root):
+    path = root / COMPANION_STATE
+    if not os.path.lexists(path):
+        return None
+    if not owned_private(path):
+        raise ValueError("Unsafe companion rollback state")
+    state = json.loads(path.read_bytes())
+    generations = state.get("generations") if isinstance(state, dict) and set(state) == {"generations"} else None
+    if not isinstance(generations, dict) or not generations:
+        raise ValueError("Invalid companion rollback state")
+    for generation, entry in generations.items():
+        if (not re.fullmatch(r"[0-9a-f]{64}", generation) or not isinstance(entry, dict)
+                or set(entry) != set(COMPANIONS)):
+            raise ValueError("Invalid companion rollback state")
+        for digest in entry.values():
+            if digest is not None and not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError("Invalid companion rollback state")
+    return state
+
+
+def apply_companion_generation(root, generation):
+    """Install the companion bytes recorded for one generation. Missing state is unchanged."""
+    state = read_companion_state(root)
+    if state is None:
+        return
+    entry = state["generations"].get(generation)
+    if entry is None:
+        raise ValueError("Companion record missing for generation")
+    blobs = companion_blobs(root)
+    for name in COMPANIONS:
+        digest = entry[name]
+        path = root / name
+        if digest is None:
+            if not os.path.lexists(path):
+                continue
+            if not owned_private(path):
+                raise ValueError("Unsafe companion module: " + name)
+            path.unlink()
+            continue
+        blob = blobs / digest
+        if not owned_private(blob):
+            raise ValueError("Unsafe companion blob")
+        body = blob.read_bytes()
+        if hashlib.sha256(body).hexdigest() != digest:
+            raise ValueError("Companion blob mismatch")
+        replace_file(path, body)
+    sync_directory(root)
+
+
 def rollback_generation(root, expected_active):
     pointer = read_pointer(root)
     if pointer is None or pointer["active"] != expected_active or pointer["previous"] is None:
         raise ValueError("Rollback requires the exact active generation and an existing predecessor")
     read_generation(root, pointer["active"])
     read_generation(root, pointer["previous"])
+    # Restore companions before the pointer swap so a retry still sees the expected generation.
+    apply_companion_generation(root, pointer["previous"])
     set_pointer(root, pointer["previous"], pointer["active"])
     return pointer["previous"]
 
 
+def read_exact_blob(source, sha, name):
+    """Read one immutable Git blob as data; never import or run it."""
+    path = "deploy/macci/" + name
+    entry = git(source, "ls-tree", "--full-tree", sha, "--", path).decode("ascii").rstrip("\n")
+    if not re.fullmatch(r"100(?:644|755) blob [0-9a-f]{40}\t" + re.escape(path), entry):
+        raise ValueError("Candidate module is not a regular Git blob: " + name)
+    obj = entry.split()[2]
+    size = int(git(source, "cat-file", "-s", obj))
+    if not 0 < size <= MAX_MODULE_BYTES:
+        raise ValueError("Candidate module size rejected: " + name)
+    data = git(source, "cat-file", "blob", obj)
+    if len(data) != size:
+        raise ValueError("Candidate module size changed: " + name)
+    # Compile for syntax only. No execution, imports, or bytecode files.
+    compile(data, name, "exec", dont_inherit=True)
+    return data
+
+
 def read_candidate_modules(source, sha):
     """Read immutable Git blobs as data; never import or run candidate modules."""
-    result = {}
-    for name in NAMES:
-        path = "deploy/macci/" + name
-        entry = git(source, "ls-tree", "--full-tree", sha, "--", path).decode("ascii").rstrip("\n")
-        if not re.fullmatch(r"100(?:644|755) blob [0-9a-f]{40}\t" + re.escape(path), entry):
-            raise ValueError("Candidate module is not a regular Git blob: " + name)
-        obj = entry.split()[2]
-        size = int(git(source, "cat-file", "-s", obj))
-        if not 0 < size <= MAX_MODULE_BYTES:
-            raise ValueError("Candidate module size rejected: " + name)
-        data = git(source, "cat-file", "blob", obj)
-        if len(data) != size:
-            raise ValueError("Candidate module size changed: " + name)
-        # Compile for syntax only. No execution, imports, or bytecode files.
-        compile(data, name, "exec", dont_inherit=True)
-        result[name] = data
-    return result
+    return {name: read_exact_blob(source, sha, name) for name in NAMES}
+
+
+def read_companion_modules(source, sha):
+    return {name: read_exact_blob(source, sha, name) for name in COMPANIONS}
 
 
 def verify_reviewed_digests(modules, runner_digest, merge_digest, journal_digest=None):
     expected = {"runner.py": runner_digest, "merge_preview.py": merge_digest, "preview_journal.py": journal_digest}
     for name in NAMES:
         digest = expected[name]
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("Independent reviewed SHA-256 required for " + name)
+        if hashlib.sha256(modules[name]).hexdigest() != digest:
+            raise ValueError("Reviewed module digest mismatch: " + name)
+
+
+def verify_companion_digests(modules, refresh_digest, cache_digest, publisher_digest):
+    expected = {
+        "merge_refresh.py": refresh_digest,
+        "github_read_cache.py": cache_digest,
+        "publish_main.py": publisher_digest,
+    }
+    if set(modules) != set(expected):
+        raise ValueError("Independent reviewed SHA-256 required for every companion")
+    for name, digest in expected.items():
         if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise ValueError("Independent reviewed SHA-256 required for " + name)
         if hashlib.sha256(modules[name]).hexdigest() != digest:
@@ -347,6 +474,9 @@ def main():
     parser.add_argument("--runner-sha256", help="independently reviewed runner.py digest")
     parser.add_argument("--merge-sha256", help="independently reviewed merge_preview.py digest")
     parser.add_argument("--journal-sha256", help="independently reviewed preview_journal.py digest")
+    parser.add_argument("--refresh-sha256", help="independently reviewed merge_refresh.py digest")
+    parser.add_argument("--cache-sha256", help="independently reviewed github_read_cache.py digest")
+    parser.add_argument("--publisher-sha256", help="independently reviewed publish_main.py digest")
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--check", action="store_true")
     modes.add_argument("--apply", action="store_true")
@@ -365,12 +495,19 @@ def main():
     optional = ROOT / "preview_journal.py"
     if os.path.lexists(optional) and not owned_private(optional):
         raise SystemExit("Unsafe existing journal module")
+    for name in ("merge_refresh.py", "github_read_cache.py"):
+        path = ROOT / name
+        if os.path.lexists(path) and not owned_private(path):
+            raise SystemExit("Unsafe existing file: " + name)
     if args.rollback is None:
         desired = read_candidate_modules(args.source, args.sha)
+        companions = read_companion_modules(args.source, args.sha)
         if args.check:
             print("Candidate module syntax checked only; no runtime changes or test approval")
             return 0
         verify_reviewed_digests(desired, args.runner_sha256, args.merge_sha256, args.journal_sha256)
+        verify_companion_digests(
+            companions, args.refresh_sha256, args.cache_sha256, args.publisher_sha256)
     if sys.platform != "darwin":
         raise SystemExit("Apply is restricted to existing macOS runtime")
     with ExitStack() as stack:
@@ -384,16 +521,32 @@ def main():
                 fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError:
                 raise SystemExit("MacCI job active; no files changed; retry when idle")
-        for name in REQUIRED_EXISTING:
-            if not owned_private(ROOT/name):
-                raise SystemExit("Runtime changed before lock acquisition")
+        for name in (*REQUIRED_EXISTING, *COMPANIONS):
+            path = ROOT / name
+            must_exist = name in REQUIRED_EXISTING or name == "publish_main.py"
+            if must_exist or os.path.lexists(path):
+                if not os.path.lexists(path) or not owned_private(path):
+                    raise SystemExit("Runtime changed before lock acquisition")
         if os.path.lexists(optional) and not owned_private(optional):
             raise SystemExit("Unsafe existing journal module")
         if args.rollback is not None:
             generation = rollback_generation(ROOT, args.rollback)
             print("Runtime restored to previous generation")
         else:
+            pointer = read_pointer(ROOT)
+            new_id = generation_id(desired)
+            if pointer is None:
+                raise SystemExit("Existing MacCI generation pointer required")
+            # A repeated apply of the active generation must not snapshot the new
+            # files as their own predecessor. The first attempt records that plan.
+            if pointer["active"] != new_id:
+                if not isinstance(pointer.get("previous"), str):
+                    raise SystemExit("Companion install requires a rollback predecessor")
+                save_companion_plan(ROOT, new_id, companions, pointer["active"])
             generation = activate_generation(ROOT, desired)
+            if generation != new_id:
+                raise SystemExit("MacCI generation id changed before activation")
+            apply_companion_generation(ROOT, generation)
             print("Runtime updated to reviewed SHA", actual)
         print("Active generation:", generation)
         print("Existing launchd services will use new scripts on their next invocation.")

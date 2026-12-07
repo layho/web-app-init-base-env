@@ -22,6 +22,19 @@ class RuntimeDigestTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             installer.verify_reviewed_digests(modules,*pins)
 
+    def test_every_companion_requires_independent_digest(self):
+        modules = {name: ("companion " + name).encode() for name in installer.COMPANIONS}
+        pins = [hashlib.sha256(modules[name]).hexdigest() for name in installer.COMPANIONS]
+        installer.verify_companion_digests(modules, *pins)
+        for index in range(len(pins)):
+            invalid = pins.copy()
+            invalid[index] = None
+            with self.assertRaises(ValueError):
+                installer.verify_companion_digests(modules, *invalid)
+        modules["publish_main.py"] = b"changed"
+        with self.assertRaises(ValueError):
+            installer.verify_companion_digests(modules, *pins)
+
     def test_source_requires_exact_clean_checkout_root(self):
         import subprocess
         from tempfile import TemporaryDirectory
@@ -117,3 +130,28 @@ class RuntimeGenerationTests(unittest.TestCase):
         self.assertEqual(installer.read_generation(self.root, legacy), self.old)
         with self.assertRaisesRegex(ValueError, "exact active generation"):
             installer.rollback_generation(self.root, active)
+
+    def test_companion_files_follow_generation_rollback(self):
+        installer.replace_file(self.root / "publish_main.py", b"print('old publisher')\n")
+        active = installer.activate_generation(self.root, self.new)
+        previous = installer.read_pointer(self.root)["previous"]
+        companions = {
+            "merge_refresh.py": b"refresh = 'new'\n",
+            "github_read_cache.py": b"cache = 'new'\n",
+            "publish_main.py": b"print('new publisher')\n",
+        }
+        installer.save_companion_plan(self.root, active, companions, previous)
+        installer.apply_companion_generation(self.root, active)
+        self.assertEqual((self.root / "merge_refresh.py").read_bytes(), companions["merge_refresh.py"])
+        self.assertEqual((self.root / "publish_main.py").read_bytes(), companions["publish_main.py"])
+        self.assertFalse((self.root / "runtime-generations" / active / "merge_refresh.py").exists())
+        self.assertEqual((self.root / "runner.py").read_bytes(), installer.DISPATCH)
+        restored = installer.rollback_generation(self.root, active)
+        self.assertEqual(restored, previous)
+        self.assertFalse((self.root / "merge_refresh.py").exists())
+        self.assertFalse((self.root / "github_read_cache.py").exists())
+        self.assertEqual((self.root / "publish_main.py").read_bytes(), b"print('old publisher')\n")
+        self.assertEqual((self.root / "runner.py").read_bytes(), installer.DISPATCH)
+        installer.rollback_generation(self.root, previous)
+        self.assertEqual((self.root / "merge_refresh.py").read_bytes(), companions["merge_refresh.py"])
+        self.assertEqual((self.root / "publish_main.py").read_bytes(), companions["publish_main.py"])

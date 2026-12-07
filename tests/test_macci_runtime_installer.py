@@ -45,3 +45,28 @@ class RuntimeInstallerTests(unittest.TestCase):
             git("commit", "-qm", "symlink")
             with self.assertRaises(ValueError):
                 installer.read_candidate_modules(source, git("rev-parse", "HEAD").decode().strip())
+
+    def test_companion_blobs_are_not_executed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", folder, *args])
+
+            git("init", "-q")
+            git("config", "user.email", "test@example.invalid")
+            git("config", "user.name", "test")
+            source = root / "deploy/macci"
+            source.mkdir(parents=True)
+            sentinel = root / "executed"
+            data = ("from pathlib import Path\nPath(" + repr(str(sentinel)) + ").touch()\n").encode()
+            for name in (*installer.NAMES, *installer.COMPANIONS):
+                (source / name).write_bytes(data)
+            git("add", ".")
+            git("commit", "-qm", "fixture")
+            sha = git("rev-parse", "HEAD").decode().strip()
+            modules = installer.read_companion_modules(source, sha)
+            self.assertFalse(sentinel.exists())
+            self.assertEqual(set(modules), set(installer.COMPANIONS))
+            digest = hashlib.sha256(data).hexdigest()
+            installer.verify_companion_digests(modules, digest, digest, digest)

@@ -732,6 +732,85 @@ test "$(fetch_reason 'Could not resolve proxy')" = proxy
     assert "secret-example-token" not in result.stdout + result.stderr
 
 
+def test_preview_fetch_accepts_loopback_gitea_and_keeps_github_proxy(tmp_path):
+    script = SCRIPT.read_text()
+    funcs = script[script.index("fetch_reason() {"):script.index("finish_update() {")]
+    home = tmp_path / "home"
+    token = home / ".config" / "v080-gitea" / "token"
+    token.parent.mkdir(parents=True)
+    token.write_text("unit-test-token\n")
+    token.chmod(0o600)
+    program = funcs + r'''
+set -euo pipefail
+UPDATE_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+UPDATE_DETAIL=
+TRACK_BRANCH=preview
+log() { echo "$*"; }
+record_operation() { echo "$*"; }
+sleep() { :; }
+git() {
+  if test "$1" = config; then
+    case "${*: -1}" in
+      remote.origin.url) cat origin-url; return 0;;
+      http.proxy) echo http://127.0.0.1:7897; return 0;;
+    esac
+    return 1
+  fi
+  printf '%s\n' "$*" > git-args
+  printf 'proxy=%s\n' "${http_proxy-UNSET}" > proxy-env
+  if test -n "${GIT_ASKPASS:-}"; then
+    cp "$GIT_ASKPASS" askpass-body
+    if grep -q unit-test-token askpass-body; then
+      return 9
+    fi
+  else
+    rm -f askpass-body
+  fi
+  return 0
+}
+printf '%s\n' 'https://git.layho.com/layho/web-app-init-base-env.git' > origin-url
+if fetch_with_retry; then exit 1; fi
+test ! -e git-args
+printf '%s\n' 'http://127.0.0.1:3000/layho/v080-gitea-contract-test.git' > origin-url
+if fetch_with_retry; then exit 1; fi
+test ! -e git-args
+printf '%s\n' 'https://127.0.0.1:3000/layho/web-app-init-base-env.git' > origin-url
+if fetch_with_retry; then exit 1; fi
+test ! -e git-args
+printf '%s\n' 'http://127.0.0.1:3000/layho/web-app-init-base-env.git' > origin-url
+rm -f "$HOME/.config/v080-gitea/token"
+if fetch_with_retry; then exit 1; fi
+test ! -e git-args
+printf '%s\n' 'unit-test-token' > "$HOME/.config/v080-gitea/token"
+chmod 644 "$HOME/.config/v080-gitea/token"
+if fetch_with_retry; then exit 1; fi
+test ! -e git-args
+chmod 600 "$HOME/.config/v080-gitea/token"
+fetch_with_retry
+grep -q ' http.proxy= ' git-args
+grep -q 'http.followRedirects=false' git-args
+grep -q 'credential.helper=' git-args
+if grep -q 7897 git-args; then exit 1; fi
+if grep -q ssh.github.com git-args; then exit 1; fi
+test "$(cat proxy-env)" = "proxy="
+test -s askpass-body
+password="$(WEBAPP_GITEA_TOKEN="$HOME/.config/v080-gitea/token" /bin/sh askpass-body Password)"
+test "$password" = "$(cat "$HOME/.config/v080-gitea/token")"
+rm -f git-args askpass-body proxy-env
+printf '%s\n' 'https://github.com/layho/web-app-init-base-env.git' > origin-url
+fetch_with_retry
+grep -q 'http.proxy=http://127.0.0.1:7897' git-args
+grep -q 'http.version=HTTP/1.1' git-args
+test ! -e askpass-body
+'''
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "TMPDIR": str(tmp_path)}
+    result = subprocess.run(["bash", "-c", program], cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Preview origin is not the canonical repository" in result.stdout
+    assert "Gitea credential is missing or unsafe" in result.stdout
+    assert "unit-test-token" not in result.stdout + result.stderr
+
+
 def test_host_test_failure_detail_is_allowlisted(tmp_path):
     from app import operations
     path=tmp_path/"operations.tsv"
@@ -817,12 +896,20 @@ def test_exact_preview_target_accepts_only_canonical_repository_origins(tmp_path
                    "https://github.com/layho/web-app-init-base-env.git"):
         configure("remote.origin.url", origin)
         assert accepted()
+    configure("remote.origin.url", "http://127.0.0.1:3000/layho/web-app-init-base-env.git")
+    assert accepted()
+    configure("remote.origin.url", origin)
     configure("--add", "remote.origin.url", origin)
     assert not accepted()
     configure("--unset-all", "remote.origin.url")
     for unsafe in ("https://other.example/layho/web-app-init-base-env.git",
                    "https://github.com/layho/other.git",
-                   "https://username@github.com/layho/web-app-init-base-env.git"):
+                   "https://username@github.com/layho/web-app-init-base-env.git",
+                   "https://git.layho.com/layho/web-app-init-base-env.git",
+                   "http://127.0.0.1:3000/layho/v080-gitea-contract-test.git",
+                   "https://127.0.0.1:3000/layho/web-app-init-base-env.git",
+                   "http://127.0.0.1:3000/layho/web-app-init-base-env.git/",
+                   "http://layho@127.0.0.1:3000/layho/web-app-init-base-env.git"):
         configure("remote.origin.url", unsafe)
         assert not accepted()
     configure("remote.origin.url", origin)
