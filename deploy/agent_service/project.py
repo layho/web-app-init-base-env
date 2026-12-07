@@ -36,44 +36,58 @@ VERIFY_FILES = ("app/verify.py", "app/verify_rules_snapshot.json")
 def verify_ready(checkout, head, base, project, environment):
     """Trusted Quality Guard gate before Ready (W02).
 
-    The rules snapshot and the verify implementation are both resolved from
-    the approved base commit, so a candidate cannot rewrite the gate it is
-    judged by. Checks run inside the checked workspace against the checked
-    head; local evidence never replaces the formal MacCI receipt.
+    The rules snapshot and the verify implementation are both resolved from the
+    approved base commit, so a candidate cannot rewrite the gate it is judged by.
+    Checks run in a subprocess against the checked workspace so the project
+    service's own interpreter/dependencies cannot influence the result.
     """
-    import importlib.util
+    import json as _json
+    import subprocess
     from tempfile import TemporaryDirectory
 
+    runner = r"""
+import importlib.util, json, os, sys
+checkout, folder, head, base, project, environment = sys.argv[1:7]
+sys.path.insert(0, checkout)
+spec = importlib.util.spec_from_file_location("verify_trusted", os.path.join(folder, "verify.py"))
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+snapshot = module.Snapshot.load(path=os.path.join(folder, "verify_rules_snapshot.json"))
+results = module.run(snapshot)
+blockers = [f"{item.rule}: {item.state} - {item.detail} (repair: {item.repair})"
+            for item in module.necessary_failures(results, snapshot)]
+record = module.evidence(
+    {"host": os.uname().nodename, "project": project, "environment": environment,
+     "head": head, "base": base, "rules_version": snapshot.version},
+    results, rules_digest=snapshot.digest, duration=sum(item.duration for item in results))
+print(json.dumps({"blockers": blockers, "record": record}, ensure_ascii=False))
+"""
     with TemporaryDirectory(prefix="base-verify-") as temp:
         folder = Path(temp)
         for name in VERIFY_FILES:
-            (folder / Path(name).name).write_text(git(checkout, "show", f"{base}:{name}"))
-        # VERIFY_ROOT pins the checked workspace before the trusted module is
-        # imported so every child check resolves against the checked head.
-        previous_root = os.environ.get("VERIFY_ROOT")
-        os.environ["VERIFY_ROOT"] = str(checkout)
-        try:
-            spec = importlib.util.spec_from_file_location("verify_trusted", folder / "verify.py")
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[spec.name] = module  # dataclasses resolve their module at instance time
-            spec.loader.exec_module(module)
-            snapshot = module.Snapshot.load(path=folder / "verify_rules_snapshot.json")
-            results = module.run(snapshot)
-        finally:
-            if previous_root is None:
-                os.environ.pop("VERIFY_ROOT", None)
-            else:
-                os.environ["VERIFY_ROOT"] = previous_root
-        blockers = module.necessary_failures(results, snapshot)
-        if blockers:
-            lines = [f"{item.rule}: {item.state} - {item.detail} (repair: {item.repair})"
-                     for item in blockers]
-            raise ProjectError("Quality Guard blocked Ready: " + " | ".join(lines))
-        record = module.evidence(
-            {"host": os.uname().nodename, "project": project, "environment": environment,
-             "head": head, "base": base, "rules_version": snapshot.version},
-            results, rules_digest=snapshot.digest,
-            duration=sum(item.duration for item in results))
+            (folder / Path(name).name).write_bytes(git_bytes(checkout, "show", f"{base}:{name}"))
+        python = os.getenv("APP_VERIFY_PYTHON", "").strip() or sys.executable
+        # Judge the candidate in a clean, CI-like environment: the project
+        # service's forge configuration must not leak into historical checks.
+        blocked_prefixes = ("APP_", "BASE_", "GIT_", "GH_", "HTTP_", "HTTPS_",
+                            "http_", "https_", "ALL_", "all_", "NO_PROXY", "no_proxy")
+        environment_vars = {k: v for k, v in os.environ.items()
+                            if not k.startswith(blocked_prefixes)}
+        environment_vars.update({"VERIFY_ROOT": str(checkout),
+                                 "PYTHONPATH": str(checkout),
+                                 "HOME": str(checkout.parent / ".verify-home"),
+                                 "TMPDIR": os.environ.get("TMPDIR", "/private/tmp")})
+        Path(environment_vars["HOME"]).mkdir(mode=0o700, exist_ok=True)
+        proc = subprocess.run(
+            [python, "-I", "-B", "-c", runner, str(checkout), str(folder), head, base, project, environment],
+            cwd=str(checkout), env=environment_vars, capture_output=True, text=True, timeout=1800)
+        if proc.returncode != 0:
+            raise ProjectError("Quality Guard execution failed: " + (proc.stderr or proc.stdout or "")[-400:])
+        payload = _json.loads(proc.stdout.strip().splitlines()[-1])
+        if payload.get("blockers"):
+            raise ProjectError("Quality Guard blocked Ready: " + " | ".join(payload["blockers"]))
+        record = payload["record"]
         evidence_root = checkout / ".verify"
         evidence_root.mkdir(mode=0o700, exist_ok=True)
         (evidence_root / f"evidence-{head}.json").write_text(json.dumps(record, indent=1))
@@ -87,11 +101,35 @@ def task_branch(task):
 def git(path, *args):
     from app.github_budget import github_environment, github_proxy_url
 
+    environment = {**github_environment(), "GIT_TERMINAL_PROMPT": "0"}
+    proxy = github_proxy_url()
+    forge = os.getenv("APP_FORGE_BASE_URL", "").strip()
+    if os.getenv("APP_FORGE_PROVIDER", "").strip().lower() == "gitea" or "127.0.0.1" in forge or "localhost" in forge:
+        proxy = ""
+        for name in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+            environment.pop(name, None)
     return subprocess.check_output(
-        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "http.proxy=" + github_proxy_url(),
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "http.proxy=" + proxy,
          "-c", "http.version=HTTP/1.1", "-C", str(path), *args],
-        text=True, timeout=120, env={**github_environment(), "GIT_TERMINAL_PROMPT": "0"},
+        text=True, timeout=120, env=environment,
     ).strip()
+
+
+def git_bytes(path, *args):
+    from app.github_budget import github_environment, github_proxy_url
+
+    environment = {**github_environment(), "GIT_TERMINAL_PROMPT": "0"}
+    proxy = github_proxy_url()
+    forge = os.getenv("APP_FORGE_BASE_URL", "").strip()
+    if os.getenv("APP_FORGE_PROVIDER", "").strip().lower() == "gitea" or "127.0.0.1" in forge or "localhost" in forge:
+        proxy = ""
+        for name in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+            environment.pop(name, None)
+    return subprocess.check_output(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "http.proxy=" + proxy,
+         "-c", "http.version=HTTP/1.1", "-C", str(path), *args],
+        text=False, timeout=120, env=environment,
+    )
 
 
 def integration_ref(base):
@@ -162,6 +200,13 @@ class Forge:
                  or os.getenv("APP_GITHUB_TOKEN", "").strip()
                  or os.getenv("APP_GITHUB_PR_TOKEN", "").strip())
         if not token:
+            token_path = os.getenv("APP_FORGE_TOKEN_FILE", "").strip()
+            if token_path:
+                try:
+                    token = Path(token_path).read_text(encoding="ascii").strip()
+                except OSError:
+                    token = ""
+        if not token:
             raise ProjectError("forge token is not configured")
         url = self.api_origin + "/" + path
         body = None
@@ -190,6 +235,11 @@ class Forge:
     def find(self, branch):
         rows = self.api(f"repos/{self.repo}/pulls", "--method", "GET", "-f", "state=open",
                         "-f", f"head={self.owner}:{branch}")
+        if self.forge_provider == "gitea":
+            # Gitea ignores the head filter; select the exact task branch locally.
+            rows = [row for row in rows
+                    if ((row.get("head") or {}).get("ref") == branch
+                        and ((row.get("head") or {}).get("repo") or {}).get("full_name") == self.repo)]
         if len(rows) > 1:
             raise ProjectError("multiple open PRs for task branch")
         return rows[0] if rows else None
@@ -342,7 +392,7 @@ class Project:
             return checkout
         with TemporaryDirectory(dir=self.root, prefix=".clone-") as staging:
             target = Path(staging) / "checkout"
-            git(staging, "-c", "credential.helper=!gh auth git-credential", "clone", "--single-branch",
+            git(staging, "-c", "credential.helper=", "-c", "credential.helper=!/Users/_basepreview/.config/basepreview/gitea-git-credential", "clone", "--single-branch",
                 "--branch", "preview", "--", self.forge.remote, str(target))
             git(target, "switch", "-c", task_branch(task))
             # The executor gets a local branch. Only the project bridge pushes.
@@ -365,7 +415,7 @@ class Project:
         ref = integration_ref(base)
         with TemporaryDirectory(prefix="agent-base-") as staging:
             git(staging, "init", "--bare")
-            git(staging, "-c", "credential.helper=!gh auth git-credential", "fetch", "--no-tags", "--",
+            git(staging, "-c", "credential.helper=", "-c", "credential.helper=!/Users/_basepreview/.config/basepreview/gitea-git-credential", "fetch", "--no-tags", "--",
                 self.forge.remote, "refs/heads/preview:" + ref)
             if git(staging, "rev-parse", ref) != base:
                 return
@@ -394,13 +444,13 @@ class Project:
             with TemporaryDirectory(prefix="agent-push-") as root:
                 git(root, "init", "--bare")
                 ref = f"refs/heads/{branch}"
-                remote = git(root, "-c", "credential.helper=!gh auth git-credential", "ls-remote",
+                remote = git(root, "-c", "credential.helper=", "-c", "credential.helper=!/Users/_basepreview/.config/basepreview/gitea-git-credential", "ls-remote",
                              "--heads", "--", self.forge.remote, ref).split()
                 if remote != [head, ref]:
                     git(root, "fetch", "--no-tags", "--", str(checkout), ref)
                     if git(root, "rev-parse", "FETCH_HEAD") != head:
                         raise ProjectError("task HEAD changed after local checks")
-                    git(root, "-c", "credential.helper=!gh auth git-credential", "push", "--",
+                    git(root, "-c", "credential.helper=", "-c", "credential.helper=!/Users/_basepreview/.config/basepreview/gitea-git-credential", "push", "--",
                         self.forge.remote, f"{head}:{ref}")
             pr = self.forge.create(branch, "Development task " + task) if pr is None else self.forge.pull(pr["number"])
         if adopted:

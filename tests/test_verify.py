@@ -79,6 +79,8 @@ def _make_base_repo(tmp_path, base_snapshot=None, base_verify=None):
     (repo / "app").mkdir()
     shutil.copy(verify.SNAPSHOT_PATH, repo / "app" / "verify_rules_snapshot.json")
     shutil.copy(Path(verify.__file__), repo / "app" / "verify.py")
+    # R-QG-PS runs inside the checked tree, so the platform adapter must exist there.
+    shutil.copy(Path(verify.__file__).with_name("platform_adapter.py"), repo / "app" / "platform_adapter.py")
     if base_snapshot is not None:
         (repo / "app" / "verify_rules_snapshot.json").write_text(base_snapshot)
     if base_verify is not None:
