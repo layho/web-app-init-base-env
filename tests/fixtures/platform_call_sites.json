@@ -135,7 +135,7 @@
   ],
   "deploy/app-init/install-upgrade-scheduler.py": [
     "probe = subprocess.run([\"launchctl\",\"print\",domain+\"/\"+scheduler.LABEL],capture_output=True,timeout=15)",
-    "subprocess.run(args, check=True, timeout=120)"
+    "subprocess.run(args, check=True, timeout=120, env=env)"
   ],
   "deploy/app-init/maintenance.py": [
     "bootstrapped = subprocess.run([\"/bin/launchctl\", \"bootstrap\", \"system\", str(target)],",
