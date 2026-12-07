@@ -94,12 +94,99 @@ def test_foundation_only_routes_new_explicit_submissions(client, monkeypatch):
     monkeypatch.setattr(feedback_queue.agent_pool, "call", lambda _, route: {
         "identity": {"repository": sync_feedback.REPO, "environment": "preview"},
         "sources": {"sources": [{"kind": "github", "location": sync_feedback.REPO, "scope": "preview-demand"}]},
+        "execution/feedback": {"feedback": []},
     }[route])
     assert sync_feedback.main() == sync_feedback.main() == 0
     assert labels == [None, ["preview-demand"]]
     with sync_feedback.SessionLocal() as db:
         saved = db.scalars(select(UserFeedback).where(UserFeedback.id == untouched)).one()
         assert saved.status == "draft" and saved.github_issue_number is None
+
+
+@pytest.mark.parametrize("existing_login, expected_issue", [
+    (None, 122),
+    ("layho", 121),
+    ("basepreview-web", 121),
+    ("FEEDBACK-BOT", 121),
+    ("untrusted-user", 122),
+])
+def test_gitea_feedback_routes_bug_using_repository_label_id(
+    client, monkeypatch, existing_login, expected_issue,
+):
+    from app import feedback_queue
+
+    repo = feedback_queue.FOUNDATION_REPOSITORY
+    label = feedback_queue.DEVELOPMENT_LABEL
+    label_id = 27
+    issues_path = f"/repos/{repo}/issues"
+    labels_path = f"/repos/{repo}/labels"
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_PREVIEW_FEEDBACK", "1")
+    monkeypatch.setenv("APP_FEEDBACK_TRUSTED_LOGINS", "basepreview-web, feedback-bot")
+    monkeypatch.setattr(sync_feedback, "TOKEN", "local-test-only")
+    monkeypatch.setattr(sync_feedback, "REPO", repo)
+    monkeypatch.setattr(feedback_queue.pr_tracking, "target", lambda: (repo, "preview"))
+    monkeypatch.setattr(feedback_queue.pr_tracking, "snapshot", lambda: {"prs": []})
+    routes = {
+        "identity": {"repository": repo, "environment": "preview"},
+        "sources": {"sources": [{"kind": "github", "location": repo, "scope": label}]},
+        "execution/feedback": {"feedback": []},
+    }
+
+    def agent_call(service, route):
+        assert service == "application"
+        return routes[route]
+
+    monkeypatch.setattr(feedback_queue.agent_pool, "call", agent_call)
+    origin = {"Origin": "https://app.example.com"}
+    login = client.post("/api/login", headers=origin, json={
+        "username": "admin", "password": "secure-password-for-tests-123",
+    })
+    assert login.status_code == 200
+    created = client.post(
+        "/api/v1/feedback",
+        headers={**origin, "X-CSRF-Token": login.json()["csrf_token"]},
+        json={"category": "bug", "message": "Route a bug through the registered Gitea label"},
+    )
+    assert created.status_code == 200
+    assert created.json()["status"] == feedback_queue.PENDING_DEVELOPMENT
+    feedback_id = created.json()["id"]
+    title = f"[APP-FEEDBACK #{feedback_id}] bug"
+    body = (f"Source: {sync_feedback.feedback_source()} admin feedback\n"
+            f"Internal feedback ID: {feedback_id}\nCategory: bug")
+    development_label = {"id": label_id, "name": label}
+    calls = []
+
+    def forge(method, path, data=None):
+        calls.append((method, path.split("?", 1)[0]))
+        if method == "GET" and path.startswith(issues_path + "?"):
+            if existing_login is None:
+                return []
+            return [{"number": 121, "title": title, "body": body,
+                     "user": {"login": existing_login}, "state": "open", "labels": []}]
+        if method == "GET":
+            assert path == f"{labels_path}?per_page=100"
+            return [{"id": 9, "name": "unrelated"}, development_label]
+        assert method == "POST"
+        assert data["labels"] == [label_id]
+        if path == f"{issues_path}/121/labels":
+            return [development_label]
+        assert path == issues_path
+        assert data["title"] == title
+        assert data["body"].startswith(body + "\n\n")
+        return {"number": 122, "title": data["title"], "body": data["body"],
+                "user": {"login": "basepreview-web"}, "labels": [development_label]}
+
+    monkeypatch.setattr(sync_feedback, "github", forge)
+    assert sync_feedback.main() == 0
+    post_path = f"{issues_path}/121/labels" if expected_issue == 121 else issues_path
+    assert calls == [("GET", issues_path), ("GET", labels_path), ("POST", post_path)]
+    listed = client.get("/api/v1/feedback")
+    assert listed.status_code == 200
+    [record] = listed.json()
+    assert record["id"] == feedback_id
+    assert record["status"] == "synced"
+    assert record["github_issue_number"] == expected_issue
 
 
 def test_feedback_worker_retries_and_reuses_existing_issue(client, monkeypatch):
