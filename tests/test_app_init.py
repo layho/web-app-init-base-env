@@ -119,6 +119,11 @@ def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch)
         assert files, name
         for source_file in files:
             assert (repo / source_file.relative_to(SOURCE)).is_file(), source_file
+    workflow = (repo / ".gitea/workflows/delivery-ci.yml").read_text(encoding="utf-8")
+    assert workflow.count("V080_DEP_LOCK_SHA") == 0
+    assert "application dependency manifests present" in workflow
+    assert "R-APP-CI" in (repo / "app/verify.py").read_text(encoding="utf-8")
+    assert (repo / "deploy/macci/merge_refresh.py").is_file()
     assert (repo / "deploy/macci/preview_journal.py").is_file()
     assert (repo / "tests/test_hostops_gateway.py").is_file()
     assert (repo / "app/host_service_console.py").is_file()

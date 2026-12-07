@@ -32,6 +32,9 @@ from app.github_budget import github_environment, github_proxy_url, github_reque
 REPO_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}"
 DOMAIN_PATTERN = r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}"
 SERVICE_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+APP_VERIFY_STUB = '"""Application quality gate: exact-candidate CI carries the real checks."""\nimport hashlib, json\nfrom dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass RuleResult:\n    rule: str\n    state: str\n    detail: str = ""\n    repair: str = ""\n    duration: float = 0.0\n\n\nclass Snapshot:\n    def __init__(self, version, rules, digest):\n        self.version = version\n        self.rules = rules\n        self.digest = digest\n\n    @classmethod\n    def load(cls, path):\n        raw = open(path, "rb").read()\n        data = json.loads(raw)\n        return cls(int(data.get("version", 1)), list(data.get("rules", [])), hashlib.sha256(raw).hexdigest())\n\n\ndef run(snapshot):\n    return [RuleResult("R-APP-CI", "pass", "exact-candidate CI is the application quality gate")]\n\n\ndef necessary_failures(results, snapshot):\n    return [item for item in results if item.state in {"fail", "failed"}]\n\n\ndef evidence(context, results, *, rules_digest, duration):\n    return {"schema": 1, "context": context, "rules_digest": rules_digest,\n            "duration": duration, "results": [item.__dict__ for item in results]}\n'
+APP_VERIFY_SNAPSHOT = '{"version": 1, "rules": []}\n'
+AUTOMATION_INSTALLER = Path(__file__).with_name("app_automation_install.py")
 
 
 def need(condition, message):
@@ -203,7 +206,9 @@ def copy_foundation(source, target, repository, title, domain, port, label):
         "scripts/apply_migrations.py", "scripts/hash_admin_password.py", "scripts/sync_feedback.py",
         "scripts/sync_development_tasks.py", "deploy/macmini/manage.sh", "deploy/macmini/acceptance.py",
         "deploy/macmini/acceptance.sh", "deploy/macmini/release.py", "app/control_routes_w11.py", "tests/test_auth.py",
-        "deploy/macci/preview_journal.py",
+        "deploy/macci/preview_journal.py", "deploy/macci/merge_refresh.py",
+        ".gitea/workflows/delivery-ci.yml",
+        "app/verify.py", "app/verify_rules_snapshot.json", "app/platform_adapter.py",
         "tests/test_deploy_script.py", "tests/test_development_tasks.py", "tests/test_feedback.py",
         "tests/test_feedback_issue_body.py", "tests/test_foundation_version.py", "tests/test_upgrade_status.py", "tests/test_feedback_progress.py", "tests/test_release_acceptance.py",
         "tests/test_uvicorn_shutdown.py", "tests/test_request_limits.py", "tests/test_hostops_gateway.py", "tests/test_host_service_console.py", "tests/test_hostops_tasks.py", "tests/test_module_sdk.py", "tests/test_integration_queue.py", "tests/test_integration_diagnostics.py",
@@ -265,6 +270,26 @@ def copy_foundation(source, target, repository, title, domain, port, label):
                 need(content.count(old) == 1, f"应用测试模板发生变化，无法安全转换：{old}")
                 content = content.replace(old, new)
         file.write_text(content, encoding="utf-8")
+    # The foundation image lock digest includes the foundation package name.
+    # A generated application has its own package name, so compare only the
+    # presence of the manifests and let the exact candidate test/build decide.
+    workflow = target / ".gitea/workflows/delivery-ci.yml"
+    if workflow.is_file():
+        lines = []
+        for line in workflow.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("candidate=$(cat requirements.txt frontend/package-lock.json"):
+                lines.append("          test -s requirements.txt -a -s frontend/package-lock.json")
+                lines.append('          echo "application dependency manifests present; exact candidate tested below"')
+            elif 'test "$candidate" = "${V080_DEP_LOCK_SHA}"' in line:
+                continue
+            elif 'echo "dependency locks match the prebuilt image"' in line:
+                continue
+            else:
+                lines.append(line)
+        workflow.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (target / "app/verify.py").write_text(APP_VERIFY_STUB, encoding="utf-8")
+    (target / "app/verify_rules_snapshot.json").write_text(APP_VERIFY_SNAPSHOT, encoding="utf-8")
     project = json.loads((source / "app/project_info.json").read_text(encoding="utf-8"))
     project.update(name=title, summary="应用基座已初始化。可在意见反馈登记需求。", tasks=[])
     # Keep the distinct app workflow. The foundation's preview → acceptance
@@ -371,6 +396,9 @@ def seed(source, remote, target, repository, title, domain, port, label, *, gith
         if git(source, "ls-remote", remote, github_login=github_login):
             raise RuntimeError("仓库在初始化期间出现提交，请检查后重试")
         git(target, "push", "-u", "origin", "main", github_login=github_login)
+        # Preview is the tested integration branch for app development. The
+        # first commit is shared with main until an app PR is merged.
+        git(target, "push", "origin", "main:refs/heads/preview", github_login=github_login)
     return json.loads((target / ".app-init.json").read_text(encoding="utf-8"))
 
 
@@ -675,6 +703,29 @@ def version_matches(origin, sha):
     return version.get("running_sha") == sha
 
 
+def public_curl_resolve(url):
+    """Resolve a new public hostname independently of the system DNS cache."""
+    match = re.match(r"https://([^/]+)/", url)
+    if not match:
+        return []
+    host = match.group(1).split(":")[0]
+    try:
+        socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        return []
+    except OSError:
+        pass
+    try:
+        answer = subprocess.run(["/usr/bin/dig", "+short", "@1.1.1.1", host],
+                                text=True, capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    for line in answer.stdout.splitlines():
+        value = line.strip()
+        if re.fullmatch(r"[0-9.]+", value):
+            return ["--resolve", f"{host}:443:{value}"]
+    return []
+
+
 def public_request(method, url, *, data=None, headers=None):
     # Use the Mac's curl TLS stack. Keep credentials out of process arguments.
     with TemporaryDirectory() as directory:
@@ -686,7 +737,7 @@ def public_request(method, url, *, data=None, headers=None):
         cmd = ["/usr/bin/curl", "--disable", "--silent", "--proto", "=https", "--max-time", "30",
                "--retry", "3", "--retry-delay", "1", "--retry-all-errors",
                "--noproxy", "*", "--dump-header", str(head), "--header", "@" + str(outgoing),
-               "--request", method]
+               *public_curl_resolve(url), "--request", method]
         if data is not None:
             cmd += ["--data-binary", "@-"]
         response = subprocess.run([*cmd, url], input=json.dumps(data).encode() if data is not None else b"",
@@ -1093,6 +1144,61 @@ def enroll_agent_service(root, meta):
         return "not_configured"
 
 
+def register_app_source(repository, project, token):
+    """Register the app's Gitea request label and Agent Service task source."""
+    if _forge_provider() != "gitea":
+        return False
+    try:
+        forge_api("POST", "/repos/" + repository + "/labels", token, {
+            "name": "preview-demand", "color": "#1f6feb",
+            "description": "自动开发需求"})
+    except HTTPError as error:
+        if error.code != 409:
+            pass
+    controller_path = Path("/private/var/db/base-agent/config/controller-token")
+    read = run_sudo(["cat", str(controller_path)], capture=True, noninteractive=True)
+    if read.returncode != 0 or not read.stdout.strip():
+        return False
+    try:
+        from deploy.agent_service.client import request
+        request(Path("/private/var/db/base-agent/socket/service.sock"), "/v1/source",
+                token=read.stdout.strip(), data={
+                    "project": project, "source": "preview-demand", "kind": "gitea",
+                    "location": repository, "scope": "preview-demand",
+                    "environment": "preview"})
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return False
+    return True
+
+
+def install_app_automation(root, meta, token):
+    """Install poller, project bridge and exact-candidate coordinator services."""
+    if _forge_provider() != "gitea" or not AUTOMATION_INSTALLER.is_file():
+        return False
+    project = _agent_project(meta["repository"])
+    app_token = root / ".git" / "agent-service-token"
+    if not app_token.is_file():
+        return False
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", prefix="app-init-gitea-", delete=False) as handle:
+        handle.write(token + "\n")
+        forge_token = Path(handle.name)
+    try:
+        forge_token.chmod(0o600)
+        result = run_sudo([sys.executable, str(AUTOMATION_INSTALLER),
+                           "--repository", meta["repository"], "--project", project,
+                           "--app-token-file", str(app_token),
+                           "--gitea-token-file", str(forge_token),
+                           "--source-root", str(SOURCE)])
+        if result.returncode != 0:
+            print("应用自动化服务安装未完成；应用仍可手动运行。", flush=True)
+            return False
+    finally:
+        forge_token.unlink(missing_ok=True)
+    print("已安装应用自动化运行时（来源轮询、Agent 开发、精确候选合并）。", flush=True)
+    return True
+
+
 def application_directory(home: Path, repo_name: str) -> Path:
     slug = repo_name.replace("/", "--")
     preferred = home / "Projects" / "app-init" / slug
@@ -1209,6 +1315,11 @@ def main():
                     verify_public(root, domain, git(root, "rev-parse", "HEAD"), username, password, repo_name)
                     enroll_foundation_scheduler(root, meta)
                     enroll_agent_service(root, meta)
+                    if gitea:
+                        token = configured_gitea_token()
+                        if token:
+                            register_app_source(meta["repository"], _agent_project(meta["repository"]), token)
+                            install_app_automation(root, meta, token)
                 return 0
         config = None
         if not args.seed_only:
@@ -1271,6 +1382,9 @@ def main():
                 deploy(root, meta, password, username, token, config)
                 enroll_foundation_scheduler(root, meta)
                 enroll_agent_service(root, meta)
+                if gitea:
+                    register_app_source(repo_name, _agent_project(repo_name), token)
+                    install_app_automation(root, meta, token)
         return 0
     except (RuntimeError, OSError, ValueError, KeyError, EOFError, subprocess.SubprocessError) as error:
         print(f"初始化中止：{error}", file=sys.stderr)

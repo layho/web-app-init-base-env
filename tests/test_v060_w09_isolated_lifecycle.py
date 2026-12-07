@@ -67,7 +67,7 @@ RESERVED_SHA256 = {
     "deploy/app-init/bootstrap.sh": "ae24e7122bf6f07b2a326ba93f387efc08ac7387df76db5988b005bcd6608ca8",
     # Reviewed W07/W11 host preflight, isolated adapter, and generated helper files.
     # Host service console regression tests stay in generated apps. The host resource sampler is copied because hostops imports it.
-    "deploy/app-init/app_init.py": "079fef944438b331698e3df29a036a8c9b7296744b856205a8cc9b65e9cb1d84",
+    "deploy/app-init/app_init.py": "0cdd6c0c3454dbd24cff3dc907c4e42c72bd26b37a62f3e5230ef5039ab942f6",
     "deploy/app-init/upgrade_plan.py": "6f228711c2e0e317ded455ec51ae487f1d2ff45a2dd7f3a29111b23d09fa6765",
     "deploy/app-init/upgrade_pr.py": "357f07a8a622ab2b536e0901e9b93cceaa4a6f8177c79ee6e7dcaf9a6e1be88b",
     "deploy/app-init/upgrade_scheduler.py": "e0286d6fba41357de3f22c74aea729ea8f9fec4127660e0551ad0444a36d6a86",
@@ -88,6 +88,8 @@ INIT_NAMES = [
     "UPGRADE-PR.md",
     "UPGRADE-SCHEDULER.md",
     "app-init",
+    "app_automation_install.py",
+    "app_coordinator.py",
     "app_init.py",
     "bootstrap.sh",
     "control_lifecycle_adapter.py",

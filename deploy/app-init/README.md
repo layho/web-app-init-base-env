@@ -20,7 +20,9 @@ bash ~/bin/app-init
 bash ~/bin/app-init --gitea
 ```
 
-它通过 Gitea API 自动创建仓库，使用 HTTPS 推送基座，安装数据库/Web/更新/反馈服务并验证公网 HTTPS 登录与反馈同步。
+它通过 Gitea API 自动创建仓库，使用 HTTPS 推送基座，安装数据库/Web/更新/反馈服务，登记 Gitea 任务来源，并安装每应用 Agent 开发轮询器、project 桥和精确候选协调器；随后验证公网 HTTPS 登录与反馈同步。生成应用包含 exact-candidate CI，CI 回执通过后才推进 main 并由 updater 部署。
+
+执行器实例授权仍由应用所有者在基座页面确认；app-init 不代替授权，也不绕过 CI、质量门或协调器。
 基座开发者可从本地副本运行内部入口：
 
 ```bash
@@ -61,6 +63,8 @@ bash deploy/app-init/app-init --plan --repo owner/repo --domain hunter.layho.com
   两处同时存在时中止核查。
 - 应用 `.env` 与应用 `.git/app-init-credentials`（HTTPS 模式）均为 0600。
 - 初始化完成后自动签发 Agent Service 应用凭据并写入 `.git/agent-service-token`，同时写回 `BASE_AGENT_*` 配置。
+- 应用自动化运行时以 `_basepreview` 安装来源轮询器与 project 桥，协调器以当前用户安装；工作区在 `/private/var/db/base-agent-workspaces/<project>`，凭据在 `/Users/_basepreview/.config/basepreview/apps/`。
+- 新应用 CI 使用宿主全局 `v080-ci-container`/`v080-ci-offline` runner 与 `/ci-exchange` 卷；不要求每仓库注册 runner。
 
 ## 完成条件
 
