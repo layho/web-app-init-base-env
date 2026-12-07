@@ -20,6 +20,7 @@ from tempfile import NamedTemporaryFile
 
 import upgrade_pr as upgrade
 import upgrade_auto_merge as auto_merge
+import upgrade_auto_merge_gitea as gitea_merge
 
 ROOT = Path.home() / ".local/share/macmini-foundation-upgrades"
 INTERVAL = 300
@@ -196,6 +197,15 @@ def tick_app(repo, entry, target, force=False):
             url = safe_url(repo, row.get("url"))
             branch = row.get("headRefName", "")
             match = re.fullmatch(r"base-upgrade/([0-9a-f]{40})", branch)
+            if repo in gitea_merge.APPROVED_REPOS and upgrade.is_gitea():
+                pending_target = match.group(1) if match else None
+                if pending_target != target:
+                    return record(repo, mode, target, app_sha, "upgrade_pending",
+                                  pr_url=url, reason="pending_target_differs")
+                if gitea_merge.promote(repo, row, app_sha, target):
+                    return record(repo, mode, target, app_sha, "merged", pr_url=url)
+                return record(repo, mode, target, app_sha, "upgrade_pending",
+                              pr_url=url, reason=gitea_merge.last_reason)
             if repo not in auto_merge.APPROVED_REPOS:
                 return record(repo, mode, target, app_sha, "upgrade_pending", pr_url=url)
             if not match or not isinstance(row.get("number"), int):
