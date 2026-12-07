@@ -14,6 +14,12 @@ import sys
 
 ORIGIN = "http://127.0.0.1:3000/layho/web-app-init-base-env.git"
 REFS = ("refs/heads/main", "refs/heads/preview")
+# Exact launchd binding. Do not set the fixture branch overrides.
+ACTIVATE_ENV = {
+    "MACCI_FORGE_API": "http://127.0.0.1:3000",
+    "MACCI_ISOLATED_REPO": "layho/web-app-init-base-env",
+}
+CREDENTIAL = "~/.config/v080-gitea/token"
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -71,6 +77,9 @@ def rollback(manifest):
     edges = _edges(data)
     print(json.dumps({
         "action": "config_only",
+        "activate_env": ACTIVATE_ENV,
+        "credential_file": CREDENTIAL,
+        "forbid_env": ["MACCI_ISOLATED_PREVIEW", "MACCI_ISOLATED_MAIN"],
         "remove_env": ["MACCI_FORGE_API", "MACCI_ISOLATED_REPO"],
         "restore_refs_not_pushed": {ref: edges[ref][0] for ref in REFS},
         "github_remains": "git@github.com:layho/web-app-init-base-env.git",

@@ -96,7 +96,9 @@ def test_foundation_repo_keeps_preview_and_main(monkeypatch):
     monkeypatch.setenv("MACCI_ISOLATED_REPO", m.FOUNDATION_REPO)
     monkeypatch.delenv("MACCI_ISOLATED_PREVIEW", raising=False)
     monkeypatch.delenv("MACCI_ISOLATED_MAIN", raising=False)
-    assert m.isolated_drill() is True
+    assert m.isolated_drill() is False
+    assert m.foundation_gitea() is True
+    assert m.gitea_transport() is True
     assert m.active_repo() == m.FOUNDATION_REPO
     assert m.branch_name("preview") == "preview"
     assert m.branch_name("main") == "main"
@@ -116,14 +118,19 @@ def test_foundation_repo_keeps_preview_and_main(monkeypatch):
     monkeypatch.delenv("MACCI_ISOLATED_PREVIEW", raising=False)
     monkeypatch.setenv("MACCI_ISOLATED_REPO", "layho/other")
     assert m.isolated_drill() is False
-    assert m.active_repo() == m.REPO
-    assert m.remote_url() == m.REMOTE
+    assert m.foundation_gitea() is False
+    with pytest.raises(ValueError):
+        m.active_repo()
+    with pytest.raises(ValueError):
+        m.remote_url()
 
 
 def test_display_host_cannot_open_the_drill(monkeypatch):
     monkeypatch.setenv("MACCI_FORGE_API", "https://git.layho.com")
     monkeypatch.setenv("MACCI_ISOLATED_REPO", m.ISOLATED_REPO)
     assert m.isolated_drill() is False
+    with pytest.raises(ValueError):
+        m.remote_url()
 
 
 def test_isolated_eligibility_uses_the_contract_repo(monkeypatch):
@@ -259,6 +266,36 @@ def test_isolated_push_does_not_signal_production(monkeypatch):
     assert pushes == [("push", "--porcelain",
                        "http://127.0.0.1:3000/layho/v080-gitea-contract-test.git",
                        MERGE + ":refs/heads/delivery-base")]
+
+
+def test_foundation_merge_signals_the_production_updater(monkeypatch):
+    monkeypatch.setenv("MACCI_FORGE_API", m.ISOLATED_ORIGIN)
+    monkeypatch.setenv("MACCI_ISOLATED_REPO", m.FOUNDATION_REPO)
+    monkeypatch.delenv("MACCI_ISOLATED_PREVIEW", raising=False)
+    monkeypatch.delenv("MACCI_ISOLATED_MAIN", raising=False)
+    calls = []
+
+    def git(folder, *args, accepted_timeout=None):
+        calls.append(args)
+        if args[:3] == ("show", "-s", "--format=%H %P"):
+            return f"{MERGE} {BASE} {HEAD}"
+        if args[:2] == ("rev-parse", "refs/macci/base"):
+            return BASE
+        if args[:2] == ("rev-parse", "refs/macci/head"):
+            return HEAD
+        return ""
+
+    with patch.object(m, "authorization", return_value=(HEAD, BASE, MERGE, "owner-continuous-preview")), \
+            patch.object(m, "git", side_effect=git), \
+            patch.object(merge_refresh, "deterministic_merge", return_value=MERGE), \
+            patch.object(m, "api", return_value={"commit": {"sha": MERGE}}), \
+            patch.object(m, "request_preview_update", return_value=True) as signal:
+        assert m.merge_one("token", 14) is True
+    assert signal.call_count == 1
+    pushes = [args for args in calls if args and args[0] == "push"]
+    assert pushes == [("push", "--porcelain",
+                       m.ISOLATED_ORIGIN + "/" + m.FOUNDATION_REPO + ".git",
+                       MERGE + ":refs/heads/preview")]
     assert all(m.REMOTE not in args for args in calls)
     assert all("token" not in " ".join(str(part) for part in args) for args in calls)
 
@@ -357,4 +394,65 @@ def test_publisher_isolated_acceptance_skips_the_production_receipt(monkeypatch)
     monkeypatch.setenv("MACCI_FORGE_API", m.ISOLATED_ORIGIN)
     assert publish._close_state("completed") == {"state": "closed"}
     monkeypatch.delenv("MACCI_FORGE_API", raising=False)
+    monkeypatch.delenv("MACCI_ISOLATED_REPO", raising=False)
     assert publish._close_state("not_planned") == {"state": "closed", "state_reason": "not_planned"}
+
+
+def test_foundation_acceptance_requires_the_deployment_receipt(monkeypatch):
+    monkeypatch.setenv("MACCI_FORGE_API", m.ISOLATED_ORIGIN)
+    monkeypatch.setenv("MACCI_ISOLATED_REPO", m.FOUNDATION_REPO)
+    monkeypatch.delenv("MACCI_ISOLATED_PREVIEW", raising=False)
+    monkeypatch.delenv("MACCI_ISOLATED_MAIN", raising=False)
+    data = {"schema": 1, "candidate_sha": MERGE, "expected_main_sha": BASE, "version": "0.8.0",
+            "test_head": HEAD, "test_base": BASE, "tested_merge": MERGE, "tree": TREE}
+    issue = {"title": f"[BASE-ACCEPTANCE {MERGE}]", "state": "open", "number": 40,
+             "author_association": None, "user": {"login": "layho"},
+             "body": publish.MARKER + __import__("json").dumps(data), "pull_request": None}
+    assert publish.parse(issue) == data
+    with patch.object(publish.m, "api", return_value=issue), \
+            patch.object(publish, "local_receipt", return_value=False) as receipt:
+        assert publish.accepted("token", 40) is None
+    receipt.assert_called_once_with(MERGE, 40)
+    _enable(monkeypatch)
+    with patch.object(publish.m, "api", return_value=issue), \
+            patch.object(publish, "local_receipt", side_effect=AssertionError("production receipt")):
+        assert publish.accepted("token", 40) == data
+
+
+def test_foundation_token_does_not_fall_back_to_github(monkeypatch, tmp_path):
+    monkeypatch.setenv("MACCI_FORGE_API", m.ISOLATED_ORIGIN)
+    monkeypatch.setenv("MACCI_ISOLATED_REPO", m.FOUNDATION_REPO)
+    monkeypatch.delenv("MACCI_ISOLATED_PREVIEW", raising=False)
+    monkeypatch.delenv("MACCI_ISOLATED_MAIN", raising=False)
+    gitea = tmp_path / "gitea-token"
+    gitea.write_text("gitea-token-value-0123456789\n")
+    gitea.chmod(0o600)
+    github = tmp_path / "github-token"
+    github.write_text("github-token-value-0123456789\n")
+    github.chmod(0o600)
+    monkeypatch.setattr(m, "GITEA_TOKEN", gitea)
+    monkeypatch.setattr(m, "ROOT", tmp_path)
+    monkeypatch.setattr(m, "shared_token_path", lambda: (_ for _ in ()).throw(AssertionError("github credential")))
+    assert m.read_token() == "gitea-token-value-0123456789"
+    gitea.unlink()
+    with pytest.raises(OSError):
+        m.read_token()
+    monkeypatch.delenv("MACCI_ISOLATED_REPO", raising=False)
+    with pytest.raises(ValueError):
+        m.read_token()
+    with pytest.raises(ValueError):
+        m.api("token", "/pulls/1")
+
+
+def test_switch_helper_names_the_foundation_binding():
+    import importlib.util
+    path = Path(__file__).resolve().parents[2] / "scripts" / "forge_switch.py"
+    spec = importlib.util.spec_from_file_location("forge_switch_commands", path)
+    switch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(switch)
+    assert switch.ACTIVATE_ENV == {
+        "MACCI_FORGE_API": m.ISOLATED_ORIGIN,
+        "MACCI_ISOLATED_REPO": m.FOUNDATION_REPO,
+    }
+    assert switch.CREDENTIAL == "~/.config/v080-gitea/token"
+    assert "MACCI_ISOLATED_PREVIEW" not in switch.ACTIVATE_ENV
