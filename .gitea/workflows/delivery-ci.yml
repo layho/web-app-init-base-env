@@ -4,14 +4,20 @@ on:
     types: [opened, synchronize, reopened]
 
 jobs:
-  exact-candidate:
+  prepare:
     runs-on: v080-ci-container
     env:
       PATH: /opt/testenv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
       HOME: /tmp
-    timeout-minutes: 45
+    timeout-minutes: 15
+    outputs:
+      head: ${{ steps.bind.outputs.head }}
+      base: ${{ steps.bind.outputs.base }}
+      merge: ${{ steps.merge.outputs.merge }}
+      tree: ${{ steps.merge.outputs.tree }}
     steps:
       - name: Bind the actual PR head/base (trusted forge read)
+        id: bind
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -30,9 +36,12 @@ jobs:
           HEAD_SHA=$(git -C /tmp/ci/repo.git rev-parse refs/ci/head)
           test "$HEAD_SHA" = "$GITHUB_SHA" || { echo "PR head drifted from the event"; exit 1; }
           echo "head=$HEAD_SHA base=$BASE_SHA"
+          echo "head=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          echo "base=$BASE_SHA" >> "$GITHUB_OUTPUT"
           echo "HEAD_SHA=$HEAD_SHA" >> "$GITHUB_ENV"
           echo "BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
       - name: Compose the deterministic merge with the trusted base code
+        id: merge
         run: |
           set -euo pipefail
           git -C /tmp/ci/repo.git worktree add -q /tmp/ci/base refs/ci/base
@@ -51,23 +60,71 @@ jobs:
           open(sys.argv[1] + "/quad.env", "w").write(f"MERGE_SHA={merge}\nTREE={tree}\n")
           PY
           . /tmp/ci/quad.env
+          echo "merge=$MERGE_SHA" >> "$GITHUB_OUTPUT"
+          echo "tree=$TREE" >> "$GITHUB_OUTPUT"
           echo "MERGE_SHA=$MERGE_SHA" >> "$GITHUB_ENV"
           echo "TREE=$TREE" >> "$GITHUB_ENV"
-      - name: Place the exact tree on the prebuilt image and check the lock
+      - name: Archive the exact tree for the offline job and check the lock
         run: |
           set -euo pipefail
+          run_dir="/ci-exchange/${GITHUB_RUN_ID}"
+          rm -rf "$run_dir"
+          mkdir -p "$run_dir/src"
+          git -C /tmp/ci/repo.git archive --format=tar "$MERGE_SHA" | tar -x -C "$run_dir/src"
+          rm -rf /tmp/ci
+          if [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE/.git" ]; then
+            rm -rf "$GITHUB_WORKSPACE/.git"
+          fi
+          rm -f "$HOME/.git-credentials" /tmp/.git-credentials
+          cd "$run_dir/src"
+          candidate=$(cat requirements.txt frontend/package-lock.json | sha256sum | cut -d' ' -f1)
+          test "$candidate" = "${V080_DEP_LOCK_SHA}" || { echo "dependency lock mismatch: candidate=$candidate image=$V080_DEP_LOCK_SHA"; exit 1; }
+          echo "dependency locks match the prebuilt image"
+  exact-candidate:
+    needs: prepare
+    runs-on: v080-ci-offline
+    env:
+      PATH: /opt/testenv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      HOME: /tmp
+    timeout-minutes: 45
+    steps:
+      - name: Offline full test on the exact candidate tree
+        run: |
+          set -euo pipefail
+          test "$(tr -d '\n' </proc/1/comm)" = "docker-init"
+          python - <<'PY'
+          import errno, socket, sys
+          probe = socket.socket()
+          probe.settimeout(2)
+          try:
+              probe.connect(("1.1.1.1", 80))
+          except OSError as exc:
+              if exc.errno != errno.ENETUNREACH:
+                  sys.exit(f"external network error is {exc.errno}, not unreachable")
+          else:
+              sys.exit("external network is reachable")
+          PY
+          echo "external network is unreachable"
+          test ! -S /var/run/docker.sock
+          if [ -e /Users/layho/.config/v080-gitea/token ] || [ -e /root/.config/v080-gitea/token ]; then
+            echo "host status token is visible in the job"
+            exit 1
+          fi
+          src="/ci-exchange/${GITHUB_RUN_ID}/src"
+          test -d "$src"
           cd /tmp
           if [ -d /work/frontend/node_modules ]; then
             rm -rf /tmp/ci-node-modules
             mv /work/frontend/node_modules /tmp/ci-node-modules
           fi
           find /work -mindepth 1 -maxdepth 1 -exec rm -rf {} +
-          git -C /tmp/ci/repo.git archive --format=tar "$MERGE_SHA" | tar -x -C /work
+          cp -a "$src"/. /work/
           if [ -d /tmp/ci-node-modules ]; then
             mkdir -p /work/frontend
             rm -rf /work/frontend/node_modules
             mv /tmp/ci-node-modules /work/frontend/node_modules
           fi
+          test -d /work/frontend/node_modules
           rm -rf /tmp/ci
           if [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE/.git" ]; then
             rm -rf "$GITHUB_WORKSPACE/.git"
@@ -76,20 +133,6 @@ jobs:
           cd /work
           candidate=$(cat requirements.txt frontend/package-lock.json | sha256sum | cut -d' ' -f1)
           test "$candidate" = "${V080_DEP_LOCK_SHA}" || { echo "dependency lock mismatch: candidate=$candidate image=$V080_DEP_LOCK_SHA"; exit 1; }
-          echo "dependency locks match the prebuilt image"
-      - name: Offline full test on the exact candidate tree
-        run: |
-          set -euo pipefail
-          rm -rf /tmp/ci
-          if [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE/.git" ]; then
-            rm -rf "$GITHUB_WORKSPACE/.git"
-          fi
-          rm -f "$HOME/.git-credentials" /tmp/.git-credentials
-          test ! -S /var/run/docker.sock
-          if [ -e /Users/layho/.config/v080-gitea/token ] || [ -e /root/.config/v080-gitea/token ]; then
-            echo "host status token is visible in the job"
-            exit 1
-          fi
           if [ -n "${GITHUB_TOKEN:-}" ]; then
             if grep -R -l -F --exclude-dir=node_modules -e "$GITHUB_TOKEN" /work >/dev/null 2>&1; then
               echo "job token is present in the candidate tree"
@@ -97,20 +140,35 @@ jobs:
             fi
           fi
           unset GITHUB_TOKEN
-          cd /work
           python -m pytest -q || exit 41
           python -m compileall -q app || exit 42
           npm --prefix frontend run build || exit 43
+  publish:
+    needs: [prepare, exact-candidate]
+    if: always()
+    runs-on: v080-ci-container
+    env:
+      PATH: /opt/testenv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      HOME: /tmp
+    timeout-minutes: 5
+    steps:
       - name: Publish trusted test status bound to the run/job/quad
-        if: always()
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          rm -rf /tmp/ci
-          conclusion="${{ job.status }}"
-          state=$([ "$conclusion" = "success" ] && echo success || echo failure)
-          description="run=${GITHUB_RUN_ID} job=${GITHUB_JOB} head=${HEAD_SHA:-none} base=${BASE_SHA:-none} merge=${MERGE_SHA:-none} tree=${TREE:-none}"
+          rm -rf "/ci-exchange/${GITHUB_RUN_ID}" /tmp/ci
+          head="${{ needs.prepare.outputs.head }}"
+          base="${{ needs.prepare.outputs.base }}"
+          merge="${{ needs.prepare.outputs.merge }}"
+          tree="${{ needs.prepare.outputs.tree }}"
+          result="${{ needs['exact-candidate'].result }}"
+          head=${head:-none}
+          base=${base:-none}
+          merge=${merge:-none}
+          tree=${tree:-none}
+          if [ "$result" = "success" ]; then state=success; else state=failure; fi
+          description="run=${GITHUB_RUN_ID} job=exact-candidate head=${head} base=${base} merge=${merge} tree=${tree}"
           summary=$(python -c 'import json,sys; print(json.dumps({"state":sys.argv[1],"context":"delivery-ci/exact-candidate","description":sys.argv[2][:400]}))' "$state" "$description")
           curl -sf -X POST -H "Authorization: token ${TOKEN}" -H "Content-Type: application/json" \
             "http://host.docker.internal:3000/api/v1/repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}" \
