@@ -1261,7 +1261,8 @@ def list_development_tasks(response: Response, refresh: bool = False):
         # MacCI toolbar is available to explicitly allowlisted app workers.
         result["pr_tracking"]["manual_actions_available"] = manual_pr_actions.configured()
         result["tasks"] = development_tasks.unified_tasks(
-            result.get("tasks", []), result["pr_tracking"])
+            result.get("tasks", []), result["pr_tracking"],
+            feedback_queue.execution_evidence())
         result["unified"] = True
         result["stale"] = result["stale"] or result["pr_tracking"].get("stale", True) or result["active_refresh_status"].get("state") == "failed"
     return result

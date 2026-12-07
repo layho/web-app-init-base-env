@@ -200,8 +200,12 @@ def test_failures(prs):
             for p in prs if (p.get("test") or {}).get("state") in {"failure", "error"}]
 
 
-def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
+def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | None = None) -> list[dict]:
     """Issue is primary; each PR belongs to an explicit Issue or its own record.
+
+    ``executions`` maps external feedback/Issue numbers to Agent execution
+    evidence so an Issue row shows who claimed it and what stage it reached
+    before any PR exists.
 
     Only explicit PR body closing/referencing phrases or a dedicated Issue
     '关联 PR' section form links. Do not infer connections from numeric ID or title.
@@ -241,8 +245,18 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
         tests = [display_test_state(p) for p in active]
         merges = [p.get("merge_state", "unknown") for p in active]
         deploys = [(p.get("deployment") or {}).get("state", "unverified") for p in active]
+        activity = (executions or {}).get(str(number)) if isinstance(executions, dict) else None
+        executor_agent = activity.get("agent") if isinstance(activity, dict) else None
+        executor_state = activity.get("state") if isinstance(activity, dict) else None
         if task.get("issue_missing"):
             stage = "关联 Issue 待同步"
+        elif not active and activity and task.get("status") not in {"已完成", "已关闭"}:
+            if executor_state in {"leased", "started"}:
+                stage, task = "Agent 正在执行", {**task, "status": "开发中"}
+            elif executor_state == "completed":
+                stage, task = "Agent 已完成开发 · 等待提交 PR", {**task, "status": "开发完成"}
+            elif executor_state in {"failed", "stopped"}:
+                stage, task = "Agent 执行未完成 · 待重新调度", {**task, "status": "受阻"}
         elif task.get("status") in {"已完成", "已关闭"}:
             stage = task["status"]
         elif task.get("status") == "受阻":
@@ -274,7 +288,10 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
         result.append({
             **task, "key": "issue-" + str(number), "source": "issue",
             "pr_number": None, "pr_numbers": [p["number"] for p in linked],
-            "prs": [pr_detail(p) for p in linked], "owner": task.get("owner") or "未指定",
+            "prs": [pr_detail(p) for p in linked],
+            "owner": (task.get("owner") if task.get("owner") not in (None, "", "未指定")
+                      else executor_agent or "未指定"),
+            "executor_agent": executor_agent, "executor_state": executor_state,
             "delivery_status": stage,
             "test_failures": test_failures(active),
             "historical_test_failures": test_failures([p for p in linked if p.get("merge_state") == "closed"]),

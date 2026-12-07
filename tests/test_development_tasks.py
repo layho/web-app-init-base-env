@@ -808,3 +808,18 @@ def test_delivered_pr_success_with_stale_receipt_is_not_hidden():
                                           "matches": False}}}
     from app import development_tasks
     assert development_tasks.display_test_state(pr) == "success"
+
+
+def test_unified_tasks_show_agent_execution_before_pr_exists():
+    issue = {"number": 122, "title": "[V0.8.3] App-init", "owner": "未指定",
+             "status": "未记录开发状态", "linked_prs": []}
+    completed = development_tasks.unified_tasks([issue], {"prs": []},
+                                                {"122": {"agent": "deepseek-main", "state": "completed"}})[0]
+    assert completed["owner"] == "deepseek-main"
+    assert completed["executor_state"] == "completed"
+    assert completed["status"] == "开发完成"
+    assert completed["delivery_status"] == "Agent 已完成开发 · 等待提交 PR"
+    started = development_tasks.unified_tasks([issue], {"prs": []},
+                                              {"122": {"agent": "deepseek-main", "state": "started"}})[0]
+    assert started["status"] == "开发中"
+    assert started["delivery_status"] == "Agent 正在执行"
