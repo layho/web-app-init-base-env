@@ -28,15 +28,15 @@ OPTIONAL_KEYS = {"features", "features_unavailable"}
 def _issue_owner(issue):
     if (issue.get("user") or {}).get("login") != m.OWNER:
         return False
-    # Gitea does not send GitHub's author_association. The isolated opt-in is the boundary.
-    if m.isolated_drill():
+    # Gitea does not send GitHub's author_association. Transport is not the fixture skip.
+    if m.gitea_transport():
         return True
     return issue.get("author_association") == "OWNER"
 
 
 def _is_pull_request(issue):
     # GitHub omits the key on issues. Gitea sends it as null.
-    if m.isolated_drill():
+    if m.gitea_transport():
         return bool(issue.get("pull_request"))
     return "pull_request" in issue
 
@@ -110,7 +110,7 @@ def ref(token, name):
 
 
 def evidence(token, data):
-    if m.isolated_drill():
+    if m.gitea_transport():
         return m.isolated_publish_evidence(token, data)
     candidate = data["candidate_sha"]
     parents = [data["test_base"], data["test_head"]]
@@ -134,7 +134,7 @@ def accepted(token, number):
     data = parse(issue)
     if not data:
         return None
-    # The production Preview receipt file belongs to the other repository.
+    # The contract fixture has no production deployment receipt. Production Gitea still requires it.
     if m.isolated_drill():
         return data
     if not local_receipt(data["candidate_sha"], number):
@@ -153,10 +153,9 @@ def ancestor(folder, older, newer):
 
 
 def write_api(token, path, method, payload):
-    from runner import forge_target, gitea_api
-    kind, origin = forge_target()
-    if kind == "gitea":
-        return gitea_api(token, origin, "/repos/" + m.active_repo() + path, payload, method)
+    from runner import gitea_api
+    if m.forge_mode() != "github":
+        return gitea_api(token, m.ISOLATED_ORIGIN + "/api/v1", "/repos/" + m.active_repo() + path, payload, method)
     request = Request("https://api.github.com/repos/" + m.REPO + path,
                       method=method, data=json.dumps(payload).encode(),
                       headers={"Authorization": "Bearer " + token,
@@ -171,15 +170,14 @@ def write_api(token, path, method, payload):
 def _comment_owner(comment):
     if (comment.get("user") or {}).get("login") != m.OWNER:
         return False
-    if m.isolated_drill():
+    if m.gitea_transport():
         return True
     return comment.get("author_association") == "OWNER"
 
 
 def _close_state(reason):
-    from runner import forge_target
     payload = {"state": "closed"}
-    if forge_target()[0] != "gitea":
+    if m.forge_mode() == "github":
         payload["state_reason"] = reason
     return payload
 
