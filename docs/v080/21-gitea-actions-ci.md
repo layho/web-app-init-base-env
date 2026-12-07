@@ -1,8 +1,10 @@
 # Gitea Actions 原生 CI 实机验证与 MacCI 替代方案
 
-2026-12-07，Gitea 28.4.0（本机 127.0.0.1:3000）、gitea-runner 6.2.0（host 模式）。
+2026-12-07，Gitea 28.4.0（本机 127.0.0.1:3000）、gitea-runner 6.2.0（当时为 host 模式）。
 验证仓库 `layho/v080-gitea-contract-test`，源码经 `preview-src`/`main-src` 分支注入，
 全程可信回环、无 GitHub 外网依赖。
+
+正式 Runner 后来取消了 host 标签。当前可信工作流 `.gitea/workflows/delivery-ci.yml` 使用 `runs-on: ubuntu-latest`，在官方 `docker://node:22-bookworm` 任务容器里执行候选 Dockerfile。不要为了让旧的 `runs-on: host` 重新入队而恢复 host 标签。下面的表格只描述当次 host 模式验证。
 
 ## 实测结果（可复现）
 
@@ -25,7 +27,7 @@
 关键点：
 - 步骤必须 `set -euo pipefail`（无 pipefail 时 `| tail` 会把失败吞成成功，实测 run 9 假成功）
 - LaunchAgent 必须显式配置 `PATH`（launchd 默认 PATH 无 `/usr/local/bin`，`docker` 会 exit 127）
-- runner 使用 `--labels host` 才能在本机 Docker 上执行 `docker build/run`
+- 当次 host 验证依赖 `--labels host`。该标签现已取消；正式任务改在官方容器标签里构建和测试，不再挂载宿主 Docker socket。
 
 ## MacCI 替代方案（最小实施，不重设计）
 
@@ -43,6 +45,6 @@
 ## 已知限制
 
 - Gitea 28.4.0 API 不暴露 rerun（仅 Web UI），需要时由人操作或重新 push。
-- 宿主 Docker socket 是 host runner 的信任边界；Linux 下建议官方 act_runner 容器或 dind。
+- 不要把宿主 Docker socket 或宿主凭据目录挂进任务容器。普通开发任务和正式任务使用同一套不挂载 socket 的容器标签。
 - brew services 的 `sh.brew.gitea-runner` 与手动 daemon 同身份会冲突（unregistered runner），
   统一使用标准 LaunchAgent。

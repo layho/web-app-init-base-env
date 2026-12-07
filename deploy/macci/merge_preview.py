@@ -44,10 +44,12 @@ _ISOLATED_REPOS = {
 }
 ACTIONS_CONTEXT = "delivery-ci/exact-candidate"
 ACTIONS_JOB = "exact-candidate"
-# sha256 of the delivery-ci.yml that produced isolated Actions run 25.
-TRUSTED_WORKFLOW_SHA256 = "bce1475edffec25958a04c1f0c6dcbc609af0b04f279773d88c5121cd2efe608"
+# sha256 of .gitea/workflows/delivery-ci.yml. The runner no longer advertises host.
+TRUSTED_WORKFLOW_SHA256 = "31be8e5e85e1ba48886e55fc9a02b1a916136126127095b60ef1607dcd7ea6f8"
 _WORKFLOW_FILE = ".gitea/workflows/delivery-ci.yml"
 _REF_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,100}\Z")
+# Gitea 28.4 keeps the draft flag false. #504 marks those pulls with a title prefix.
+_GITEA_DRAFT_TITLE = re.compile(r"(?i)^(?:draft|wip)\b")
 _RUN_PATH = re.compile(
     r"delivery-ci\.yml@(refs/(?:heads/[A-Za-z0-9][A-Za-z0-9._/-]{0,100}|pull/[1-9][0-9]{0,8}/head))\Z")
 _ACTIONS_DESCRIPTION = re.compile(
@@ -324,12 +326,19 @@ def _same_repo(pr, repo):
     return base.get("full_name") == repo and head.get("full_name") == repo
 
 
+def _gitea_title_draft(pr):
+    """True when a Gitea pull uses the Draft/WIP title that #504 treats as draft."""
+    title = pr.get("title") if isinstance(pr, dict) else None
+    return isinstance(title, str) and _GITEA_DRAFT_TITLE.match(title.strip()) is not None
+
+
 def _isolated_eligible(pr):
     """Gitea omits GitHub merge and association fields. Do not treat that as owner proof."""
     if not gitea_transport() or not isinstance(pr, dict):
         return False
     preview = branch_name("preview")
     return (pr.get("state") == "open" and pr.get("draft") is False
+            and not _gitea_title_draft(pr)
             and pr.get("mergeable") is True
             and (pr.get("user") or {}).get("login") == OWNER
             and (pr.get("base") or {}).get("ref") == preview
@@ -1544,6 +1553,8 @@ def _advance_locked(token, args):
     for pr in prs:
         number = pr.get("number")
         if type(number) is not int or number <= 0 or pr.get("draft") is not False:
+            continue
+        if gitea_transport() and _gitea_title_draft(pr):
             continue
         if managed_queue and number!=int(active_pr):
             continue

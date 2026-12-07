@@ -70,6 +70,12 @@ def test_formal_delivery_workflow_is_the_trusted_bytes():
     assert "delivery-ci/exact-candidate" in text
     assert "GITHUB_BASE_REF" in text and "GITHUB_HEAD_REF" in text
     assert "deterministic_merge" in text
+    assert "runs-on: ubuntu-latest" in text
+    assert "runs-on: host" not in text
+    assert "host.docker.internal:3000" in text
+    assert "127.0.0.1:3000" not in text
+    assert "docker.sock" in text and "docker build" not in text and "docker run" not in text
+    assert "DOCKERFILE" in text and "ld.so.preload" in text
     assert "delivery-base" not in text and "c4-macci-full" not in text
 
 
@@ -156,9 +162,40 @@ def test_isolated_eligibility_uses_the_contract_repo(monkeypatch):
     pr["user"] = {"login": m.OWNER}
     pr["draft"] = True
     assert m.eligible(pr) is False
+    pr["draft"] = False
+    pr["title"] = "Draft: runner isolation must not merge"
+    assert m.eligible(pr) is False
+    pr["title"] = "WIP feature"
+    assert m.eligible(pr) is False
+    pr["title"] = "  Draft: spaced"
+    assert m.eligible(pr) is False
+    pr["title"] = "drafting the notes"
+    assert m.eligible(pr) is True
+    monkeypatch.setenv("MACCI_ISOLATED_REPO", m.FOUNDATION_REPO)
+    monkeypatch.delenv("MACCI_ISOLATED_PREVIEW", raising=False)
+    monkeypatch.delenv("MACCI_ISOLATED_MAIN", raising=False)
+    pr["title"] = "Draft: formal candidate"
+    pr["base"] = {"ref": "preview", "sha": BASE, "repo": {"full_name": m.FOUNDATION_REPO}}
+    pr["head"] = {"sha": HEAD, "repo": {"full_name": m.FOUNDATION_REPO}}
+    assert m.eligible(pr) is False
+    pr["title"] = "formal container delivery"
+    assert m.eligible(pr) is True
     with pytest.raises(ValueError):
         monkeypatch.setenv("MACCI_ISOLATED_PREVIEW", "refs/../preview")
         m.branch_name("preview")
+
+
+def test_github_title_prefix_is_not_a_draft(monkeypatch):
+    monkeypatch.delenv("MACCI_FORGE_API", raising=False)
+    monkeypatch.delenv("MACCI_ISOLATED_REPO", raising=False)
+    pr = {"state": "open", "draft": False, "title": "Draft: github uses the boolean",
+          "mergeable": True, "mergeable_state": "clean", "author_association": "OWNER",
+          "user": {"login": m.OWNER}, "number": 7,
+          "base": {"ref": "preview", "sha": BASE, "repo": {"full_name": m.REPO}},
+          "head": {"sha": HEAD, "repo": {"full_name": m.REPO}}, "merge_commit_sha": MERGE}
+    assert m.eligible(pr) is True
+    pr["draft"] = True
+    assert m.eligible(pr) is False
 
 
 def test_actions_receipt_accepts_only_the_pinned_run(monkeypatch):
