@@ -34,9 +34,16 @@ def _issue_owner(issue):
     return issue.get("author_association") == "OWNER"
 
 
+def _is_pull_request(issue):
+    # GitHub omits the key on issues. Gitea sends it as null.
+    if m.isolated_drill():
+        return bool(issue.get("pull_request"))
+    return "pull_request" in issue
+
+
 def parse(issue):
     match = TITLE.fullmatch(issue.get("title") or "")
-    if (not match or issue.get("state") != "open" or "pull_request" in issue
+    if (not match or issue.get("state") != "open" or _is_pull_request(issue)
             or not _issue_owner(issue)
             or type(issue.get("number")) is not int or issue["number"] <= 0):
         return None

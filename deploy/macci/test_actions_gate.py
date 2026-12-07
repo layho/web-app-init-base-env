@@ -317,6 +317,7 @@ def test_publisher_isolated_acceptance_skips_the_production_receipt(monkeypatch)
     issue = {"title": f"[BASE-ACCEPTANCE {MERGE}]", "state": "open", "number": 40,
              "author_association": None, "user": {"login": "layho"},
              "body": publish.MARKER + __import__("json").dumps(data)}
+    issue["pull_request"] = None
     assert publish.parse(issue) == data
     monkeypatch.delenv("MACCI_ISOLATED_REPO", raising=False)
     assert publish.parse(issue) is None
