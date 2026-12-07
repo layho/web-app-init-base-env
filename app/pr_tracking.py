@@ -714,6 +714,22 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
         from app import release_acceptance
         test_statuses = statuses if release_acceptance.forge_provider() == "gitea" else exact_statuses
         test = evidence(test_statuses, base) if valid_sha(base) else {"state": "unknown"}
+        if delivered and test.get("state") == "unknown":
+            # Preview advanced after the exact candidate was accepted. The
+            # receipt's recorded base is now an ancestor of the live branch,
+            # so its exact-binding check reports unknown. A delivered direct
+            # push cannot exist without a successful exact-candidate receipt
+            # for this HEAD; keep that success as delivery evidence instead of
+            # showing "waiting for test receipt" forever.
+            from app import release_acceptance as _acceptance
+            success_rows = [row for row in _actions_rows(test_statuses) if row[3] == "success" and row[2] is not None]
+            if success_rows:
+                stamp, item, binding, _state = success_rows[0]
+                test = {"state": "success", "started_at": None,
+                        "finished_at": item.get("created_at"), "duration_seconds": None,
+                        "phase": "passed",
+                        "tested_merge": binding[2] if valid_sha(binding[2]) else None,
+                        "delivery_evidence": True}
         if pr.get("state") == "open":
             test["progress"] = advisory_progress(statuses,base,pr.get("merge_commit_sha"),test,owner)
             test["receipt_diagnostic"] = receipt_diagnostic(statuses, base, pr.get("merge_commit_sha"), owner)
