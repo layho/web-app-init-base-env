@@ -588,11 +588,57 @@ fetch_reason() {
     *) echo unknown;;
   esac
 }
+# Askpass reads the dedicated UID's token file. The token never enters argv or this script.
+prepare_gitea_fetch() {
+  local token_file="$HOME/.config/v080-gitea/token" mode
+  test ! -L "$HOME/.config" && test -d "$HOME/.config" &&
+    test ! -L "$HOME/.config/v080-gitea" && test -d "$HOME/.config/v080-gitea" &&
+    test ! -L "$token_file" && test -f "$token_file" && test -O "$token_file" || return 1
+  if [[ "$OSTYPE" == darwin* ]]; then
+    mode="$(stat -f '%Lp' "$token_file")" || return 1
+  else
+    mode="$(stat -c '%a' "$token_file")" || return 1
+  fi
+  case "$mode" in 600|400) ;; *) return 1 ;; esac
+  awk 'NR==1 && length($0)<=300 && $0 ~ /^[A-Za-z0-9_-]+$/ { good=1; next } { bad=1 } END { exit (good && !bad) ? 0 : 1 }' \
+    "$token_file" || return 1
+  askpass_dir="$(mktemp -d "${TMPDIR:-/tmp}/webapp-askpass.XXXXXX")" || return 1
+  chmod 700 "$askpass_dir" || return 1
+  askpass="$askpass_dir/askpass"
+  cat > "$askpass" << 'EOF'
+#!/bin/sh
+case ${1-} in
+*[Uu]sername*) printf '%s\n' layho ;;
+*) /bin/cat "$WEBAPP_GITEA_TOKEN" ;;
+esac
+EOF
+  chmod 700 "$askpass" || return 1
+  WEBAPP_GITEA_TOKEN="$token_file"
+}
+clear_gitea_askpass() {
+  if test -n "${askpass_dir:-}"; then
+    rm -rf "$askpass_dir"
+    askpass_dir=
+  fi
+}
 fetch_with_retry() {
   local attempt=1 err reason rc=1 origin proxy ssh_command bypass="${no_proxy:-${NO_PROXY:-}}"
+  local askpass="" askpass_dir="" WEBAPP_GITEA_TOKEN=""
   origin="$(git config --local --get remote.origin.url)"
   ssh_command='ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2'
   local transport=(-c http.lowSpeedLimit=1 -c http.lowSpeedTime=20)
+  # Preview auto-deploy accepts the canonical GitHub remote or the one loopback
+  # foundation repository. The display host and the contract fixture stay rejected.
+  if test "${TRACK_BRANCH:-}" = preview; then
+    case "$origin" in
+      git@github.com:layho/web-app-init-base-env.git|https://github.com/layho/web-app-init-base-env.git|http://127.0.0.1:3000/layho/web-app-init-base-env.git) ;;
+      *)
+        UPDATE_DETAIL=repository_access
+        log 'Preview origin is not the canonical repository'
+        return 1
+        ;;
+    esac
+  fi
   case "$origin" in
     https://github.com/*|git@github.com:*)
       proxy="$(git config --local --get http.proxy || true)"
@@ -606,9 +652,29 @@ fetch_with_retry() {
       bypass='localhost,127.0.0.1,::1'
       ssh_command="$ssh_command -o HostName=ssh.github.com -o Port=443 -o 'ProxyCommand=/usr/bin/nc -X connect -x ${proxy#http://} %h %p'"
       ;;
+    http://127.0.0.1:3000/layho/web-app-init-base-env.git)
+      prepare_gitea_fetch || {
+        clear_gitea_askpass
+        UPDATE_DETAIL=authentication
+        log 'Gitea credential is missing or unsafe'
+        return 1
+      }
+      transport+=(-c http.proxy= -c http.followRedirects=false -c credential.helper=)
+      bypass='localhost,127.0.0.1,::1'
+      ;;
   esac
   while test "$attempt" -le 3; do
-    if err="$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$ssh_command" no_proxy="$bypass" NO_PROXY="$bypass" git "${transport[@]}" fetch --quiet origin "${TRACK_BRANCH:-main}" 2>&1)"; then
+    if test -n "$askpass"; then
+      if err="$(GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass" WEBAPP_GITEA_TOKEN="$WEBAPP_GITEA_TOKEN" \
+          http_proxy= https_proxy= HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= all_proxy= \
+          no_proxy="$bypass" NO_PROXY="$bypass" \
+          git "${transport[@]}" fetch --quiet origin "${TRACK_BRANCH:-main}" 2>&1)"; then
+        clear_gitea_askpass
+        return 0
+      else
+        rc=$?
+      fi
+    elif err="$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$ssh_command" no_proxy="$bypass" NO_PROXY="$bypass" git "${transport[@]}" fetch --quiet origin "${TRACK_BRANCH:-main}" 2>&1)"; then
       return 0
     else
       rc=$?
@@ -616,13 +682,14 @@ fetch_with_retry() {
     reason="$(fetch_reason "$err")"
     UPDATE_DETAIL="$reason"
     log "Git fetch attempt $attempt/3 failed: $reason"
-    case "$reason" in authentication|repository_access) return "$rc";; esac
+    case "$reason" in authentication|repository_access) clear_gitea_askpass; return "$rc";; esac
     if test "$attempt" -lt 3; then
       record_operation update_fetch_retry "$UPDATE_SHA" "$reason"
       sleep "$((attempt * 2))"
     fi
     attempt=$((attempt + 1))
   done
+  clear_gitea_askpass
   return "$rc"
 }
 finish_update() {
@@ -648,7 +715,7 @@ preview_exact_target() {
     test ! -L "$HOME/web-app-init-base-env-preview" || return 1
   origin="$(git config --local --get-all remote.origin.url)" || return 1
   case "$origin" in
-    git@github.com:layho/web-app-init-base-env.git|https://github.com/layho/web-app-init-base-env.git)
+    git@github.com:layho/web-app-init-base-env.git|https://github.com/layho/web-app-init-base-env.git|http://127.0.0.1:3000/layho/web-app-init-base-env.git)
       test "$(git remote get-url origin)" = "$origin"
       ;;
     *) return 1 ;;
