@@ -227,6 +227,17 @@ def hosts(request: Request, response: Response, db: Session = Depends(get_db)):
     host, _ = settings()
     age,data=host_evidence(host)
     state="never_seen" if age is None else "online" if age<=90 else "stale"
+    # The HostOps agent runs in the operator login domain and cannot read the
+    # system-domain Web job; the Web process can always report its own service.
+    if isinstance(data, dict):
+        try:
+            web = host_service_console.inventory_row("web")
+        except (OSError, ValueError, KeyError):
+            web = None
+        for row in data.get("services") or []:
+            if web and isinstance(row, dict) and row.get("service_id") == "web" and row.get("state") == "not_visible":
+                row["state"] = web["state"]
+                row["last_exit_code"] = web["last_exit_code"]
     return {"hosts":[{"host_id":host,"state":state,"age_seconds":age,"snapshot":data}]}
 
 
