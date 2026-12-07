@@ -78,3 +78,5 @@ test_platform_registry.py 失败。
 ## 新增调用点（Gitea 迁移）
 
 `app/release_acceptance.py::contains` 在 Gitea provider 下用本地 `git merge-base --is-ancestor` 判定祖先（可信本地路径，不访问外网），已登记平台调用点基线。
+
+`scripts/forge_switch.py::plan` 的 `subprocess.run(` 只调用同仓库 `forge_cutover.py plan` 并保留退出码，不执行 push。该调用点已登记；正式切换窗口再复核参数与身份。

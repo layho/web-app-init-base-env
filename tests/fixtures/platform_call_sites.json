@@ -216,6 +216,9 @@
   "result = subprocess.check_output(",
   "result = subprocess.check_output([\"gh\", *args], text=True, env=github_environment())"
  ],
+ "scripts/forge_switch.py": [
+  "completed = subprocess.run("
+ ],
  "scripts/recover_context.py": [
   "return subprocess.check_output("
  ],

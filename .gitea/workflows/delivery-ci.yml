@@ -324,7 +324,45 @@ jobs:
               return real_sendmmsg(fd, msgvec, vlen, flags);
           }
           C
+          cat > /tmp/delivery-ci-reaper.c << 'R'
+          #define _GNU_SOURCE
+          #include <errno.h>
+          #include <sys/prctl.h>
+          #include <sys/wait.h>
+          #include <unistd.h>
+
+          int main(int argc, char **argv) {
+              if (argc < 2)
+                  return 127;
+              if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0)
+                  return 126;
+              pid_t child = fork();
+              if (child < 0)
+                  return 125;
+              if (child == 0) {
+                  execvp(argv[1], argv + 1);
+                  _exit(127);
+              }
+              int status = 1;
+              int saw = 0;
+              for (;;) {
+                  int st = 0;
+                  pid_t got = waitpid(-1, &st, 0);
+                  if (got < 0) {
+                      if (errno == EINTR)
+                          continue;
+                      break;
+                  }
+                  if (got == child) {
+                      saw = 1;
+                      status = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+                  }
+              }
+              return saw ? status : 125;
+          }
+          R
           gcc -shared -fPIC -O2 -o /etc/delivery-ci-offline.so /tmp/delivery-ci-offline.c -ldl
+          gcc -O2 -o /usr/local/bin/delivery-ci-reaper /tmp/delivery-ci-reaper.c
           apt-get purge -y gcc cpp
           echo /etc/delivery-ci-offline.so > /etc/ld.so.preload
           python3 - "$RUNNER_TEMP/ci/runspec.json" << 'PY'
@@ -373,7 +411,10 @@ jobs:
           os.setuid(spec["uid"])
           if libc.prctl(38, 1, 0, 0, 0) != 0:
               sys.exit("no_new_privs was not set")
-          os.execve(program, spec["cmd"], env)
+          reaper = "/usr/local/bin/delivery-ci-reaper"
+          if not os.access(reaper, os.X_OK):
+              sys.exit("candidate reaper missing")
+          os.execve(reaper, [reaper, program, *spec["cmd"][1:]], env)
           PY
       - name: Publish trusted test status bound to the run/job/quad
         if: always()
