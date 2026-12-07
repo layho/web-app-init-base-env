@@ -101,7 +101,7 @@ export function overviewEvidence(snapshot: OverviewSnapshot | null, deploy: Over
     const active = tracking.prs.filter(row=>row.merge_state==='open')
     const pending = active.filter(row=>row.test.state==='pending').length
     const failed = active.filter(row=>['failure','error'].includes(row.test.state)).length
-    health.macci = {state:failed?'warn':'unknown',detail:`待测试/测试中 ${pending} · 失败 ${failed}（${tracking.stale?'历史缓存':'PR 回执'}）`}
+    health.macci = {state: failed ? 'warn' : tracking.stale ? 'warn' : 'unknown', detail: `待测试/测试中 ${pending} · 失败 ${failed}（${tracking.stale ? '历史缓存' : '当前回执'}）`}
   }
   const eventLabels: Record<string,string> = {feedback_failed:'反馈同步失败',feedback_ok:'反馈同步完成',update_ok:'部署成功',install_ok:'初始化成功',startup_ok:'启动自检通过',update_restarting:'服务重启中',update_no_change:'已是最新版本',update_started:'开始检查更新',update_test_build_failed:'部署测试或构建失败',update_restart_failed:'重启失败',rollback_ok:'回滚成功',rollback_failed:'回滚失败'}
   if (deploy) {

@@ -511,7 +511,8 @@ def test_blank_subjects_do_not_hide_a_later_pull_request(monkeypatch):
 
     monkeypatch.setattr(acceptance, "api", fake)
     assert acceptance.features("a" * 40, "b" * 40) == {
-        "features": [{"pr": 445, "title": "Fix the acceptance list (#445)"}]}
+        "features": [{"pr": 445, "title": "Fix the acceptance list (#445)", "source": "github",
+                      "url": "https://github.com/layho/web-app-init-base-env/pull/445"}]}
 
 
 def test_features_failure_is_reported_not_fatal(monkeypatch):
@@ -552,8 +553,10 @@ def test_release_notes_projects_existing_feature_aggregation(github, monkeypatch
     assert gate["ready"] is True
     assert gate["features_unavailable"] is False
     assert gate["features"] == [
-        {"pr": 445, "title": "Merge pull request #445 from a/b"},
-        {"pr": 447, "title": "[V0.8.0] coordinated"},
+        {"pr": 445, "title": "Merge pull request #445 from a/b", "source": "github",
+         "url": "https://github.com/layho/web-app-init-base-env/pull/445"},
+        {"pr": 447, "title": "[V0.8.0] coordinated", "source": "github",
+         "url": "https://github.com/layho/web-app-init-base-env/pull/447"},
     ]
     assert (f"/compare/{MAIN}...{RUNNING}", "core") in calls
     assert all(consumer == "core" for path, consumer in calls if path.endswith("/pulls?per_page=1"))
@@ -617,10 +620,10 @@ def test_acceptance_page_drops_unsafe_feature_rows(monkeypatch):
         {"pr": 10_000_000, "title": "too large"},
     ]})
     assert projected == {"features": [
-        {"pr": None, "title": "bad"},
-        {"pr": 12, "title": "kept"},
-        {"pr": None, "title": "text only"},
-        {"pr": None, "title": "too large"},
+        {"pr": None, "title": "bad", "source": "unlinked"},
+        {"pr": 12, "title": "kept", "source": "github"},
+        {"pr": None, "title": "text only", "source": "unlinked"},
+        {"pr": None, "title": "too large", "source": "unlinked"},
     ], "features_unavailable": False}
     assert main.project_acceptance_features({"features_unavailable": True, "features": [
         {"pr": 1, "title": "hidden"},
@@ -640,7 +643,9 @@ def test_features_resolve_pull_requests_for_coordinator_commits(monkeypatch):
 
     monkeypatch.setattr(acc, "api", fake_api)
     result = acc.features("b" * 40, "c" * 40)
-    assert result["features"] == [{"pr": 77, "title": "[V0.8.0] some coordinated change"}]
+    assert result["features"] == [{
+        "pr": 77, "title": "[V0.8.0] some coordinated change", "source": "github",
+        "url": "https://github.com/layho/web-app-init-base-env/pull/77"}]
 
 
 def test_forge_provider_defaults_to_github_and_maps_gitea(monkeypatch):
@@ -737,6 +742,123 @@ def test_forge_provider_must_match_the_base(monkeypatch):
 def test_status_state_reads_both_dialects():
     assert acceptance.status_state({"state": "success"}) == "success"
     assert acceptance.status_state({"status": "failure"}) == "failure"
+
+
+def _gitea_receipt(monkeypatch, statuses, commits):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+
+    def api(path, data=None, **kwargs):
+        if path.startswith("/git/commits/"):
+            return commits[path.rsplit("/", 1)[-1]]
+        if "/statuses" in path:
+            return statuses
+        raise AssertionError(path)
+
+    monkeypatch.setattr(acceptance, "api", api)
+
+
+def test_gitea_exact_candidate_receipt_binds_the_merge(monkeypatch):
+    head, base, merge, tree = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+    description = (
+        f"run=57 job=exact-candidate head={head} base={base} merge={merge} tree={tree}")
+    status = {"context": acceptance.ACTIONS_CONTEXT, "status": "success",
+              "description": description, "creator": None,
+              "created_at": "2026-12-07T08:27:35Z"}
+    older = {**status, "status": "failure", "created_at": "2026-12-07T08:00:00Z"}
+    commits = {merge: {"sha": merge, "parents": [{"sha": base}, {"sha": head}],
+                       "tree": {"sha": tree}}}
+    _gitea_receipt(monkeypatch, [older, status], commits)
+    assert acceptance.test_evidence(merge) == {
+        "test_head": head, "test_base": base, "tested_merge": merge, "tree": tree}
+
+
+def test_gitea_receipt_rejects_foreign_creator_tree_mismatch_and_macci_only(monkeypatch):
+    head, base, merge, tree = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+    description = (
+        f"run=57 job=exact-candidate head={head} base={base} merge={merge} tree={tree}")
+    good = {"context": acceptance.ACTIONS_CONTEXT, "status": "success",
+            "description": description, "creator": None,
+            "created_at": "2026-12-07T08:27:35Z"}
+    commits = {merge: {"sha": merge, "parents": [{"sha": base}, {"sha": head}],
+                       "tree": {"sha": tree}}}
+    _gitea_receipt(monkeypatch, [{**good, "creator": {"login": "other"}}], commits)
+    with pytest.raises(acceptance.AcceptanceError, match="创建者不可信"):
+        acceptance.test_evidence(merge)
+    commits[merge]["tree"]["sha"] = "5" * 40
+    _gitea_receipt(monkeypatch, [good], commits)
+    with pytest.raises(acceptance.AcceptanceError, match="代码不一致"):
+        acceptance.test_evidence(merge)
+    macci = {"context": acceptance.CONTEXT, "state": "success",
+             "creator": {"login": acceptance.OWNER},
+             "description": f"base={base} merge={merge} passed",
+             "created_at": "2026-12-07T08:27:35Z"}
+    _gitea_receipt(monkeypatch, [macci], commits)
+    with pytest.raises(acceptance.AcceptanceError, match="Gitea Actions"):
+        acceptance.test_evidence(merge)
+    broken = {**good, "description": f"run=57 job=exact-candidate head=none base={base} merge={merge} tree={tree}"}
+    _gitea_receipt(monkeypatch, [broken], commits)
+    with pytest.raises(acceptance.AcceptanceError, match="不一致"):
+        acceptance.test_evidence(merge)
+    newer_failure = {**good, "status": "failure", "created_at": "2026-12-07T09:00:00Z"}
+    _gitea_receipt(monkeypatch, [good, newer_failure], commits)
+    with pytest.raises(acceptance.AcceptanceError, match="精确候选成功回执"):
+        acceptance.test_evidence(merge)
+
+
+def test_gitea_features_keep_history_imports_and_current_pulls_apart(monkeypatch):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    head, merge = "a" * 40, "b" * 40
+    commits = [
+        {"sha": head, "commit": {"message": "Merge pull request 'P0' (#49)"}},
+        {"sha": merge, "commit": {"message": "Merge " + head + " into " + ("c" * 40)}},
+        {"sha": "d" * 40, "commit": {"message": "Fix the acceptance list (#445)"}},
+        {"sha": "e" * 40, "commit": {"message": "暂缓：历史导入的旧需求"}},
+        {"sha": "f" * 40, "commit": {"message": "普通提交没有编号"}},
+        {"sha": "9" * 40, "commit": {"message": "Merge pull request #12 from a/b"}},
+    ]
+    pulls = [{"number": 49, "head": {"sha": head}, "merge_commit_sha": merge}]
+
+    def api(path, *args, **kwargs):
+        if path.startswith("/compare/"):
+            return {"commits": commits}
+        if path.startswith("/pulls?"):
+            return pulls
+        if path.endswith("/pulls?per_page=1") or path.endswith("/pull"):
+            return []
+        raise AssertionError(path)
+
+    monkeypatch.setattr(acceptance, "api", api)
+    items = acceptance.features("1" * 40, "2" * 40)["features"]
+    assert [(item["pr"], item["source"]) for item in items] == [
+        (49, "gitea"), (445, "github"), (None, "legacy_import"), (None, "unlinked"), (12, "github")]
+    assert items[0]["url"] == "http://127.0.0.1:3000/layho/web-app-init-base-env/pulls/49"
+    assert items[1]["url"] == "https://github.com/layho/web-app-init-base-env/pull/445"
+    assert "url" not in items[2] and "url" not in items[3]
+
+
+def test_acceptance_page_keeps_only_safe_feature_and_issue_urls(monkeypatch):
+    from app import main
+    projected = main.project_acceptance_features({"features": [
+        {"pr": 49, "title": "current", "source": "gitea",
+         "url": "http://127.0.0.1:3000/layho/web-app-init-base-env/pulls/49"},
+        {"pr": 3, "title": "script", "source": "gitea", "url": "javascript:alert(1)"},
+        {"pr": None, "title": "暂缓导入", "source": "legacy_import"},
+    ]})
+    assert projected["features"] == [
+        {"pr": 49, "title": "current", "source": "gitea",
+         "url": "http://127.0.0.1:3000/layho/web-app-init-base-env/pulls/49"},
+        {"pr": 3, "title": "script", "source": "gitea"},
+        {"pr": None, "title": "暂缓导入", "source": "legacy_import"},
+    ]
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    assert main.forge_page_url(49, "issues") == "http://127.0.0.1:3000/layho/web-app-init-base-env/issues/49"
+    assert main.forge_page_url(49, "pulls") == "http://127.0.0.1:3000/layho/web-app-init-base-env/pulls/49"
+    monkeypatch.delenv("APP_FORGE_PROVIDER", raising=False)
+    monkeypatch.delenv("APP_FORGE_BASE_URL", raising=False)
+    assert main.forge_page_url(49, "pulls") == "https://github.com/layho/web-app-init-base-env/pull/49"
     assert acceptance.status_state({"status": "pending", "state": None}) == "pending"
     assert acceptance.status_state(None) is None
 

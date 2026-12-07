@@ -337,6 +337,26 @@ def test_receipt_diagnostic_latest_identity_and_exact_candidate():
 
 
 
+def test_gitea_receipt_diagnostic_allows_a_missing_creator(monkeypatch):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    tree = "e" * 40
+    description = f"run=57 job=exact-candidate head={H} base={B} merge={M} tree={tree}"
+    row = {"context": "delivery-ci/exact-candidate", "status": "success",
+           "description": description, "creator": None,
+           "created_at": "2026-12-07T08:27:35Z"}
+    result = p.receipt_diagnostic([row], B, M, "layho")
+    assert result["matches"] is True and result["reason"] is None
+    assert result["source"] == "gitea_exact_candidate"
+    assert "layho" not in str(result)
+    foreign = {**row, "creator": {"username": "other"}}
+    assert p.receipt_diagnostic([foreign], B, M, "layho")["reason"] == "test_receipt_creator_untrusted"
+    assert p.receipt_diagnostic([status("success", "2026-12-07T08:27:35Z")], B, M, "layho")["reason"] == "test_receipt_missing"
+    shown = p.evidence([row], B)
+    assert shown["state"] == "success" and shown["tested_merge"] == M
+    assert p.evidence([{**row, "description": description.replace(f"base={B}", f"base={H}")}], B)["state"] == "unknown"
+
+
 def test_previous_pass_distinguishes_changed_base_from_current_evidence():
     good = {**status("success", "2026-12-03T07:41:24Z"), "creator": {"login": "layho"}}
     new_base = "d" * 40

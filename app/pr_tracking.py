@@ -101,7 +101,68 @@ def valid_sha(value):
     return isinstance(value, str) and SHA.fullmatch(value) is not None
 
 
+def _actions_rows(statuses):
+    from app import release_acceptance
+    rows = []
+    for item in statuses if isinstance(statuses, list) else []:
+        if not isinstance(item, dict) or item.get("context") != release_acceptance.ACTIONS_CONTEXT:
+            continue
+        state = item.get("state") or item.get("status")
+        stamp = instant(item.get("created_at"))
+        if state not in {"pending", "success", "failure", "error"} or stamp is None:
+            continue
+        rows.append((stamp, item, release_acceptance.actions_binding(item), state))
+    rows.sort(key=lambda row: row[0], reverse=True)
+    return rows
+
+
+def _actions_evidence(statuses, base):
+    """Current Gitea Actions receipt. None when this forge has no such status."""
+    rows = _actions_rows(statuses)
+    if not rows:
+        return None
+    _stamp, item, binding, state = rows[0]
+    if binding is None or binding[1] != base:
+        return {"state": "unknown"}
+    phase = "passed" if state == "success" else "pending" if state == "pending" else "test-failed"
+    shown = "failure" if state == "error" else state
+    return {"state": shown, "started_at": None, "finished_at": item.get("created_at"),
+            "duration_seconds": None, "phase": phase,
+            "tested_merge": binding[2] if valid_sha(binding[2]) else None}
+
+
+def _actions_diagnostic(statuses, base, candidate, owner):
+    from app import release_acceptance
+    result = {"source": "gitea_exact_candidate", "at": None,
+              "reason": "test_receipt_missing", "matches": False}
+    if not isinstance(statuses, list) or any(not isinstance(row, dict) for row in statuses):
+        return {**result, "reason": "test_status_response_invalid"}
+    rows = _actions_rows(statuses)
+    if not rows:
+        return result
+    stamp, latest, binding, state = rows[0]
+    result["at"] = stamp.isoformat()
+    creator = latest.get("creator")
+    login = None
+    if isinstance(creator, dict):
+        login = creator.get("login") or creator.get("username") or creator.get("user_name")
+    if isinstance(login, str) and login and login != owner:
+        return {**result, "reason": "test_receipt_creator_untrusted"}
+    if state != "success":
+        return {**result, "reason": "test_receipt_not_success"}
+    if not valid_sha(base) or not valid_sha(candidate):
+        return {**result, "reason": "test_candidate_invalid"}
+    if binding is None or binding[1] != base or binding[2] != candidate:
+        return {**result, "reason": "test_receipt_candidate_mismatch"}
+    return {**result, "reason": None, "matches": True}
+
+
 def evidence(statuses, base):
+    from app import release_acceptance
+    if release_acceptance.forge_provider() == "gitea":
+        acted = _actions_evidence(statuses, base)
+        if acted is not None:
+            return acted
     matching = []
     for item in statuses:
         if item.get("context") != CONTEXT:
@@ -161,7 +222,11 @@ def receipt_diagnostic(statuses, base, candidate, owner):
 
     GitHub returns raw statuses newest first. Never fall back to an older
     success or expose arbitrary status descriptions or actor names.
+    Gitea Actions receipts use the exact-candidate context and may omit creator.
     """
+    from app import release_acceptance
+    if release_acceptance.forge_provider() == "gitea":
+        return _actions_diagnostic(statuses, base, candidate, owner)
     result = {"source": "github_raw_statuses", "at": None,
               "reason": "test_receipt_missing", "matches": False}
     if not isinstance(statuses, list) or any(not isinstance(row, dict) for row in statuses):

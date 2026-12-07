@@ -12,7 +12,7 @@ export type ReleaseHistory = {
   running_sha: string
   releases: ReleaseNote[]
   deployments: Operation[]
-  acceptance?: { enabled: boolean; state: 'unavailable' | 'not_requested' | 'queued' | 'published' | 'blocked' | 'unknown' | 'rejected'; attachments?: {id:string;url:string}[]; issue?: number | null; ready?: boolean; reason?: string; preview_sha?: string; main_sha?: string; is_published?: boolean; features?: {pr?: unknown; title?: unknown}[]; features_unavailable?: boolean; baseline_carried?: boolean }
+  acceptance?: { enabled: boolean; state: 'unavailable' | 'not_requested' | 'queued' | 'published' | 'blocked' | 'unknown' | 'rejected'; attachments?: {id:string;url:string}[]; issue?: number | null; issue_url?: string | null; ready?: boolean; reason?: string; preview_sha?: string; main_sha?: string; is_published?: boolean; features?: {pr?: unknown; title?: unknown; source?: unknown; url?: unknown}[]; features_unavailable?: boolean; baseline_carried?: boolean }
 }
 type QueueJob = { id:string; state:string; head:string|null; base:string|null; created:number|null; expires:number|null }
 type QueueEvent = { seq:number; job:string; event:string; at:number|null }
@@ -150,11 +150,13 @@ function acceptanceTag(release: ReleaseNote) {
   return <Tag>{release.acceptance_required === false ? '常规更新' : '验收状态未记录'}</Tag>
 }
 
-function safeReference(value?: string) {
+function safeReference(value?: string | null) {
   if (!value) return undefined
   try {
     const parsed = new URL(value)
-    return parsed.protocol === 'https:' && parsed.hostname === 'github.com' && !parsed.username && !parsed.password ? parsed.href : undefined
+    const github = parsed.protocol === 'https:' && parsed.hostname === 'github.com'
+    const local = parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
+    return (github || local) && !parsed.username && !parsed.password ? parsed.href : undefined
   } catch { return undefined }
 }
 
@@ -206,17 +208,29 @@ export function acceptanceConfirmationError(confirm: {sha: string; version: stri
 export function acceptanceFeatures(data: ReleaseHistory | null) {
   const raw = Array.isArray(data?.acceptance?.features) ? data.acceptance.features : []
   const unavailable = data?.acceptance?.features_unavailable === true
-  const items: {pr: number | null; title: string}[] = []
+  const items: {pr: number | null; title: string; source: string; url?: string}[] = []
   if (!unavailable) {
     for (const row of raw.slice(0, 50)) {
       if (!row || typeof row !== 'object') continue
       const title = typeof row.title === 'string' ? row.title.split('\n')[0].slice(0, 160).trim() : ''
       if (!title) continue
       const pr = typeof row.pr === 'number' && Number.isInteger(row.pr) && row.pr > 0 && row.pr < 10000000 ? row.pr : null
-      items.push({pr, title})
+      const source = row.source === 'gitea' || row.source === 'github' || row.source === 'legacy_import' || row.source === 'unlinked'
+        ? row.source : (pr ? 'github' : 'unlinked')
+      const url = typeof row.url === 'string' && /^(https:\/\/github\.com\/|http:\/\/127\.0\.0\.1:\d+\/|http:\/\/localhost:\d+\/)/.test(row.url) ? row.url : undefined
+      items.push({pr, title, source, url})
     }
   }
   return {items, unavailable, capped: !unavailable && raw.length >= 50}
+}
+
+function featureMark(item: {pr: number | null; title: string; source: string; url?: string}) {
+  if (item.source === 'legacy_import') return <Tag>历史暂缓导入</Tag>
+  if (!item.pr) return <Tag>未关联 PR</Tag>
+  const href = item.url ?? (item.source === 'gitea' ? undefined : 'https://github.com/layho/web-app-init-base-env/pull/' + item.pr)
+  if (!href) return <Tag>未关联 PR</Tag>
+  const label = item.source === 'github' ? `历史 GitHub PR #${item.pr}` : `PR #${item.pr}`
+  return <Typography.Link href={href} target="_blank" rel="noreferrer">{label}</Typography.Link>
 }
 
 function FeatureInventory({data}:{data:ReleaseHistory}) {
@@ -233,7 +247,7 @@ function FeatureInventory({data}:{data:ReleaseHistory}) {
       <Flex vertical gap={8}>
         <Typography.Text type="secondary">清单对比已发布 Main {main ? main.slice(0, 10) : '未记录'} 与当前运行 {running ? running.slice(0, 10) : '未记录'}。尚未部署的更新 Preview 不计入。</Typography.Text>
         {view.items.length === 0 ? <Typography.Text type="secondary">对比未列出可展示的变更。</Typography.Text> : <List size="small" dataSource={view.items} renderItem={item => <List.Item>
-          {item.pr ? <Typography.Link href={'https://github.com/layho/web-app-init-base-env/pull/' + item.pr} target="_blank" rel="noreferrer">PR #{item.pr}</Typography.Link> : <Tag>无 PR 编号</Tag>}
+          {featureMark(item)}
           <Typography.Text style={{overflowWrap:'anywhere'}}>{item.title}</Typography.Text>
         </List.Item>} />}
         {view.capped && <Typography.Text type="secondary">仅展示前 50 项。</Typography.Text>}
@@ -349,14 +363,16 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
           {key:'date',label:'部署时间',children:selectedRow.at?new Date(selectedRow.at).toLocaleString():'未记录'},
         ]}/>
         {selectedRow.current&&acceptance?.reason&&<Alert showIcon type="warning" message={acceptance.reason}/>}
-        {selectedRow.current&&acceptance?.issue&&<Typography.Link href={`https://github.com/layho/web-app-init-base-env/issues/${acceptance.issue}`} target="_blank" rel="noreferrer">查看验收或修复任务 #{acceptance.issue}</Typography.Link>}
+        {selectedRow.current&&acceptance?.issue&&(safeReference(acceptance.issue_url)
+          ? <Typography.Link href={safeReference(acceptance.issue_url)} target="_blank" rel="noreferrer">查看验收或修复任务 #{acceptance.issue}</Typography.Link>
+          : <Typography.Text>验收任务 #{acceptance.issue}</Typography.Text>)}
         {selectedRow.sha&&data?.candidate_mode&&<><Card size="small" title="本次提交更新内容">
           {selectedRow.update?<Flex vertical gap={8}><Typography.Text strong>PR #{selectedRow.update.number} · {selectedRow.update.title}</Typography.Text>{selectedRow.update.body?<Typography.Paragraph style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',margin:0}}>{selectedRow.update.body}</Typography.Paragraph>:<Typography.Text type="secondary">未取得该提交的 PR 详细说明。</Typography.Text>}<Typography.Link href={safeReference(selectedRow.update.url)} target="_blank" rel="noreferrer">查看本次 PR</Typography.Link></Flex>:<Typography.Text type="secondary">当前 SHA 的 PR 说明尚未取得，不引用其他版本的历史说明。</Typography.Text>}
         </Card><Card size="small" title="本次测试与验收">
-          <Descriptions size="small" column={1} items={[{key:'test',label:'MacCI 记录',children:selectedRow.update?.test_state==='success'?<Tag color="success">已报告通过</Tag>:selectedRow.update?.test_state==='failure'?<Tag color="error">失败</Tag>:'尚无匹配记录'},{key:'deployment',label:'本机部署',children:(data.deployments??[]).some(e=>e.sha===selectedRow.sha&&['update_ok','install_ok'].includes(e.code))?'本机健康检查通过':'未取得部署成功记录'}]}/>
+          <Descriptions size="small" column={1} items={[{key:'test',label:'测试记录',children:selectedRow.update?.test_state==='success'?<Tag color="success">已报告通过</Tag>:selectedRow.update?.test_state==='failure'?<Tag color="error">失败</Tag>:'尚无匹配记录'},{key:'deployment',label:'本机部署',children:(data.deployments??[]).some(e=>e.sha===selectedRow.sha&&['update_ok','install_ok'].includes(e.code))?'本机健康检查通过':'未取得部署成功记录'}]}/>
           <Typography.Paragraph style={{margin:'8px 0 0'}}>请按本次 PR 的实际改动逐项验收。测试记录仅供查看，正式验收仍重新核验候选证据。</Typography.Paragraph>
         </Card></>}
-        {selected&&<><Card size="small" title="版本历史说明"><Typography.Paragraph>{selected.summary}</Typography.Paragraph><List size="small" dataSource={selected.changes??[]} renderItem={change=><List.Item>{change}</List.Item>}/></Card><Card size="small" title="测试与验收说明">{selected.validation_steps?.length?<ol>{selected.validation_steps.map((step,i)=><li key={i}>{step}</li>)}</ol>:null}<Typography.Paragraph>{selected.validation_note||selected.validation||'暂无验收说明'}</Typography.Paragraph>{safeReference(selected.reference_url)&&<Typography.Link href={safeReference(selected.reference_url)} target="_blank" rel="noreferrer">查看 GitHub 记录</Typography.Link>}</Card></>}
+        {selected&&<><Card size="small" title="版本历史说明"><Typography.Paragraph>{selected.summary}</Typography.Paragraph><List size="small" dataSource={selected.changes??[]} renderItem={change=><List.Item>{change}</List.Item>}/></Card><Card size="small" title="测试与验收说明">{selected.validation_steps?.length?<ol>{selected.validation_steps.map((step,i)=><li key={i}>{step}</li>)}</ol>:null}<Typography.Paragraph>{selected.validation_note||selected.validation||'暂无验收说明'}</Typography.Paragraph>{safeReference(selected.reference_url)&&<Typography.Link href={safeReference(selected.reference_url)} target="_blank" rel="noreferrer">{safeReference(selected.reference_url)?.startsWith('https://github.com/') ? '查看 GitHub 记录' : '查看代码平台记录'}</Typography.Link>}</Card></>}
         {selectedRow.sha&&<Card size="small" title="关联部署记录"><OperationTable records={(data?.deployments??[]).filter(row=>row.sha===selectedRow.sha)} loading={loading} onDetails={setDeployment}/></Card>}
       </Flex>}
     </Drawer>
