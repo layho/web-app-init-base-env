@@ -50,7 +50,7 @@ bash deploy/app-init/app-init --plan --repo owner/repo --domain hunter.layho.com
 
 ## 交互输入
 
-用户只输入必要信息：仓库 `owner/repo`、正式域名、管理员用户名、管理员密码（隐藏输入）与仓库 Token。
+用户只输入必要信息：仓库 `owner/repo`、正式域名、管理员用户名与管理员密码。Gitea Token 自动复用宿主 `~/.config/v080-gitea/token`（或 `.config/gitea/token`、`.config/app-init/gitea-token`），仅缺失时才提示输入。
 其余信息自动派生或发现：安装目录、端口、数据库、launchd 服务名、Cloudflare DNS/Tunnel 规则。
 
 ## 凭据与目录

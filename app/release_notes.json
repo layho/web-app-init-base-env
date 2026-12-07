@@ -1,5 +1,23 @@
 [
   {
+    "version": "0.8.5",
+    "title": "App-init 复用宿主 Gitea 凭据",
+    "summary": "Gitea 一键初始化不再要求手动输入 Token，默认复用宿主已配置的私有凭据；仅在凭据缺失时提示。",
+    "changes": [
+      "自动读取 `~/.config/v080-gitea/token`、`~/.config/gitea/token` 或 `~/.config/app-init/gitea-token`。",
+      "保留 APP_FORGE_TOKEN/APP_INIT_TOKEN 环境变量优先级；缺失时才进入隐藏输入。",
+      "更新 App-init 用户指南、技术规范与独立入口说明。"
+    ],
+    "acceptance_required": true,
+    "acceptance_status": "pending",
+    "validation_steps": [
+      "在有宿主 Gitea Token 的机器上运行 `app-init --gitea`，确认不询问 Token。",
+      "确认新应用仓库创建、初始化和反馈同步正常。",
+      "确认无 Token 的机器仍会回退到隐藏输入。"
+    ],
+    "validation_note": "Token 文件必须是当前用户所有且权限 600，不满足时不会读取。"
+  },
+  {
     "version": "0.8.4",
     "title": "Gitea 新应用一键初始化",
     "summary": "App-init 支持本机 Gitea 自动建仓、基座推送、服务安装、公网 HTTPS 登录与反馈同步验证；保留 GitHub 历史路径。",

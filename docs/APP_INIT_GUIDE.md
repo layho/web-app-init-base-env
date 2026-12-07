@@ -17,7 +17,7 @@ App-init 把一个空仓库初始化成独立运行、可登录、可反馈、�
 | 项目 | 内容 | 说明 |
 |---|---|---|
 | 空仓库 | `owner/repo`，启用 Issues | 创建时跳过 README、许可证和 .gitignore |
-| 仓库写权限 | 能推送该仓库的账号/Token | 首次推送按提示在浏览器授权；后台拉取使用限仓库 Token |
+| 仓库写权限 | 宿主已配置的 Gitea Token | 自动复用 `~/.config/v080-gitea/token`（或 `.config/gitea/token`、`.config/app-init/gitea-token`）；仅缺失时才提示输入 |
 | 域名 | 正式域名，如 `hunter.layho.com` | Preview 域名自动为 `pre-hunter.layho.com`（规划） |
 | 管理员 | 用户名 + 密码 | 密码 12–256 个字符，隐藏输入 |
 | Cloudflare | Account ID、Zone ID、Tunnel ID、API Token | 仅首台 Mac 配置一次，保存为 `~/.config/app-init/cloudflare.json`（0600） |
@@ -52,7 +52,7 @@ APP_FORGE_TOKEN=... bash deploy/app-init/app-init --gitea
 2. 正式域名。
 3. 管理员用户名。
 4. 管理员密码（隐藏输入）。
-5. 仓库 Token（隐藏输入，GitHub 为限仓库细粒度 Token：Issues 读写 + Contents 读取；SSH 模式仅需 Issues 读写）。
+5. Gitea Token：**默认不询问**，自动复用宿主已配置的私有 Token；只有宿主未配置时才提示隐藏输入。
 
 其余信息全部自动派生或发现，不重复询问：
 

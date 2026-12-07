@@ -28,9 +28,18 @@ if [[ "$gitea_mode" == 1 ]]; then
   [[ "$gitea_api" =~ ^https?://[A-Za-z0-9.:-]+/api/v1$ ]] || fail 'APP_FORGE_BASE_URL 必须是 http(s)://host[:port]/api/v1'
   curl --silent --fail --noproxy '*' --connect-timeout 5 --max-time 10 "$gitea_web/api/v1/version" >/dev/null ||
     fail '本机 Gitea 不可达，请确认服务已启动。'
-  gitea_token="${APP_FORGE_TOKEN:-}"
+  gitea_token="${APP_FORGE_TOKEN:-${APP_INIT_TOKEN:-}}"
   if [[ -z "$gitea_token" ]]; then
-    read -r -s -p '目标 Gitea Token（隐藏输入）：' gitea_token
+    for token_file in "$HOME/.config/v080-gitea/token" "$HOME/.config/gitea/token" "$HOME/.config/app-init/gitea-token"; do
+      if [[ -f "$token_file" && -r "$token_file" ]]; then
+        gitea_token="$(tr -d '\r\n' <"$token_file")"
+        [[ "$gitea_token" =~ ^[A-Za-z0-9_-]{20,300}$ ]] && break
+        gitea_token=""
+      fi
+    done
+  fi
+  if [[ -z "$gitea_token" ]]; then
+    read -r -s -p '未发现宿主 Gitea Token，请选择输入（隐藏输入）：' gitea_token
     printf '\n'
   fi
   [[ -n "$gitea_token" ]] || fail '需要 Gitea Token 才能创建/推送新应用仓库。'

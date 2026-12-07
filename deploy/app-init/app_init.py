@@ -82,6 +82,34 @@ def _forge_api_base():
     return os.getenv("APP_FORGE_BASE_URL", "https://api.github.com").strip().rstrip("/")
 
 
+GITEA_TOKEN_FILES = (
+    "~/.config/v080-gitea/token",
+    "~/.config/gitea/token",
+    "~/.config/app-init/gitea-token",
+)
+
+
+def configured_gitea_token():
+    """Reuse a host-provisioned forge token; never prompt for one by default."""
+    for variable in ("APP_FORGE_TOKEN", "APP_GITHUB_FEEDBACK_TOKEN", "APP_INIT_TOKEN"):
+        value = os.getenv(variable, "").strip()
+        if value:
+            return value
+    for raw in GITEA_TOKEN_FILES:
+        path = Path(raw).expanduser()
+        try:
+            details = path.lstat()
+            if (not stat.S_ISREG(details.st_mode) or details.st_uid != os.getuid()
+                    or stat.S_IMODE(details.st_mode) & 0o077 or details.st_size > 200):
+                continue
+            value = path.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            continue
+        if re.fullmatch(r"[A-Za-z0-9_-]{20,300}", value):
+            return value
+    return ""
+
+
 def configure_github_transport(root, remote):
     if _forge_provider() == "gitea":
         # The local Gitea is reached directly; no proxy or SSH tunnel applies.
@@ -1093,9 +1121,10 @@ def main():
             password = prompt("管理员密码（隐藏输入）：", "APP_INIT_PASSWORD", secret=True)
             need(12 <= len(password) <= 256, "密码须为 12–256 个字符")
             if gitea:
-                token = (os.getenv("APP_FORGE_TOKEN", "").strip()
-                         or os.getenv("APP_GITHUB_FEEDBACK_TOKEN", "").strip()
-                         or prompt("目标仓库 Gitea Token（隐藏输入）：", "APP_INIT_TOKEN", secret=True)).strip()
+                token = configured_gitea_token()
+                if not token:
+                    token = prompt("未发现宿主 Gitea Token，请选择输入（隐藏输入）：",
+                                   "APP_INIT_TOKEN", secret=True).strip()
                 need(re.fullmatch(r"[A-Za-z0-9_-]+", token), "仓库 Token 格式不正确")
                 os.environ["APP_FORGE_TOKEN"] = token
                 ensure_forge_repository(repo_name, token)
@@ -1105,8 +1134,10 @@ def main():
                 token = getpass(f"目标仓库 GitHub Token（{permissions}，隐藏输入）：").strip()
                 need(re.fullmatch(r"[A-Za-z0-9_-]+", token), "仓库 Token 格式不正确")
         if args.seed_only and gitea:
-            token = (os.getenv("APP_FORGE_TOKEN", "").strip()
-                     or prompt("目标仓库 Gitea Token（隐藏输入）：", "APP_INIT_TOKEN", secret=True)).strip()
+            token = configured_gitea_token()
+            if not token:
+                token = prompt("未发现宿主 Gitea Token，请选择输入（隐藏输入）：",
+                               "APP_INIT_TOKEN", secret=True).strip()
             need(re.fullmatch(r"[A-Za-z0-9_-]+", token), "仓库 Token 格式不正确")
             os.environ["APP_FORGE_TOKEN"] = token
             ensure_forge_repository(repo_name, token)

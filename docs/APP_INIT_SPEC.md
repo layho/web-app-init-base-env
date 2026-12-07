@@ -47,7 +47,7 @@ CLI 参数（`app-init`）：
 ### 阶段四：权限及凭据预检
 
 - 状态：**部分**。
-- 已实现：`require_github_push` 分别支持 GitHub（gh）与 Gitea（REST `permissions.push`，读取 `APP_FORGE_TOKEN`/`APP_GITHUB_FEEDBACK_TOKEN`）校验推送权限；`configure_service_git` 为 HTTPS 模式写入限仓库凭据文件（0600）；Cloudflare 配置校验并复用现有文件。
+- 已实现：`require_github_push` 分别支持 GitHub（gh）与 Gitea（REST `permissions.push`，读取 `APP_FORGE_TOKEN`/`APP_GITHUB_FEEDBACK_TOKEN`）校验推送权限；Gitea 安装器默认自动复用宿主私有 Token 文件，不要求用户手动输入；`configure_service_git` 为 HTTPS 模式写入限仓库凭据文件（0600）；Cloudflare 配置校验并复用现有文件。
 - 已实现约束：凭据不出现在进程参数与日志；管理员凭据不写入仓库。
 - 待接线：对仓库读取/创建/分支写入/Issue/PR 权限的逐项分开验证，以及公共服务的授权复用尚未集中到 app-init；不要求用户重复创建 Token 的合并提示尚未实现。
 
