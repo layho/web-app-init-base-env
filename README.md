@@ -6,7 +6,7 @@
 
 已发布基线仍以 GitHub `main` / `preview` 和 [版本计划](docs/RELEASE_PLAN.md) 为准。V0.4.0 与 V0.5.0 的发布记录留在版本计划里。本文描述仓库里已经能运行和阅读的能力。
 
-V0.8.0 开发进行中（macOS 优先，Linux 宿主延期；保留 MacCI Docker 隔离回归）。当前交付状态、已验证与待授权验证项见 [支持矩阵](docs/v080/17-support-matrix.md) 与 [发布计划](docs/RELEASE_PLAN.md)。需要宿主授权的真实验收步骤见 [授权窗口手册](docs/v080/18-authorized-window-runbook.md)。MacCI 回执、实机能力和公网运行 SHA 缺环境时记为未验证，不用本机测试代替。
+V0.8.0 开发进行中（macOS 优先，Linux 宿主延期；CI 以 Gitea Actions 为唯一测试执行机制，旧 MacCI 执行器仅作切换前回滚保障）。当前交付状态、已验证与待授权验证项见 [支持矩阵](docs/v080/17-support-matrix.md) 与 [发布计划](docs/RELEASE_PLAN.md)。需要宿主授权的真实验收步骤见 [授权窗口手册](docs/v080/18-authorized-window-runbook.md)。MacCI 回执、实机能力和公网运行 SHA 缺环境时记为未验证，不用本机测试代替。
 
 | 能力 | 使用方式 |
 |---|---|
@@ -23,7 +23,7 @@ V0.8.0 开发进行中（macOS 优先，Linux 宿主延期；保留 MacCI Docker
 
 - Core：登录、会话、反馈、开发交付、运维和公共 UI。
 - APP Modules：应用自有代码与路由，通过显式 SDK 注册；升级时保护自有目录。
-- MacCI：独立宿主测试、preview 合并协调器、main 发布器及回执交付；与 Web 进程分别安装。
+- 交付机制：Gitea Actions 执行精确候选测试并回写可信状态；协调器（preview 合并）、updater（Preview 部署）、publisher（Main 发布）与回执保持现有实现；旧 MacCI 执行器在切换验证前保留为回滚路径。
 - PostgreSQL：每个应用独立实例；模块可显式使用独立数据库角色。模块仍是同进程可信代码，不是沙箱。
 - Cloudflare Tunnel：为本机回源提供 HTTPS 入口。
 - 当前安装与服务管理支持 macOS；Linux app-init 属于后续版本，未交付。
@@ -75,11 +75,11 @@ bash deploy/base-preview.sh --verify
 ## 开发、测试及正式发布
 
 1. 固定一个活动版本、任务范围和唯一候选；开发集中提交，Draft 不代表发布授权。
-2. MacCI 对精确 Head/Base/Merge 执行隔离测试；变更候选必须重新核对回执。
+2. 对精确 Head/Base/Merge/Tree 执行隔离测试（Gitea Actions 预构建镜像）；变更候选必须重新核对可信状态与四元组。
 3. Ready 后仍需可信审查、现有冻结门禁和精确测试证据。preview 集成与部署分别核实。
 4. 按发布规范验收、推进 main、核对运行 SHA；业务应用随后通过正式基座升级机制接收更新。
 
-V0.5.0 的 Draft 暂停自动送测规则须在新版可信 Runner 安装后才生效；可按既有权限定向立即测试。禁止修改生产数据库或使用 GitHub Actions 替代真实 MacCI 回执。
+未完成 PR 必须使用 `WIP:` 前缀；自动送测与合并以服务端 `draft` 字段与可信状态为准。禁止修改生产数据库；CI 不再使用 GitHub Actions。
 
 参见 [版本开发规范](docs/VERSION_DEVELOPMENT.md)、[版本计划](docs/RELEASE_PLAN.md)、[preview 协调器](deploy/macci/PREVIEW-MERGE.md)、[main 发布器](deploy/macci/MAIN-PUBLISH.md)。
 
@@ -111,9 +111,9 @@ V0.5.0 的 Draft 暂停自动送测规则须在新版可信 Runner 安装后才�
 
 候选把 W00–W10 的隔离模块放在同一棵树上，并用 W02 作为唯一认证实现、W01 作为事件存储。生产开关保持关闭。只读控制面路由 `/api/v1/control/board` 在没有配置控制根时返回空列表和明确原因，不写入、不展示演示任务。
 
-候选在 [PR #227](https://github.com/layho/web-app-init-base-env/pull/227) 集成，实际开发、测试和宿主验证进度见 [Issue #226](https://github.com/layho/web-app-init-base-env/issues/226)。MacCI 离线依赖修复在镜像构建时下载锁定 wheel，测试容器关闭网络后从本地 wheel 安装。宿主 Runner 按[可信运行时更新流程](deploy/macci/UPGRADE.md)单独审查和升级。Preview 交付需核对精确候选的 MacCI 回执、部署及回滚证据和公网运行 SHA。
+候选集成历史见 [PR #227](https://github.com/layho/web-app-init-base-env/pull/227) 与 [Issue #226](https://github.com/layho/web-app-init-base-env/issues/226)。CI 镜像构建时下载锁定 wheel，测试容器离线从本地 wheel 安装；Preview 交付需核对精确候选的可信状态、部署及回滚证据和公网运行 SHA。
 
-可信 Runner 修复可从已独立审查、精确固定 SHA 的干净开发检出安装，避免 Preview 先部署才能修复 MacCI 的循环依赖。W07 目前仅有隔离状态机证据，Preview 实机验收仍需宿主适配器及真实的切换、恢复与回滚记录。 在 Preview 宿主可从候选开发检出执行 `python3 -m deploy.hostops.preview_preflight <Preview运行目录>`，只读核对服务状态、HTTP 健康和运行 SHA。macOS 使用 `system/com.layho.basepreview.web`，Linux 探测为 Preview 单独配置的 `basepreview-web.service`。服务运行目录必须匹配。
+W07 目前仅有隔离状态机证据，Preview 实机验收仍需宿主适配器及真实的切换、恢复与回滚记录。 在 Preview 宿主可从候选开发检出执行 `python3 -m deploy.hostops.preview_preflight <Preview运行目录>`，只读核对服务状态、HTTP 健康和运行 SHA。macOS 使用 `system/com.layho.basepreview.web`，Linux 探测为 Preview 单独配置的 `basepreview-web.service`。服务运行目录必须匹配。
 
 迁移、回滚和验收清单见 [检查清单](docs/v060/12-w11-checklists.md)。74 项追踪见 [追踪表](docs/v060/11-w11-integration.md)。共享文件改动清单见 [共享文件](docs/v060/13-w11-shared-files.md)。
 
@@ -137,4 +137,4 @@ uv pip compile --universal --python-version 3.10 --generate-hashes requirements-
 uv pip compile --universal --python-version 3.10 --generate-hashes requirements-dev.in -c requirements-runtime.txt -o requirements.txt
 ```
 
-开发测试使用隔离环境；完整候选以 MacCI 实际回执为准。历史版本详见 [版本记录](app/release_notes.json)，不以本文替代实际运行证据。
+开发测试使用隔离环境；完整候选以可信状态与精确四元组为准。历史版本详见 [版本记录](app/release_notes.json)，不以本文替代实际运行证据。
