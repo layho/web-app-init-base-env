@@ -26,6 +26,13 @@ from urllib.error import HTTPError, URLError
 
 REPO = "layho/web-app-init-base-env"
 OWNER = "layho"
+# Restricted CI identities may author Preview PRs. The PR still needs an exact
+# Gitea Actions receipt for the deterministic merge; authorship alone is not
+# merge authority. Configured on the host, never inferred from GitHub fields.
+TRUSTED_PR_AUTHORS = frozenset(
+    name.strip() for name in os.getenv("MACCI_TRUSTED_PR_AUTHORS", "basepreview-agent").split(",")
+    if name.strip()
+) | {OWNER}
 TARGET = "refs/heads/preview"
 REMOTE = "git@github.com:layho/web-app-init-base-env.git"
 # The isolated drill is a second opt-in on top of the loopback forge. Production
@@ -341,7 +348,7 @@ def _isolated_eligible(pr):
     return (pr.get("state") == "open" and pr.get("draft") is False
             and not _gitea_title_draft(pr)
             and pr.get("mergeable") is True
-            and (pr.get("user") or {}).get("login") == OWNER
+            and (pr.get("user") or {}).get("login") in TRUSTED_PR_AUTHORS
             and (pr.get("base") or {}).get("ref") == preview
             and _same_repo(pr, active_repo())
             and type(pr.get("number")) is int and pr["number"] > 0
