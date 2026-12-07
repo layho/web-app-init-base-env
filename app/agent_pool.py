@@ -23,12 +23,13 @@ ROUTES = {
     "application_control": "application/control",
     "authorization": "execution/grant",
     "github_budget": "github/budget/bind",
+    "scheduling": "scheduling",
 }
 
 
 class Change(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    action: Literal["resources", "application", "source", "source_control", "application_control", "authorization", "github_budget"]
+    action: Literal["resources", "application", "source", "source_control", "application_control", "authorization", "github_budget", "scheduling"]
     values: dict
 
 

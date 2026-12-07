@@ -71,9 +71,22 @@ CREATE TABLE IF NOT EXISTS execution_activity (
 CREATE TABLE IF NOT EXISTS execution_priority (
     execution INTEGER PRIMARY KEY REFERENCES executions(id), priority INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS execution_handoffs (
+    execution INTEGER NOT NULL REFERENCES executions(id),
+    agent TEXT NOT NULL, at INTEGER NOT NULL,
+    PRIMARY KEY (execution, agent)
+);
 CREATE TABLE IF NOT EXISTS execution_checks (
     execution INTEGER PRIMARY KEY REFERENCES executions(id),
     head TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS scheduler_policy (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    parallel_enabled INTEGER NOT NULL DEFAULT 1,
+    max_parallel INTEGER NOT NULL DEFAULT 3,
+    quota_skip INTEGER NOT NULL DEFAULT 1,
+    auto_recover INTEGER NOT NULL DEFAULT 1,
+    reassign_on_recovery_failure INTEGER NOT NULL DEFAULT 1
 );
 CREATE UNIQUE INDEX IF NOT EXISTS executor_per_task
     ON executions(project, task) WHERE state = 'leased';
@@ -104,8 +117,284 @@ def _known_quota_reset(db, account, now):
               and item["resets_at"] > now]
     return min(resets) if resets else None
 PREFERRED_AGENT_GRACE = 60
+QUOTA_OBSERVATION_TTL = 600
 OPERATOR_STOPS = {"operator_paused", "operator_cancelled"}
+RECOVERY_REASONS = {"provider_quota", "executor_interrupted", "local_regression"}
 REPAIRABLE = {"pytest-failed", "compile-failed", "frontend-failed"}
+
+SCHEDULING_FIELDS = {
+    "parallel_enabled", "max_parallel", "quota_skip",
+    "auto_recover", "reassign_on_recovery_failure", "priorities",
+}
+
+
+def policy(db):
+    """Durable scheduling policy; one singleton row, initialized lazily."""
+    db.execute("INSERT OR IGNORE INTO scheduler_policy (id) VALUES (1)")
+    row = db.execute(
+        """SELECT parallel_enabled, max_parallel, quota_skip, auto_recover,
+                  reassign_on_recovery_failure FROM scheduler_policy WHERE id = 1"""
+    ).fetchone()
+    return dict(row)
+
+
+def configure_policy(db, data):
+    """Controller-only update. Reordering is explicit and takes effect immediately."""
+    if not isinstance(data, dict) or not data:
+        raise ServiceError(400, "invalid scheduling policy")
+    unknown = set(data) - SCHEDULING_FIELDS
+    if unknown:
+        raise ServiceError(400, "invalid scheduling policy fields")
+    priorities = data.get("priorities")
+    if priorities is not None:
+        if not isinstance(priorities, list) or not priorities or len(priorities) > 256:
+            raise ServiceError(400, "invalid agent priority list")
+        seen_agents = set()
+        seen_priorities = set()
+        for item in priorities:
+            if not isinstance(item, dict) or set(item) != {"agent", "priority"}:
+                raise ServiceError(400, "invalid agent priority entry")
+            agent = identifier(item["agent"])
+            if type(item["priority"]) is not int or not 0 <= item["priority"] <= 255:
+                raise ServiceError(400, "invalid agent priority")
+            priority = item["priority"]
+            if agent in seen_agents:
+                raise ServiceError(409, "duplicate agent in priority list")
+            if priority in seen_priorities:
+                raise ServiceError(409, "duplicate agent priority")
+            if db.execute("SELECT 1 FROM agents WHERE id = ?", (agent,)).fetchone() is None:
+                raise ServiceError(404, "agent registration missing")
+            seen_agents.add(agent)
+            seen_priorities.add(priority)
+        for item in priorities:
+            db.execute("UPDATE agents SET priority = ? WHERE id = ?",
+                       (item["priority"], identifier(item["agent"])))
+    if "parallel_enabled" in data and type(data["parallel_enabled"]) is not bool:
+        raise ServiceError(400, "invalid parallel_enabled value")
+    if "quota_skip" in data and type(data["quota_skip"]) is not bool:
+        raise ServiceError(400, "invalid quota_skip value")
+    if "auto_recover" in data and type(data["auto_recover"]) is not bool:
+        raise ServiceError(400, "invalid auto_recover value")
+    if "reassign_on_recovery_failure" in data and type(data["reassign_on_recovery_failure"]) is not bool:
+        raise ServiceError(400, "invalid reassign_on_recovery_failure value")
+    if "max_parallel" in data:
+        bounded_integer(data["max_parallel"], 256)
+    updates = []
+    arguments = []
+    for field in ("parallel_enabled", "max_parallel", "quota_skip",
+                  "auto_recover", "reassign_on_recovery_failure"):
+        if field in data:
+            value = data[field]
+            if field == "max_parallel":
+                value = bounded_integer(value, 256)
+            updates.append(f"{field} = ?")
+            arguments.append(value)
+    if updates:
+        arguments.append(1)
+        db.execute(f"UPDATE scheduler_policy SET {', '.join(updates)} WHERE id = ?", arguments)
+    return policy(db)
+
+
+def _higher_priority_available(db, agent, priority, project, environment_name, now, execution=None):
+    """A lower-priority claimer must wait while a higher-priority peer can take this work.
+
+    Presence keeps a configured-but-not-running instance from blocking the
+    queue indefinitely. An agent that already handed this execution off is
+    not treated as available for it, so the queue can move to the next agent.
+    """
+    handoff = ""
+    arguments = [priority, now - PREFERRED_AGENT_GRACE, project, environment_name, now]
+    if execution is not None:
+        handoff = """AND NOT EXISTS (
+               SELECT 1 FROM execution_handoffs handoff
+               WHERE handoff.execution = ? AND handoff.agent = a.id)"""
+        arguments.append(execution)
+    return db.execute(
+        f"""SELECT 1 FROM agents a
+           JOIN accounts account ON account.id = a.account
+           JOIN executor_credentials credential ON credential.agent = a.id
+           JOIN executor_presence presence ON presence.agent = a.id
+           WHERE a.enabled = 1 AND a.priority < ? AND presence.seen > ?
+             AND EXISTS (
+               SELECT 1 FROM executor_grants grant
+               WHERE grant.agent = a.id AND grant.project = ? AND grant.environment = ?)
+             AND NOT EXISTS (SELECT 1 FROM executions held WHERE held.agent = a.id AND held.state = 'leased')
+             AND NOT EXISTS (
+               SELECT 1 FROM executor_account_cooldowns cooldown
+               WHERE cooldown.account = a.account AND cooldown.until_epoch > ?)
+             {handoff}
+             AND (SELECT COUNT(*) FROM executions held JOIN agents peer ON peer.id = held.agent
+                  WHERE held.state = 'leased' AND peer.account = a.account) < account.concurrency
+           ORDER BY a.priority, a.id LIMIT 1""",
+        arguments,
+    ).fetchone() is not None
+
+
+def _event_payload(document):
+    try:
+        item = json.loads(document)
+    except (TypeError, ValueError):
+        return {}
+    payload = item.get("payload") if isinstance(item, dict) else None
+    return payload if isinstance(payload, dict) else {}
+
+
+def _string_list(value, limit=32):
+    if not isinstance(value, list):
+        return []
+    result = []
+    for item in value[:limit]:
+        if not isinstance(item, str):
+            continue
+        text = item.strip()
+        if text and len(text) <= 200 and not any(ord(char) < 32 or ord(char) == 127 for char in text):
+            result.append(text)
+    return result
+
+
+def _dependency_pending(db, project, environment_name, token, current_task):
+    task = None
+    if db.execute("SELECT 1 FROM tasks WHERE project=? AND id=?", (project, token)).fetchone():
+        task = token
+    else:
+        mapped = db.execute(
+            "SELECT task FROM source_tasks WHERE project=? AND external_id=?",
+            (project, token),
+        ).fetchone()
+        task = mapped["task"] if mapped else None
+    if task is None or task == current_task:
+        return task is None
+    rows = db.execute(
+        "SELECT state FROM executions WHERE project=? AND environment=? AND task=?",
+        (project, environment_name, task),
+    ).fetchall()
+    if not rows:
+        return True
+    return any(row["state"] in ("pending", "leased") for row in rows)
+
+
+def _wait_reason(db, row):
+    """Hold a task only when its own payload declares a dependency or a path conflict."""
+    payload = _event_payload(row["document"])
+    for token in _string_list(payload.get("depends_on")):
+        if _dependency_pending(db, row["project"], row["environment"], token, row["task"]):
+            return "dependency_wait"
+    paths = set(_string_list(payload.get("paths")))
+    conflicts = set(_string_list(payload.get("conflicts_with")))
+    if not paths and not conflicts:
+        return None
+    others = db.execute(
+        """SELECT e.id, e.task, e.state, event.document AS document
+           FROM executions e JOIN events event ON event.sequence = e.source_sequence
+           WHERE e.project=? AND e.environment=? AND e.id!=?
+             AND e.state IN ('pending', 'leased')""",
+        (row["project"], row["environment"], row["id"]),
+    ).fetchall()
+    for other in others:
+        other_paths = set(_string_list(_event_payload(other["document"]).get("paths")))
+        overlap = bool(paths and other_paths and paths & other_paths)
+        named = other["task"] in conflicts
+        if not overlap and not named:
+            continue
+        if other["state"] == "leased" or other["id"] < row["id"]:
+            return "conflict_wait"
+    return None
+
+
+def quota_view(db, account, now):
+    """Fresh observations can name a reset. Missing or stale records stay unknown."""
+    row = db.execute(
+        "SELECT observed, windows FROM executor_account_quota WHERE account=?", (account,),
+    ).fetchone()
+    if row is None:
+        return {"quota_state": "unknown", "quota_resets_at": None, "quota_observed_at": None}
+    observed = int(row["observed"])
+    try:
+        windows = json.loads(row["windows"]) if row["windows"] else []
+    except (TypeError, ValueError):
+        windows = None
+    fresh = now - observed <= QUOTA_OBSERVATION_TTL and isinstance(windows, list)
+    if not fresh:
+        return {"quota_state": "expired", "quota_resets_at": None, "quota_observed_at": observed}
+    future = []
+    exhausted = False
+    for item in windows:
+        if not isinstance(item, dict):
+            continue
+        used = item.get("used_percent")
+        reset = item.get("resets_at")
+        if type(used) in (int, float) and used >= 100:
+            exhausted = True
+        if type(reset) is int and reset > now:
+            future.append(reset)
+    return {
+        "quota_state": "exhausted" if exhausted else "known",
+        "quota_resets_at": min(future) if future else None,
+        "quota_observed_at": observed,
+    }
+
+
+def _continuation(db, row):
+    """Facts a replacement agent inherits: branch, checkpoint, head and prior session."""
+    checkpoint = db.execute(
+        """SELECT stage, summary, head, workspace, next_action, acceptance
+           FROM session_checkpoints WHERE execution=? ORDER BY sequence DESC LIMIT 1""",
+        (row["id"],),
+    ).fetchone()
+    checked = db.execute(
+        "SELECT head FROM execution_checks WHERE execution=?", (row["id"],),
+    ).fetchone()
+    indexed = db.execute(
+        "SELECT session, head, summary, checkpoint FROM session_index WHERE execution=?",
+        (row["id"],),
+    ).fetchone()
+    head = None
+    if checked is not None:
+        head = checked["head"]
+    elif checkpoint is not None and checkpoint["head"]:
+        head = checkpoint["head"]
+    elif indexed is not None and indexed["head"]:
+        head = indexed["head"]
+    branch = None
+    if isinstance(row["task"], str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}", row["task"]):
+        branch = "agent/" + row["task"]
+    previous_session = row["session"] or (indexed["session"] if indexed is not None else None)
+    summary = None
+    if checkpoint is not None and checkpoint["summary"]:
+        summary = checkpoint["summary"]
+    elif indexed is not None and indexed["summary"]:
+        summary = indexed["summary"]
+    stage = None
+    if checkpoint is not None:
+        stage = checkpoint["stage"]
+    elif indexed is not None:
+        stage = indexed["checkpoint"]
+    return {
+        "from_agent": row["agent"],
+        "branch": branch,
+        "previous_session": previous_session,
+        "checkpoint": stage,
+        "summary": summary,
+        "head": head,
+        "checked_head": checked["head"] if checked is not None else None,
+        "workspace": checkpoint["workspace"] if checkpoint is not None else None,
+        "next_action": checkpoint["next_action"] if checkpoint is not None else None,
+        "acceptance": checkpoint["acceptance"] if checkpoint is not None else None,
+    }
+
+
+def _task_title(document):
+    try:
+        item = json.loads(document)
+        payload = item.get("payload") if isinstance(item, dict) else None
+        title = payload.get("title") if isinstance(payload, dict) else None
+        if isinstance(title, str):
+            title = title.strip()
+            if title and len(title) <= 200 and not any(ord(char) < 32 or ord(char) == 127 for char in title):
+                return title
+    except (ValueError, TypeError):
+        return None
+    return None
 
 
 def provision(db, agent, enabled):
@@ -412,9 +701,16 @@ def requeue(db, row, reason):
                            (row["id"],)).fetchone()["count"]
         if count >= MAX_INTERRUPTION_ATTEMPTS:
             state = "failed"
+    scheduling = policy(db)
+    preferred = None
+    if state == "pending" and reason == "executor_interrupted" and scheduling["auto_recover"]:
+        # Try the original session before any other agent is allowed to take over.
+        preferred = row["agent"]
+    elif state == "pending" and reason == "provider_quota" and not scheduling["quota_skip"]:
+        preferred = row["agent"]
     db.execute(
-        """UPDATE executions SET state=?, lease=NULL, expires=NULL, preferred_agent=NULL, reason=?
-           WHERE id=?""", (state, reason, row["id"]),
+        """UPDATE executions SET state=?, lease=NULL, expires=NULL, preferred_agent=?, reason=?
+           WHERE id=?""", (state, preferred, reason, row["id"]),
     )
     record(db, row["id"], reason)
     return state
@@ -507,25 +803,32 @@ def ensure_schema(db):
 def claim(db, principal, guard_root=None):
     ensure_schema(db)
     now = int(time.time())
-    if guard_root is not None:
+    scheduling = policy(db)
+    if guard_root is not None and scheduling["auto_recover"]:
         recover_expired(db, guard_root, now)
     agent = principal.agent
     config = db.execute(
-        """SELECT a.id, a.vendor, a.account, a.model, a.effort, accounts.concurrency
+        """SELECT a.id, a.vendor, a.account, a.model, a.effort, a.priority, accounts.concurrency
            FROM agents a JOIN accounts ON accounts.id=a.account WHERE a.id=? AND a.enabled=1""",
         (agent,),
     ).fetchone()
     if config is None:
         raise ServiceError(403, "agent is disabled")
     note_presence(db, agent, now)
+    # A missing or stale quota observation does not create this cooldown.
+    # Only an explicit exhaustion report or deferral does, and it always stops new work.
     if db.execute(
         "SELECT 1 FROM executor_account_cooldowns WHERE account=? AND until_epoch>?", (config["account"], now),
     ).fetchone():
         return {"assignment": None, "reason": "account_cooldown"}
     if db.execute("SELECT 1 FROM executions WHERE agent=? AND state='leased'", (agent,)).fetchone():
         return {"assignment": None, "reason": "agent_has_active_or_unfenced_execution"}
-    if (db.execute("SELECT COUNT(*) FROM executions WHERE state='leased'").fetchone()[0]
-            >= db.execute("SELECT concurrency FROM host").fetchone()[0]):
+    leased = db.execute("SELECT COUNT(*) FROM executions WHERE state='leased'").fetchone()[0]
+    if not scheduling["parallel_enabled"] and leased >= 1:
+        return {"assignment": None, "reason": "parallel_disabled"}
+    if leased >= scheduling["max_parallel"]:
+        return {"assignment": None, "reason": "scheduler_parallel_limit"}
+    if leased >= db.execute("SELECT concurrency FROM host").fetchone()[0]:
         return {"assignment": None, "reason": "host_capacity"}
     active_account = db.execute(
         """SELECT COUNT(*) FROM executions e JOIN agents a ON a.id=e.agent
@@ -534,27 +837,58 @@ def claim(db, principal, guard_root=None):
     if active_account >= config["concurrency"]:
         return {"assignment": None, "reason": "account_capacity"}
     from .hosts import current_host_id, owns
-    row = db.execute(
+    reassign = 1 if scheduling["reassign_on_recovery_failure"] else 0
+    quota_skip = 1 if scheduling["quota_skip"] else 0
+    candidates = db.execute(
         """SELECT e.*, p.repository, event.document FROM executions e
            JOIN executor_grants g ON g.agent=? AND g.project=e.project AND g.environment=e.environment
            JOIN projects p ON p.id=e.project JOIN events event ON event.sequence=e.source_sequence
            LEFT JOIN executor_project_turns t ON t.project=e.project AND t.environment=e.environment
            LEFT JOIN execution_priority priority ON priority.execution=e.id
            WHERE e.state='pending' AND (
-             e.preferred_agent IS NULL OR e.preferred_agent=? OR NOT EXISTS (
-               SELECT 1 FROM agents preferred JOIN executor_presence presence ON presence.agent=preferred.id
-               JOIN executor_grants pg ON pg.agent=preferred.id AND pg.project=e.project AND pg.environment=e.environment
-               WHERE preferred.id=e.preferred_agent AND preferred.enabled=1 AND presence.seen>?
-                 AND NOT EXISTS (SELECT 1 FROM executor_account_cooldowns cooldown
-                                 WHERE cooldown.account=preferred.account AND cooldown.until_epoch>?)
+             e.preferred_agent IS NULL OR e.preferred_agent=? OR (
+               CASE
+                 WHEN e.reason='executor_interrupted' THEN ?
+                 WHEN e.reason='provider_quota' THEN ?
+                 ELSE 1
+               END = 1
+               AND NOT EXISTS (
+                 SELECT 1 FROM agents preferred JOIN executor_presence presence ON presence.agent=preferred.id
+                 JOIN executor_grants pg ON pg.agent=preferred.id AND pg.project=e.project AND pg.environment=e.environment
+                 WHERE preferred.id=e.preferred_agent AND preferred.enabled=1 AND presence.seen>?
+                   AND NOT EXISTS (SELECT 1 FROM executor_account_cooldowns cooldown
+                                   WHERE cooldown.account=preferred.account AND cooldown.until_epoch>?)
+                   AND NOT EXISTS (SELECT 1 FROM execution_handoffs handed
+                                   WHERE handed.execution=e.id AND handed.agent=preferred.id)
+               )
              )
            )
+             AND NOT EXISTS (
+               SELECT 1 FROM execution_handoffs handed
+               WHERE handed.execution=e.id AND handed.agent=?)
              AND (e.candidate IS NULL OR EXISTS (SELECT 1 FROM macci_candidates c WHERE c.sequence=e.candidate AND c.current=1))
              AND NOT EXISTS (SELECT 1 FROM executions a WHERE a.project=e.project AND a.task=e.task AND a.state='leased')
-           ORDER BY (e.repair IS NULL), COALESCE(priority.priority, 0) DESC, COALESCE(t.turn, 0), e.id LIMIT 1""", (agent, agent, now - PREFERRED_AGENT_GRACE, now),
-    ).fetchone()
+           ORDER BY (e.repair IS NULL), COALESCE(priority.priority, 0) DESC, COALESCE(t.turn, 0), e.id LIMIT 64""",
+        (agent, agent, reassign, quota_skip, now - PREFERRED_AGENT_GRACE, now, agent),
+    ).fetchall()
+    row = None
+    blocked = None
+    for candidate in candidates:
+        waiting = _wait_reason(db, candidate)
+        if waiting:
+            blocked = blocked or waiting
+            continue
+        # Skip only this task. A later independent task, or one pinned to this
+        # agent, must still be claimable while a higher-priority peer is free.
+        if candidate["preferred_agent"] != agent and _higher_priority_available(
+                db, agent, config["priority"], candidate["project"], candidate["environment"], now,
+                candidate["id"]):
+            blocked = blocked or "priority_wait"
+            continue
+        row = candidate
+        break
     if row is None:
-        return {"assignment": None, "reason": "empty"}
+        return {"assignment": None, "reason": blocked or "empty"}
     host_id = current_host_id()
     fenced = owns(db, host_id, row["project"], row["environment"], now)
     if fenced is False:
@@ -580,11 +914,18 @@ def claim(db, principal, guard_root=None):
         (row["project"], row["environment"], row["task"], agent),
     ).fetchone()
     session = previous["session"] if previous else None
-    db.execute(
-        """UPDATE executions SET agent=?, lease=?, expires=?, generation=?, session=?,
-           ownership_generation=?, state='leased' WHERE id=?""",
-        (agent, digest(token), expires, generation, session, ownership_generation, row["id"]),
-    )
+    try:
+        updated = db.execute(
+            """UPDATE executions SET agent=?, lease=?, expires=?, generation=?, session=?,
+               ownership_generation=?, state='leased'
+               WHERE id=? AND state='pending' AND generation=?""",
+            (agent, digest(token), expires, generation, session, ownership_generation,
+             row["id"], row["generation"]),
+        )
+    except sqlite3.IntegrityError:
+        return {"assignment": None, "reason": "claim_conflict"}
+    if updated.rowcount != 1:
+        return {"assignment": None, "reason": "claim_conflict"}
     db.execute(
         """INSERT INTO executor_project_turns (project, environment, turn)
            VALUES (?, ?, (SELECT COALESCE(MAX(turn), 0) + 1 FROM executor_project_turns))
@@ -596,10 +937,21 @@ def claim(db, principal, guard_root=None):
                       session=session, lease=token, expires=expires, generation=generation,
                       vendor=config["vendor"], model=config["model"], effort=config["effort"])
     record(db, row["id"], "claimed")
+    handed_off = row["agent"] not in (None, agent) and row["reason"] in RECOVERY_REASONS
+    if handed_off:
+        db.execute(
+            "INSERT OR IGNORE INTO execution_handoffs (execution, agent, at) VALUES (?, ?, ?)",
+            (row["id"], row["agent"], now),
+        )
+        record(db, row["id"], "reassigned")
+        assignment["continuation"] = _continuation(db, row)
+    elif session and row["reason"] in RECOVERY_REASONS:
+        record(db, row["id"], "session_restored")
+        assignment["continuation"] = _continuation(db, row)
     db.execute("DELETE FROM execution_priority WHERE execution=?", (row["id"],))
     if guard is not None:
         assignment["guard"] = guard
-    if row["reason"] in ("provider_quota", "executor_interrupted", "local_regression"):
+    if row["reason"] in RECOVERY_REASONS:
         assignment["recovered_from"] = row["reason"]
     elif row["preferred_agent"] and row["preferred_agent"] != agent:
         assignment["recovered_from"] = "preferred_agent_unavailable"
@@ -758,12 +1110,14 @@ def activity(db, principal):
         """SELECT e.id, e.task, e.state, e.agent, e.session, e.reason,
                   e.generation, e.expires, c.head AS checked_head, c.delivered,
                   presence.seen AS heartbeat_at, cooldown.until_epoch AS quota_retry_at,
-                  quota.observed AS quota_observed_at, quota.windows AS quota_windows_json
+                  quota.observed AS quota_observed_at, quota.windows AS quota_windows_json,
+                  event.document AS event_document
            FROM executions e LEFT JOIN execution_checks c ON c.execution=e.id
            LEFT JOIN executor_presence presence ON presence.agent=e.agent
            LEFT JOIN agents a ON a.id=e.agent
            LEFT JOIN executor_account_cooldowns cooldown ON cooldown.account=a.account
            LEFT JOIN executor_account_quota quota ON quota.account=a.account
+           LEFT JOIN events event ON event.sequence = e.source_sequence
            WHERE e.project=? AND e.environment=? ORDER BY e.id DESC LIMIT 50""",
         (principal.project, principal.environment),
     ).fetchall()
@@ -777,6 +1131,22 @@ def activity(db, principal):
         item = dict(row)
         raw = item.pop("quota_windows_json")
         item["quota_windows"] = json.loads(raw) if raw else []
+        document = item.pop("event_document", None)
+        if document is not None:
+            item["title"] = _task_title(document)
+        checkpoint = db.execute("SELECT checkpoint FROM session_index WHERE execution = ?",
+                                (item["id"],)).fetchone()
+        item["progress"] = checkpoint["checkpoint"] if checkpoint is not None else None
+        summary = db.execute(
+            "SELECT summary FROM session_checkpoints WHERE execution=? ORDER BY sequence DESC LIMIT 1",
+            (item["id"],),
+        ).fetchone()
+        item["progress_summary"] = summary["summary"] if summary is not None else None
+        timeline = db.execute(
+            "SELECT stage, timestamp FROM execution_activity WHERE execution=? ORDER BY sequence",
+            (item["id"],),
+        ).fetchall()
+        item["timeline"] = [{"stage": event["stage"], "timestamp": event["timestamp"]} for event in timeline]
         executions.append(item)
     return {"executions": executions, "logs": [dict(row) for row in logs]}
 

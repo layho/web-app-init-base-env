@@ -49,6 +49,7 @@ HOST_ROUTES = {
     ("POST", "/v1/execution/credential"): ("controller", execution.provision, ("agent", "enabled")),
     ("POST", "/v1/execution/grant"): ("controller", execution.allow, ("agent", "project", "environment", "enabled")),
     ("POST", "/v1/execution/request"): ("application", execution.request_development, ("sequence",)),
+    ("POST", "/v1/scheduling"): ("controller", execution.configure_policy, None),
     ("POST", "/v1/execution/claim"): ("executor", execution.claim, ()),
     ("POST", "/v1/execution/sessions/record"): ("executor", sessions.record_remote, ("id", "generation", "lease", "session")),
     ("POST", "/v1/execution/sessions/checkpoint"): ("executor", sessions.checkpoint_remote, ("id", "generation", "lease", "stage", "summary", "workspace", "next_action", "external_wait", "side_effects", "acceptance")),

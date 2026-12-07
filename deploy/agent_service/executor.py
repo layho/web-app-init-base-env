@@ -69,9 +69,11 @@ def task_prompt(assignment, integration=None):
     follow_up = repair["instruction"] if (repair or {}).get("kind") == "instruction" else None
     if follow_up:
         instruction += "Apply the following project operator's follow-up instruction within this task.\n"
-    body = json.dumps({"requirement": source, "follow_up": follow_up,
-                       "macci_failure": None if follow_up else repair, "integration": integration},
-                      ensure_ascii=False)
+    document = {"requirement": source, "follow_up": follow_up,
+                "macci_failure": None if follow_up else repair, "integration": integration}
+    if assignment.get("continuation"):
+        document["continuation"] = assignment["continuation"]
+    body = json.dumps(document, ensure_ascii=False)
     if len(body.encode("utf-8")) > 30_000:
         raise TurnError("task input exceeds the allowed bounds")
     return instruction + body
