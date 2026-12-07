@@ -1,0 +1,330 @@
+"""Isolated Gitea Actions gate. These tests never contact a forge."""
+import base64
+import hashlib
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+import merge_preview as m
+import merge_refresh
+import publish_main as publish
+
+HEAD, BASE, MERGE, TREE = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+RUN = 25
+WORKFLOW = b"trusted-workflow\n"
+
+
+def _enable(monkeypatch, preview="c4-macci-full-base", main="c4-macci-full-main"):
+    monkeypatch.setenv("MACCI_FORGE_API", m.ISOLATED_ORIGIN)
+    monkeypatch.setenv("MACCI_ISOLATED_REPO", m.ISOLATED_REPO)
+    monkeypatch.setenv("MACCI_ISOLATED_PREVIEW", preview)
+    monkeypatch.setenv("MACCI_ISOLATED_MAIN", main)
+
+
+def _description(**overrides):
+    values = {"run": RUN, "head": HEAD, "base": BASE, "merge": MERGE, "tree": TREE}
+    values.update(overrides)
+    return (f"run={values['run']} job=exact-candidate head={values['head']} "
+            f"base={values['base']} merge={values['merge']} tree={values['tree']}")
+
+
+def _status(description=None, state="success", context=m.ACTIONS_CONTEXT, creator=None, sid=3):
+    return {"id": sid, "context": context, "status": state,
+            "description": _description() if description is None else description,
+            "creator": creator}
+
+
+def _run(path="delivery-ci.yml@refs/pull/14/head", conclusion="success"):
+    return {"id": RUN, "status": "completed", "conclusion": conclusion, "head_sha": HEAD,
+            "event": "pull_request", "path": path}
+
+
+def _jobs(name=m.ACTIONS_JOB, conclusion="success", total=None):
+    rows = [{"name": name, "status": "completed", "conclusion": conclusion, "head_sha": HEAD}]
+    return {"jobs": rows, "total_count": len(rows) if total is None else total}
+
+
+def _ref(sha=HEAD, name="refs/pull/14/head"):
+    return [{"ref": name, "object": {"type": "commit", "sha": sha}}]
+
+
+def _contents(raw=WORKFLOW):
+    return {"encoding": "base64", "content": base64.b64encode(raw).decode()}
+
+
+def _pin(monkeypatch, raw=WORKFLOW):
+    monkeypatch.setattr(m, "TRUSTED_WORKFLOW_SHA256", hashlib.sha256(raw).hexdigest())
+
+
+def test_pin_is_a_sha256():
+    assert len(m.TRUSTED_WORKFLOW_SHA256) == 64
+    assert all(character in "0123456789abcdef" for character in m.TRUSTED_WORKFLOW_SHA256)
+
+
+def test_github_gate_stays_closed_without_the_isolated_opt_in(monkeypatch):
+    monkeypatch.delenv("MACCI_FORGE_API", raising=False)
+    monkeypatch.delenv("MACCI_ISOLATED_REPO", raising=False)
+    assert m.isolated_drill() is False
+    assert m.active_repo() == m.REPO
+    assert m.remote_url() == m.REMOTE
+    assert m.branch_name("preview") == "preview"
+    assert m.target_ref() == "refs/heads/preview"
+    row = {"context": m.CONTEXT, "creator": None, "state": "success",
+           "description": f"base={BASE} merge={MERGE} passed"}
+    assert m.test_receipt_reason([row], HEAD, BASE, MERGE) == "test_receipt_creator_missing"
+    pr = {"state": "open", "draft": False, "mergeable": True, "mergeable_state": "clean",
+          "author_association": "OWNER", "user": {"login": m.OWNER}, "number": 7,
+          "base": {"ref": "preview", "sha": BASE, "repo": {"full_name": m.REPO}},
+          "head": {"sha": HEAD, "repo": {"full_name": m.REPO}}, "merge_commit_sha": None}
+    assert m.eligible(pr) is False
+
+
+def test_loopback_forge_alone_does_not_accept_gitea_omissions(monkeypatch):
+    monkeypatch.setenv("MACCI_FORGE_API", m.ISOLATED_ORIGIN)
+    monkeypatch.delenv("MACCI_ISOLATED_REPO", raising=False)
+    assert m.isolated_drill() is False
+    pr = {"state": "open", "draft": False, "mergeable": True, "user": {"login": m.OWNER},
+          "number": 10, "base": {"ref": "preview", "sha": BASE, "repo": {"full_name": m.REPO}},
+          "head": {"sha": HEAD, "repo": {"full_name": m.REPO}}}
+    assert m.eligible(pr) is False
+
+
+def test_display_host_cannot_open_the_drill(monkeypatch):
+    monkeypatch.setenv("MACCI_FORGE_API", "https://git.layho.com")
+    monkeypatch.setenv("MACCI_ISOLATED_REPO", m.ISOLATED_REPO)
+    assert m.isolated_drill() is False
+
+
+def test_isolated_eligibility_uses_the_contract_repo(monkeypatch):
+    _enable(monkeypatch, preview="delivery-base")
+    pr = {"state": "open", "draft": False, "mergeable": True, "mergeable_state": None,
+          "author_association": None, "user": {"login": m.OWNER}, "number": 14,
+          "merge_commit_sha": None,
+          "base": {"ref": "delivery-base", "sha": BASE, "repo": {"full_name": m.ISOLATED_REPO}},
+          "head": {"sha": HEAD, "repo": {"full_name": m.ISOLATED_REPO}}}
+    assert m.eligible(pr) is True
+    pr["user"] = {"login": "other"}
+    assert m.eligible(pr) is False
+    pr["user"] = {"login": m.OWNER}
+    pr["draft"] = True
+    assert m.eligible(pr) is False
+    with pytest.raises(ValueError):
+        monkeypatch.setenv("MACCI_ISOLATED_PREVIEW", "refs/../preview")
+        m.branch_name("preview")
+
+
+def test_actions_receipt_accepts_only_the_pinned_run(monkeypatch):
+    _enable(monkeypatch)
+    _pin(monkeypatch)
+    calls = []
+
+    def api(token, path):
+        calls.append(path)
+        if path.startswith("/actions/runs/25/jobs"):
+            return _jobs()
+        if path.startswith("/git/refs/"):
+            return _ref()
+        if path.startswith("/actions/runs/25"):
+            return _run()
+        if path.startswith("/contents/"):
+            return _contents()
+        raise AssertionError(path)
+
+    with patch.object(m, "api", side_effect=api):
+        assert m.actions_receipt_reason([_status(creator=None)], HEAD, BASE, MERGE, TREE, "token") is None
+    assert any(path.startswith("/contents/.gitea/workflows/delivery-ci.yml?ref=") for path in calls)
+    automatic = _status(context="delivery-ci / exact-candidate (pull_request)", description="Successful in 2m8s")
+    assert m.actions_receipt_reason([automatic], HEAD, BASE, MERGE, TREE, "token") == "actions_receipt_missing"
+    assert m.actions_receipt_reason(
+        [_status(sid=1), _status(sid=2, state="failure")], HEAD, BASE, MERGE, TREE, "token"
+    ) == "actions_receipt_not_success"
+    assert m.actions_receipt_reason(
+        [_status(description="run=25 job=exact-candidate head=none base=none merge=none tree=none")],
+        HEAD, BASE, MERGE, TREE, "token") == "actions_receipt_candidate_mismatch"
+    assert m.actions_receipt_reason(
+        [_status(creator={"login": "other"})], HEAD, BASE, MERGE, TREE, "token"
+    ) == "actions_creator_untrusted"
+
+    def wrong_hash(token, path):
+        if path.startswith("/git/refs/"):
+            return _ref()
+        if path.startswith("/contents/"):
+            return _contents(b"other-workflow\n")
+        if path.startswith("/actions/runs/25/jobs"):
+            return _jobs()
+        return _run()
+
+    with patch.object(m, "api", side_effect=wrong_hash):
+        assert m.actions_receipt_reason([_status()], HEAD, BASE, MERGE, TREE, "token") == "actions_workflow_untrusted"
+    with patch.object(m, "api", return_value=_run(path="deep-ci.yml@refs/heads/ci-deep")):
+        assert m.actions_receipt_reason([_status()], HEAD, BASE, MERGE, TREE, "token") == "actions_workflow_untrusted"
+
+    def other_ref(token, path):
+        if path.startswith("/git/refs/"):
+            return _ref(sha="e" * 40, name="refs/heads/not-the-pr-head")
+        if path.startswith("/contents/"):
+            return _contents()
+        return _run(path="delivery-ci.yml@refs/heads/not-the-pr-head")
+
+    with patch.object(m, "api", side_effect=other_ref):
+        assert m.actions_receipt_reason([_status()], HEAD, BASE, MERGE, TREE, "token") == "actions_workflow_untrusted"
+
+    def jobs_for(token, path):
+        if path.endswith("/jobs"):
+            return _jobs(conclusion="failure")
+        if path.startswith("/git/refs/"):
+            return _ref()
+        if path.startswith("/contents/"):
+            return _contents()
+        return _run()
+
+    with patch.object(m, "api", side_effect=jobs_for):
+        assert m.actions_receipt_reason([_status()], HEAD, BASE, MERGE, TREE, "token") == "actions_job_untrusted"
+    hidden = jobs_for
+
+    def incomplete(token, path):
+        if path.endswith("/jobs"):
+            return _jobs(total=2)
+        return hidden(token, path)
+
+    with patch.object(m, "api", side_effect=incomplete):
+        assert m.actions_receipt_reason([_status()], HEAD, BASE, MERGE, TREE, "token") == "actions_job_untrusted"
+
+    def null_conclusion(token, path):
+        if path.endswith("/jobs"):
+            return _jobs(conclusion=None)
+        return hidden(token, path)
+
+    with patch.object(m, "api", side_effect=null_conclusion):
+        assert m.actions_receipt_reason([_status()], HEAD, BASE, MERGE, TREE, "token") == "actions_job_untrusted"
+
+
+def test_actions_receipt_is_unreachable_on_the_github_path(monkeypatch):
+    monkeypatch.delenv("MACCI_ISOLATED_REPO", raising=False)
+    assert m.actions_receipt_reason([_status()], HEAD, BASE, MERGE, TREE, "token") == "actions_receipt_missing"
+
+
+def test_isolated_push_does_not_signal_production(monkeypatch):
+    _enable(monkeypatch, preview="delivery-base", main="delivery-main")
+    calls = []
+
+    def git(folder, *args, accepted_timeout=None):
+        calls.append(args)
+        if args[:3] == ("show", "-s", "--format=%H %P"):
+            return f"{MERGE} {BASE} {HEAD}"
+        if args[:2] == ("rev-parse", "refs/macci/base"):
+            return BASE
+        if args[:2] == ("rev-parse", "refs/macci/head"):
+            return HEAD
+        return ""
+
+    with patch.object(m, "authorization", return_value=(HEAD, BASE, MERGE, "owner-continuous-preview")), \
+            patch.object(m, "git", side_effect=git), \
+            patch.object(merge_refresh, "deterministic_merge", return_value=MERGE), \
+            patch.object(m, "api", return_value={"commit": {"sha": MERGE}}), \
+            patch.object(m, "request_preview_update", side_effect=AssertionError("production signal")):
+        assert m.merge_one("token", 14) is True
+    pushes = [args for args in calls if args and args[0] == "push"]
+    assert pushes == [("push", "--porcelain",
+                       "http://127.0.0.1:3000/layho/v080-gitea-contract-test.git",
+                       MERGE + ":refs/heads/delivery-base")]
+    assert all(m.REMOTE not in args for args in calls)
+    assert all("token" not in " ".join(str(part) for part in args) for args in calls)
+
+
+def test_isolated_fetch_keeps_the_token_out_of_argv(monkeypatch, tmp_path):
+    _enable(monkeypatch)
+    monkeypatch.setattr(m, "read_token", lambda: "unit-test-token")
+    seen = {}
+
+    class Proc:
+        returncode = 0
+        pid = 4321
+
+        def communicate(self, timeout=None):
+            return ("", None)
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+    def popen(cmd, env, **kwargs):
+        seen["cmd"] = cmd
+        seen["env"] = env
+        return Proc()
+
+    monkeypatch.setattr(m.subprocess, "Popen", popen)
+    m.git(tmp_path, "fetch", "origin")
+    assert "unit-test-token" not in " ".join(seen["cmd"])
+    assert "://" not in Path(seen["env"]["GIT_ASKPASS"]).read_text()
+    assert "unit-test-token" not in Path(seen["env"]["GIT_ASKPASS"]).read_text()
+    assert seen["env"]["MACCI_GIT_TOKEN"] == "unit-test-token"
+    assert "GIT_SSH_COMMAND" not in seen["env"]
+    mode = os.stat(seen["env"]["GIT_ASKPASS"]).st_mode & 0o777
+    assert mode == 0o700
+    seen.clear()
+    m.git(tmp_path, "rev-parse", "HEAD")
+    assert "MACCI_GIT_TOKEN" not in seen["env"]
+
+
+def test_open_pr_counts_only_after_preview_is_the_tested_commit(monkeypatch):
+    _enable(monkeypatch, preview="delivery-base")
+    data = {"schema": 1, "candidate_sha": MERGE, "expected_main_sha": BASE, "version": "0.8.0",
+            "test_head": HEAD, "test_base": BASE, "tested_merge": MERGE, "tree": TREE}
+    commit = {"parents": [{"sha": BASE}, {"sha": HEAD}], "tree": {"sha": TREE}}
+    pull = {"state": "open", "merged": False, "merge_commit_sha": "e" * 40,
+            "head": {"sha": HEAD, "repo": {"full_name": m.ISOLATED_REPO}},
+            "base": {"ref": "delivery-base", "repo": {"full_name": m.ISOLATED_REPO}}}
+
+    def api(token, path):
+        if path.startswith("/git/commits/"):
+            return commit
+        if path == "/branches/delivery-base":
+            return {"commit": {"sha": MERGE}}
+        raise AssertionError(path)
+
+    with patch.object(m, "api", side_effect=api), \
+            patch.object(m, "all_pages", return_value=[pull]), \
+            patch.object(m, "actions_receipt_reason", return_value=None):
+        assert m.isolated_publish_evidence("token", data) is True
+        pull["state"] = "closed"
+        pull["merged"] = False
+        pull["merge_commit_sha"] = None
+        assert m.isolated_publish_evidence("token", data) is False
+        pull["state"] = "open"
+
+    def other_preview(token, path):
+        if path.startswith("/git/commits/"):
+            return commit
+        if path == "/branches/delivery-base":
+            return {"commit": {"sha": "f" * 40}}
+        raise AssertionError(path)
+
+    with patch.object(m, "api", side_effect=other_preview), \
+            patch.object(m, "all_pages", return_value=[pull]), \
+            patch.object(m, "actions_receipt_reason", return_value=None):
+        assert m.isolated_publish_evidence("token", data) is False
+
+
+def test_publisher_isolated_acceptance_skips_the_production_receipt(monkeypatch):
+    _enable(monkeypatch)
+    data = {"schema": 1, "candidate_sha": MERGE, "expected_main_sha": BASE, "version": "0.8.0",
+            "test_head": HEAD, "test_base": BASE, "tested_merge": MERGE, "tree": TREE}
+    issue = {"title": f"[BASE-ACCEPTANCE {MERGE}]", "state": "open", "number": 40,
+             "author_association": None, "user": {"login": "layho"},
+             "body": publish.MARKER + __import__("json").dumps(data)}
+    assert publish.parse(issue) == data
+    monkeypatch.delenv("MACCI_ISOLATED_REPO", raising=False)
+    assert publish.parse(issue) is None
+    _enable(monkeypatch)
+    with patch.object(publish.m, "api", return_value=issue), \
+            patch.object(publish, "local_receipt", side_effect=AssertionError("production receipt")):
+        assert publish.accepted("token", 40) == data
+    monkeypatch.setenv("MACCI_FORGE_API", m.ISOLATED_ORIGIN)
+    assert publish._close_state("completed") == {"state": "closed"}
+    monkeypatch.delenv("MACCI_FORGE_API", raising=False)
+    assert publish._close_state("not_planned") == {"state": "closed", "state_reason": "not_planned"}
