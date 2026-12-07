@@ -76,7 +76,7 @@ RESERVED_SHA256 = {
     # Reviewed W09-A protected maintenance service entry point.
     "deploy/app-init/maintenance.py": "8e77a2920565cfaf3a388f9e7ed76d29e52e1e86275421d95721f6e36ca6cf8a",
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
-    "app/foundation_version.py": "b5f98906b51bad9bc4de9756c9f7c3378ea6dec0ee74675135578ba1a713e697",
+    "app/foundation_version.py": "dadffa7cee79380c721e32f0542b6b810068002ca4bcfda40898434d50a54ff5",
     # Direct browser origins share one allowlist. Password hash, session and CSRF stay.
     "app/auth.py": "5f83b5d26381d9dd3f80ab19d1160a61ab94dfb3746bf7bd20ffdc052a5fe4d6",
     # #236 adds an allowlisted TypeScript diagnostic event; W09 isolation assertions still apply.

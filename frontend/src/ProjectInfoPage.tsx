@@ -37,7 +37,7 @@ type FoundationVersion = {
   checked_at: string | null
   stale: boolean
   attempted_at?: string | null
-  source?: 'github_api' | 'git_raw' | null
+  source?: 'github_api' | 'gitea_api' | 'git_raw' | null
   error?: string | null
   status: 'unregistered' | 'unknown' | 'current' | 'different'
   auto_upgrade_enabled: boolean
