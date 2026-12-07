@@ -53,6 +53,7 @@
  "deploy/agent_service/executors.py": [
   "os.execve(binary, argv, env)",
   "result = subprocess.run([\"/bin/launchctl\", \"bootstrap\", \"system\", str(unit)],",
+  "return subprocess.check_output(",
   "subprocess.run([\"/bin/launchctl\", \"bootout\", \"system/\" + spec[\"label\"]],"
  ],
  "deploy/agent_service/grok.py": [

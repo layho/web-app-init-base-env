@@ -30,7 +30,10 @@ def invoke(binary, worktree, home, grok_home, prompt, *, model=None, effort=None
     expected = session_id(session) if session else str(uuid4())
     args = [str(binary), "--output-format", "stream-json", "--no-auto-update",
             "--disable-web-search", "--no-memory", "--no-subagents",
-            "--sandbox", "strict", "--permission-mode", "acceptEdits",
+            # `strict` refuses to start when a runtime-socket path (for example
+            # /var/run/docker.sock) resolves through another user's locked home.
+            # The trusted worker still limits Grok to file tools below.
+            "--sandbox", "workspace", "--permission-mode", "acceptEdits",
             # Grok's macOS sandbox does not block child network access. Limit
             # both platforms to file tools and let the trusted worker run tests.
             "--tools", "Read,Grep,Glob,StrReplace,EditNotebook,read_file,grep,list_dir,write,search_replace",

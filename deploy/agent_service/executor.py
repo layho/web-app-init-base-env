@@ -115,7 +115,8 @@ def check_and_commit(checkout, task, command, home, cancelled, guard_fd=None):
 
     def git(*args):
         return subprocess.check_output(
-            ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+            ["/usr/bin/git", "-c", "core.hooksPath=/dev/null",
+             "-c", "safe.directory=" + str(checkout), *args],
             env=env, cwd=checkout, text=True, timeout=30, pass_fds=inherited,
         ).strip()
 

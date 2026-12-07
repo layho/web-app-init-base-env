@@ -20,7 +20,8 @@ class ExecutorInstallTests(unittest.TestCase):
         self.assertIn('"--codex-home", "/Users/_basecodex/deepseek/.codex"', source)
         self.assertIn('"--workspace-root", "/private/var/db/base-agent-workspaces"', source)
         self.assertIn('"--no-quota"', source)
-        self.assertIn('"--check-command", "/usr/bin/python3", "-I", "/private/var/db/base-agent-executor/check.py"', source)
+        self.assertIn('"--check-command", "/usr/bin/python3", "-I", '
+                      '"/usr/local/libexec/base-agent/' + DIGEST + '/check.py"', source)
         self.assertIn('user.pw_dir != "/Users/_basecodex"', source)
         self.assertNotIn("__", source)
 
@@ -56,6 +57,7 @@ class ExecutorInstallTests(unittest.TestCase):
         compile(executors.CHECK_SOURCE, "check.py", "exec")
         self.assertIn("compile(", executors.CHECK_SOURCE)
         self.assertIn("json.loads", executors.CHECK_SOURCE)
+        self.assertIn("safe.directory", executors.CHECK_SOURCE)
 
     def test_invalid_digest_and_instance_rejected(self):
         with self.assertRaises(ValueError):
