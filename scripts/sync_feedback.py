@@ -105,26 +105,49 @@ def matches_issue(issue, feedback_id, category):
                                          f"Internal feedback ID: {feedback_id}", f"Category: {category}"])
 
 
-def find_existing_issue(entry):
+def list_issues(created_at, *, progress=False):
     # An issue can only be created after its feedback row. Allow for clock skew
     # and include closed issues so a retry cannot reopen or duplicate them.
-    created_at = entry.created_at
     if created_at.tzinfo is None:
         created_at = created_at.replace(tzinfo=timezone.utc)
     since = (created_at.astimezone(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    page_size = 100
+    gitea = release_acceptance.forge_provider() == "gitea"
+    page_size = 50 if gitea else 100
+    size_parameter = "limit" if gitea else "per_page"
     page = 1
     while True:
-        query = urllib.parse.urlencode({"state": "all", "since": since, "per_page": page_size, "page": page})
-        issues = github("GET", f"/repos/{REPO}/issues?{query}")
+        query = urllib.parse.urlencode({"state": "all", "since": since, size_parameter: page_size, "page": page})
+        path = f"/repos/{REPO}/issues?{query}"
+        issues = read_progress(path) if progress else github("GET", path)
         if not isinstance(issues, list):
-            raise ValueError("Unexpected GitHub issue list")
-        for issue in issues:
-            if matches_issue(issue, entry.id, entry.category):
-                return issue
-        if len(issues) < page_size:
-            return None
+            raise ValueError("Unexpected forge issue list")
+        yield from issues
+        if not issues or (not gitea and len(issues) < page_size):
+            return
         page += 1
+
+
+def find_existing_issue(entry):
+    return next((issue for issue in list_issues(entry.created_at)
+                 if matches_issue(issue, entry.id, entry.category)), None)
+
+
+def gitea_progress_links(due):
+    """Verify existing links from the issue list before addressing any issue by number."""
+    by_number = {}
+    for feedback_id, number, category, _ in due:
+        by_number.setdefault(number, []).append((feedback_id, category))
+    verified = set()
+    for issue in list_issues(min(link[3] for link in due), progress=True):
+        number = issue.get("number") if isinstance(issue, dict) else None
+        if type(number) is not int:
+            continue
+        for feedback_id, category in by_number.get(number, ()):
+            if matches_issue(issue, feedback_id, category):
+                verified.add(feedback_id)
+        if len(verified) == len(due):
+            break
+    return verified
 
 
 def main():
@@ -181,24 +204,44 @@ def refresh_progress():
     """Pull trusted issue milestones independently from the outbound queue."""
     if not feedback_token():
         return 0
+    provider = release_acceptance.forge_provider()
     cache = feedback_progress.load_cache()
     now = utcnow()
     with SessionLocal() as db:
         rows = db.scalars(select(UserFeedback).where(UserFeedback.github_issue_number.is_not(None))
                           .order_by(UserFeedback.id.desc()).limit(100)).all()
-        linked = [(row.id, row.github_issue_number, row.category) for row in rows]
+        linked = [(row.id, row.github_issue_number, row.category, row.created_at) for row in rows]
     # Prioritize the oldest or never refreshed entries, at most 15 each run.
     def checked_at(link):
-        entry = feedback_progress.current_entry(cache, *link[:2])
+        entry = feedback_progress.current_entry(cache, *link[:2], provider=provider)
         return feedback_progress.parse_time(entry.get("checked_at")) or now - timedelta(days=36500)
     due = [link for link in linked if now - checked_at(link) >= feedback_progress.REFRESH_INTERVAL]
-    failed = False
-    for feedback_id, issue_number, category in sorted(due, key=checked_at)[:15]:
+    due = sorted(due, key=checked_at)[:15]
+    verified = set()
+    if provider == "gitea" and due:
         try:
-            issue = read_progress(f"/repos/{REPO}/issues/{issue_number}")
-            if not matches_issue(issue, feedback_id, category) or issue["number"] != issue_number:
-                cache.pop(str(issue_number), None)
-                raise ValueError("Unverified feedback issue link")
+            verified = gitea_progress_links(due)
+        except (BudgetDeferred, urllib.error.URLError, ValueError, KeyError) as exc:
+            print(f"Feedback progress issue list refresh failed: {type(exc).__name__}", flush=True)
+            return 1
+
+    failed = False
+    for feedback_id, issue_number, category, _ in due:
+        key = feedback_progress.cache_key(feedback_id, issue_number, provider)
+        try:
+            if provider == "gitea":
+                if feedback_id not in verified:
+                    cache[key] = {
+                        "feedback_id": feedback_id,
+                        "checked_at": now.isoformat(),
+                        "overall_status": "legacy_migration_record",
+                    }
+                    continue
+            else:
+                issue = read_progress(f"/repos/{REPO}/issues/{issue_number}")
+                if not matches_issue(issue, feedback_id, category) or issue["number"] != issue_number:
+                    cache.pop(key, None)
+                    raise ValueError("Unverified feedback issue link")
             comments = []
             page = 1
             while True:
@@ -211,7 +254,7 @@ def refresh_progress():
                 page += 1
                 if page > 50:
                     raise ValueError("Feedback comments exceed refresh limit")
-            cache[str(issue_number)] = {
+            cache[key] = {
                 "feedback_id": feedback_id,
                 "checked_at": utcnow().isoformat(),
                 **feedback_progress.progress_from_comments(comments),
@@ -221,24 +264,12 @@ def refresh_progress():
             failed = True
             break
         except (urllib.error.URLError, ValueError, KeyError) as exc:
-            from app import release_acceptance
-            legacy = (release_acceptance.forge_provider() == "gitea"
-                      and (isinstance(exc, ValueError) or isinstance(exc, urllib.error.HTTPError)))
-            if legacy:
-                # Pre-migration rows point at GitHub issue numbers that the
-                # Gitea forge never had. Keep them visible as legacy records
-                # and never retry them against the new forge.
-                cache[str(issue_number)] = {
-                    "feedback_id": feedback_id,
-                    "checked_at": utcnow().isoformat(),
-                    "legacy": True,
-                    "overall_status": "legacy_migration_record",
-                }
-                continue
             failed = True
             print(f"Feedback progress refresh failed for issue {issue_number}: {type(exc).__name__}", flush=True)
     # Retain only entries tied to the currently visible feedback records.
-    cache = {str(number): cache[str(number)] for _, number, _ in linked if str(number) in cache}
+    keys = {feedback_progress.cache_key(feedback_id, number, forge)
+            for feedback_id, number, _, _ in linked for forge in ("github", "gitea")}
+    cache = {key: entry for key, entry in cache.items() if key in keys}
     feedback_progress.save_cache(cache)
     return 1 if failed else 0
 

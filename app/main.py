@@ -450,6 +450,7 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
     rows = db.scalars(select(UserFeedback).order_by(UserFeedback.id.desc()).limit(100)).all()
     progress = feedback_progress.load_cache()
+    provider = release_acceptance.forge_provider()
     pr_cache = pr_tracking.snapshot() if pr_tracking.enabled() else {"prs": []}
     prs = pr_cache.get("prs", []) if not pr_cache.get("stale") else []
     execution = feedback_queue.execution_evidence()
@@ -457,14 +458,14 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
                  "created_at": x.created_at.isoformat() if x.created_at else None,
                  "synced_at": x.synced_at.isoformat() if x.synced_at else None,
                  "github_issue_number": x.github_issue_number,
-                 **feedback_progress.feedback_details(progress, x.id, x.github_issue_number)
+                 **feedback_progress.feedback_details(progress, x.id, x.github_issue_number, provider=provider)
              }, execution.get(str(x.github_issue_number))), prs),
              "id": x.id, "category": x.category, "message": x.message, "status": x.status,
              "attachments": feedback_attachments.listing("feedback", x.id),
              "github_issue_number": x.github_issue_number,
              "created_at": x.created_at.isoformat() if x.created_at else None,
              "synced_at": x.synced_at.isoformat() if x.synced_at else None,
-             **feedback_progress.feedback_details(progress, x.id, x.github_issue_number),
+             **feedback_progress.feedback_details(progress, x.id, x.github_issue_number, provider=provider),
              **({"overall_status": "draft"} if x.status == "draft" else {})} for x in rows]
 
 def deployment_block_reason(sha):

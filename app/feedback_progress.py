@@ -165,16 +165,22 @@ def save_cache(cache, path=None):
                 os.unlink(temp.name)
 
 
-def current_entry(cache, feedback_id, issue_number):
-    entry = cache.get(str(issue_number))
+def cache_key(feedback_id, issue_number, provider):
+    if provider == "gitea":
+        return f"gitea:{feedback_id}:{issue_number}"
+    return str(issue_number)
+
+
+def current_entry(cache, feedback_id, issue_number, *, provider="github"):
+    entry = cache.get(cache_key(feedback_id, issue_number, provider))
     return entry if isinstance(entry, dict) and entry.get("feedback_id") == feedback_id else {}
 
 
-def feedback_details(cache, feedback_id, issue_number, now=None):
+def feedback_details(cache, feedback_id, issue_number, now=None, *, provider="github"):
     result = blank_progress()
     if issue_number is None:
         result["overall_status"] = "pending_sync"
-    entry = current_entry(cache, feedback_id, issue_number)
+    entry = current_entry(cache, feedback_id, issue_number, provider=provider)
     at = parse_time(entry.get("checked_at"))
     for key in result:
         if key in entry:

@@ -282,3 +282,87 @@ def test_draft_is_editable_and_never_synced_until_submit(client, monkeypatch):
     assert sync_feedback.main() == 0
     assert calls == ["GET","POST"]
     assert client.get("/api/v1/feedback").json()[0]["github_issue_number"] == 99
+
+
+def test_gitea_progress_skips_legacy_numbers_and_refreshes_verified_link(client, monkeypatch, capsys):
+    from datetime import timedelta
+    from urllib.error import HTTPError
+    from urllib.parse import parse_qs, urlsplit
+
+    from app.models import UserFeedback, utcnow
+
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setattr(sync_feedback, "feedback_token", lambda: "local-test-only")
+    now = utcnow()
+    monkeypatch.setattr(sync_feedback, "utcnow", lambda: now)
+    with sync_feedback.SessionLocal() as db:
+        db.add_all([
+            UserFeedback(id=1, category="bug", message="Historical", status="synced",
+                         github_issue_number=246),
+            UserFeedback(id=2, category="bug", message="Historical collision", status="synced",
+                         github_issue_number=41),
+            UserFeedback(id=7, category="bug", message="Gitea feedback", status="pending"),
+        ])
+        db.commit()
+
+    issue = {
+        "number": 41, "title": "[APP-FEEDBACK #7] bug", "author_association": "OWNER",
+        "body": (f"Source: {sync_feedback.feedback_source()} admin feedback\n"
+                 "Internal feedback ID: 7\nCategory: bug"),
+    }
+    issue_list = f"/repos/{sync_feedback.REPO}/issues"
+    comments = f"{issue_list}/41/comments"
+    calls = []
+    created = False
+    fail_comments = False
+
+    def forge(method, path, data=None, *, diagnostic=False):
+        nonlocal created
+        url = urlsplit(path)
+        if method == "POST":
+            assert url.path == issue_list
+            assert data["title"] == issue["title"]
+            created = True
+            return issue
+        calls.append(url.path)
+        if url.path == issue_list:
+            page = parse_qs(url.query)["page"]
+            # Simulate the server clamping pages to one result.
+            if page == ["1"]:
+                return [{"number": 246}]
+            if page == ["2"] and created:
+                return [issue]
+            return []
+        assert url.path == comments
+        if fail_comments:
+            raise HTTPError(path, 503, "Unavailable", None, None)
+        return [{
+            "id": 1, "author_association": "OWNER",
+            "created_at": "2026-11-22T02:01:00Z", "body": "[APP-CLAIM] 已领取",
+        }]
+
+    monkeypatch.setattr(sync_feedback, "github", forge)
+    assert sync_feedback.main() == 0
+    calls.clear()
+    for _ in range(2):
+        assert sync_feedback.refresh_progress() == 0
+        assert calls == [issue_list, issue_list, issue_list, comments]
+        calls.clear()
+        now += timedelta(minutes=6)
+    assert "Feedback progress refresh failed" not in capsys.readouterr().out
+
+    with sync_feedback.SessionLocal() as db:
+        assert db.get(UserFeedback, 7).github_issue_number == 41
+    cache = feedback_progress.load_cache()
+    for feedback_id, number in [(1, 246), (2, 41)]:
+        assert feedback_progress.feedback_details(
+            cache, feedback_id, number, provider="gitea"
+        )["overall_status"] == "legacy_migration_record"
+    assert feedback_progress.feedback_details(cache, 7, 41, provider="gitea")["overall_status"] == "claimed"
+
+    fail_comments = True
+    assert sync_feedback.refresh_progress() == 1
+    assert "Feedback progress refresh failed for issue 41: HTTPError" in capsys.readouterr().out
+    assert feedback_progress.current_entry(
+        feedback_progress.load_cache(), 7, 41, provider="gitea"
+    ) == feedback_progress.current_entry(cache, 7, 41, provider="gitea")
