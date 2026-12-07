@@ -1234,3 +1234,41 @@ def test_project_forge_gitea_api_translates_gh_style_calls(monkeypatch):
     assert seen["url"] == ("http://127.0.0.1:3000/api/v1/repos/layho/demo/pulls"
                            "?state=open&head=layho%3Atask%2Fx")
     assert seen["method"] == "GET"
+
+
+def test_project_gitea_uses_title_draft_and_patch_ready(monkeypatch):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    from deploy.agent_service import project as project_module
+    forge = project_module.Forge("a/b")
+    calls = []
+    def api(path, *fields):
+        calls.append((path, fields))
+        if path.endswith("/pulls"):
+            return {"number": 3, "title": "WIP: task", "draft": True}
+        if path.endswith("/pulls/3"):
+            return {"number": 3, "title": "task", "draft": False}
+        return {"number": 3, "title": "task", "draft": True, "base": {"ref": "preview"},
+                "head": {"ref": "task/x", "sha": "a" * 40, "repo": {"full_name": "a/b"}},
+                "state": "open"}
+    monkeypatch.setattr(forge, "api", api)
+    created = forge.create("task/x", "task")
+    assert calls[0][1][1] == "title=WIP: task"
+    assert "-F" not in calls[0][1]
+    state = {"number": 3, "title": "WIP: task", "draft": True}
+    def pull(number):
+        return dict(state)
+    def api2(path, *fields):
+        calls.append((path, fields))
+        if "--method" in fields:
+            state["title"] = "task"
+            state["draft"] = False
+            return {"number": 3, "title": "task", "draft": False}
+        return dict(state)
+    monkeypatch.setattr(forge, "pull", pull)
+    monkeypatch.setattr(forge, "api", api2)
+    monkeypatch.setattr(forge, "check_pull", lambda pr, branch, head=None: pr)
+    pr = {"number": 3, "title": "WIP: task", "draft": True}
+    ready = forge.ready(pr, "task/x", "a" * 40)
+    assert ready["draft"] is False
+    assert any(c[0].endswith("/pulls/3") and "--method" in c[1] for c in calls)
