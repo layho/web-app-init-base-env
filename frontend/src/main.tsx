@@ -59,6 +59,8 @@ type Feedback = FeedbackInput & {
   progress_synced_at?: string | null; progress_stale?: boolean
   developer_agent?: string | null; developer_actor?: string | null
   attachments?: {id:string;url:string}[]
+  legacy?: boolean; phase_text?: string; executor_label?: string
+  next_trigger_label?: string; issue_label?: string
   delivery?: Delivery
 }
 const feedbackStatus: Record<string, { label: string; color: string }> = {
@@ -71,10 +73,11 @@ const feedbackStatus: Record<string, { label: string; color: string }> = {
   submitted: { label: '已提交', color: 'blue' },
   ready_for_review: { label: '待验收', color: 'warning' },
   accepted: { label: '已验收', color: 'success' },
+  legacy_migration_record: { label: '历史记录', color: 'default' },
   blocked: { label: '受阻', color: 'error' },
 }
 function FeedbackStatus({ row }: { row: Feedback }) {
-  const state = row.delivery?.release_acceptance?.decision === 'accepted' ? 'accepted' : row.delivery?.release_acceptance?.decision === 'rejected' ? 'blocked' : row.overall_status ?? (row.status === 'synced' ? 'awaiting_claim' : 'pending_sync')
+  const state = row.legacy ? 'legacy_migration_record' : row.delivery?.release_acceptance?.decision === 'accepted' ? 'accepted' : row.delivery?.release_acceptance?.decision === 'rejected' ? 'blocked' : row.overall_status ?? (row.status === 'synced' ? 'awaiting_claim' : 'pending_sync')
   const info = feedbackStatus[state] ?? { label: '状态未记录', color: 'default' }
   return <Space size={4} wrap><Tag color={info.color}>{info.label}</Tag>{row.progress_stale && <Tag>待刷新</Tag>}</Space>
 }
@@ -864,21 +867,25 @@ function App({preference,onThemeChange}:AppearanceProps) {
                   <Button type="link" style={{ padding: 0, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', textAlign: 'left', display: 'block' }} onClick={() => row.status==='draft'?openFeedbackDraft(row):setSelectedFeedbackId(row.id)}>{message}</Button> },
                 { title: '当前交付阶段', key: 'phase', width: 190, render: (_, row) =>
                   <Space direction="vertical" size={0}><FeedbackStatus row={row} /><Typography.Text type="secondary" style={{fontSize:12}}>{
+                    row.phase_text ?? (
                     row.delivery?.current_stage === 'blocked' ? '需处理阻塞' :
                     row.delivery?.current_stage === 'failed' ? '测试/部署失败' :
-                    row.delivery?.steps.find(step => step.key === row.delivery?.current_stage)?.label ?? '等待交付证据'
+                    row.delivery?.steps.find(step => step.key === row.delivery?.current_stage)?.label ?? '等待交付证据')
                   }</Typography.Text></Space> },
                 { title: '执行情况', key: 'executor', width: 220, render: (_, row) =>
                   <Space direction="vertical" size={0}>
+                    {row.executor_label ? <Typography.Text>{row.executor_label}</Typography.Text> : <>
                     <Typography.Text>{row.developer_agent ?? (row.developer_actor ? '账号: '+row.developer_actor : '负责人未关联')}</Typography.Text>
                     <Typography.Text type="secondary" style={{fontSize:12}}>{row.delivery?.executor.running === true ? '执行中（有心跳）' :
                       row.delivery?.executor.running === false ? '当前未执行' : '未接通执行器状态'}</Typography.Text>
+                    </>}
                   </Space> },
                 { title: '下次触发', key: 'next-run', width: 175, render: (_, row) =>
-                  <Typography.Text type="secondary">{row.delivery?.executor.next_run_at ?
-                    feedbackDate(row.delivery.executor.next_run_at) : '未取得调度回执'}</Typography.Text> },
-                { title: 'Issue', key: 'issue', width: 120, render: (_, row) => {
+                  <Typography.Text type="secondary">{row.next_trigger_label ?? (row.delivery?.executor.next_run_at ?
+                    feedbackDate(row.delivery.executor.next_run_at) : '未取得调度回执')}</Typography.Text> },
+                { title: 'Issue', key: 'issue', width: 160, render: (_, row) => {
                   const href = safeForgeUrl(row.issue_url)
+                  if (row.issue_label) return <Typography.Text type="secondary">{row.issue_label}</Typography.Text>
                   return row.github_issue_number
                     ? (href ? <a href={href} target="_blank" rel="noopener noreferrer">Issue #{row.github_issue_number}</a> : <Typography.Text>Issue #{row.github_issue_number}</Typography.Text>)
                     : <Typography.Text type="secondary">{row.status==='draft'?'未提交':'待同步'}</Typography.Text>
