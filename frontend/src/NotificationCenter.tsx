@@ -207,7 +207,7 @@ export function NotificationCenter({ api, csrf, onNavigate, onUnreadChange }: No
       if (filters.severity) payload.severity = filters.severity
       if (filters.read !== 'all') payload.read = filters.read === 'unread' ? false : true
       if (filters.archived !== 'all') payload.archived = filters.archived === 'yes'
-      const rows = await api<MessageRow[]>('/api/notifications/query', {
+      const rows = await call<MessageRow[]>('/api/notifications/query', {
         method: 'POST', body: JSON.stringify(payload),
       })
       if (!mounted.current) return
@@ -242,7 +242,7 @@ export function NotificationCenter({ api, csrf, onNavigate, onUnreadChange }: No
       if (deliveryFilters.event) payload.event = deliveryFilters.event
       const after = afterFor(deliveryFilters.time)
       if (after !== undefined) payload.after = after
-      const value = await api<{ available: boolean; deliveries: DeliveryRow[] }>('/api/notifications/deliveries', {
+      const value = await call<{ available: boolean; deliveries: DeliveryRow[] }>('/api/notifications/deliveries', {
         method: 'POST', body: JSON.stringify(payload),
       })
       if (!mounted.current) return
