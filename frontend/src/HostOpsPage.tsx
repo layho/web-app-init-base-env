@@ -16,7 +16,7 @@ type Snapshot = { system: string; architecture: string; disk: Disk | null; servi
 type Host = { host_id: string; state: string; age_seconds?: number; snapshot: Snapshot | null }
 type HostResponse = { hosts: Host[] }
 const serviceNames: Record<string,string> = {
-  'macci.runner':'MacCI 测试执行器', 'macci.preview':'Preview 合并协调器',
+  'macci.runner':'旧 MacCI 执行器（已停用）', 'macci.preview':'Preview 合并协调器',
   'macci.publish':'Main 发布协调器', 'macci.receipts':'回执发送器', 'panel.merge':'Panel 合并协调器',
 }
 

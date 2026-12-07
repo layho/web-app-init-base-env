@@ -5,7 +5,7 @@ const server = await createServer({server:{middlewareMode:true,hmr:false},appTyp
 after(()=>server.close())
 const {diagnosticCategory,diagnosticSeverity} = await server.ssrLoadModule('/src/OperationsPage.tsx')
 test('event classification uses actual codes, not fabricated health state',()=>{
-  assert.equal(diagnosticCategory('feedback_failed'),'GitHub / 反馈')
+  assert.equal(diagnosticCategory('feedback_failed'),'Gitea / 反馈')
   assert.equal(diagnosticCategory('update_test_build_failed'),'测试与构建')
   assert.equal(diagnosticCategory('rollback_ok'),'部署与恢复')
   assert.equal(diagnosticSeverity('rollback_failed'),'error')

@@ -73,7 +73,7 @@ test('receipt display never promotes stale, untrusted or legacy success signals'
     ['test_receipt_creator_missing','回执身份缺失'],
     ['test_receipt_creator_untrusted','回执身份不可信'],
     ['test_receipt_candidate_mismatch','回执与当前候选不一致'],
-    ['test_receipt_missing','缺少 MacCI 回执'],
+    ['test_receipt_missing','缺少 Gitea Actions 回执'],
     ['test_status_request_failed','回执请求失败'],
   ]) {
     const result = receiptPresentation({...good, reason, matches:false},false)

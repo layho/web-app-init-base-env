@@ -1,11 +1,13 @@
 """Session authentication: PBKDF2 password, opaque database sessions, CSRF and origin checks."""
 import hashlib
 import hmac
+import ipaddress
 import os
 import secrets
 import time
 from datetime import timedelta
 from threading import Lock
+from urllib.parse import urlsplit
 from fastapi import HTTPException, Request, Response
 from sqlalchemy import select, delete
 from sqlalchemy.orm import Session
@@ -47,15 +49,114 @@ def session_csrf(raw_session: str) -> str:
     return hmac.new(raw_session.encode(), b"webapp/csrf/v1", hashlib.sha256).hexdigest()
 
 
-def require_origin(request: Request):
+# Headers a reverse proxy or tunnel adds. A direct local or LAN browser does not.
+_FORWARDED_HEADERS = (
+    "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+    "x-forwarded-port", "cf-connecting-ip", "cf-ray", "x-real-ip",
+)
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def configured_origins():
+    """Public site plus explicitly configured extra origins. Not a wildcard."""
+    origins = set()
+    public = os.getenv("APP_PUBLIC_ORIGIN", "").rstrip("/")
+    if public:
+        origins.add(public)
+    for item in os.getenv("APP_ALLOWED_ORIGINS", "").split(","):
+        item = item.strip().rstrip("/")
+        if item.startswith("http://") or item.startswith("https://"):
+            origins.add(item)
+    if os.getenv("APP_ALLOW_LOCAL_DEV") == "true":
+        origins.update({
+            "http://127.0.0.1:5178", "http://localhost:5178",
+            "http://127.0.0.1:18080", "http://localhost:18080",
+        })
+    return origins
+
+
+def _host_port(value, scheme):
+    parsed = urlsplit("//" + value)
+    if not parsed.hostname:
+        return None
+    default = 443 if scheme == "https" else 80
+    port = parsed.port if parsed.port is not None else default
+    if not 1 <= port <= 65535:
+        return None
+    return parsed.hostname, port
+
+
+def direct_browser_origin(request: Request):
+    """Origin of a browser that connected straight to this process.
+
+    Tunnel and proxy requests carry forwarding headers and must use a
+    configured origin instead. A public client cannot claim a LAN origin.
+    """
+    if any(name in request.headers for name in _FORWARDED_HEADERS):
+        return None
+    client = request.client.host if request.client else None
+    try:
+        client_ip = ipaddress.ip_address(client)
+    except (ValueError, TypeError):
+        return None
+    if not (client_ip.is_loopback or client_ip.is_private or client_ip.is_link_local):
+        return None
+    server = request.scope.get("server") or (None, None)
+    server_port = server[1] if len(server) > 1 else None
+    if not isinstance(server_port, int):
+        return None
+    hosts = request.headers.getlist("host")
+    if len(hosts) != 1:
+        return None
+    scheme = request.scope.get("scheme")
+    if scheme not in {"http", "https"}:
+        return None
+    parsed = _host_port(hosts[0], scheme)
+    if parsed is None or parsed[1] != server_port:
+        return None
+    hostname = parsed[0]
+    if client_ip.is_loopback:
+        if hostname not in _LOOPBACK_HOSTS:
+            return None
+    else:
+        try:
+            host_ip = ipaddress.ip_address(hostname)
+        except ValueError:
+            return None
+        if not (host_ip.is_loopback or host_ip.is_private or host_ip.is_link_local):
+            return None
+    if (scheme == "http" and server_port == 80) or (scheme == "https" and server_port == 443):
+        suffix = ""
+    else:
+        suffix = f":{server_port}"
+    shown = f"[{hostname}]" if ":" in hostname else hostname
+    return f"{scheme}://{shown}{suffix}"
+
+
+def origin_allowed(request: Request, *, required=False):
     origin = request.headers.get("origin")
-    configured = os.getenv("APP_PUBLIC_ORIGIN", "").rstrip("/")
-    if origin:
-        allowed = {configured} if configured else set()
-        if os.getenv("APP_ALLOW_LOCAL_DEV") == "true":
-            allowed.update({"http://127.0.0.1:5178", "http://localhost:5178", "http://127.0.0.1:18080", "http://localhost:18080"})
-        if origin not in allowed:
-            raise HTTPException(403, "Origin not permitted")
+    if not origin:
+        return not required
+    if origin in configured_origins():
+        return True
+    return origin == direct_browser_origin(request)
+
+
+def require_origin(request: Request):
+    if not origin_allowed(request):
+        raise HTTPException(403, "Origin not permitted")
+
+
+def cookie_secure(request: Request):
+    """Secure cookies stick on HTTPS and on loopback. Plain LAN HTTP cannot store them."""
+    if os.getenv("APP_COOKIE_SECURE", "true").lower() != "true":
+        return False
+    origin = request.headers.get("origin") or ""
+    if origin.startswith("http://"):
+        host = urlsplit(origin).hostname
+        if host not in _LOOPBACK_HOSTS:
+            return False
+    return True
 
 def login(request: Request, response: Response, db: Session, username: str, password: str):
     require_origin(request)
@@ -102,7 +203,7 @@ def login(request: Request, response: Response, db: Session, username: str, pass
                        expires_at=issued_at + timedelta(hours=TTL_HOURS))
     db.add(row)
     db.commit()
-    response.set_cookie(key=COOKIE_NAME, value=raw_token, secure=os.getenv("APP_COOKIE_SECURE", "true").lower()=="true",
+    response.set_cookie(key=COOKIE_NAME, value=raw_token, secure=cookie_secure(request),
                         httponly=True, samesite="strict", max_age=TTL_HOURS*3600, path="/api")
     return {"authenticated": True, "username": expected_user, "csrf_token": raw_csrf, "expires_in": TTL_HOURS*3600}
 
@@ -157,7 +258,7 @@ def logout(request: Request, response: Response, db: Session):
     if row is not None:
         db.delete(row)
         db.commit()
-    response.delete_cookie(COOKIE_NAME, path="/api", secure=os.getenv("APP_COOKIE_SECURE", "true").lower()=="true", httponly=True, samesite="strict")
+    response.delete_cookie(COOKIE_NAME, path="/api", secure=cookie_secure(request), httponly=True, samesite="strict")
     return {"ok": True}
 
 

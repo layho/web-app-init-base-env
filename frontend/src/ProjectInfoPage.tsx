@@ -46,6 +46,7 @@ type FoundationVersion = {
 
 export type ProjectInfo = {
   foundation_version?: FoundationVersion
+  repository_url?: string | null
   name: string
   summary: string
   architecture: ArchitectureLayer[]
@@ -59,7 +60,7 @@ function DevelopmentLoop({ stages }: { stages: LoopStage[] }) {
   const { token } = theme.useToken()
   return <Flex vertical gap="middle">
     <Alert type="info" showIcon message="基座开发与正式发布闭环"
-      description="本图说明配置的工作机制，不代表各阶段实时执行成功。实际状态以开发任务、MacCI 回执和运行 SHA 为准；不使用 GitHub Actions。" />
+      description="本图说明配置的工作机制，不代表各阶段实时执行成功。实际状态以开发任务、测试回执和运行 SHA 为准；当前自动测试是 Gitea Actions 精确候选。" />
     <Flex vertical align="center" style={{ width: '100%', maxWidth: 720, margin: '0 auto' }} gap={6}>
       {stages.map((stage, index) => <Flex key={stage.id} vertical align="center" gap={6} style={{ width: '100%' }}>
         <Card size="small" style={{ width: '100%', borderColor: stage.mode === 'manual' ? token.colorWarningBorder : token.colorBorderSecondary, background: stage.mode === 'manual' ? token.colorWarningBg : token.colorBgContainer }}>
@@ -83,7 +84,7 @@ function DevelopmentLoop({ stages }: { stages: LoopStage[] }) {
 const schedulerLabels: Record<string, string> = {
   current: '已检查：基座一致', upgrade_pending: '升级 PR 待处理', draft_created: '升级 PR 已创建',
   upgrade_merged: '升级 PR 已合并，下一轮检查最新版本',
-  upgrade_waiting_verification: '等待 MacCI 或安全校验，禁止合并',
+  upgrade_waiting_verification: '等待精确候选测试或安全校验，禁止合并',
   upgrade_review_required: '升级异常，需自动修复任务审查',
   waiting_adoption: '观察模式，待兼容迁移', blocked: '升级受阻，需审查冲突',
   closed_pr: '关联 PR 已关闭', no_main: '应用 main 不可访问', error: '本轮调度检查失败',
@@ -91,7 +92,18 @@ const schedulerLabels: Record<string, string> = {
 }
 const schedulerMode: Record<string, string> = { create: '自动创建升级 PR', observe: '仅观察（不会创建 PR）', unregistered: '未登记' }
 
-export function FoundationVersionPanel({ info, loading, onRefresh }: { info?: FoundationVersion; loading: boolean; onRefresh: () => void }) {
+function safeRepository(value?: string | null) {
+  if (!value) return undefined
+  try {
+    const parsed = new URL(value)
+    const github = parsed.protocol === 'https:' && parsed.hostname === 'github.com'
+    const local = parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
+    if ((!github && !local) || parsed.username || parsed.password) return undefined
+    return parsed.pathname.split('/').filter(Boolean).length === 2 ? parsed.href.replace(/\/$/, '') : undefined
+  } catch { return undefined }
+}
+
+export function FoundationVersionPanel({ info, loading, onRefresh, repositoryUrl }: { info?: FoundationVersion; loading: boolean; onRefresh: () => void; repositoryUrl?: string | null }) {
   const renderVersion = (ref: VersionRef | null | undefined) => ref
     ? <Flex vertical gap={4}><Typography.Text strong>v{ref.version}</Typography.Text><Typography.Text copyable style={{ wordBreak: 'break-all' }}>{ref.sha}</Typography.Text></Flex>
     : <Typography.Text type="secondary">未登记或未取得</Typography.Text>
@@ -102,12 +114,14 @@ export function FoundationVersionPanel({ info, loading, onRefresh }: { info?: Fo
     <Alert showIcon type={info?.status === 'current' ? 'success' : 'info'} message={label}
       description={info?.role==='foundation'?'当前运行的是基座验收环境；正式发布以 Main 实际提交为准，通过更新记录完成验收。' : '应用自身版本与基座版本独立。正式基座来源固定为 main，preview 不作为下游升级目标。'} />
     <Descriptions bordered column={1} size="small" items={[
-      { key: 'source', label: '基座仓库', children: <Typography.Link href="https://github.com/layho/web-app-init-base-env" target="_blank" rel="noreferrer">layho/web-app-init-base-env</Typography.Link> },
+      { key: 'source', label: '基座仓库', children: safeRepository(repositoryUrl)
+        ? <Typography.Link href={safeRepository(repositoryUrl)} target="_blank" rel="noreferrer">{info?.repository || 'layho/web-app-init-base-env'}</Typography.Link>
+        : <Typography.Text>{info?.repository || 'layho/web-app-init-base-env'}</Typography.Text> },
       { key: 'current', label: info?.role === 'foundation' ? '当前运行基座' : '当前应用基座', children: renderVersion(info?.current) },
       { key: 'latest', label: '最新正式基座', children: renderVersion(info?.latest) },
       { key: 'checked', label: '最近成功检查', children: info?.checked_at ? new Date(info.checked_at).toLocaleString() : '尚未取得' },
       { key: 'attempted', label: '最近尝试检查', children: info?.attempted_at ? new Date(info.attempted_at).toLocaleString() : '尚未尝试' },
-      { key: 'query-source', label: '最近成功查询方式', children: info?.source === 'git_raw' ? 'Git main + 固定提交版本记录' : info?.source === 'github_api' ? 'GitHub API' : '尚未取得' },
+      { key: 'query-source', label: '最近成功查询方式', children: info?.source === 'git_raw' ? 'Git main + 固定提交版本记录' : info?.source === 'github_api' ? '代码平台 API' : '尚未取得' },
       { key: 'auto', label: '自动升级模式', children: info?.scheduler ? schedulerMode[info.scheduler.mode] : info?.role === 'foundation' ? '不适用（基座本身）' : '调度器状态不可用' },
       ...(info?.scheduler ? [
         { key: 'scheduler-state', label: '调度器最近结果', children: schedulerLabels[info.scheduler.state] || '未知状态' },
@@ -125,7 +139,7 @@ export function FoundationVersionPanel({ info, loading, onRefresh }: { info?: Fo
     {info?.stale && <Alert type="warning" showIcon message="未取得实时正式版本；已有数据仅供参考。"
       description={info.error ? info.error.split('/').map(e => (({ api_access_or_rate_limit: 'API 权限或访问限额', http_error: 'HTTP 请求失败', timeout: '查询超时', network_error: '网络连接失败', git_error: 'Git 查询失败', invalid_response: '版本响应无效' } as Record<string, string>)[e] || '查询异常')).join('；备用通道：') : undefined} />}
     <div><Button loading={loading} onClick={onRefresh}>刷新版本状态</Button></div>
-    <Typography.Text type="secondary">自动检查缓存五分钟；手动刷新重新查询（最短间隔10秒）。调度器状态来自本机独立服务的只读回执，不等于 MacCI 测试或公网部署成功。升级仍须通过独立 PR、回归测试及验收。</Typography.Text>
+    <Typography.Text type="secondary">自动检查缓存五分钟；手动刷新重新查询（最短间隔10秒）。调度器状态来自本机独立服务的只读回执，不等于精确候选测试或公网部署成功。升级仍须通过独立 PR、回归测试及验收。</Typography.Text>
   </Flex>
 }
 
@@ -179,7 +193,7 @@ export function ProjectInfoPage({ data, loading, issueBase, onOpenTasks, onRefre
       {
         key: 'foundation-version',
         label: '基座版本',
-        children: <FoundationVersionPanel info={data.foundation_version} loading={loading} onRefresh={onRefresh} />,
+        children: <FoundationVersionPanel info={data.foundation_version} repositoryUrl={data.repository_url} loading={loading} onRefresh={onRefresh} />,
       },
       {
         key: 'breakdown',

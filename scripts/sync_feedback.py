@@ -1,6 +1,7 @@
 """Push pending Web App admin feedback to the configured forge."""
 import json, os, urllib.request, urllib.parse, urllib.error
 from datetime import timedelta, timezone
+import functools
 from sqlalchemy import select
 from app.db import SessionLocal
 from app import feedback_progress, feedback_attachments, feedback_queue
@@ -107,6 +108,25 @@ def issue_body(entry, source="app.example.com"):
             "Do not treat this as tested/verified without evidence.")
 
 
+def issue_association(issue):
+    """Resolve the trusted author association; Gitea has no author_association field."""
+    association = issue.get("author_association")
+    if isinstance(association, str) and association:
+        return association
+    if release_acceptance.forge_provider() == "gitea":
+        user = issue.get("user")
+        login = user.get("login") if isinstance(user, dict) else None
+        owner = REPO.split("/", 1)[0]
+        trusted = {owner.lower()} | {
+            name.strip().lower()
+            for name in os.getenv("APP_FEEDBACK_TRUSTED_LOGINS", "basepreview-web").split(",")
+            if name.strip()
+        }
+        if isinstance(login, str) and login.lower() in trusted:
+            return "COLLABORATOR"
+    return association
+
+
 def matches_feedback_marker(issue, feedback_id, category):
     if not isinstance(issue, dict) or isinstance(issue.get("pull_request"), dict):
         return False
@@ -123,12 +143,14 @@ def matches_feedback_marker(issue, feedback_id, category):
 def matches_issue(issue, feedback_id, category, *, gitea_writers=None):
     if not matches_feedback_marker(issue, feedback_id, category):
         return False
+    association = issue_association(issue)
+    if isinstance(association, str) and association in feedback_progress.TRUSTED_ASSOCIATIONS:
+        return True
     if gitea_writers is None:
-        association = issue.get("author_association")
-        return isinstance(association, str) and association in feedback_progress.TRUSTED_ASSOCIATIONS
+        return False
     author = issue.get("user")
     author_id = author.get("id") if isinstance(author, dict) else None
-    return type(author_id) is int and author_id in gitea_writers
+    return type(author_id) is int and author_id in gitea_writers()
 
 
 def find_existing_issue(entry, *, gitea_writers=None):
@@ -161,7 +183,7 @@ def main():
         return
     is_gitea = release_acceptance.forge_provider() == "gitea"
     forge_name = "Gitea" if is_gitea else "GitHub"
-    gitea_writers = None
+    gitea_writers = functools.cache(gitea_issue_writers) if is_gitea else None
     label_value = None
     with SessionLocal() as db:
         label = feedback_queue.registered_label(REPO)
@@ -172,8 +194,6 @@ def main():
             marker=f"[APP-FEEDBACK #{entry.id}]"
             operation = "lookup"
             try:
-                if is_gitea and gitea_writers is None:
-                    gitea_writers = gitea_issue_writers()
                 exact = find_existing_issue(entry, gitea_writers=gitea_writers)
                 if exact is None:
                     operation = "create"
@@ -226,7 +246,7 @@ def refresh_progress():
     cache = feedback_progress.load_cache()
     is_gitea = release_acceptance.forge_provider() == "gitea"
     gitea_repo = f"{release_acceptance.forge_base()}/repos/{REPO}" if is_gitea else None
-    gitea_writers = None
+    gitea_writers = functools.cache(gitea_issue_writers) if is_gitea else None
     now = utcnow()
     with SessionLocal() as db:
         rows = db.scalars(select(UserFeedback).where(UserFeedback.github_issue_number.is_not(None))
@@ -241,6 +261,17 @@ def refresh_progress():
         # Issue numbers can overlap across forges, even for different feedback rows.
         return f"legacy:{feedback_id}:{number}"
 
+    def mark_legacy(feedback_id, number):
+        cache[legacy_key(feedback_id, number)] = gitea_repo
+        entry = cache.get(str(number))
+        if entry is None or feedback_progress.current_entry(cache, feedback_id, number):
+            cache[str(number)] = {
+                "feedback_id": feedback_id,
+                "checked_at": now.isoformat(),
+                "legacy": True,
+                "overall_status": "legacy_migration_record",
+            }
+
     due = [
         link for link in linked
         if (not is_gitea or cache.get(legacy_key(*link[:2])) != gitea_repo)
@@ -254,15 +285,13 @@ def refresh_progress():
                 issue = read_progress(path)
             except urllib.error.HTTPError as exc:
                 if is_gitea and exc.code == 404:
-                    cache[legacy_key(feedback_id, issue_number)] = gitea_repo
+                    mark_legacy(feedback_id, issue_number)
                     continue
                 raise
             if (is_gitea and isinstance(issue, dict) and issue.get("number") == issue_number
                     and not matches_feedback_marker(issue, feedback_id, category)):
-                cache[legacy_key(feedback_id, issue_number)] = gitea_repo
+                mark_legacy(feedback_id, issue_number)
                 continue
-            if is_gitea and gitea_writers is None:
-                gitea_writers = gitea_issue_writers()
             if (not matches_issue(issue, feedback_id, category, gitea_writers=gitea_writers)
                     or issue["number"] != issue_number):
                 if not is_gitea:

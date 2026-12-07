@@ -157,13 +157,14 @@ def test_feedback_worker_retries_and_reuses_existing_issue(client, monkeypatch):
     assert calls == ["GET", "POST", "GET", "GET"]
 
 
-@pytest.mark.parametrize("mode", ["create", "route", "missing", "invalid"])
+@pytest.mark.parametrize("mode", ["create", "route", "missing", "invalid", "trusted_login"])
 def test_gitea_feedback_routes_bug_using_repository_label_id(client, monkeypatch, capsys, mode):
     from app import feedback_queue
 
     repo = feedback_queue.FOUNDATION_REPOSITORY
     monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
     monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setenv("APP_FEEDBACK_TRUSTED_LOGINS", "preview-test-bot")
     monkeypatch.setattr(sync_feedback, "TOKEN", "local-test-only")
     monkeypatch.setattr(sync_feedback, "REPO", repo)
     monkeypatch.setattr(feedback_queue.pr_tracking, "target", lambda: (repo, "preview"))
@@ -187,6 +188,8 @@ def test_gitea_feedback_routes_bug_using_repository_label_id(client, monkeypatch
         "body": (f"Source: {sync_feedback.feedback_source()} admin feedback\n"
                  f"Internal feedback ID: {feedback['id']}\nCategory: bug"),
     }
+    if mode == "trusted_login":
+        issue["user"] = {"id": 11, "login": "Preview-Test-Bot"}
     repo_path = f"/repos/{repo}"
     label = {"id": 17, "name": "preview-demand"}
     posts = []
@@ -194,6 +197,7 @@ def test_gitea_feedback_routes_bug_using_repository_label_id(client, monkeypatch
     def github(method, path, data=None):
         if method == "GET":
             if path == f"{repo_path}/assignees":
+                assert mode != "trusted_login"
                 return [{"id": 10}]
             if path.startswith(f"{repo_path}/issues?"):
                 return [issue] if mode == "route" else []
@@ -270,6 +274,7 @@ def test_gitea_progress_skips_legacy_links_on_later_runs(client, monkeypatch, ca
     assert calls.count(f"{repo_path}/issues/13") == 2
     cache = feedback_progress.load_cache()
     assert cache["13"]["feedback_id"] == active_id
+    assert cache["246"]["overall_status"] == "legacy_migration_record"
     assert f"legacy:{missing_id}:246" in cache
     assert f"legacy:{collision_id}:13" in cache
     calls.clear()

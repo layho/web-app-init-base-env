@@ -22,6 +22,11 @@ from .github_budget import BudgetDeferred, TrustStoreUnavailable, describe_trans
 REPO = "layho/web-app-init-base-env"
 OWNER = REPO.split("/", 1)[0]
 CONTEXT = "macmini/isolated-tests-v1"
+ACTIONS_CONTEXT = "delivery-ci/exact-candidate"
+ACTIONS_DESCRIPTION = re.compile(
+    r"run=[0-9]{1,20} job=exact-candidate "
+    r"head=([0-9a-f]{40}) base=([0-9a-f]{40}) "
+    r"merge=([0-9a-f]{40}) tree=([0-9a-f]{40})\Z")
 RECEIPTS = Path(__file__).resolve().parents[1] / "logs" / "release-acceptance"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 
@@ -228,21 +233,69 @@ def ref(name):
     return sha
 
 
+def _status_login(status):
+    creator = status.get("creator") if isinstance(status, dict) else None
+    if not isinstance(creator, dict):
+        return None
+    login = creator.get("login") or creator.get("username") or creator.get("user_name")
+    return login if isinstance(login, str) and login else None
+
+
+def actions_binding(status):
+    """Exact head/base/merge/tree written by delivery-ci, or None."""
+    if not isinstance(status, dict) or status.get("context") != ACTIONS_CONTEXT:
+        return None
+    description = status.get("description")
+    match = ACTIONS_DESCRIPTION.fullmatch(description) if isinstance(description, str) else None
+    return match.groups() if match else None
+
+
+def _status_time(status):
+    raw = status.get("created_at") if isinstance(status, dict) else None
+    if not isinstance(raw, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _latest_actions_status(statuses):
+    """Newest exact-candidate row. An older success never replaces it."""
+    floor = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    chosen = None
+    chosen_at = floor
+    for item in statuses:
+        if not isinstance(item, dict) or item.get("context") != ACTIONS_CONTEXT:
+            continue
+        stamp = _status_time(item) or floor
+        if chosen is None or stamp > chosen_at:
+            chosen, chosen_at = item, stamp
+    return chosen
+
+
 def test_evidence(candidate):
     commit = api(f"/git/commits/{candidate}")
     parents = [_commit_id(p) for p in commit["parents"]]
     if len(parents) != 2 or not all(valid_sha(p) for p in parents):
-        raise AcceptanceError("当前版本缺少经过 MacCI 验证的合并候选")
+        label = "Gitea Actions" if forge_provider() == "gitea" else "MacCI"
+        raise AcceptanceError(f"当前版本缺少经过 {label} 验证的合并候选")
     base, head = parents
     statuses = api(f"/commits/{head}/statuses?per_page=100")
     if not isinstance(statuses, list) or any(not isinstance(status, dict) for status in statuses):
-        raise AcceptanceError("MacCI 原始状态响应无效，请刷新后重试")
+        raise AcceptanceError("测试回执原始状态响应无效，请刷新后重试")
+    if forge_provider() == "gitea":
+        return _actions_evidence(candidate, commit, base, head, statuses)
+    return _legacy_evidence(commit, base, head, parents, statuses)
+
+
+def _legacy_evidence(commit, base, head, parents, statuses):
     latest = next((s for s in statuses if s.get("context") == CONTEXT), None)
     if not latest:
         raise AcceptanceError("当前候选尚无有效 MacCI 成功回执")
-    creator = latest.get("creator")
-    login = creator.get("login") if isinstance(creator, dict) else None
-    if not isinstance(login, str) or not login:
+    login = _status_login(latest)
+    if not login:
         raise AcceptanceError("MacCI 回执缺少创建者身份，请核对原始状态和 MacCI 凭据")
     if login != OWNER:
         raise AcceptanceError("MacCI 回执创建者不可信，请使用可信 MacCI 身份重新测试")
@@ -256,6 +309,37 @@ def test_evidence(candidate):
     if [_commit_id(p) for p in tested["parents"]] != parents or _commit_id(tested["tree"]) != _commit_id(commit["tree"]):
         raise AcceptanceError("当前运行代码与测试通过的代码不一致")
     return {"test_head": head, "test_base": base, "tested_merge": match[2], "tree": _commit_id(commit["tree"])}
+
+
+def _actions_evidence(candidate, commit, base, head, statuses):
+    """Trust a Gitea Actions exact-candidate receipt only when every SHA matches.
+
+    Gitea does not record a creator on the status this workflow posts. A present
+    creator must still be the repository owner. A missing creator is not enough
+    on its own: head, base, merge and tree have to bind the merge commit.
+    """
+    latest = _latest_actions_status(statuses)
+    if not latest:
+        raise AcceptanceError("当前候选尚无有效 Gitea Actions 精确候选成功回执")
+    if _status_time(latest) is None:
+        raise AcceptanceError("测试回执原始状态响应无效，请刷新后重试")
+    login = _status_login(latest)
+    if login is not None and login != OWNER:
+        raise AcceptanceError("精确候选回执创建者不可信，请使用可信身份重新测试")
+    if status_state(latest) != "success":
+        raise AcceptanceError("当前候选尚无有效 Gitea Actions 精确候选成功回执")
+    binding = actions_binding(latest)
+    if binding is None:
+        raise AcceptanceError("精确候选回执与候选基线不一致")
+    desc_head, desc_base, desc_merge, desc_tree = binding
+    if desc_head != head or desc_base != base or desc_merge != candidate:
+        raise AcceptanceError("精确候选回执与候选基线不一致")
+    tested = api(f"/git/commits/{desc_merge}")
+    if [_commit_id(p) for p in tested["parents"]] != [base, head]:
+        raise AcceptanceError("当前运行代码与测试通过的代码不一致")
+    if _commit_id(tested["tree"]) != desc_tree or _commit_id(commit["tree"]) != desc_tree:
+        raise AcceptanceError("当前运行代码与测试通过的代码不一致")
+    return {"test_head": head, "test_base": base, "tested_merge": desc_merge, "tree": desc_tree}
 
 
 def features(baseline, candidate, *, consumer="delivery"):
@@ -273,6 +357,8 @@ def features(baseline, candidate, *, consumer="delivery"):
     commits = comparison.get("commits") if isinstance(comparison, dict) else None
     if not isinstance(commits, list):
         return {"features": [], "features_unavailable": True}
+    index = _gitea_pull_index(consumer)
+    known_gitea = set(index.values())
     seen, items = set(), []
     for commit in commits:
         if not isinstance(commit, dict):
@@ -287,26 +373,98 @@ def features(baseline, candidate, *, consumer="delivery"):
             continue
         match = re.search(r"Merge pull request #([0-9]{1,7})\b", title) or re.search(r"\(#([0-9]{1,7})\)", title)
         number = int(match[1]) if match else None
+        github_style = re.search(r"Merge pull request #([0-9]{1,7}) from ", title) is not None
         sha = commit.get("sha") or commit.get("id")
-        if number is None and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha):
-            # Coordinator merges name the head sha, not the pull request; ask
-            # GitHub which pull request the commit belongs to (bounded).
-            try:
-                related = api(f"/commits/{sha}/pulls?per_page=1", consumer=consumer)
-                if isinstance(related, list) and related and isinstance(related[0], dict):
-                    candidate = related[0].get("number")
-                    if type(candidate) is int and candidate > 0:
-                        number = candidate
-            except (AcceptanceError, KeyError, TypeError, OSError):
-                number = None
-        key = number if number is not None else title
+        source = None
+        if number is None and isinstance(sha, str) and sha in index:
+            number = index[sha]
+            source = "gitea"
+        elif number is None and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha):
+            # Coordinator merges name the head sha, not the pull request.
+            found = _associated_pull(sha, consumer)
+            if found is not None:
+                number = found
+                source = "gitea" if forge_provider() == "gitea" else "github"
+        if source is None and number is None and re.search(r"暂缓|待迁移|历史导入", title):
+            source = "legacy_import"
+        elif source is None and number is None:
+            source = "unlinked"
+        elif source is None and (github_style or forge_provider() != "gitea" or number not in known_gitea):
+            # "Merge pull request #N from ..." and unknown (#N) titles are GitHub history.
+            source = "github"
+        elif source is None:
+            source = "gitea"
+        key = (source, number) if number is not None else title
         if key in seen:
             continue
         seen.add(key)
-        items.append({"pr": number, "title": title})
+        item = {"pr": number, "title": title, "source": source}
+        url = _feature_url(source, number)
+        if url:
+            item["url"] = url
+        items.append(item)
         if len(items) >= 50:
             break
     return {"features": items}
+
+
+def _feature_url(source, number):
+    if type(number) is not int or number <= 0:
+        return None
+    if source == "github":
+        return f"https://github.com/{REPO}/pull/{number}"
+    if source != "gitea":
+        return None
+    base = forge_base().rstrip("/")
+    if base == FORGE_DEFAULT:
+        root, kind = "https://github.com", "pull"
+    elif base.endswith("/api/v1"):
+        root, kind = base[:-len("/api/v1")], "pulls"
+    else:
+        root, kind = base, "pulls"
+    return root.rstrip("/") + f"/{REPO}/{kind}/{number}"
+
+
+def _gitea_pull_index(consumer):
+    """Map recent Gitea head and merge SHAs to pull numbers. Bounded to two pages."""
+    index = {}
+    if forge_provider() != "gitea":
+        return index
+    for state in ("open", "closed"):
+        try:
+            rows = api(f"/pulls?state={state}&limit=50", consumer=consumer)
+        except (AcceptanceError, KeyError, TypeError, OSError):
+            continue
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict) or type(row.get("number")) is not int or row["number"] <= 0:
+                continue
+            head = row.get("head") if isinstance(row.get("head"), dict) else {}
+            for key in (head.get("sha"), row.get("merge_commit_sha")):
+                if isinstance(key, str) and re.fullmatch(r"[0-9a-f]{40}", key):
+                    index.setdefault(key, row["number"])
+    return index
+
+
+def _associated_pull(sha, consumer):
+    try:
+        related = api(f"/commits/{sha}/pulls?per_page=1", consumer=consumer)
+    except (AcceptanceError, KeyError, TypeError, OSError):
+        related = None
+    if isinstance(related, list) and related and isinstance(related[0], dict):
+        found = related[0].get("number")
+        if type(found) is int and found > 0:
+            return found
+    if forge_provider() != "gitea":
+        return None
+    try:
+        one = api(f"/commits/{sha}/pull", consumer=consumer)
+    except (AcceptanceError, KeyError, TypeError, OSError):
+        return None
+    if isinstance(one, dict) and type(one.get("number")) is int and one["number"] > 0:
+        return one["number"]
+    return None
 
 
 def contains(ancestor, descendant):

@@ -151,7 +151,7 @@ function FailureReceiptPanel({row,stale,api,onRefresh}:{row:PRRecord;stale:boole
   async function retry(){
     if(!base||!eligible||sending||detail?.delivery!=='queued')return
     setSending(true);setError('');setNotice('')
-    try{const result=await ref.current.retry(row.number,row.head,base);setNotice(result.state==='delivered'?'GitHub 已确认回执送达':'已请求发送器重试；以 GitHub 实际回执为准。');setRevision(n=>n+1);onRefresh()}
+    try{const result=await ref.current.retry(row.number,row.head,base);setNotice(result.state==='delivered'?'代码平台已确认回执送达':'已请求发送器重试；以代码平台上的实际回执为准。');setRevision(n=>n+1);onRefresh()}
     catch(e){setError(e instanceof Error?e.message:'重新发送失败')}
     finally{setSending(false)}
   }
@@ -162,7 +162,7 @@ function FailureReceiptPanel({row,stale,api,onRefresh}:{row:PRRecord;stale:boole
       <Tag color={actual?'blue':'warning'}>{stale?'快照过期 · '+status:status}</Tag>
       {error&&<Alert type="error" showIcon message={error}/>}
       {notice&&<Alert type="info" showIcon message={notice}/>}
-      <Typography.Text type="secondary">重新发送仅触发现有回执发送器，不会重新测试或改变合并门禁。已发送表示 GitHub 有匹配回执，不代表 Agent 已领取。</Typography.Text>
+      <Typography.Text type="secondary">重新发送仅触发现有回执发送器，不会重新测试或改变合并门禁。已发送表示代码平台已有匹配回执，不代表 Agent 已领取。</Typography.Text>
       {actual&&<><Typography.Text type="secondary">运行 ID：{actual.run_id}</Typography.Text>{actual.failures.map((item,i)=><Typography.Text key={i} code>{item.file}{item.line?':'+item.line+':'+item.column:''}{item.test?'::'+item.test:''} · {item.category}</Typography.Text>)}</>}
       {detail?.log?.lines.length?<pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:320,overflow:'auto',margin:0}}>{detail.log.lines.join('\n')}</pre>:<Typography.Text type="secondary">{loading?'正在读取本次失败日志…':'未取得可核实的本次本机失败日志。'}</Typography.Text>}
       <Typography.Text type="secondary">只显示匹配当前测试的安全诊断字段（文件、行号、异常类别、有限断言与编译错误）；不展示凭据或任意原始文本。</Typography.Text>
@@ -216,7 +216,7 @@ function PRTrackingPage({data, tasks, onRefresh, cooling, onReleaseDraft, onRequ
       onOk={() => void createRepairTask()} okText="创建 / 查看修复任务"
       confirmLoading={repairing} okButtonProps={{disabled: data.stale || !repairPR?.conflict?.blocked || Boolean(repairIssueUrl)}}>
       <Alert showIcon type="error" message="合并冲突阻止当前基线测试"
-        description="GitHub 已判定此 PR 与当前目标分支冲突。旧版测试通过并不等于当前基线通过；解除 Draft 也无法修复冲突。" />
+        description="代码平台已判定此 PR 与当前目标分支冲突。旧版测试通过并不等于当前基线通过；解除 Draft 也无法修复冲突。" />
       <Descriptions size="small" column={1} style={{marginTop:12}} items={[
         {key:'head', label:'PR HEAD',children:<Typography.Text code copyable>{repairPR?.head}</Typography.Text>},
         {key:'base', label:'当前目标基线',children:<Typography.Text code copyable>{repairPR?.conflict?.base_sha}</Typography.Text>},
@@ -227,15 +227,15 @@ function PRTrackingPage({data, tasks, onRefresh, cooling, onReleaseDraft, onRequ
         {(repairPR?.conflict?.candidate_files ?? []).length ?
           repairPR?.conflict?.candidate_files.map((name) =>
             <div key={name}><Typography.Text code>{name}</Typography.Text></div>) :
-          <Typography.Text type="secondary">GitHub 尚未返回文件列表，请打开 PR 查看变更。</Typography.Text>}
+          <Typography.Text type="secondary">尚未返回文件列表，请打开 PR 查看变更。</Typography.Text>}
       </div>
       <Typography.Paragraph style={{marginTop:12}}>
-        <Typography.Link href={repairPR?.url} target="_blank" rel="noreferrer">在 GitHub 打开 PR 并查看冲突</Typography.Link>
+        <Typography.Link href={repairPR?.url} target="_blank" rel="noreferrer">打开 PR 并查看冲突</Typography.Link>
       </Typography.Paragraph>
       <Typography.Paragraph type="secondary">点击“创建 / 查看修复任务”会在当前仓库建立去重的 Issue，
-        记录精确 SHA、阻塞原因和需检查的文件。开发任务可认领修复；完成后仍须重新通过 MacCI。此操作不会合并、覆盖代码或解除 Draft。</Typography.Paragraph>
+        记录精确 SHA、阻塞原因和需检查的文件。开发任务可认领修复；完成后仍须重新通过精确候选测试。此操作不会合并、覆盖代码或解除 Draft。</Typography.Paragraph>
       {repairIssueUrl && <Alert showIcon type="success" message="冲突修复任务已就绪"
-        description={<Typography.Link href={repairIssueUrl} target="_blank" rel="noreferrer">打开 GitHub 修复任务</Typography.Link>} />}
+        description={<Typography.Link href={repairIssueUrl} target="_blank" rel="noreferrer">打开修复任务</Typography.Link>} />}
       {repairError && <Alert showIcon type="error" message={repairError}/>}
     </Modal>
     <Modal title="确认解除 Draft，进入自动合并流程" open={releaseNumber !== null}
@@ -243,7 +243,7 @@ function PRTrackingPage({data, tasks, onRefresh, cooling, onReleaseDraft, onRequ
       onOk={() => void approveDraft()} okText="解除 Draft"
       confirmLoading={releasing}
       okButtonProps={{ disabled: !proposed || data.stale || proposed.merge_state !== 'draft' }}>
-      <Typography.Paragraph>此操作仅解除 PR 草稿并记录当前 HEAD 的负责人审查授权，不会直接合并或部署。之后仍须 MacCI 针对最新 preview 基线重新测试，通过全部合并门禁才会自动合并。</Typography.Paragraph>
+      <Typography.Paragraph>此操作仅解除 PR 草稿并记录当前 HEAD 的负责人审查授权，不会直接合并或部署。之后仍须针对最新 preview 基线重新做精确候选测试，通过全部合并门禁才会自动合并。</Typography.Paragraph>
       <Typography.Paragraph strong>PR #{proposed?.number} · {proposed?.title}</Typography.Paragraph>
       <Typography.Text code copyable style={{overflowWrap:'anywhere'}}>{proposed?.head}</Typography.Text>
       {releaseError && <Alert type="error" showIcon message={releaseError} style={{marginTop:12}} />}
@@ -273,7 +273,7 @@ function PRTrackingPage({data, tasks, onRefresh, cooling, onReleaseDraft, onRequ
           return <Alert showIcon type={detail.matched ? 'info' : 'warning'} message={detail.label}
             description={<Flex vertical gap={4}>
               <Typography.Text>{detail.hint}</Typography.Text>
-              <Typography.Text type="secondary">来源：{selected.test.receipt_diagnostic?.source === 'github_raw_statuses' ? 'GitHub 原始状态' : '未记录'}；时间：{formatDate(selected.test.receipt_diagnostic?.at ?? null)}。仅诊断，不触发部署。</Typography.Text>
+              <Typography.Text type="secondary">来源：{selected.test.receipt_diagnostic?.source === 'gitea_exact_candidate' ? 'Gitea Actions 精确候选' : selected.test.receipt_diagnostic?.source === 'github_raw_statuses' ? 'GitHub 原始状态' : '未记录'}；时间：{formatDate(selected.test.receipt_diagnostic?.at ?? null)}。仅诊断，不触发部署。</Typography.Text>
               <Space><Button size="small" disabled={cooling} onClick={onRefresh}>立即同步</Button><Typography.Link href={selected.url} target="_blank" rel="noreferrer">核对 PR</Typography.Link></Space>
             </Flex>} />
         })()}
@@ -283,13 +283,13 @@ function PRTrackingPage({data, tasks, onRefresh, cooling, onReleaseDraft, onRequ
         </Space>
         {['failure','error'].includes(selected.test.state)&&<FailureReceiptPanel key={selected.number+selected.head} row={selected} stale={data.stale} api={failureApi} onRefresh={onRefresh}/>}
         <Card size="small" title="测试日志安全摘要">
-          {selected.test.failure_report && <Card size="small" title="MacCI 结构化失败报告">
+          {selected.test.failure_report && <Card size="small" title="结构化失败报告">
             <Typography.Text type="secondary">运行 ID：{selected.test.failure_report.run_id}；诊断信息不作为合并授权。</Typography.Text>
             {selected.test.failure_report.failures.length ? selected.test.failure_report.failures.map((item,i)=><div key={i}><Typography.Text code>{item.file}{item.line ? ':'+item.line+':'+item.column : ''}{item.test ? '::'+item.test : ''} · {item.category}</Typography.Text></div>) : <Typography.Text>未提取到可安全展示的失败用例，请核对宿主日志。</Typography.Text>}
           </Card>}
-          {selected.log?.pytest ? <Descriptions column={1} size="small" items={Object.entries(selected.log.pytest).map(([name,n])=>({key:name,label:name,children:n}))}/> : <Typography.Text type="secondary">未取得匹配本次测试的本机计数。可在 GitHub 核对回执；原始日志保留在 Mac mini。</Typography.Text>}
+          {selected.log?.pytest ? <Descriptions column={1} size="small" items={Object.entries(selected.log.pytest).map(([name,n])=>({key:name,label:name,children:n}))}/> : <Typography.Text type="secondary">未取得匹配本次测试的本机计数。可在代码平台核对回执；原始日志保留在 Mac mini。</Typography.Text>}
           <Typography.Paragraph type="secondary" style={{margin:'8px 0 0'}}>通过率 = passed / (passed + failed + errors + xpassed)，不计跳过、预期失败及未执行用例。前端构建结果单独以阶段回执记录。</Typography.Paragraph>
-        </Card><Typography.Link href={selected.url} target="_blank" rel="noreferrer">查看 GitHub PR 原始状态</Typography.Link></Flex> : <Empty description="记录已更新或不可用"/>}
+        </Card><Typography.Link href={selected.url} target="_blank" rel="noreferrer">查看 PR</Typography.Link></Flex> : <Empty description="记录已更新或不可用"/>}
     </Drawer>
   </Flex>
 }
@@ -380,7 +380,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
       if(seenPRs.has(n))return {key:rowKey,kind:'reference',title:title+' · 共享 PR 引用',task:t,pr,tracked}
       seenPRs.add(n)
       const candidate=candidateKey(pr.head,pr.base)
-      const test:TreeRow={key:rowKey+'-test-'+(candidate??'unknown'),kind:'test',title:'MacCI 测试 / 回执',task:t,pr,tracked}
+      const test:TreeRow={key:rowKey+'-test-'+(candidate??'unknown'),kind:'test',title:'测试 / 回执',task:t,pr,tracked}
       const candidateRow:TreeRow={key:rowKey+'-candidate-'+(candidate??'unknown'),kind:'candidate',title:candidate?'候选 HEAD '+pr.head?.slice(0,10)+' / BASE '+pr.base?.slice(0,10):'候选身份未核实',task:t,pr,tracked,children:[test]}
       return {key:rowKey,kind:'pr',title,task:t,pr,tracked,children:[candidateRow,
         {key:rowKey+'-merge',kind:'merge',title:'合并',task:t,pr,tracked},
@@ -399,7 +399,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
   const recentPRs=[...(data?.pr_tracking?.prs??[])].filter(p=>Number.isFinite(Date.parse(p.test.finished_at??''))).sort((a,b)=>Date.parse(b.test.finished_at!)-Date.parse(a.test.finished_at!))
   const recentWindow=recentPRs.filter(p=>{const age=Date.now()-Date.parse(p.test.finished_at!);return age>=0&&age<=7*24*60*60*1000})
   const tasks = <Flex vertical gap={8} className="task-dashboard">
-      {cooling && retryAt && <Alert type="warning" showIcon message="GitHub API 冷却中，继续显示最近记录" description={'预计 ' + new Date(retryAt * 1000).toLocaleString() + ' 自动恢复同步'}/>}
+      {cooling && retryAt && <Alert type="warning" showIcon message="Gitea API 冷却中，继续显示最近记录" description={'预计 ' + new Date(retryAt * 1000).toLocaleString() + ' 自动恢复同步'}/>}
       {activeSync?.state==='failed'&&<Alert type="error" showIcon message="活跃任务同步失败 · 保留已有记录" description={activeSync.reason??'原因未记录'} action={<Button size="small" disabled={cooling} onClick={onRefresh}>重试同步</Button>}/>}
       {(sync?.state==='failed'||sync?.state==='interrupted')&&<Alert type="error" showIcon message="历史任务同步失败 · 保留已有记录" description={sync.reason??'同步中断，原因未记录'} action={<Button size="small" disabled={cooling} onClick={onRefresh}>重试同步</Button>}/>}
       <Drawer title="同步及异常诊断" open={diagnosticsOpen} onClose={()=>setDiagnosticsOpen(false)} width="min(460px,100vw)">
@@ -407,9 +407,9 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
       {sync && sync.state !== 'unknown' && <Alert showIcon
         type={sync.state === 'failed' || sync.state === 'interrupted' ? 'warning' : sync.state === 'success' ? 'success' : 'info'}
         message={syncing ? '后台同步中 · 可继续操作' : sync.state === 'success' ? '最近同步成功' : '同步未完成 · 保留已有记录'}
-        description={`阶段：${sync.phase ?? '等待领取'}；GitHub 请求：${sync.requests ?? 0}；耗时：${sync.elapsed_seconds ?? 0}秒${sync.reason ? '；原因：' + sync.reason : ''}`}/>}
+        description={`阶段：${sync.phase ?? '等待领取'}；Gitea 请求：${sync.requests ?? 0}；耗时：${sync.elapsed_seconds ?? 0}秒${sync.reason ? '；原因：' + sync.reason : ''}`}/>}
 
-      {sync?.token_health && Object.keys(sync.token_health).length > 0 && <Card size="small" className="task-health" title={<Button type="text" onClick={()=>setHealthOpen(!healthOpen)} aria-expanded={healthOpen || healthBad}>GitHub Token 健康检测 · {healthBad ? "存在异常" : sync?.token_health_checked_at ? "上次只读检测通过" : "历史检测记录"} {healthOpen || healthBad ? "▾" : "▸"}</Button>}>
+      {sync?.token_health && Object.keys(sync.token_health).length > 0 && <Card size="small" className="task-health" title={<Button type="text" onClick={()=>setHealthOpen(!healthOpen)} aria-expanded={healthOpen || healthBad}>Gitea 凭据健康检测 · {healthBad ? "存在异常" : sync?.token_health_checked_at ? "上次只读检测通过" : "历史检测记录"} {healthOpen || healthBad ? "▾" : "▸"}</Button>}>
         {(healthOpen || healthBad) && <>
         <Descriptions size="small" column={1} items={Object.entries(sync.token_health).map(([key, item])=>({
           key, label: ({identity:'REST 身份',rate_limit:'API 额度',repository:'仓库读取权限',graphql:'GraphQL 读取',issues:'Issues 接口',pulls:'Pull Requests 接口'} as Record<string,string>)[key] ?? key,
@@ -422,9 +422,9 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
         <Typography.Text type="secondary">检测时间：{formatDate(sync.token_health_checked_at ?? null)}。只读检测不代表写入或合并授权；实际同步错误优先显示。</Typography.Text></>}
       </Card>}
       {data?.stale && <Alert type="warning" showIcon message={
-        data?.synced_at ? '同步已延迟，以下为上次成功获取的记录。' : '等待从 GitHub 同步开发任务。'
+        data?.synced_at ? '同步已延迟，以下为上次成功获取的记录。' : '等待从 Gitea 同步开发任务。'
       } />}
-      {data?.synced_at && <Typography.Text type="secondary">GitHub 最近同步 {formatDate(data.synced_at)}</Typography.Text>}
+      {data?.synced_at && <Typography.Text type="secondary">最近同步 {formatDate(data.synced_at)}</Typography.Text>}
         </Flex>
       </Drawer>
       <div className="task-kpis">{[
@@ -504,7 +504,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
         <Typography.Text strong>{selectedTask.title}</Typography.Text>
         <Descriptions size="small" bordered column={1} items={[
           {key:'owner',label:'负责人',children:selectedTask.owner || '未指定'},
-          {key:'actor',label:'GitHub 作者',children:selectedTask.github_actor || '未记录'},
+          {key:'actor',label:'代码平台账号',children:selectedTask.github_actor || '未记录'},
           {key:'claimed',label:'领取时间',children:formatDate(selectedTask.claimed_at ?? null)},
           {key:'started',label:'开发开始',children:formatDate(selectedTask.development_started_at ?? null)},
           {key:'stage',label:'当前阶段',children:selectedTask.delivery_status || selectedTask.status},
@@ -516,7 +516,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
           title={<Typography.Link href={pr.url} target="_blank" rel="noreferrer">PR #{pr.number} · {pr.title || '代码提交'}</Typography.Link>}>
           <Descriptions size="small" column={1} items={[
             {key:'dev',label:'开发负责人',children:pr.owner || '未指定'},
-            {key:'ci',label:'MacCI 测试',children:(() => {
+            {key:'ci',label:'测试回执',children:(() => {
               const tracked = data?.pr_tracking?.prs.find(r=>r.number===pr.number)
               return tracked ? receiptStatus(tracked, data?.pr_tracking?.stale ?? true) : (ciLabels[pr.test?.state || 'unknown'] || '尚未核实')
             })()},

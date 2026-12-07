@@ -55,7 +55,8 @@ type Feedback = FeedbackInput & {
   claimed_at?: string | null; development_started_at?: string | null
   development_finished_at?: string | null; development_submitted_at?: string | null
   overall_status?: string; developer_reply?: string; delivered_sha?: string | null
-  developer_pr?: number | null; progress_synced_at?: string | null; progress_stale?: boolean
+  developer_pr?: number | null; issue_url?: string | null; pr_url?: string | null
+  progress_synced_at?: string | null; progress_stale?: boolean
   developer_agent?: string | null; developer_actor?: string | null
   attachments?: {id:string;url:string}[]
   delivery?: Delivery
@@ -114,6 +115,26 @@ type NetworkSnapshot = {
   ticket?:string
 }
 const githubIssues = basePreview ? 'https://github.com/layho/web-app-init-base-env/issues' : 'https://github.com/example/web-app/issues'
+
+function safeForgeUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  try {
+    const parsed = new URL(value)
+    const github = parsed.protocol === 'https:' && parsed.hostname === 'github.com'
+    const local = parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
+    if ((!github && !local) || parsed.username || parsed.password) return undefined
+    return parsed.href
+  } catch { return undefined }
+}
+
+function issueCollection(value: unknown): string | null {
+  const href = safeForgeUrl(value)
+  if (!href) return null
+  const parsed = new URL(href)
+  const parts = parsed.pathname.split('/').filter(Boolean)
+  if (parts.length < 4 || parts[2] !== 'issues' || !/^[1-9]\d{0,6}$/.test(parts[3])) return null
+  return `${parsed.origin}/${parts[0]}/${parts[1]}/issues`
+}
 
 class ApiError extends Error {
   constructor(public status: number, message: string) {
@@ -401,7 +422,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
         : (draftId===null?'/api/v1/feedback':'/api/v1/feedback/drafts/'+draftId+'/submit')
       const result=await api<Pick<Feedback,'id'|'status'>>(path,{method:draft&&draftId!==null?'PUT':'POST',body:JSON.stringify(values)},session.csrf_token)
       form.resetFields();setDraftId(null);setFeedbackOpen(false)
-      setNotice({type:'success',text:draft?'草稿已保存，不会同步 GitHub。':`需求 #${result.id} 已提交，等待同步 GitHub。`})
+      setNotice({type:'success',text:draft?'草稿已保存，不会同步到代码平台。':`需求 #${result.id} 已提交，等待同步到 Gitea。`})
       await loadFeedback()
     }catch(error){showError(error)}finally{setBusy(false)}
   }
@@ -642,7 +663,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
           <Form.Item name="workspace_name" label="工作台名称" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Form.Item name="reference_name" label="引用名称（浏览器 Title）" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Button type="primary" htmlType="submit" loading={settingsSaving}>保存</Button>
-        </Form></Card> : settingsTab === 'foundation' ? <FoundationVersionPanel info={projectInfo?.foundation_version} loading={loadingOperations === 'project'} onRefresh={() => void loadOperations('project', true)} /> : settingsTab === 'credentials' ? <Space direction="vertical" size="middle" style={{width:'100%'}}>
+        </Form></Card> : settingsTab === 'foundation' ? <FoundationVersionPanel info={projectInfo?.foundation_version} repositoryUrl={projectInfo?.repository_url} loading={loadingOperations === 'project'} onRefresh={() => void loadOperations('project', true)} /> : settingsTab === 'credentials' ? <Space direction="vertical" size="middle" style={{width:'100%'}}>
           <Card title="可信凭据"><Alert type="info" showIcon message="独立可信入口未接入本页" description="秘密只在独立可信入口经标准输入进入受保护服务。本页不提供录入、粘贴或上传。"/>
             <Descriptions style={{marginTop:12}} size="small" column={1} items={credentialEntry().slots.map(slot => ({key:slot.slot, label:slot.label, children:'未知'}))}/>
             <Typography.Paragraph type="secondary" style={{marginBottom:0}}>槽位代次、来源和校验状态未从维护服务投影到这个站点，所以保持未知。</Typography.Paragraph>
@@ -685,7 +706,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
           onReleaseDraft={async (number, head) => {
             if (!session) throw new Error('请先登录')
             await api('/api/v1/pr-drafts/release', { method: 'POST', body: JSON.stringify({ number, head }) }, session.csrf_token)
-            setNotice({ type: 'success', text: `PR #${number} 已解除 Draft，等待当前基线 MacCI 验证及自动合并。` })
+            setNotice({ type: 'success', text: `PR #${number} 已解除 Draft，等待当前基线的 Gitea Actions 精确候选验证及自动合并。` })
             await loadOperations('tasks')
           }} />
         </Space>
@@ -771,8 +792,8 @@ function App({preference,onThemeChange}:AppearanceProps) {
         </Space>
       ) : page === 'network' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
-          <div className="workspace-page-heading"><Typography.Title level={3}>网络管理</Typography.Title><Typography.Text type="secondary">当前已接入的 GitHub API 额度与调用诊断</Typography.Text></div>
-          <Card title="GitHub API">{(capabilities?.application_agent || capabilities?.host_management) && <GitHubBudget
+          <div className="workspace-page-heading"><Typography.Title level={3}>网络管理</Typography.Title><Typography.Text type="secondary">当前已接入的 代码平台 API 额度与调用诊断</Typography.Text></div>
+          <Card title="代码平台 API">{(capabilities?.application_agent || capabilities?.host_management) && <GitHubBudget
           key={capabilities.host_management ? 'controller' : 'application'}
           load={signal => api('/api/hostops/v1/agent-pool/github-budget', {signal})}/>}</Card>
           {networkSnapshot?.clash && <Alert type="info" showIcon message="节点切换不在本页" description={`${networkSnapshot.clash.reason} 当前监听：${networkSnapshot.clash.state ?? '未知'}。`} />}
@@ -849,16 +870,19 @@ function App({preference,onThemeChange}:AppearanceProps) {
                   }</Typography.Text></Space> },
                 { title: '执行情况', key: 'executor', width: 220, render: (_, row) =>
                   <Space direction="vertical" size={0}>
-                    <Typography.Text>{row.developer_agent ?? (row.developer_actor ? 'GitHub: '+row.developer_actor : '负责人未关联')}</Typography.Text>
+                    <Typography.Text>{row.developer_agent ?? (row.developer_actor ? '账号: '+row.developer_actor : '负责人未关联')}</Typography.Text>
                     <Typography.Text type="secondary" style={{fontSize:12}}>{row.delivery?.executor.running === true ? '执行中（有心跳）' :
                       row.delivery?.executor.running === false ? '当前未执行' : '未接通执行器状态'}</Typography.Text>
                   </Space> },
                 { title: '下次触发', key: 'next-run', width: 175, render: (_, row) =>
                   <Typography.Text type="secondary">{row.delivery?.executor.next_run_at ?
                     feedbackDate(row.delivery.executor.next_run_at) : '未取得调度回执'}</Typography.Text> },
-                { title: 'GitHub', key: 'issue', width: 120, render: (_, row) => row.github_issue_number
-                  ? <a href={githubIssues + '/' + row.github_issue_number} target="_blank" rel="noopener noreferrer">Issue #{row.github_issue_number}</a>
-                  : <Typography.Text type="secondary">{row.status==='draft'?'未提交':'待同步'}</Typography.Text> },
+                { title: 'Issue', key: 'issue', width: 120, render: (_, row) => {
+                  const href = safeForgeUrl(row.issue_url)
+                  return row.github_issue_number
+                    ? (href ? <a href={href} target="_blank" rel="noopener noreferrer">Issue #{row.github_issue_number}</a> : <Typography.Text>Issue #{row.github_issue_number}</Typography.Text>)
+                    : <Typography.Text type="secondary">{row.status==='draft'?'未提交':'待同步'}</Typography.Text>
+                } },
                 { title: '操作', key: 'action', width: 100, render: (_, row) =>
                   row.status==='draft'?<Button type="link" onClick={()=>openFeedbackDraft(row)}>编辑草稿</Button>:<Button type="link" onClick={() => setSelectedFeedbackId(row.id)}>查看链路</Button> },
               ]} />
@@ -886,7 +910,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
             open={selectedFeedbackId !== null} onClose={() => setSelectedFeedbackId(null)}
             extra={<Button loading={feedbackLoading} onClick={() => void loadFeedback()}>刷新状态</Button>}>
             {selectedFeedback ? <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-              <FeedbackDelivery delivery={selectedFeedback.delivery} issueBase={githubIssues} />
+              <FeedbackDelivery delivery={selectedFeedback.delivery} issueBase={issueCollection(selectedFeedback.issue_url) ?? (basePreview ? null : githubIssues)} />
               <Descriptions bordered size="small" column={1} items={[
                 { key: 'category', label: '反馈类别', children: feedbackLabels[selectedFeedback.category] ?? selectedFeedback.category },
                 { key: 'created', label: '提交时间', children: feedbackDate(selectedFeedback.created_at) },
@@ -898,10 +922,12 @@ function App({preference,onThemeChange}:AppearanceProps) {
                 { key: 'overall', label: '整体状态', children: <FeedbackStatus row={selectedFeedback} /> },
                 { key: 'refreshed', label: '开发状态最近同步', children: feedbackDate(selectedFeedback.progress_synced_at) },
                 { key: 'sha', label: '交付提交 SHA', children: selectedFeedback.delivered_sha ? <Typography.Text copyable style={{ overflowWrap: 'anywhere' }}>{selectedFeedback.delivered_sha}</Typography.Text> : '未记录' },
-                { key: 'pr', label: '关联 PR', children: selectedFeedback.developer_pr ? <a href={githubIssues.replace(/\/issues$/, '/pull/') + selectedFeedback.developer_pr} target="_blank" rel="noopener noreferrer">PR #{selectedFeedback.developer_pr}</a> : '未记录' },
+                { key: 'pr', label: '关联 PR', children: selectedFeedback.developer_pr ? (safeForgeUrl(selectedFeedback.pr_url) ? <a href={safeForgeUrl(selectedFeedback.pr_url)} target="_blank" rel="noopener noreferrer">PR #{selectedFeedback.developer_pr}</a> : <>PR #{selectedFeedback.developer_pr}</>) : '未记录' },
                 { key: 'status', label: '同步状态', children: selectedFeedback.status === 'synced' && selectedFeedback.github_issue_number ? <Tag color="success">已同步</Tag> : <Tag>待同步</Tag> },
-                { key: 'issue', label: 'GitHub Issue', children: selectedFeedback.github_issue_number
-                  ? <a href={githubIssues + '/' + selectedFeedback.github_issue_number} target="_blank" rel="noopener noreferrer">查看 Issue #{selectedFeedback.github_issue_number}</a>
+                { key: 'issue', label: '关联 Issue', children: selectedFeedback.github_issue_number
+                  ? (safeForgeUrl(selectedFeedback.issue_url)
+                    ? <a href={safeForgeUrl(selectedFeedback.issue_url)} target="_blank" rel="noopener noreferrer">查看 Issue #{selectedFeedback.github_issue_number}</a>
+                    : <>Issue #{selectedFeedback.github_issue_number}</>)
                   : '尚未同步' },
               ]} />
               <Card size="small" title="你的意见"><Typography.Paragraph style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', marginBottom: 0 }}>{selectedFeedback.message}</Typography.Paragraph></Card>

@@ -132,9 +132,27 @@ test('feature titles are text and only integer pull requests become links', () =
   assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/)
   assert.doesNotMatch(html, /<img src=x/)
   assert.doesNotMatch(html, /pull\/445|pull\/-1|pull\/1\.5/)
-  assert.match(html, /无 PR 编号/)
+  assert.match(html, /未关联 PR/)
   assert.match(html, /direct commit/)
   assert.equal(acceptanceFeatures(data).items.every(item => item.pr === null), true)
+})
+
+test('feature marks separate gitea pulls, historical github pulls and deferred imports', () => {
+  const data = candidatePage({features: [
+    {pr: 12, title: 'old squash (#12)', source: 'github', url: 'https://github.com/layho/web-app-init-base-env/pull/12'},
+    {pr: 49, title: 'current gitea', source: 'gitea', url: 'http://127.0.0.1:3000/layho/web-app-init-base-env/pulls/49'},
+    {pr: 7, title: 'unsafe gitea url', source: 'gitea', url: 'https://evil.example/pulls/7'},
+    {pr: null, title: '暂缓导入', source: 'legacy_import'},
+    {pr: null, title: 'plain commit', source: 'unlinked'},
+  ]})
+  const html = renderToStaticMarkup(createElement(ReleasePage, {data, loading: false}))
+  assert.match(html, /历史 GitHub PR #12/)
+  assert.match(html, /href="http:\/\/127\.0\.0\.1:3000\/layho\/web-app-init-base-env\/pulls\/49"/)
+  assert.match(html, />PR #49</)
+  assert.doesNotMatch(html, /evil\.example/)
+  assert.match(html, /历史暂缓导入/)
+  assert.match(html, /未关联 PR/)
+  assert.match(html, /plain commit/)
 })
 
 test('carried acceptance offers a fresh decision and does not keep the old issue', () => {

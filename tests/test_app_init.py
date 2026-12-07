@@ -159,7 +159,7 @@ def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch)
     assert info["tasks"] == []
     assert info["operating_guide"]["scope"] == "application"
     assert info["development_loop"] and all(stage["id"] != "publish-main" for stage in info["development_loop"])
-    assert "GitHub 仓库删除不会停止" in " ".join(info["operating_guide"]["cautions"])
+    assert "Gitea 仓库删除不会停止" in " ".join(info["operating_guide"]["cautions"])
     assert "基座正式发布" not in info["operating_guide"]["title"]
     assert "example/demo-app" in (repo / "scripts/sync_feedback.py").read_text()
     assert (repo / "deploy/macmini/release.py").exists()

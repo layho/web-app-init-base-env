@@ -30,7 +30,7 @@ export const GUIDE_MODULES = [
 export const RELEASE_LOOP = [
   { title: '需求提交', detail: '提出需求或问题' },
   { title: '开发实现', detail: '创建分支并开发' },
-  { title: '自动测试', detail: 'MacCI 执行测试' },
+  { title: '自动测试', detail: 'Gitea Actions 执行精确候选测试' },
   { title: '代码审查', detail: '审查变更' },
   { title: 'preview 部署', detail: '候选部署到 preview' },
   { title: '用户验收', detail: '验收后才进入 main' },
