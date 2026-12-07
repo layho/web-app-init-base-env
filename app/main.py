@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from . import admin_settings, auth, development_tasks, feedback_progress, feedback_delivery, foundation_version, operations, pr_tracking, pr_conflict_controls, manual_pr_actions, release_acceptance, pr_draft_controls
 from .github_budget import core_retry_at
 from .db import get_db
-from . import feedback_attachments, feedback_queue
+from . import feedback_attachments, feedback_queue, feedback_tasks
 from .models import UserFeedback
 from .request_limits import RequestBodyLimits
 
@@ -395,12 +395,25 @@ def health():
 
 class FeedbackIn(BaseModel):
     category: str = Field(pattern="^(bug|suggestion|acceptance)$")
-    message: str = Field(min_length=5, max_length=2000)
+    message: str = Field(min_length=5, max_length=12000)
+    task_name: str | None = Field(default=None, max_length=160)
+    version_enabled: bool = True
     screenshots: list[str] = Field(default_factory=list, max_length=9)
+
+
+def feedback_identity(req):
+    """Validate the optional human task identity and return stored fields."""
+    try:
+        name, version, enabled = feedback_tasks.task_identity(req.task_name, req.version_enabled)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return name, version, enabled
 
 @app.post("/api/v1/feedback", dependencies=[Depends(authorize)])
 def submit_feedback(req: FeedbackIn, db: Session = Depends(get_db)):
+    task_name, version, enabled = feedback_identity(req)
     row = UserFeedback(category=req.category, message=req.message.strip(),
+                       task_name=task_name, version=version, version_enabled=enabled,
                        status=feedback_queue.submission_status(req.category))
     if len(row.message) < 5:
         raise HTTPException(422, "Feedback too short")
@@ -421,12 +434,16 @@ def submit_feedback(req: FeedbackIn, db: Session = Depends(get_db)):
 
 class FeedbackDraftIn(BaseModel):
     category: str = Field(pattern="^(bug|suggestion|acceptance)$")
-    message: str = Field(default="", max_length=2000)
+    message: str = Field(default="", max_length=12000)
+    task_name: str | None = Field(default=None, max_length=160)
+    version_enabled: bool = True
 
 
 @app.post("/api/v1/feedback/drafts", dependencies=[Depends(authorize)])
 def create_feedback_draft(req: FeedbackDraftIn, db: Session = Depends(get_db)):
-    row = UserFeedback(category=req.category, message=req.message.strip(), status="draft")
+    task_name, version, enabled = feedback_identity(req)
+    row = UserFeedback(category=req.category, message=req.message.strip(),
+                       task_name=task_name, version=version, version_enabled=enabled, status="draft")
     db.add(row)
     db.commit()
     return {"id": row.id, "status": row.status}
@@ -434,9 +451,11 @@ def create_feedback_draft(req: FeedbackDraftIn, db: Session = Depends(get_db)):
 
 @app.put("/api/v1/feedback/drafts/{feedback_id}", dependencies=[Depends(authorize)])
 def edit_feedback_draft(feedback_id: int, req: FeedbackDraftIn, db: Session = Depends(get_db)):
+    task_name, version, enabled = feedback_identity(req)
     result = db.execute(update(UserFeedback).where(UserFeedback.id == feedback_id,
         UserFeedback.status == "draft", UserFeedback.github_issue_number.is_(None))
-        .values(category=req.category, message=req.message.strip()))
+        .values(category=req.category, message=req.message.strip(),
+                task_name=task_name, version=version, version_enabled=enabled))
     if result.rowcount != 1:
         raise HTTPException(409, "Only unsent drafts can be edited")
     db.commit()
@@ -444,16 +463,28 @@ def edit_feedback_draft(feedback_id: int, req: FeedbackDraftIn, db: Session = De
 
 
 @app.post("/api/v1/feedback/drafts/{feedback_id}/submit", dependencies=[Depends(authorize)])
-def submit_feedback_draft(feedback_id: int, req: FeedbackDraftIn, db: Session = Depends(get_db)):
+def submit_feedback_draft(feedback_id: int, req: FeedbackIn, db: Session = Depends(get_db)):
     message = req.message.strip()
     if len(message) < 5:
         raise HTTPException(422, "Feedback too short")
+    task_name, version, enabled = feedback_identity(req)
+    try:
+        images = feedback_attachments.normalize(req.screenshots)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
     status = feedback_queue.submission_status(req.category)
     result = db.execute(update(UserFeedback).where(UserFeedback.id == feedback_id,
         UserFeedback.status == "draft", UserFeedback.github_issue_number.is_(None))
-        .values(category=req.category, message=message, status=status))
+        .values(category=req.category, message=message, task_name=task_name,
+                version=version, version_enabled=enabled, status=status))
     if result.rowcount != 1:
         raise HTTPException(409, "Draft already submitted or unavailable")
+    if images:
+        try:
+            feedback_attachments.save("feedback", feedback_id, images)
+        except (OSError, ValueError):
+            db.rollback()
+            raise HTTPException(503, "截图保存失败，反馈未提交") from None
     db.commit()
     return {"id": feedback_id, "status": status}
 
@@ -533,9 +564,9 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
             extra = {}
         elif legacy:
             extra = {"legacy": True,
-                     "issue_label": f"GitHub #{x.github_issue_number}（历史记录）",
+                     "issue_label": f"历史 Issue #{x.github_issue_number}（已迁移）",
                      "issue_url": None,
-                     "phase_text": "已迁移的 GitHub 历史记录，不参与当前 Gitea 执行",
+                     "phase_text": "已迁移的历史记录，不参与当前 Gitea 执行",
                      "executor_label": "历史记录，不再调度",
                      "next_trigger_label": "—（历史记录）"}
         else:
@@ -577,6 +608,7 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
         result.append({
             "delivery": delivery,
             "id": x.id, "category": x.category, "message": x.message, "status": x.status,
+            "task_name": x.task_name, "version": x.version, "version_enabled": x.version_enabled,
             "attachments": feedback_attachments.listing("feedback", x.id),
             "github_issue_number": x.github_issue_number,
             "issue_url": issue_url,

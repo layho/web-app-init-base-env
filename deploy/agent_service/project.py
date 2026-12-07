@@ -452,7 +452,8 @@ class Project:
                         raise ProjectError("task HEAD changed after local checks")
                     git(root, "-c", "credential.helper=", "-c", "credential.helper=!/Users/_basepreview/.config/basepreview/gitea-git-credential", "push", "--",
                         self.forge.remote, f"{head}:{ref}")
-            pr = self.forge.create(branch, "Development task " + task) if pr is None else self.forge.pull(pr["number"])
+            display_title = job.get("title") if isinstance(job.get("title"), str) and job["title"].strip() else "Development task " + task
+            pr = self.forge.create(branch, display_title[:240]) if pr is None else self.forge.pull(pr["number"])
         if adopted:
             pr = self.forge.check_bound(self.forge.pull(pr["number"]), head)
         else:

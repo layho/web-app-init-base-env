@@ -25,6 +25,8 @@ import { channelRows, credentialEntry, qualityEvidence, quietWindow, subscriptio
 import { WorkspaceShell } from './WorkspaceShell'
 import { LoginPage } from './LoginPage'
 import { FeedbackDelivery } from './FeedbackDelivery'
+import { ScreenshotPicker } from './ScreenshotPicker'
+import { MarkdownPreview } from './MarkdownPreview'
 import { widthsKey, expandedKey } from './task-tree-view'
 import { getWorkspaceTheme, parseTheme, resolveTheme, themeStorageKey } from './workspace-theme.ts'
 import type { ThemePreference } from './workspace-theme.ts'
@@ -48,9 +50,10 @@ type AppBranding = { workspace_name: string; reference_name: string }
 type RunningVersion = { version: string; running_sha: string; manual_update_available: boolean }
 type Session = { username: string; csrf_token: string }
 type AgentCapabilities = { host_management: boolean; application_agent: boolean; host_diagnostics: boolean }
-type FeedbackInput = { category: string; message: string }
+type FeedbackInput = { category: string; message: string; task_name?: string; version_enabled?: boolean; screenshots?: string[] }
 type Feedback = FeedbackInput & {
   id: number; status: string; github_issue_number: number | null
+  task_name?: string | null; version?: string | null; version_enabled?: boolean
   created_at?: string | null; synced_at?: string | null
   claimed_at?: string | null; development_started_at?: string | null
   development_finished_at?: string | null; development_submitted_at?: string | null
@@ -76,6 +79,15 @@ const feedbackStatus: Record<string, { label: string; color: string }> = {
   legacy_migration_record: { label: '历史记录', color: 'default' },
   blocked: { label: '受阻', color: 'error' },
 }
+function nextTaskVersion(version?: string | null) {
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version ?? '')
+  return match ? `${match[1]}.${match[2]}.${Number(match[3]) + 1}` : null
+}
+
+function plainMarkdownSnippet(value: string) {
+  return value.replace(/```[\s\S]*?```/g, ' ').replace(/[#>*_`]/g, ' ').replace(/\s+/g, ' ').trim()
+}
+
 function FeedbackStatus({ row }: { row: Feedback }) {
   const state = row.legacy ? 'legacy_migration_record' : row.delivery?.release_acceptance?.decision === 'accepted' ? 'accepted' : row.delivery?.release_acceptance?.decision === 'rejected' ? 'blocked' : row.overall_status ?? (row.status === 'synced' ? 'awaiting_claim' : 'pending_sync')
   const info = feedbackStatus[state] ?? { label: '状态未记录', color: 'default' }
@@ -117,7 +129,7 @@ type NetworkSnapshot = {
   accepted?:boolean
   ticket?:string
 }
-const githubIssues = basePreview ? 'https://github.com/layho/web-app-init-base-env/issues' : 'https://github.com/example/web-app/issues'
+const githubIssues = null
 
 function safeForgeUrl(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
@@ -219,6 +231,10 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [loadingOperations, setLoadingOperations] = useState<'releases' | 'logs' | 'tasks' | 'notifications' | 'network' | 'project' | null>(null)
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
   const [form] = Form.useForm<FeedbackInput>()
+  const feedbackCategory = Form.useWatch('category', form)
+  const feedbackVersionEnabled = Form.useWatch('version_enabled', form) ?? true
+  const feedbackMessage = Form.useWatch('message', form)
+  const autoTaskVersion = nextTaskVersion(runningVersion?.version)
 
   useEffect(() => {
     api<Session>('/api/session')
@@ -414,7 +430,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
 
   function openFeedbackDraft(row?:Feedback) {
     setDraftId(row?.id??null)
-    form.setFieldsValue({category:row?.category??'suggestion',message:row?.message??''})
+    form.setFieldsValue({category:row?.category??'suggestion',message:row?.message??'',task_name:row?.task_name??'',version_enabled:row?.version_enabled??true,screenshots:[]})
     setFeedbackOpen(true)
   }
   async function saveFeedback(values:FeedbackInput, draft:boolean) {
@@ -424,8 +440,9 @@ function App({preference,onThemeChange}:AppearanceProps) {
       const path=draft ? (draftId===null?'/api/v1/feedback/drafts':'/api/v1/feedback/drafts/'+draftId)
         : (draftId===null?'/api/v1/feedback':'/api/v1/feedback/drafts/'+draftId+'/submit')
       const result=await api<Pick<Feedback,'id'|'status'>>(path,{method:draft&&draftId!==null?'PUT':'POST',body:JSON.stringify(values)},session.csrf_token)
+      const submittedName=String(values.task_name??'').trim()
       form.resetFields();setDraftId(null);setFeedbackOpen(false)
-      setNotice({type:'success',text:draft?'草稿已保存，不会同步到代码平台。':`需求 #${result.id} 已提交，等待同步到 Gitea。`})
+      setNotice({type:'success',text:draft?'草稿已保存，不会同步到代码平台。':`需求${submittedName?`「${submittedName}」`:''}已提交，等待同步到 Gitea。`})
       await loadFeedback()
     }catch(error){showError(error)}finally{setBusy(false)}
   }
@@ -861,10 +878,14 @@ function App({preference,onThemeChange}:AppearanceProps) {
             <Typography.Paragraph type="secondary">一条反馈、一条交付链。点击详情查看提交 → 领取 → 开发 → 测试 → 合并 → 部署 → 验收的真实证据和任务执行状态。</Typography.Paragraph>
             <Space style={{marginBottom:12}}><Select value={feedbackFilter} onChange={setFeedbackFilter} options={[{value:'all',label:'全部需求'},{value:'draft',label:'草稿'},{value:'submitted',label:'已提交'}]}/></Space>
             <Table<Feedback> rowKey="id" size="small" dataSource={records.filter(row=>feedbackFilter==='all'||(feedbackFilter==='draft'?row.status==='draft':row.status!=='draft'))} loading={feedbackLoading}
-              scroll={{ x: 1050 }} pagination={{ pageSize: 15, showSizeChanger: true }} columns={[
-                { title: '编号', dataIndex: 'id', width: 80, render: (id: number) => '#' + id },
-                { title: '反馈内容', dataIndex: 'message', ellipsis: true, render: (message: string, row) =>
-                  <Button type="link" style={{ padding: 0, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', textAlign: 'left', display: 'block' }} onClick={() => row.status==='draft'?openFeedbackDraft(row):setSelectedFeedbackId(row.id)}>{message}</Button> },
+              scroll={{ x: 1200 }} pagination={{ pageSize: 15, showSizeChanger: true }} columns={[
+                { title: '任务名称', key: 'task', width: 240, render: (_, row) =>
+                  <Space direction="vertical" size={2}>
+                    <Button type="link" style={{ padding: 0, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', textAlign: 'left', display: 'block', fontWeight: 600 }} onClick={() => row.status==='draft'?openFeedbackDraft(row):setSelectedFeedbackId(row.id)}>{row.task_name || '未命名任务'}</Button>
+                    <Space size={4}><Tag color={row.version?'blue':'default'}>{row.version ? 'V'+row.version : '临时任务'}</Tag><Typography.Text type="secondary" style={{fontSize:12}}>#{row.id}</Typography.Text></Space>
+                  </Space> },
+                { title: '需求内容', dataIndex: 'message', ellipsis: true, render: (message: string, row) =>
+                  <Typography.Text style={{whiteSpace:'normal'}}>{plainMarkdownSnippet(message).slice(0,120)}</Typography.Text> },
                 { title: '当前交付阶段', key: 'phase', width: 190, render: (_, row) =>
                   <Space direction="vertical" size={0}><FeedbackStatus row={row} /><Typography.Text type="secondary" style={{fontSize:12}}>{
                     row.phase_text ?? (
@@ -894,8 +915,8 @@ function App({preference,onThemeChange}:AppearanceProps) {
                   row.status==='draft'?<Button type="link" onClick={()=>openFeedbackDraft(row)}>编辑草稿</Button>:<Button type="link" onClick={() => setSelectedFeedbackId(row.id)}>查看链路</Button> },
               ]} />
           </Card>
-          <Modal title={draftId===null?"提交需求":"编辑需求草稿"} open={feedbackOpen} onCancel={() => { if (!busy) setFeedbackOpen(false) }} footer={null} width="min(460px,100vw)">
-            <Form form={form} layout="vertical" onFinish={values=>void saveFeedback(values,false)} initialValues={{ category: 'suggestion' }}>
+          <Modal title={draftId===null?"提交需求":"编辑需求草稿"} open={feedbackOpen} onCancel={() => { if (!busy) setFeedbackOpen(false) }} footer={null} width="min(560px,100vw)">
+            <Form form={form} layout="vertical" onFinish={values=>void saveFeedback(values,false)} initialValues={{ category: 'suggestion', version_enabled: true, screenshots: [] }}>
               <Form.Item name="category" label="类型" rules={[{ required: true }]}>
                 <Select options={[
                   { label: '需求 / 建议', value: 'suggestion' },
@@ -903,22 +924,40 @@ function App({preference,onThemeChange}:AppearanceProps) {
                   { label: '验收意见', value: 'acceptance' },
                 ]} />
               </Form.Item>
-              <Form.Item name="message" label="详细说明" rules={[{ required: true, whitespace: true, min: 5, max: 2000 }]}>
-                <Input.TextArea rows={6} maxLength={2000} showCount placeholder="描述操作步骤、实际结果与预期效果，请勿填写密码或密钥" />
+              <Form.Item name="task_name" label="任务名称" rules={feedbackCategory==='acceptance'?[]:[{ required: true, whitespace: true, message: '请输入便于识别的任务名称' }, { max: 160 }]}>
+                <Input maxLength={160} showCount placeholder="例如：开发任务页增加任务名称与版本分流；后续任务/PR 均显示该名称" />
+              </Form.Item>
+              <Form.Item name="version_enabled" label="版本号" valuePropName="checked" tooltip="启用后按当前运行版本自动生成下一小版本；关闭后归入「临时任务」">
+                <Switch checkedChildren="启用版本号" unCheckedChildren="临时任务" />
+              </Form.Item>
+              {feedbackVersionEnabled ? <Form.Item label="自动版本">
+                <Space wrap><Tag color="blue">{autoTaskVersion ? 'V'+autoTaskVersion : '提交时按当前运行版本生成'}</Tag><Typography.Text type="secondary">当前运行版本 {runningVersion?.version ? 'v'+runningVersion.version : '读取中'}，提交时服务端再次核对</Typography.Text></Space>
+              </Form.Item> : <Alert type="info" showIcon message="临时任务" description="不启用版本号：该需求会归入「临时任务」分组，后续任务与 PR 使用任务名称显示。" />}
+              <Tabs items={[
+                { key: 'edit', label: '编辑 Markdown', children: <Form.Item name="message" label="需求内容（支持 Markdown）" rules={[{ required: true, whitespace: true, min: 5, max: 12000 }]}>
+                  <Input.TextArea rows={8} maxLength={12000} showCount placeholder="支持 Markdown：# 标题、**加粗**、- 列表、`代码`、[链接](https://...)；图片请通过下方附件上传，请勿填写密码或密钥" />
+                </Form.Item> },
+                { key: 'preview', label: '预览', children: <Card size="small"><MarkdownPreview text={String(feedbackMessage ?? '')} /></Card> },
+              ]} />
+              <Form.Item name="screenshots" label="图片附件（最多9张，正式提交时保存）">
+                <ScreenshotPicker />
               </Form.Item>
               <Space style={{ display: 'flex', justifyContent: 'flex-end' }}>
                 <Button disabled={busy} onClick={() => setFeedbackOpen(false)}>取消</Button>
-                <Button disabled={busy} onClick={()=>void saveFeedback({category:form.getFieldValue('category')??'suggestion',message:form.getFieldValue('message')??''},true)}>保存草稿</Button>
+                <Button disabled={busy} onClick={()=>void saveFeedback(form.getFieldsValue(),true)}>保存草稿</Button>
                 <Button type="primary" htmlType="submit" loading={busy}>提交需求</Button>
               </Space>
             </Form>
           </Modal>
-          <Drawer width="min(460px,100vw)" title={selectedFeedback ? '反馈 #' + selectedFeedback.id : '反馈详情'}
+          <Drawer width="min(520px,100vw)" title={selectedFeedback ? (selectedFeedback.task_name || '未命名任务') + ' · #' + selectedFeedback.id : '反馈详情'}
             open={selectedFeedbackId !== null} onClose={() => setSelectedFeedbackId(null)}
             extra={<Button loading={feedbackLoading} onClick={() => void loadFeedback()}>刷新状态</Button>}>
             {selectedFeedback ? <Space direction="vertical" size="middle" style={{ width: '100%' }}>
               <FeedbackDelivery delivery={selectedFeedback.delivery} issueBase={issueCollection(selectedFeedback.issue_url) ?? (basePreview ? null : githubIssues)} />
+              <Card size="small" title="需求内容（Markdown）"><MarkdownPreview text={selectedFeedback.message} /></Card>
               <Descriptions bordered size="small" column={1} items={[
+                { key: 'task', label: '任务名称', children: selectedFeedback.task_name || '未命名任务' },
+                { key: 'version', label: '版本', children: selectedFeedback.version ? 'V'+selectedFeedback.version : '临时任务' },
                 { key: 'category', label: '反馈类别', children: feedbackLabels[selectedFeedback.category] ?? selectedFeedback.category },
                 { key: 'created', label: '提交时间', children: feedbackDate(selectedFeedback.created_at) },
                 { key: 'synced', label: '同步时间', children: feedbackDate(selectedFeedback.synced_at) },

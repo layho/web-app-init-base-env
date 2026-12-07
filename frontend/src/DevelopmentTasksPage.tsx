@@ -269,7 +269,7 @@ function PRTrackingPage({data, tasks, onRefresh, cooling, onReleaseDraft, onRequ
           return <Alert showIcon type={detail.matched ? 'info' : 'warning'} message={detail.label}
             description={<Flex vertical gap={4}>
               <Typography.Text>{detail.hint}</Typography.Text>
-              <Typography.Text type="secondary">来源：{selected.test.receipt_diagnostic?.source === 'gitea_exact_candidate' ? 'Gitea Actions 精确候选' : selected.test.receipt_diagnostic?.source === 'github_raw_statuses' ? 'GitHub 原始状态' : '未记录'}；时间：{formatDate(selected.test.receipt_diagnostic?.at ?? null)}。仅诊断，不触发部署。</Typography.Text>
+              <Typography.Text type="secondary">来源：{selected.test.receipt_diagnostic?.source === 'gitea_exact_candidate' ? 'Gitea Actions 精确候选' : selected.test.receipt_diagnostic?.source === 'github_raw_statuses' ? 'Gitea 状态' : '未记录'}；时间：{formatDate(selected.test.receipt_diagnostic?.at ?? null)}。仅诊断，不触发部署。</Typography.Text>
               <Space><Button size="small" disabled={cooling} onClick={onRefresh}>立即同步</Button><Typography.Link href={selected.url} target="_blank" rel="noreferrer">核对 PR</Typography.Link></Space>
             </Flex>} />
         })()}
