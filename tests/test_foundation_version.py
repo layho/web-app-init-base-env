@@ -117,3 +117,17 @@ def test_foundation_v018_release_or_downstream_provenance():
     assert "Projects/app-init" in json.dumps(entry, ensure_ascii=False)
     assert "调度器" in json.dumps(entry, ensure_ascii=False)
     assert len(entry["validation_steps"]) >= 2
+
+
+def test_forge_gitea_reads_through_shared_client(monkeypatch):
+    from app import release_acceptance
+    monkeypatch.setattr(release_acceptance, "forge_provider", lambda: "gitea")
+    calls = []
+    def fake(path, data=None, *, consumer="delivery"):
+        calls.append(path)
+        if path.endswith("/branches/main"):
+            return {"commit": {"id": "e" * 40}}
+        return {"content": base64.b64encode(b'[{"version":"0.8.0"}]').decode()}
+    monkeypatch.setattr(release_acceptance, "github", fake)
+    assert fv.fetch_latest() == {"version": "0.8.0", "sha": "e" * 40}
+    assert calls[0].startswith("/repos/layho/web-app-init-base-env/branches/main")

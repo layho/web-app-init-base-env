@@ -64,12 +64,40 @@ def get_json(url):
         return json.loads(raw)
 
 
-def fetch_latest():
-    sha = get_json(f"{API}/branches/main")["commit"]["sha"]
+def _forge_aware():
+    from app import release_acceptance
+    return release_acceptance.forge_provider() == "gitea"
+
+
+def _forge_branch_main():
+    from app import release_acceptance
+    row = release_acceptance.github("/repos/" + REPOSITORY + "/branches/main", consumer="upgrade")
+    commit = row["commit"]
+    sha = commit.get("sha") or commit.get("id")
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("Invalid main commit")
-    content = get_json(f"{API}/contents/app/release_notes.json?ref={sha}")["content"]
-    version = json.loads(base64.b64decode(content))[0]["version"]
+    return sha
+
+
+def _forge_release_notes(sha):
+    from app import release_acceptance
+    row = release_acceptance.github(
+        "/repos/" + REPOSITORY + "/contents/app/release_notes.json?ref=" + sha,
+        consumer="upgrade")
+    content = row["content"]
+    return json.loads(base64.b64decode(content))
+
+
+def fetch_latest():
+    if _forge_aware():
+        sha = _forge_branch_main()
+        version = _forge_release_notes(sha)[0]["version"]
+    else:
+        sha = get_json(f"{API}/branches/main")["commit"]["sha"]
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise ValueError("Invalid main commit")
+        content = get_json(f"{API}/contents/app/release_notes.json?ref={sha}")["content"]
+        version = json.loads(base64.b64decode(content))[0]["version"]
     result = version_info(version, sha)
     if result is None:
         raise ValueError("Invalid official version")
@@ -79,8 +107,14 @@ def fetch_latest():
 def fetch_latest_via_git():
     # Independent of the unauthenticated REST rate limit. Never pull the
     # application checkout, use private credentials, or accept preview.
+    git_url = GIT_URL
+    if _forge_aware():
+        from app import release_acceptance
+        root = release_acceptance.forge_base()
+        root = root[:-len("/api/v1")] if root.endswith("/api/v1") else root
+        git_url = root.rstrip("/") + "/" + REPOSITORY + ".git"
     result = subprocess.run(
-        ["git", "-c", "credential.helper=", "ls-remote", "--refs", GIT_URL, "refs/heads/main"],
+        ["git", "-c", "credential.helper=", "ls-remote", "--refs", git_url, "refs/heads/main"],
         cwd=ROOT, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
         capture_output=True, text=True, timeout=6, check=True,
     )
@@ -88,7 +122,10 @@ def fetch_latest_via_git():
     if len(fields) != 2 or fields[1] != "refs/heads/main" or not re.fullmatch(r"[0-9a-f]{40}", fields[0]):
         raise ValueError("Invalid Git main reference")
     sha = fields[0]
-    notes = get_json(f"{RAW}/{sha}/app/release_notes.json")
+    if _forge_aware():
+        notes = _forge_release_notes(sha)
+    else:
+        notes = get_json(f"{RAW}/{sha}/app/release_notes.json")
     version = version_info(notes[0]["version"], sha)
     if version is None:
         raise ValueError("Invalid official version")
@@ -125,7 +162,7 @@ def latest_status(force=False):
             _cache.update(last_attempt=now, attempted_at=datetime.now(timezone.utc).isoformat())
             try:
                 latest = fetch_latest()
-                source = "github_api"
+                source = "gitea_api" if _forge_aware() else "github_api"
             except FAILURES as primary:
                 try:
                     latest = fetch_latest_via_git()
