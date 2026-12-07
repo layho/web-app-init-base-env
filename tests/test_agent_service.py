@@ -1230,7 +1230,9 @@ def test_project_forge_gitea_api_translates_gh_style_calls(monkeypatch):
     class Reply:
         def __enter__(self): return self
         def __exit__(self, *args): return False
-        def read(self, *args): return json_module.dumps([{"number": 1}]).encode()
+        def read(self, *args):
+            return json_module.dumps([{"number": 1,
+                "head": {"ref": "task/x", "repo": {"full_name": "layho/demo"}}}]).encode()
     class Opener:
         def open(self, request, timeout=None):
             seen["url"] = request.full_url
@@ -1239,7 +1241,7 @@ def test_project_forge_gitea_api_translates_gh_style_calls(monkeypatch):
             return Reply()
     monkeypatch.setattr(project_module, "build_opener", lambda *a: Opener(), raising=False)
     rows = forge.find("task/x")
-    assert rows == {"number": 1}
+    assert rows["number"] == 1
     assert seen["url"] == ("http://127.0.0.1:3000/api/v1/repos/layho/demo/pulls"
                            "?state=open&head=layho%3Atask%2Fx")
     assert seen["method"] == "GET"
@@ -1393,3 +1395,53 @@ def test_trial_removal_checks_running_work_and_keeps_other_registrations(service
                 action="use_gitea")["kind"] == "gitea"
     recorded = next(row for row in call("pool")["sources"] if row["project"] == "base")
     assert recorded["kind"] == "gitea" and recorded["location"] == "layho/web-app-init-base-env"
+
+
+def test_quota_reset_sets_backoff_and_recovery_resumes_original_session(service):
+    import sqlite3
+    import time
+
+    call, tokens, original = provision_recovery(service)
+    socket = service[4]
+    session = "22222222-2222-2222-2222-222222222222"
+    fence = {key: original[key] for key in ("id", "generation", "lease")}
+    call("execution/heartbeat", token=tokens["first"], **fence, session=session)
+    now = int(time.time())
+    reset = now + 1800
+    call("execution/quota", token=tokens["first"],
+         windows=[{"used_percent": 100, "window_minutes": 300, "resets_at": reset}])
+    assert call("execution/defer", token=tokens["first"], **fence, reason="provider_quota") == {"state": "pending"}
+    with sqlite3.connect(socket.parent / "state/state.sqlite3") as db:
+        until = db.execute(
+            "SELECT until_epoch FROM executor_account_cooldowns WHERE account='shared'").fetchone()[0]
+    assert now + 1700 <= until <= reset, until
+    assert ipc(socket, "/v1/execution/claim", token=tokens["sibling"], data={}) == {
+        "assignment": None, "reason": "account_cooldown"}
+    # Provider reports recovered quota: pending deferrals must be released before
+    # the earlier reset estimate expires, and the same agent resumes its session.
+    call("execution/quota", token=tokens["first"],
+         windows=[{"used_percent": 12, "window_minutes": 300, "resets_at": now + 3600}])
+    resumed = ipc(socket, "/v1/execution/claim", token=tokens["first"], data={})["assignment"]
+    assert resumed["id"] == original["id"]
+    assert resumed["generation"] == original["generation"] + 1
+    assert resumed["recovered_from"] == "provider_quota"
+    assert resumed["session"] == session
+
+
+def test_quota_backoff_is_bounded_for_far_future_reset(service):
+    import sqlite3
+    import time
+
+    from deploy.agent_service.execution import QUOTA_MAX_BACKOFF_SECONDS
+
+    call, tokens, original = provision_recovery(service)
+    socket = service[4]
+    fence = {key: original[key] for key in ("id", "generation", "lease")}
+    now = int(time.time())
+    call("execution/quota", token=tokens["first"],
+         windows=[{"used_percent": 100, "window_minutes": 10080, "resets_at": now + 30 * 86400}])
+    assert call("execution/defer", token=tokens["first"], **fence, reason="provider_quota") == {"state": "pending"}
+    with sqlite3.connect(socket.parent / "state/state.sqlite3") as db:
+        until = db.execute(
+            "SELECT until_epoch FROM executor_account_cooldowns WHERE account='shared'").fetchone()[0]
+    assert until <= now + QUOTA_MAX_BACKOFF_SECONDS + 5

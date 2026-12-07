@@ -83,6 +83,26 @@ CREATE UNIQUE INDEX IF NOT EXISTS executor_per_agent
 LEASE_SECONDS = 60
 MAX_INTERRUPTION_ATTEMPTS = 3
 QUOTA_BACKOFF_SECONDS = 900
+QUOTA_MIN_BACKOFF_SECONDS = 60
+QUOTA_MAX_BACKOFF_SECONDS = 6 * 3600
+
+
+def _known_quota_reset(db, account, now):
+    """Earliest provider reset that can actually end the exhausted window."""
+    row = db.execute("SELECT windows FROM executor_account_quota WHERE account=?", (account,)).fetchone()
+    if row is None or not row["windows"]:
+        return None
+    try:
+        windows = json.loads(row["windows"])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(windows, list):
+        return None
+    resets = [item.get("resets_at") for item in windows
+              if isinstance(item, dict) and type(item.get("used_percent")) in (int, float)
+              and item["used_percent"] >= 100 and type(item.get("resets_at")) is int
+              and item["resets_at"] > now]
+    return min(resets) if resets else None
 PREFERRED_AGENT_GRACE = 60
 OPERATOR_STOPS = {"operator_paused", "operator_cancelled"}
 REPAIRABLE = {"pytest-failed", "compile-failed", "frontend-failed"}
@@ -405,11 +425,17 @@ def defer(db, principal, job, generation, token, reason):
         raise ServiceError(400, "invalid deferral reason")
     row = active(db, principal, job, generation, token)
     if reason == "provider_quota":
+        now = int(time.time())
+        agent = db.execute("SELECT account FROM agents WHERE id=?", (principal.agent,)).fetchone()
+        account = agent["account"] if agent is not None else None
+        reset = _known_quota_reset(db, account, now) if account else None
+        until = reset if reset is not None else now + QUOTA_BACKOFF_SECONDS
+        until = max(now + QUOTA_MIN_BACKOFF_SECONDS, min(until, now + QUOTA_MAX_BACKOFF_SECONDS))
         db.execute(
             """INSERT INTO executor_account_cooldowns (account, until_epoch)
                SELECT account, ? FROM agents WHERE id=?
                ON CONFLICT(account) DO UPDATE SET until_epoch=MAX(until_epoch, excluded.until_epoch)""",
-            (int(time.time()) + QUOTA_BACKOFF_SECONDS, principal.agent),
+            (until, principal.agent),
         )
     state = requeue(db, row, reason)
     if state == "pending" and reason == "local_regression":
@@ -449,9 +475,15 @@ def report_quota(db, principal, windows):
     exhausted_until = max((item["resets_at"] for item in clean
                            if item["used_percent"] >= 100 and item["resets_at"] > now), default=0)
     if exhausted_until:
+        exhausted_until = min(exhausted_until, now + QUOTA_MAX_BACKOFF_SECONDS)
         db.execute("""INSERT INTO executor_account_cooldowns VALUES (?, ?)
                    ON CONFLICT(account) DO UPDATE SET until_epoch=MAX(until_epoch, excluded.until_epoch)""",
                    (config["account"], exhausted_until))
+    else:
+        # Quota observed recovered: release pending quota deferrals immediately
+        # instead of waiting for the previous fixed backoff to expire.
+        db.execute("UPDATE executor_account_cooldowns SET until_epoch=? WHERE account=? AND until_epoch>?",
+                   (now, config["account"], now))
     note_presence(db, principal.agent, now)
     return {"observed": now}
 

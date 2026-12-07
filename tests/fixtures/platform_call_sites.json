@@ -78,6 +78,7 @@
   "result = subprocess.run([\"/bin/chmod\", \"-N\", str(path)], check=False, capture_output=True, text=True, timeout=10)"
  ],
  "deploy/agent_service/project.py": [
+  "proc = subprocess.run(",
   "raw = subprocess.check_output([str(adapter), \"observe\", environment], text=True, timeout=20)",
   "result = subprocess.run([\"/usr/bin/git\", \"-C\", str(checkout), \"merge-base\", \"--is-ancestor\", older, newer],",
   "return subprocess.check_output(",
