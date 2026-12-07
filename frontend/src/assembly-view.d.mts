@@ -52,8 +52,9 @@ export function quietWindow(start: number | null, end: number | null): string
 export function subscriptionRows(payload: {available?: boolean; subscriptions?: unknown; subscription_updates?: string} | null | undefined): {
   state: 'unavailable' | 'unknown' | 'empty' | 'ready'
   rows: SubscriptionRow[]
-  updates: 'unavailable' | 'unsupported' | 'unknown'
+  updates: 'unavailable' | 'unsupported' | 'supported' | 'unknown'
 }
+export function subscriptionUpdateNote(updates: 'unavailable' | 'unsupported' | 'supported' | 'unknown', state: 'unavailable' | 'unknown' | 'empty' | 'ready'): string
 export type ChannelRow = {
   channel: string
   name: string

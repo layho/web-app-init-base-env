@@ -21,7 +21,7 @@ import { HostOpsPage } from './HostOpsPage'
 import { AgentPool, AgentProjectStatus, GitHubBudget } from './AgentPool'
 import { SessionHistory } from './SessionHistory'
 import { ModuleNav } from './ModuleNav'
-import { channelRows, credentialEntry, qualityEvidence, quietWindow, subscriptionRows } from './assembly-view.mjs'
+import { channelRows, credentialEntry, qualityEvidence, quietWindow, subscriptionRows, subscriptionUpdateNote } from './assembly-view.mjs'
 import { WorkspaceShell } from './WorkspaceShell'
 import { LoginPage } from './LoginPage'
 import { FeedbackDelivery } from './FeedbackDelivery'
@@ -773,7 +773,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
               {title:'免打扰', render:(_, row)=>quietWindow(row.quietStart, row.quietEnd)},
               {title:'摘要', dataIndex:'digest', render:(value:boolean|null)=>value===null?'未知':value?'是':'否'},
             ]}/>}
-            <Typography.Paragraph type="secondary" style={{marginTop:12, marginBottom:0}}>{subscriptionRows(notifications).updates === 'unknown' ? '订阅是否可修改：未知。' : '订阅变更未接通。当前传输不能调用公共通知服务的写入接口，本页不提供开关。'}</Typography.Paragraph>
+            <Typography.Paragraph type="secondary" style={{marginTop:12, marginBottom:0}}>{subscriptionUpdateNote(subscriptionRows(notifications).updates, subscriptionRows(notifications).state)}</Typography.Paragraph>
           </Card>}
           <Card title="渠道状态">
             {channels === null && <Alert type={loadingOperations === 'notifications' ? 'info' : 'warning'} showIcon message={loadingOperations === 'notifications' ? '正在读取渠道状态' : '渠道状态未知'} description={loadingOperations === 'notifications' ? undefined : '读取失败。不把未知显示成未配置。'}/>}

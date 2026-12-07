@@ -75,11 +75,24 @@ export function quietWindow(start, end) {
   return `${clock(start)}–${clock(end)}`
 }
 
+export function subscriptionUpdateNote(updates, state) {
+  if (updates === 'unknown') return '订阅是否可修改：未知。'
+  if (updates === 'supported') {
+    return state === 'ready'
+      ? '订阅写入已接通。本页只展示这些记录，不在这里改开关。'
+      : '订阅写入已接通。尚未配置订阅，因此没有可切换的记录。'
+  }
+  return '订阅变更未接通。当前传输不能调用公共通知服务的写入接口，本页不提供开关。'
+}
+
 export function subscriptionRows(payload) {
-  const flagged = payload?.subscription_updates === 'unsupported' ? 'unsupported' : null
-  if (!payload || payload.available === false) return {state: 'unavailable', rows: [], updates: flagged ?? 'unavailable'}
-  if (!Array.isArray(payload.subscriptions)) return {state: 'unknown', rows: [], updates: flagged ?? 'unknown'}
-  const updates = flagged ?? 'unknown'
+  const named = payload?.subscription_updates === 'unsupported' ? 'unsupported'
+    : payload?.subscription_updates === 'supported' ? 'supported' : null
+  if (!payload || payload.available === false) {
+    return {state: 'unavailable', rows: [], updates: named === 'unsupported' ? 'unsupported' : 'unavailable'}
+  }
+  if (!Array.isArray(payload.subscriptions)) return {state: 'unknown', rows: [], updates: named ?? 'unknown'}
+  const updates = named ?? 'unknown'
   const rows = payload.subscriptions.map(row => ({
     event: text(row?.event),
     enabled: typeof row?.enabled === 'boolean' ? row.enabled : null,

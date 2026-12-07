@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {channelRows, credentialEntry, qualityEvidence, quietWindow, sessionPage, subscriptionRows, takeoverView} from './assembly-view.mjs'
+import {channelRows, credentialEntry, qualityEvidence, quietWindow, sessionPage, subscriptionRows, subscriptionUpdateNote, takeoverView} from './assembly-view.mjs'
 
 test('session history pages the real list and refuses a missing payload', () => {
   const sessions = Array.from({length: 9}, (_, index) => ({execution: index + 1, task: '任务 ' + (index + 1), state: 'leased', checkpoints: []}))
@@ -64,6 +64,13 @@ test('subscriptions and channels stay unknown until the payload has the real sha
   assert.equal(held.state, 'empty')
   assert.equal(held.updates, 'unsupported')
   assert.equal(subscriptionRows({available: true}).state, 'unknown')
+  const open = subscriptionRows({available: true, subscription_updates: 'supported', subscriptions: []})
+  assert.equal(open.state, 'empty')
+  assert.equal(open.updates, 'supported')
+  assert.equal(subscriptionUpdateNote('supported', 'empty'), '订阅写入已接通。尚未配置订阅，因此没有可切换的记录。')
+  assert.equal(subscriptionUpdateNote('supported', 'ready'), '订阅写入已接通。本页只展示这些记录，不在这里改开关。')
+  assert.equal(subscriptionUpdateNote('unknown', 'empty'), '订阅是否可修改：未知。')
+  assert.equal(subscriptionUpdateNote('unsupported', 'empty'), '订阅变更未接通。当前传输不能调用公共通知服务的写入接口，本页不提供开关。')
   assert.equal(channelRows({available: false, channels: []}).state, 'unavailable')
   assert.equal(channelRows({available: true}).state, 'unknown')
   const rows = channelRows({available: true, channels: [
