@@ -25,9 +25,21 @@ SHA_KEYS = KEYS - {"schema", "version"}
 OPTIONAL_KEYS = {"features", "features_unavailable"}
 
 
+TRUSTED_ACCEPTANCE_AUTHORS = frozenset(
+    name.strip() for name in os.environ.get("MACCI_TRUSTED_ACCEPTANCE_AUTHORS", "basepreview-web").split(",")
+    if name.strip()
+) | {m.OWNER}
+
+
 def _issue_owner(issue):
-    if (issue.get("user") or {}).get("login") != m.OWNER:
-        return False
+    login = (issue.get("user") or {}).get("login")
+    if login != m.OWNER:
+        # Gitea has no author_association. The acceptance request is created by the
+        # authenticated Preview web process for the owner session; only that
+        # configured service identity is trusted in addition to the owner.
+        if not m.gitea_transport() or login not in TRUSTED_ACCEPTANCE_AUTHORS:
+            return False
+        return True
     # Gitea does not send GitHub's author_association. Transport is not the fixture skip.
     if m.gitea_transport():
         return True

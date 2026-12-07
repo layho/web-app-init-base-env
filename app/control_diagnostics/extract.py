@@ -10,11 +10,9 @@ MAX_ITEMS = 12
 MAX_LINE = 512
 
 SERVICE_IDS = (
-    "macci.runner",
     "macci.preview",
     "macci.publish",
     "macci.receipts",
-    "panel.merge",
 )
 KNOWN_OPERATIONS = frozenset({"host.health", "service.inventory", "agent.snapshot"})
 

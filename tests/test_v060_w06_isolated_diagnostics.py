@@ -283,17 +283,17 @@ class IsolatedDiagnosticsTest(unittest.TestCase):
                 "operation": "service.inventory",
                 "parameters": {},
                 "system": "Linux",
-                "result": [{"service_id": "macci.runner", "state": "running"}],
+                "result": [{"service_id": "macci.preview", "state": "running"}],
             },
             {"idempotency_key": "idem-linux", "subject_id": "tsk_1"},
         )
         states = {row["service_id"]: row for row in linux["body"]["services"]}
         self.assertEqual(set(states), {
-            "macci.runner", "macci.preview", "macci.publish", "macci.receipts", "panel.merge",
+            "macci.preview", "macci.publish", "macci.receipts",
         })
         self.assertTrue(all(row["state"] == "unsupported" for row in states.values()))
         self.assertTrue(all(row["launchctl_invoked"] is False for row in states.values()))
-        self.assertTrue(states["macci.runner"]["claimed_state_rejected"])
+        self.assertTrue(states["macci.preview"]["claimed_state_rejected"])
         self.assertEqual(linux["body"]["dispatch_switch"]["evidence_state"], "missing")
         self.assertIsNone(linux["body"]["dispatch_switch"]["value"])
         unknown_platform = self.service.ingest_observation(
@@ -329,7 +329,7 @@ class IsolatedDiagnosticsTest(unittest.TestCase):
                 "operation": "service.inventory",
                 "parameters": {},
                 "system": "Darwin",
-                "result": [{"service_id": "macci.runner", "state": "running"}],
+                "result": [{"service_id": "macci.preview", "state": "running"}],
             },
             {"idempotency_key": "idem-darwin", "subject_id": "tsk_1"},
         )

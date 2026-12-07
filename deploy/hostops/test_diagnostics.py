@@ -20,13 +20,12 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_inventory_only_returns_known_services(self):
         result = d.subprocess.CompletedProcess([], 0,
-            "PID Status Label\n123 0 com.layho.macci\n- 0 com.layho.macci-preview-merge\n- 1 com.layho.macci-main-publish\n2 0 unrelated.secret\n")
+            "PID Status Label\n123 0 com.layho.macci-preview-merge\n- 0 com.layho.macci-main-publish\n- 1 com.layho.macci-receipt-delivery\n2 0 unrelated.secret\n")
         with patch.object(d.platform, "system", return_value="Darwin"), patch.object(d.subprocess, "run", return_value=result) as run:
             rows = {x["service_id"]: x for x in d.services()}
-        self.assertEqual(rows["macci.runner"]["state"], "running")
-        self.assertEqual(rows["macci.preview"]["state"], "loaded_idle")
-        self.assertEqual(rows["macci.publish"]["state"], "last_exit_failed")
-        self.assertEqual(rows["panel.merge"]["state"], "not_visible")
+        self.assertEqual(rows["macci.preview"]["state"], "running")
+        self.assertEqual(rows["macci.publish"]["state"], "loaded_idle")
+        self.assertEqual(rows["macci.receipts"]["state"], "last_exit_failed")
         self.assertNotIn("unrelated.secret", str(rows))
         self.assertEqual(run.call_args.args[0], ["/bin/launchctl", "list"])
         self.assertEqual(run.call_args.kwargs["timeout"], 5)
@@ -40,11 +39,11 @@ class DiagnosticTests(unittest.TestCase):
         self.assertTrue(all(x["state"] == "unsupported" for x in result["services"]))
 
     def test_malformed_status_is_ignored(self):
-        result = d.subprocess.CompletedProcess([], 0, "- --1 com.layho.macci\n- " + "9"*5000 + " com.layho.macci-preview-merge\n")
+        result = d.subprocess.CompletedProcess([], 0, "- --1 com.layho.macci-preview-merge\n- " + "9"*5000 + " com.layho.macci-main-publish\n")
         with patch.object(d.platform, "system", return_value="Darwin"), patch.object(d.subprocess, "run", return_value=result):
             rows = {x["service_id"]: x for x in d.services()}
-        self.assertEqual(rows["macci.runner"]["state"], "not_visible")
         self.assertEqual(rows["macci.preview"]["state"], "not_visible")
+        self.assertEqual(rows["macci.publish"]["state"], "not_visible")
 
     def test_failure_and_other_os_not_reported_as_healthy(self):
         with patch.object(d.platform, "system", return_value="Darwin"), patch.object(d.subprocess, "run", side_effect=OSError):
