@@ -25,6 +25,11 @@ MIN_PASSWORD = 12
 MAX_PASSWORD = 256
 
 
+def db_auth_enabled():
+    """Explicit opt-in switch; the file/environment path stays the default."""
+    return os.getenv("APP_ADMIN_DB_AUTH", "").strip() == "1"
+
+
 class CredentialError(RuntimeError):
     """Explicit credential failure; the caller must fail closed."""
 

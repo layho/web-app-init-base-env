@@ -10,7 +10,7 @@ from fastapi import HTTPException, Request, Response
 from sqlalchemy import select, delete
 from sqlalchemy.orm import Session
 from .models import AdminSession, utcnow
-from . import admin_settings
+from . import admin_credentials, admin_settings
 
 COOKIE_NAME = "webapp_session"
 TTL_HOURS = 12
@@ -98,9 +98,12 @@ def require_origin(request: Request):
 def login(request: Request, response: Response, db: Session, username: str, password: str):
     require_origin(request)
     expected_user = os.getenv("APP_ADMIN_USERNAME", "admin")
-    encoded = admin_settings.effective_password_hash() or os.getenv("APP_ADMIN_PASSWORD_HASH", "")
-    if not encoded:
-        raise HTTPException(503, "Admin password hash not configured")
+    database_auth = admin_credentials.db_auth_enabled()
+    encoded = ""
+    if not database_auth:
+        encoded = admin_settings.effective_password_hash() or os.getenv("APP_ADMIN_PASSWORD_HASH", "")
+        if not encoded:
+            raise HTTPException(503, "Admin password hash not configured")
     # The ASGI server determines the client using its trusted proxy settings.
     client = request.client.host if request.client else None
     attempt = object()
@@ -116,9 +119,16 @@ def login(request: Request, response: Response, db: Session, username: str, pass
 
     failed = False
     try:
-        user_ok = hmac.compare_digest(username.encode(), expected_user.encode())
-        password_ok = check_password(password, encoded)
-        failed = not (user_ok and password_ok)
+        if database_auth:
+            try:
+                failed = not admin_credentials.authenticate(db, username, password)
+            except admin_credentials.CredentialError:
+                failed = True
+                raise HTTPException(503, "Administrator credential store is unavailable") from None
+        else:
+            user_ok = hmac.compare_digest(username.encode(), expected_user.encode())
+            password_ok = check_password(password, encoded)
+            failed = not (user_ok and password_ok)
     finally:
         with _login_lock:
             if failed:
@@ -207,6 +217,20 @@ def change_password(request: Request, db: Session, old_password: str, new_passwo
     authorize_session(request, db)
     if len(new_password) < 12 or len(new_password) > 256:
         raise HTTPException(422, "新密码长度须为 12–256 个字符")
+    if admin_credentials.db_auth_enabled():
+        if hmac.compare_digest(old_password, new_password):
+            raise HTTPException(422, "新密码不能与当前密码相同")
+        try:
+            admin_credentials.change_password(db, old_password, new_password)
+        except admin_credentials.CredentialError as error:
+            message = str(error)
+            if "does not match" in message:
+                raise HTTPException(403, "当前密码错误") from None
+            raise HTTPException(503, "凭据库不可用，旧密码保持有效") from None
+        # The rotation and the old-session revocation share one transaction.
+        db.execute(delete(AdminSession))
+        db.commit()
+        return {"changed": True, "sessions_revoked": True}
     current = admin_settings.read()
     encoded = current["password_hash"] or os.getenv("APP_ADMIN_PASSWORD_HASH", "")
     if not encoded or not check_password(old_password, encoded):
