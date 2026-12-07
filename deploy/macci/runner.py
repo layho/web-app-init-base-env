@@ -90,7 +90,174 @@ def github_git_ssh():
     return "ssh -o BatchMode=yes -o HostName=ssh.github.com -o Port=443 -o " + tunnel
 
 
+_LOOPBACK_ORIGIN = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})\Z")
+
+
+def forge_target():
+    """Unset keeps GitHub. Gitea is only an explicit IPv4 loopback origin."""
+    raw = os.environ.get("MACCI_FORGE_API", "")
+    if raw == "":
+        return "github", "https://api.github.com"
+    match = _LOOPBACK_ORIGIN.fullmatch(raw)
+    if match is None or not 1 <= int(match.group(1)) <= 65535:
+        raise ValueError("MacCI forge API must be GitHub or an explicit IPv4 loopback origin")
+    return "gitea", raw + "/api/v1"
+
+
+_GITEA_PAGE_CAP = 50
+
+
+class _GiteaPage(list):
+    """A Gitea list plus the server's X-Total-Count. A short page can still be partial."""
+
+    __slots__ = ("total",)
+
+    def __init__(self, items, total):
+        super().__init__(items)
+        self.total = total
+
+
+def list_page_size():
+    """GitHub pages hold 100. This Gitea caps a page at 50 and will not say so."""
+    return _GITEA_PAGE_CAP if forge_target()[0] == "gitea" else 100
+
+
+def page_complete(batch, seen, requested):
+    """A full requested page is not the end when the server reported a larger total."""
+    if not isinstance(batch, list):
+        raise ValueError("Invalid GitHub list")
+    total = getattr(batch, "total", None)
+    if isinstance(total, int):
+        return seen >= total
+    return len(batch) < requested
+
+
+def order_created(path, rows):
+    """Gitea ignores GitHub sort=created. Restore that order after the full read."""
+    if forge_target()[0] != "gitea" or not isinstance(path, str) or "?" not in path:
+        return rows
+    query = {}
+    for piece in path.split("?", 1)[1].split("&"):
+        key, sep, value = piece.partition("=")
+        if sep == "=" and key not in query:
+            query[key] = value
+    if query.get("sort") != "created" or query.get("direction") not in {"asc", "desc"}:
+        return rows
+    stamped = []
+    for row in rows:
+        created = row.get("created_at") if isinstance(row, dict) else None
+        if not isinstance(created, str) or created == "":
+            raise ValueError("Invalid Gitea list order")
+        stamped.append((created, row))
+    stamped.sort(key=lambda item: item[0], reverse=query["direction"] == "desc")
+    return [row for _, row in stamped]
+
+
+def _gitea_query(query, pulls):
+    kept = []
+    direction = None
+    created_sort = False
+    for piece in query.split("&"):
+        if piece == "":
+            continue
+        key, sep, value = piece.partition("=")
+        if sep != "=":
+            raise ValueError("invalid Gitea path")
+        if key == "per_page":
+            key = "limit"
+        if key == "limit":
+            if not value.isdigit() or int(value) < 1:
+                raise ValueError("invalid Gitea path")
+            kept.append("limit=" + str(min(int(value), _GITEA_PAGE_CAP)))
+            continue
+        if key == "direction":
+            if value not in {"asc", "desc"}:
+                raise ValueError("invalid Gitea path")
+            direction = value
+            continue
+        if key == "sort" and value == "created":
+            created_sort = True
+            continue
+        if key == "base" and pulls:
+            # Gitea filters pull lists with base_branch. base is ignored.
+            if not re.fullmatch(r"[A-Za-z0-9_./-]{1,200}", value):
+                raise ValueError("invalid Gitea path")
+            kept.append("base_branch=" + value)
+            continue
+        kept.append(piece)
+    # Pull lists understand sort=oldest. Issue lists do not, so callers also reorder.
+    if created_sort and direction == "asc":
+        kept.append("sort=oldest")
+    return "&".join(kept)
+
+
+def _gitea_path(path):
+    """Keep a same-origin /repos path. A compare ref may contain three dots."""
+    if not isinstance(path, str) or "://" in path or not path.startswith("/repos/") or "\\" in path:
+        raise ValueError("invalid Gitea path")
+    bare, separator, query = path.partition("?")
+    parts = bare.split("/")
+    if parts[0] != "" or any(part in {"", ".", ".."} for part in parts[1:]):
+        raise ValueError("invalid Gitea path")
+    if separator:
+        query = _gitea_query(query, bare.endswith("/pulls"))
+    return bare + separator + query
+
+
+def gitea_api(token, origin, path, data=None, method=None):
+    """Call loopback Gitea with the token header and with proxying disabled.
+
+    A successful merge answers 200 with an empty body. That is None, not an error.
+    """
+    if origin != forge_target()[1]:
+        raise ValueError("invalid Gitea path")
+    request = Request(
+        origin + _gitea_path(path),
+        data=None if data is None else json.dumps(data).encode(),
+        method="POST" if method is None and data is not None else (method or "GET"),
+        headers={"Authorization": "token " + token, "Accept": "application/json",
+                 "Content-Type": "application/json", "User-Agent": "macmini-pr-tests"})
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    with opener.open(request, timeout=20) as response:
+        encoded = response.read(2_000_001)
+        headers = getattr(response, "headers", None)
+        total_header = headers.get("X-Total-Count") if headers is not None else None
+    if len(encoded) > 2_000_000:
+        raise ValueError("Gitea response is too large")
+    if not encoded.strip():
+        return None
+    parsed = json.loads(encoded)
+    if isinstance(parsed, list) and isinstance(total_header, str) and total_header.isdigit():
+        return _GiteaPage(parsed, int(total_header))
+    return parsed
+
+
+def merge_pull(token, repo, number):
+    """Merge one pull through the forge's own merge route."""
+    if (not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}", repo)
+            or any(part in {".", ".."} for part in repo.split("/"))):
+        raise ValueError("invalid repository")
+    if type(number) is not int or number <= 0:
+        raise ValueError("invalid pull")
+    kind, origin = forge_target()
+    path = f"/repos/{repo}/pulls/{number}/merge"
+    if kind == "gitea":
+        # Gitea 28.4.0 accepts the JSON field "do", not the Go name.
+        return gitea_api(token, origin, path, {"do": "merge"}, "POST")
+    request = Request("https://api.github.com" + path, data=json.dumps({"merge_method": "merge"}).encode(),
+                      method="PUT", headers={"Authorization": "Bearer " + token,
+                                             "Accept": "application/vnd.github+json",
+                                             "Content-Type": "application/json",
+                                             "User-Agent": "macmini-pr-tests"})
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    with github_open(request, lambda outbound: opener.open(outbound, timeout=30)) as response:
+        return json.load(response)
+
+
 def api(token, path, data=None):
+    kind, origin = forge_target()
+    if kind == "gitea":
+        return gitea_api(token, origin, path, data)
     url = 'https://api.github.com' + path
     headers = {'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json',
                'Content-Type': 'application/json', 'User-Agent': 'macmini-pr-tests'}
@@ -209,7 +376,7 @@ def current_candidate(token, repo, pr):
         return None
     head = pr['head']['sha']
     branch = pr['base']['ref']
-    base = api(token, f'/repos/{repo}/branches/{branch}')['commit']['sha']
+    base = branch_commit_sha(api(token, f'/repos/{repo}/branches/{branch}'))
     merge = pr.get('merge_commit_sha')
     if not all(SHA.fullmatch(str(x)) for x in (base, merge)):
         return None
@@ -228,6 +395,26 @@ def description(base, merge=None, result='pending'):
     return f'base={base} merge={merge or "unknown"} {result}'
 
 
+def commit_status_state(row):
+    """GitHub returns state. Gitea 28.4.0 returns that same value as status."""
+    if not isinstance(row, dict):
+        return None
+    if "state" in row:
+        return row.get("state")
+    return row.get("status")
+
+
+def branch_commit_sha(branch):
+    """GitHub branch commits use sha. Gitea 28.4.0 uses id."""
+    commit = branch["commit"] if isinstance(branch, dict) else None
+    if isinstance(commit, dict):
+        if "sha" in commit:
+            return commit["sha"]
+        if isinstance(commit.get("id"), str):
+            return commit["id"]
+    raise KeyError("sha")
+
+
 def completed(statuses, base, merge=None):
     """Never let one temporary merge-ref fetch failure permanently block a PR.
 
@@ -240,13 +427,13 @@ def completed(statuses, base, merge=None):
     if not matching:
         return False
     latest = matching[0]
-    if latest.get('state') not in {'success', 'failure', 'error'}:
+    if commit_status_state(latest) not in {'success', 'failure', 'error'}:
         return False
     detail = latest.get('description', '')
     if detail.endswith(' ref-changed'):
         return False
-    if detail.endswith(' fetch-failed') and latest.get('state') == 'failure':
-        attempts = sum(s.get('state') == 'failure' and
+    if detail.endswith(' fetch-failed') and commit_status_state(latest) == 'failure':
+        attempts = sum(commit_status_state(s) == 'failure' and
                        s.get('description', '').endswith(' fetch-failed') for s in matching)
         return attempts >= 3
     return True
@@ -549,9 +736,8 @@ def test_candidate(repo, pr, log, progress=lambda phase: None, *, token=None):
             return 'success', merge, 'passed'
         except (OSError, subprocess.SubprocessError, RuntimeError, tarfile.TarError) as exc:
             print(type(exc).__name__, str(exc), file=log, flush=True)
-            if phase == 'test' and isinstance(exc, subprocess.CalledProcessError):
-                phase = {41: 'pytest', 42: 'compile', 43: 'frontend'}.get(exc.returncode, phase)
-            return 'failure', merge, phase + '-failed'
+            state, detail = candidate_failure(phase, exc)
+            return state, merge, detail
         finally:
             if docker is not None:
                 for cmd in (['rm', '-f', job], ['image', 'rm', image]):
@@ -559,6 +745,30 @@ def test_candidate(repo, pr, log, progress=lambda phase: None, *, token=None):
                         subprocess.run(docker + cmd, stdout=log, stderr=log, timeout=30, env=docker_env)
                     except (OSError, subprocess.SubprocessError):
                         pass
+
+def candidate_failure(phase, exc):
+    """A moving merge ref is not one of the three terminal fetch failures.
+
+    Transport errors stay fetch-failed. A parent or candidate mismatch is
+    ref-changed, which the next tick may test again.
+    """
+    if phase == "fetch" and isinstance(exc, RuntimeError):
+        return "error", "ref-changed"
+    if phase == "test" and isinstance(exc, subprocess.CalledProcessError):
+        phase = {41: "pytest", 42: "compile", 43: "frontend"}.get(exc.returncode, phase)
+    return "failure", phase + "-failed"
+
+
+def github_backoff(exc):
+    """Stop a receipt batch on a rate or abuse response. Do not read the body."""
+    code = getattr(exc, "code", None)
+    if code not in (403, 429):
+        return False
+    close = getattr(exc, "close", None)
+    if close is not None:
+        close()
+    return True
+
 
 REPORT_MARKER = "[MACCI_REPORT] "
 REPORT_PHASES = {"setup-failed","fetch-failed","context-failed","dependencies-failed",
@@ -747,7 +957,7 @@ def replay_terminal_status(token, report):
     if not eligible(repo, pr) or pr["head"]["sha"] != head:
         return
     branch = pr["base"]["ref"]
-    target = api(token, f"/repos/{repo}/branches/{branch}")["commit"]["sha"]
+    target = branch_commit_sha(api(token, f"/repos/{repo}/branches/{branch}"))
     if target != base:
         return
     current = current_candidate(token, repo, pr)
@@ -769,7 +979,7 @@ def replay_terminal_status(token, report):
         observed = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
         if observed > report["finished_at"]:
             return
-        if latest.get("description") == exact and latest.get("state") == state:
+        if latest.get("description") == exact and commit_status_state(latest) == state:
             if not finish_progress(token, repo, head, base, merge, state):
                 raise ValueError("Progress receipt still pending")
             return
@@ -813,14 +1023,17 @@ def flush_reports(token):
             endpoint=f"/repos/{report['repository']}/issues/{report['pr']}/comments"
             body=REPORT_MARKER+json.dumps(public_report,sort_keys=True,separators=(",",":"))
             found=report.get("state") == "success"
+            seen = 0
+            size = list_page_size()
             for page in (range(1,11) if not found else (1,)):
                 if found:
                     break
-                comments=api(token,endpoint+f"?per_page=100&page={page}")
+                comments=api(token,endpoint+f"?per_page={size}&page={page}")
+                seen += len(comments) if isinstance(comments, list) else 0
                 if any(c.get("body")==body and c.get("author_association")=="OWNER" for c in comments):
                     found=True
                     break
-                if len(comments)<100:
+                if page_complete(comments, seen, size):
                     break
             else:
                 raise ValueError("Report dedup pagination limit")
@@ -911,12 +1124,12 @@ def reconcile_progress(token, repo, head, base, merge, statuses):
         return False
     if any((s.get("creator") or {}).get("login") != "layho" for s in (receipt, advisory)):
         return False
-    state = receipt.get("state")
+    state = commit_status_state(receipt)
     valid_details = {"passed"} if state == "success" else REPORT_PHASES - {"passed", "ref-changed"}
     if state not in {"success", "failure", "error"} or not any(
             receipt.get("description") == description(base, merge, detail) for detail in valid_details):
         return False
-    if (advisory.get("state") == "pending" and any(
+    if (commit_status_state(advisory) == "pending" and any(
             advisory.get("description") == description(base, merge, phase) for phase in PROGRESS_PHASES)):
         return finish_progress(token, repo, head, base, merge, state)
     return False
@@ -1088,6 +1301,24 @@ def deployment_events(raw):
     return reports
 
 
+def latest_deployment_events(events):
+    """Keep the newest terminal event for each candidate in this window.
+
+    Repeated schema-gate retries of one SHA must not each post a status and
+    search issues. A later update_ok for that SHA supersedes those failures.
+    """
+    chosen = {}
+    order = []
+    for row in events:
+        sha = row.get("candidate")
+        if not isinstance(sha, str):
+            continue
+        if sha not in chosen:
+            order.append(sha)
+        chosen[sha] = row
+    return [chosen[sha] for sha in order]
+
+
 def pending_preview_manual_requests(now=None):
     """Read only service-owned, short-lived requests from the pinned Preview channel."""
     target = preview_target()
@@ -1247,7 +1478,7 @@ def claim_preview_manual_request(request, candidate, statuses=None):
             return False
         latest = max(receipts, key=lambda row: row["id"], default=None)
         if (latest and latest["id"] > marker["baseline"]
-                and latest.get("state") in {"success", "failure", "error"}):
+                and commit_status_state(latest) in {"success", "failure", "error"}):
             save_manual_marker(request, {**marker, "state": "finished"})
             return False
         if marker["attempts"] == 2:
@@ -1287,7 +1518,7 @@ def report_base_deployments(token):
         print("Deployment journal delivery unavailable; will retry",flush=True)
         return False
     delivered=True
-    for row in deployment_events(raw)[-12:]:
+    for row in latest_deployment_events(deployment_events(raw)[-12:]):
         sha=row["candidate"]
         # Status is scoped to the immutable candidate. No merge authority.
         state="success" if row["code"]=="update_ok" else "failure"
@@ -1300,7 +1531,10 @@ def report_base_deployments(token):
             if not existing or (existing.get("description")!=detail and
                 str(existing.get("description","")).rsplit(" at=",1)[-1]<=row["finished"]):
                 api(token,f"/repos/{repo}/statuses/{sha}",{"state":state,"context":DEPLOY_CONTEXT,"description":detail})
-        except (OSError,ValueError,KeyError,TypeError):
+        except (OSError,ValueError,KeyError,TypeError) as exc:
+            if github_backoff(exc):
+                print("Deployment delivery paused for GitHub backoff; will retry", flush=True)
+                return False
             delivered=False
             print("Deployment status delivery pending; will retry",flush=True)
         if state!="failure":
@@ -1309,17 +1543,23 @@ def report_base_deployments(token):
             # Stable event identity: a lost acknowledgement cannot create another issue.
             title=f"[BASE-DEPLOY-FAILURE {sha}]"
             found=None
+            seen = 0
+            size = list_page_size()
             for page in range(1,11):
-                issues=api(token,f"/repos/{repo}/issues?state=all&per_page=100&page={page}")
+                issues=api(token,f"/repos/{repo}/issues?state=all&per_page={size}&page={page}")
+                seen += len(issues) if isinstance(issues, list) else 0
                 found=next((i for i in issues if i.get("title")==title and "pull_request" not in i and (i.get("user") or {}).get("login")=="layho"),None)
-                if found or len(issues)<100:
+                if found or page_complete(issues, seen, size):
                     break
             else:
                 raise ValueError("Deployment failure issue pagination exhausted")
             if not found:
                 body="[BASE-DEPLOY_FAILURE] "+json.dumps({"schema":1,"candidate_sha":sha,**row},sort_keys=True,separators=(",",":"))
                 api(token,f"/repos/{repo}/issues",{"title":title,"body":body})
-        except (OSError,ValueError,KeyError,TypeError):
+        except (OSError,ValueError,KeyError,TypeError) as exc:
+            if github_backoff(exc):
+                print("Deployment delivery paused for GitHub backoff; will retry", flush=True)
+                return False
             delivered=False
             print("Deployment failure issue delivery pending; will retry",flush=True)
     return delivered
@@ -1469,7 +1709,7 @@ class ManagedReceipts:
                 # GitHub may be recalculating the merge ref. Only definitive
                 # changes can invalidate the run, so defer delivery.
                 branch = latest["base"]["ref"]
-                base = api(token, f"/repos/{repo}/branches/{branch}")["commit"]["sha"]
+                base = branch_commit_sha(api(token, f"/repos/{repo}/branches/{branch}"))
                 if base == report["base"]:
                     raise ValueError("GitHub merge identity is temporarily unavailable")
             elif observed == candidate:
@@ -1490,7 +1730,7 @@ class ManagedReceipts:
             exact = description(base, merge, detail)
             matching = next((item for item in statuses if item.get("context") == CONTEXT), None)
             if (not matching or (matching.get("creator") or {}).get("login") != "layho"
-                    or (matching.get("state"), matching.get("description")) != (state, exact)):
+                    or (commit_status_state(matching), matching.get("description")) != (state, exact)):
                 status(token, repo, head, base, merge, state, detail)
             if not finish_progress(token, repo, head, base, merge, state):
                 raise ValueError("Advisory terminal receipt is pending")
@@ -1588,7 +1828,8 @@ def deliver_pending_reports(token):
         except BlockingIOError:
             if attempt + 1 == RECEIPT_LOCK_ATTEMPTS:
                 print(f'Receipt lock still held after {RECEIPT_LOCK_ATTEMPTS} attempts; delivery deferred', flush=True)
-                return False
+                # None: a peer is delivering. This is not an empty queue and not a lost receipt.
+                return None
             time.sleep(RECEIPT_LOCK_PAUSE)
         except (OSError, ValueError) as exc:
             print(f'Receipt delivery lock unavailable ({type(exc).__name__}); retry next tick', flush=True)
@@ -1808,7 +2049,8 @@ def _test_locked(args, token):
     # Receipt-only invocations never acquire the test worker lock.
     delivered = deliver_pending_reports(token)
     if args.receipts_only:
-        return 0 if delivered else 1
+        # False is an undelivered receipt. None means another sender holds the lock.
+        return 1 if delivered is False else 0
     try:
         with (lock() if args.lock_fd is None else inherited_lock(args.lock_fd)):
             try:
@@ -1824,11 +2066,18 @@ def _test_locked(args, token):
                     prs = [api(token, f'/repos/{repo}/pulls/{args.pr}')]
                 else:
                     prs = []
+                    seen = 0
+                    size = list_page_size()
+                    query = "/pulls?state=open&sort=created&direction=asc"
                     for page in range(1, 11):
-                        batch = api(token, f'/repos/{repo}/pulls?state=open&sort=created&direction=asc&per_page=100&page={page}')
+                        batch = api(token, f'/repos/{repo}{query}&per_page={size}&page={page}')
                         prs.extend(batch)
-                        if len(batch) < 100:
+                        seen += len(batch) if isinstance(batch, list) else 0
+                        if page_complete(batch, seen, size):
                             break
+                    else:
+                        raise ValueError("Open pull pagination limit exceeded")
+                    prs = order_created(query, prs)
                     if repo == "layho/web-app-init-base-env":
                         numbers = {pr.get("number") for pr in prs}
                         for number in sorted({number for number, _, _ in manual_requests}):
@@ -1929,12 +2178,16 @@ def _test_locked(args, token):
                         if binding is not None:
                             if state == "success" and merge != expected_merge:
                                 state, detail = "error", "ref-changed"
-                            managed.persist({
-                                **binding, "run_id": run_id, "state": state, "phase": detail,
-                                "started_at": int(started), "finished_at": max(int(started), int(time.time())),
-                                "failures": diagnostic if detail != "ref-changed" else [],
-                            })
-                            deliver_pending_reports(token)
+                            # resolve treats a stored row as finished, so a moving ref is not stored.
+                            if detail != "ref-changed":
+                                managed.persist({
+                                    **binding, "run_id": run_id, "state": state, "phase": detail,
+                                    "started_at": int(started), "finished_at": max(int(started), int(time.time())),
+                                    "failures": diagnostic,
+                                })
+                                deliver_pending_reports(token)
+                            else:
+                                print(f'PR #{pr["number"]}: merge ref moved; retry next tick', flush=True)
                         else:
                             try:
                                 latest = api(token, f'/repos/{repo}/pulls/{pr["number"]}')

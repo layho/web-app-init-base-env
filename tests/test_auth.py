@@ -350,6 +350,27 @@ def test_deploy_status_does_not_claim_success_for_different_running_sha(monkeypa
     assert operations.deploy_status("a"*40)["state"] == "update_ok"
 
 
+def test_schema_wait_is_not_an_interrupted_update(monkeypatch, tmp_path):
+    from app import operations
+    from datetime import datetime, timezone
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    monkeypatch.setattr(operations, "OPERATIONS_LOG", logs / "operations.tsv")
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    old, new = "a" * 40, "b" * 40
+    (logs / "operations.tsv").write_text("".join(
+        f"{stamp}\t{code}\t{sha}\n"
+        for code, sha in (
+            ("update_started", old),
+            ("update_candidate", new),
+            ("update_dependencies", new),
+            ("update_blocked", new),
+            ("rollback_ok", old),
+        )
+    ))
+    assert operations.deploy_status(old)["state"] == "update_blocked"
+
+
 def test_draft_release_requires_admin_session_csrf_and_base_preview(client, monkeypatch):
     from app import pr_draft_controls
     payload = {"number": 54, "head": "a" * 40}

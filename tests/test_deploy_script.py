@@ -171,6 +171,13 @@ def test_schema_gate_is_retryable_and_real_failures_are_held():
     script = SCRIPT.read_text()
     assert 'if ! check_schema; then' in script
     assert 'rollback "$old" "$new" retryable' in script
+    gate = script[script.index("UPDATE_FAILURE=update_schema_failed"):script.index("UPDATE_FAILURE=update_test_build_failed")]
+    clear = gate.index("\n      UPDATE_FAILURE=\n")
+    assert gate.index("record_operation update_blocked") < gate.index('if rollback "$old" "$new" retryable')
+    assert gate.index('if rollback "$old" "$new" retryable') < clear
+    assert clear < gate.index("exit 1")
+    finish = script[script.index("finish_update() {"):script.index("control_journal() {")]
+    assert 'test -n "${UPDATE_FAILURE:-}"' in finish
     assert 'if test "${3:-hold}" = "hold"; then' in script
     assert 'if ! test_app; then' in script
     assert 'if ! build; then' in script
@@ -566,6 +573,57 @@ test "$(cat .webapp-failed-sha)" = bad
 test "$(cat frontend/dist/index.html)" = previous
 grep -q '^rollback_failed bad$' events
 ! grep -q '^rollback_ok ' events
+'''
+    result = subprocess.run(["bash", "-c", program], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_schema_gate_does_not_record_a_terminal_failure(tmp_path):
+    script = SCRIPT.read_text()
+    functions = script[script.index("record_operation() {"):script.index('case "$1" in')]
+    old = "a" * 40
+    new = "b" * 40
+    program = functions + f'''
+set -euo pipefail
+ROOT=$PWD
+LOCK=$ROOT/.webapp-deploy.lock
+mkdir logs
+current={old}
+target={new}
+assert_main() {{ :; }}
+load_env() {{ :; }}
+sleep() {{ :; }}
+dependencies() {{ return 0; }}
+check_schema() {{ return 1; }}
+rollback() {{ printf '%s\\n' "$*" > rollback-args; return 0; }}
+git() {{
+    while test "$1" = -c; do shift 2; done
+    if test "$1" = rev-parse && test "$2" = HEAD; then echo "$current"; return 0; fi
+    if test "$1" = rev-parse; then echo "$target"; return 0; fi
+    if test "$1" = merge-base; then return 0; fi
+    if test "$1" = merge; then return 0; fi
+    if test "$1" = fetch; then return 0; fi
+    return 99
+}}
+set +e
+(set -e; update)
+rc=$?
+set -e
+test "$rc" = 1
+test "$(cat rollback-args)" = "{old} {new} retryable"
+grep -q "$(printf '\\tupdate_blocked\\t%s' "$target")" logs/operations.tsv
+if grep -q $'\\tupdate_schema_failed\\t' logs/operations.tsv; then exit 3; fi
+test ! -d "$LOCK"
+: > logs/operations.tsv
+rollback() {{ printf '%s\\n' "$*" > rollback-args; return 1; }}
+set +e
+(set -e; update)
+rc=$?
+set -e
+test "$rc" = 1
+grep -q "$(printf '\\tupdate_schema_failed\\t%s' "$target")" logs/operations.tsv
+grep -q "$(printf '\\tupdate_blocked\\t%s' "$target")" logs/operations.tsv
+test ! -d "$LOCK"
 '''
     result = subprocess.run(["bash", "-c", program], cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr

@@ -25,11 +25,26 @@ SHA_KEYS = KEYS - {"schema", "version"}
 OPTIONAL_KEYS = {"features", "features_unavailable"}
 
 
+def _issue_owner(issue):
+    if (issue.get("user") or {}).get("login") != m.OWNER:
+        return False
+    # Gitea does not send GitHub's author_association. The isolated opt-in is the boundary.
+    if m.isolated_drill():
+        return True
+    return issue.get("author_association") == "OWNER"
+
+
+def _is_pull_request(issue):
+    # GitHub omits the key on issues. Gitea sends it as null.
+    if m.isolated_drill():
+        return bool(issue.get("pull_request"))
+    return "pull_request" in issue
+
+
 def parse(issue):
     match = TITLE.fullmatch(issue.get("title") or "")
-    if (not match or issue.get("state") != "open" or "pull_request" in issue
-            or issue.get("author_association") != "OWNER"
-            or issue.get("user", {}).get("login") != m.OWNER
+    if (not match or issue.get("state") != "open" or _is_pull_request(issue)
+            or not _issue_owner(issue)
             or type(issue.get("number")) is not int or issue["number"] <= 0):
         return None
     body = issue.get("body") or ""
@@ -88,15 +103,15 @@ def local_receipt(sha, issue):
 
 
 def ref(token, name):
-    if name not in {"main", "preview"}:
-        raise ValueError("Unexpected branch")
-    sha = m.api(token, "/branches/" + name)["commit"]["sha"]
+    sha = m.branch_commit_sha(m.api(token, "/branches/" + m.branch_name(name)))
     if not m.valid(sha):
         raise ValueError("Invalid ref")
     return sha
 
 
 def evidence(token, data):
+    if m.isolated_drill():
+        return m.isolated_publish_evidence(token, data)
     candidate = data["candidate_sha"]
     parents = [data["test_base"], data["test_head"]]
     for sha in (candidate, data["tested_merge"]):
@@ -117,7 +132,12 @@ def evidence(token, data):
 def accepted(token, number):
     issue = m.api(token, f"/issues/{number}")
     data = parse(issue)
-    if not data or not local_receipt(data["candidate_sha"], number):
+    if not data:
+        return None
+    # The production Preview receipt file belongs to the other repository.
+    if m.isolated_drill():
+        return data
+    if not local_receipt(data["candidate_sha"], number):
         return None
     return data
 
@@ -133,6 +153,10 @@ def ancestor(folder, older, newer):
 
 
 def write_api(token, path, method, payload):
+    from runner import forge_target, gitea_api
+    kind, origin = forge_target()
+    if kind == "gitea":
+        return gitea_api(token, origin, "/repos/" + m.active_repo() + path, payload, method)
     request = Request("https://api.github.com/repos/" + m.REPO + path,
                       method=method, data=json.dumps(payload).encode(),
                       headers={"Authorization": "Bearer " + token,
@@ -144,15 +168,30 @@ def write_api(token, path, method, payload):
         return json.load(stream)
 
 
+def _comment_owner(comment):
+    if (comment.get("user") or {}).get("login") != m.OWNER:
+        return False
+    if m.isolated_drill():
+        return True
+    return comment.get("author_association") == "OWNER"
+
+
+def _close_state(reason):
+    from runner import forge_target
+    payload = {"state": "closed"}
+    if forge_target()[0] != "gitea":
+        payload["state_reason"] = reason
+    return payload
+
+
 def acknowledge(token, number, candidate, main):
     marker = "[BASE_PUBLISHED] "
     message = marker + json.dumps({"candidate_sha": candidate, "main_sha": main,
                                    "executor": "macci-main-publish"}, sort_keys=True)
     comments = m.all_pages(token, f"/issues/{number}/comments")
-    if not any(c.get("author_association") == "OWNER" and c.get("user", {}).get("login") == m.OWNER
-               and c.get("body") == message for c in comments):
+    if not any(_comment_owner(c) and c.get("body") == message for c in comments):
         write_api(token, f"/issues/{number}/comments", "POST", {"body": message})
-    write_api(token, f"/issues/{number}", "PATCH", {"state": "closed", "state_reason": "completed"})
+    write_api(token, f"/issues/{number}", "PATCH", _close_state("completed"))
 
 
 def supersede(token, number, candidate, main):
@@ -164,10 +203,9 @@ def supersede(token, number, candidate, main):
     message = marker + json.dumps({"candidate_sha": candidate, "main_sha": main,
                                    "executor": "macci-main-publish"}, sort_keys=True)
     comments = m.all_pages(token, f"/issues/{number}/comments")
-    if not any(c.get("author_association") == "OWNER" and c.get("user", {}).get("login") == m.OWNER
-               and c.get("body") == message for c in comments):
+    if not any(_comment_owner(c) and c.get("body") == message for c in comments):
         write_api(token, f"/issues/{number}/comments", "POST", {"body": message})
-    write_api(token, f"/issues/{number}", "PATCH", {"state": "closed", "state_reason": "not_planned"})
+    write_api(token, f"/issues/{number}", "PATCH", _close_state("not_planned"))
 
 
 def publish_one(token, number, dry_run=False):
@@ -178,9 +216,9 @@ def publish_one(token, number, dry_run=False):
     current, preview = ref(token, "main"), ref(token, "preview")
     with TemporaryDirectory(prefix="macci-main-") as folder:
         m.git(folder, "init", "--bare")
-        m.git(folder, "fetch", "--no-tags", m.REMOTE,
-              "refs/heads/main:refs/macci/main",
-              "refs/heads/preview:refs/macci/preview")
+        m.git(folder, "fetch", "--no-tags", m.remote_url(),
+              "refs/heads/" + m.branch_name("main") + ":refs/macci/main",
+              "refs/heads/" + m.branch_name("preview") + ":refs/macci/preview")
         if (m.git(folder, "rev-parse", "refs/macci/main") != current
                 or m.git(folder, "rev-parse", "refs/macci/preview") != preview):
             return False
@@ -213,7 +251,8 @@ def publish_one(token, number, dry_run=False):
             print(f"Acceptance #{number}: dry run verified {candidate}; no push", flush=True)
             return False
         # Fixed destination, exact accepted commit, never force. GitHub rules apply.
-        m.git(folder, "push", "--porcelain", m.REMOTE, candidate + ":refs/heads/main")
+        m.git(folder, "push", "--porcelain", m.remote_url(),
+              candidate + ":refs/heads/" + m.branch_name("main"))
         actual = ref(token, "main")
         if actual != candidate:
             print(f"Acceptance #{number}: main changed after push; reconcile next tick", flush=True)

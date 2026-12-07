@@ -2,11 +2,13 @@
 
 No main publishing, arbitrary repository/branch arguments, or forced push.
 Owner-authored same-repository PRs with exact successful MacCI receipts may advance Preview.
+An explicit loopback isolated drill can read one pinned Gitea Actions receipt instead.
 Main acceptance and publication are separate.
 """
 import argparse
 import base64
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,13 +21,31 @@ import sys
 import time
 from tempfile import TemporaryDirectory
 from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from urllib.error import HTTPError, URLError
 
 REPO = "layho/web-app-init-base-env"
 OWNER = "layho"
 TARGET = "refs/heads/preview"
 REMOTE = "git@github.com:layho/web-app-init-base-env.git"
+# The isolated drill is a second opt-in on top of the loopback forge. Production
+# launchd sets neither variable. The repository and origin cannot be redirected.
+ISOLATED_ORIGIN = "http://127.0.0.1:3000"
+ISOLATED_REPO = "layho/v080-gitea-contract-test"
+ISOLATED_PREVIEW_DEFAULT = "c4-macci-full-base"
+ISOLATED_MAIN_DEFAULT = "c4-macci-full-main"
+ACTIONS_CONTEXT = "delivery-ci/exact-candidate"
+ACTIONS_JOB = "exact-candidate"
+# sha256 of the delivery-ci.yml that produced isolated Actions run 25.
+TRUSTED_WORKFLOW_SHA256 = "bce1475edffec25958a04c1f0c6dcbc609af0b04f279773d88c5121cd2efe608"
+_WORKFLOW_FILE = ".gitea/workflows/delivery-ci.yml"
+_REF_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,100}\Z")
+_RUN_PATH = re.compile(
+    r"delivery-ci\.yml@(refs/(?:heads/[A-Za-z0-9][A-Za-z0-9._/-]{0,100}|pull/[1-9][0-9]{0,8}/head))\Z")
+_ACTIONS_DESCRIPTION = re.compile(
+    r"run=([1-9][0-9]{0,11}) job=exact-candidate "
+    r"head=([0-9a-f]{40}) base=([0-9a-f]{40}) merge=([0-9a-f]{40}) tree=([0-9a-f]{40})\Z")
+_ASKPASS_DIR = None
 ROOT = Path.home() / ".local/share/macmini-pr-tests"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 CONTEXT = "macmini/isolated-tests-v1"
@@ -43,6 +63,58 @@ class NoRedirect(HTTPRedirectHandler):
 
 def valid(value):
     return isinstance(value, str) and SHA.fullmatch(value) is not None
+
+
+def _safe_ref(value):
+    return (isinstance(value, str) and _REF_NAME.fullmatch(value) is not None
+            and ".." not in value and "//" not in value and "@" not in value
+            and not value.endswith(".lock"))
+
+
+def isolated_drill():
+    """True only for Codex's loopback contract repo. Any other origin stays closed."""
+    if os.environ.get("MACCI_FORGE_API", "") != ISOLATED_ORIGIN:
+        return False
+    if os.environ.get("MACCI_ISOLATED_REPO", "") != ISOLATED_REPO:
+        return False
+    try:
+        from runner import forge_target
+        kind, origin = forge_target()
+    except (ImportError, ValueError, OSError):
+        return False
+    return kind == "gitea" and origin == ISOLATED_ORIGIN + "/api/v1"
+
+
+def _isolated_ref(env_name, default):
+    raw = os.environ.get(env_name, "") or default
+    if not _safe_ref(raw):
+        raise ValueError("invalid isolated ref")
+    return raw
+
+
+def branch_name(name):
+    """GitHub keeps main and preview. The isolated drill maps those roles onto its refs."""
+    if name not in {"main", "preview"}:
+        raise ValueError("Unexpected branch")
+    if not isolated_drill():
+        return name
+    if name == "preview":
+        return _isolated_ref("MACCI_ISOLATED_PREVIEW", ISOLATED_PREVIEW_DEFAULT)
+    return _isolated_ref("MACCI_ISOLATED_MAIN", ISOLATED_MAIN_DEFAULT)
+
+
+def active_repo():
+    return ISOLATED_REPO if isolated_drill() else REPO
+
+
+def remote_url():
+    if isolated_drill():
+        return ISOLATED_ORIGIN + "/" + ISOLATED_REPO + ".git"
+    return REMOTE
+
+
+def target_ref():
+    return "refs/heads/" + branch_name("preview")
 
 
 def preview_target():
@@ -157,6 +229,10 @@ def _sibling(name):
 
 
 def api(token, path):
+    from runner import forge_target, gitea_api
+    kind, origin = forge_target()
+    if kind == "gitea":
+        return gitea_api(token, origin, "/repos/" + active_repo() + path)
     url = "https://api.github.com/repos/" + REPO + path
     headers = {"Authorization": "Bearer " + token,
                "Accept": "application/vnd.github+json", "User-Agent": "macci-preview-merge"}
@@ -193,7 +269,29 @@ def github_open(outbound, opener):
     return budget_open(outbound, opener)
 
 
+def _same_repo(pr, repo):
+    base = (pr.get("base") or {}).get("repo") or {}
+    head = (pr.get("head") or {}).get("repo") or {}
+    return base.get("full_name") == repo and head.get("full_name") == repo
+
+
+def _isolated_eligible(pr):
+    """Gitea omits GitHub merge and association fields. Do not treat that as owner proof."""
+    if not isolated_drill() or not isinstance(pr, dict):
+        return False
+    preview = branch_name("preview")
+    return (pr.get("state") == "open" and pr.get("draft") is False
+            and pr.get("mergeable") is True
+            and (pr.get("user") or {}).get("login") == OWNER
+            and (pr.get("base") or {}).get("ref") == preview
+            and _same_repo(pr, ISOLATED_REPO)
+            and type(pr.get("number")) is int and pr["number"] > 0
+            and all(valid((pr.get(side) or {}).get("sha")) for side in ("head", "base")))
+
+
 def eligible(pr):
+    if isolated_drill():
+        return _isolated_eligible(pr)
     return (pr.get("state") == "open" and not pr.get("draft")
             and pr.get("mergeable") is True and pr.get("mergeable_state") in {"clean", "unstable"}
             and pr.get("author_association") == "OWNER"
@@ -296,6 +394,26 @@ def automatic_diff_allowed(folder, base, merge, allowed):
     return True
 
 
+def commit_status_state(row):
+    """GitHub returns state. Gitea 28.4.0 returns that same value as status."""
+    if not isinstance(row, dict):
+        return None
+    if "state" in row:
+        return row.get("state")
+    return row.get("status")
+
+
+def branch_commit_sha(branch):
+    """GitHub branch commits use sha. Gitea 28.4.0 uses id."""
+    commit = branch["commit"] if isinstance(branch, dict) else None
+    if isinstance(commit, dict):
+        if "sha" in commit:
+            return commit["sha"]
+        if isinstance(commit.get("id"), str):
+            return commit["id"]
+    raise KeyError("sha")
+
+
 def test_receipt_reason(statuses, head, base, merge):
     """Check the newest raw MacCI status, never an advisory CI success."""
     if not all(valid(x) for x in (head, base, merge)):
@@ -310,7 +428,7 @@ def test_receipt_reason(statuses, head, base, merge):
         return "test_receipt_creator_missing"
     if creator["login"] != OWNER:
         return "test_receipt_creator_untrusted"
-    if latest.get("state") != "success":
+    if commit_status_state(latest) != "success":
         return "test_receipt_not_success"
     if latest.get("description") != f"base={base} merge={merge} passed":
         return "test_receipt_candidate_mismatch"
@@ -321,6 +439,217 @@ def tested(statuses, head, base, merge):
     return test_receipt_reason(statuses, head, base, merge) is None
 
 
+def _actions_creator_ok(creator):
+    """A missing Gitea login is not a MacCI identity. A present login must still be the owner."""
+    if creator is None:
+        return True
+    if not isinstance(creator, dict):
+        return False
+    login = creator.get("login")
+    if login is None:
+        return True
+    return login == OWNER
+
+
+def _workflow_pinned(token, commit):
+    if not valid(commit):
+        return False
+    payload = api(token, "/contents/" + _WORKFLOW_FILE + "?ref=" + quote(commit, safe=""))
+    if not isinstance(payload, dict) or payload.get("encoding") != "base64":
+        return False
+    encoded = payload.get("content")
+    if not isinstance(encoded, str) or len(encoded) > 200_000:
+        return False
+    try:
+        raw = base64.b64decode(encoded, validate=False)
+    except (ValueError, TypeError):
+        return False
+    if len(raw) > 100_000:
+        return False
+    return hashlib.sha256(raw).hexdigest() == TRUSTED_WORKFLOW_SHA256
+
+
+def _resolved_ref_sha(token, ref):
+    """The workflow ref must name one commit. A prefix list is not a pin."""
+    if not isinstance(ref, str) or not ref.startswith("refs/") or not _safe_ref(ref[5:]):
+        return None
+    payload = api(token, "/git/refs/" + ref[len("refs/"):])
+    rows = payload if isinstance(payload, list) else [payload]
+    if len(rows) != 1 or not isinstance(rows[0], dict) or rows[0].get("ref") != ref:
+        return None
+    obj = rows[0].get("object")
+    if not isinstance(obj, dict) or obj.get("type") != "commit" or not valid(obj.get("sha")):
+        return None
+    return obj["sha"]
+
+
+def _trusted_actions_run(token, run_id, head):
+    run = api(token, f"/actions/runs/{run_id}")
+    if (not isinstance(run, dict) or run.get("id") != run_id
+            or run.get("status") != "completed" or run.get("conclusion") != "success"
+            or run.get("head_sha") != head or run.get("event") not in {"pull_request", "push"}):
+        return "actions_run_untrusted"
+    matched = _RUN_PATH.fullmatch(run.get("path") or "")
+    if matched is None or _resolved_ref_sha(token, matched.group(1)) != head:
+        return "actions_workflow_untrusted"
+    if not _workflow_pinned(token, head):
+        return "actions_workflow_untrusted"
+    jobs = api(token, f"/actions/runs/{run_id}/jobs")
+    if not isinstance(jobs, dict) or type(jobs.get("total_count")) is not int:
+        return "actions_job_untrusted"
+    rows = jobs.get("jobs")
+    if (not isinstance(rows, list) or jobs["total_count"] != len(rows) or not rows
+            or any(not isinstance(item, dict) or item.get("status") != "completed"
+                   or item.get("conclusion") != "success" for item in rows)):
+        return "actions_job_untrusted"
+    named = [item for item in rows if item.get("name") == ACTIONS_JOB]
+    if len(named) != 1 or named[0].get("head_sha") != head:
+        return "actions_job_untrusted"
+    return None
+
+
+def actions_receipt_reason(statuses, head, base, merge, tree, token):
+    """Accept only the newest exact Actions status, then re-read the run and workflow bytes."""
+    if not isolated_drill():
+        return "actions_receipt_missing"
+    if not all(valid(value) for value in (head, base, merge, tree)):
+        return "test_candidate_invalid"
+    if not isinstance(statuses, list) or any(not isinstance(row, dict) for row in statuses):
+        return "test_status_response_invalid"
+    rows = [row for row in statuses if row.get("context") == ACTIONS_CONTEXT]
+    if not rows:
+        return "actions_receipt_missing"
+    latest = max(rows, key=lambda row: row.get("id") if type(row.get("id")) is int else -1)
+    if type(latest.get("id")) is not int:
+        return "actions_receipt_missing"
+    if not _actions_creator_ok(latest.get("creator")):
+        return "actions_creator_untrusted"
+    if commit_status_state(latest) != "success":
+        return "actions_receipt_not_success"
+    match = _ACTIONS_DESCRIPTION.fullmatch(latest.get("description") or "")
+    if match is None or match.groups()[1:] != (head, base, merge, tree):
+        return "actions_receipt_candidate_mismatch"
+    return _trusted_actions_run(token, int(match.group(1)), head)
+
+
+def commit_parent_shas(commit):
+    parents = commit.get("parents") if isinstance(commit, dict) else None
+    if not isinstance(parents, list):
+        return None
+    shas = []
+    for parent in parents:
+        sha = parent.get("sha") if isinstance(parent, dict) else None
+        if not valid(sha):
+            return None
+        shas.append(sha)
+    return shas
+
+
+def commit_tree_sha(commit):
+    """GitHub puts tree on the commit. Gitea 28.4.0 nests it under commit."""
+    if not isinstance(commit, dict):
+        return None
+    tree = commit.get("tree")
+    if isinstance(tree, dict) and valid(tree.get("sha")):
+        return tree["sha"]
+    inner = commit.get("commit")
+    if isinstance(inner, dict):
+        tree = inner.get("tree")
+        if isinstance(tree, dict) and valid(tree.get("sha")):
+            return tree["sha"]
+        if valid(tree):
+            return tree
+    return None
+
+
+def _isolated_pr_integrated(token, candidate, head):
+    """Preview must already be this commit. A stale forge merge SHA does not count."""
+    preview = branch_name("preview")
+    if branch_commit_sha(api(token, "/branches/" + preview)) != candidate:
+        return False
+    found = []
+    for state in ("open", "closed"):
+        found.extend(all_pages(token, f"/pulls?state={state}&base={preview}"))
+    for pr in found:
+        if not isinstance(pr, dict):
+            continue
+        if (pr.get("head") or {}).get("sha") != head or (pr.get("base") or {}).get("ref") != preview:
+            continue
+        if not _same_repo(pr, ISOLATED_REPO):
+            continue
+        if pr.get("state") == "closed" and pr.get("merged") is not True:
+            continue
+        recorded = pr.get("merge_commit_sha")
+        if pr.get("merged") is True and valid(recorded) and recorded != candidate:
+            continue
+        if pr.get("merged") is True or pr.get("state") == "open":
+            return True
+    return False
+
+
+def isolated_publish_evidence(token, data):
+    """Re-check the isolated candidate after Preview holds it. A status claim is not enough."""
+    if not isolated_drill():
+        return False
+    candidate = data["candidate_sha"]
+    parents = [data["test_base"], data["test_head"]]
+    for sha in (candidate, data["tested_merge"]):
+        commit = api(token, "/git/commits/" + sha)
+        if commit_parent_shas(commit) != parents or commit_tree_sha(commit) != data["tree"]:
+            return False
+    statuses = all_pages(token, "/commits/" + data["test_head"] + "/statuses")
+    if actions_receipt_reason(statuses, data["test_head"], data["test_base"],
+                              data["tested_merge"], data["tree"], token) is not None:
+        return False
+    if branch_commit_sha(api(token, "/branches/" + branch_name("preview"))) != candidate:
+        return False
+    return _isolated_pr_integrated(token, candidate, data["test_head"])
+
+
+def _isolated_merge(number, preview, base, head):
+    """Rebuild the pair locally. The forge's claimed merge object is not evidence."""
+    with TemporaryDirectory(prefix="macci-isolated-") as folder:
+        git(folder, "init", "--bare")
+        git(folder, "fetch", "--no-tags", remote_url(),
+            f"refs/heads/{preview}:refs/macci/base",
+            f"refs/pull/{number}/head:refs/macci/head")
+        if (git(folder, "rev-parse", "refs/macci/base") != base
+                or git(folder, "rev-parse", "refs/macci/head") != head):
+            return None
+        merge = _sibling("merge_refresh").deterministic_merge(folder, base, head)
+        if not valid(merge):
+            return None
+        tree = git(folder, "rev-parse", merge + "^{tree}")
+        if not valid(tree):
+            return None
+        return merge, tree
+
+
+def _isolated_authorization(token, number):
+    pr = api(token, f"/pulls/{number}")
+    if not _isolated_eligible(pr):
+        return gate_block(number, "pr_ineligible")
+    head = pr["head"]["sha"]
+    preview = branch_name("preview")
+    base = branch_commit_sha(api(token, "/branches/" + preview))
+    if not valid(base):
+        return gate_block(number, "invalid_preview_sha")
+    built = _isolated_merge(number, preview, base, head)
+    if built is None:
+        return gate_block(number, "candidate_parents_mismatch")
+    merge, tree = built
+    try:
+        statuses = all_pages(token, f"/commits/{head}/statuses")
+    except (OSError, ValueError, RuntimeError):
+        return gate_block(number, "test_status_request_failed")
+    reason = actions_receipt_reason(statuses, head, base, merge, tree, token)
+    if reason is not None:
+        return gate_block(number, reason)
+    if branch_commit_sha(api(token, "/branches/" + preview)) != base:
+        return gate_block(number, "preview_changed")
+    return head, base, merge, "owner-continuous-preview"
+
+
 def advisory_only(statuses, base, merge):
     latest = {}
     for item in statuses:
@@ -329,9 +658,9 @@ def advisory_only(statuses, base, merge):
             return False
         latest.setdefault(context, item)
     for context, item in latest.items():
-        if item.get("state") == "success":
+        if commit_status_state(item) == "success":
             continue
-        if (context != "macmini/progress-v1" or item.get("state") != "pending"
+        if (context != "macmini/progress-v1" or commit_status_state(item) != "pending"
                 or (item.get("creator") or {}).get("login") != OWNER
                 or not re.fullmatch(r"base=" + base + r" merge=" + merge + r" (setup|fetch|context|dependencies|test|cleanup)", item.get("description") or "")):
             return False
@@ -339,14 +668,16 @@ def advisory_only(statuses, base, merge):
 
 
 def all_pages(token, path):
+    from runner import list_page_size, order_created, page_complete
+    size = list_page_size()
     result = []
     for page in range(1, 11):
-        batch = api(token, path + ("&" if "?" in path else "?") + f"per_page=100&page={page}")
+        batch = api(token, path + ("&" if "?" in path else "?") + f"per_page={size}&page={page}")
         if not isinstance(batch, list):
             raise ValueError("Invalid GitHub list")
         result.extend(batch)
-        if len(batch) < 100:
-            return result
+        if page_complete(batch, len(result), size):
+            return order_created(path, result)
     # Refuse truncated histories: an unseen newer revocation must not be ignored.
     raise ValueError("GitHub pagination limit exceeded")
 
@@ -421,8 +752,8 @@ def preview_frozen(token):
     Fail closed on inconsistent or unreachable refs / release metadata.
     Automatic unfreeze occurs only after main reaches the candidate version.
     """
-    preview = api(token, "/branches/preview")["commit"]["sha"]
-    main = api(token, "/branches/main")["commit"]["sha"]
+    preview = branch_commit_sha(api(token, "/branches/preview"))
+    main = branch_commit_sha(api(token, "/branches/main"))
     if not valid(preview) or not valid(main):
         raise ValueError("Invalid branch SHA")
     preview_version, requires_acceptance = latest_release(token, preview)
@@ -439,8 +770,8 @@ def preview_frozen(token):
     if not published_preview_equivalent(lambda path: api(token, path), preview, main):
         return True
     # The caller still verifies the candidate, OWNER review and test receipt.
-    return (api(token, "/branches/preview")["commit"]["sha"] != preview
-            or api(token, "/branches/main")["commit"]["sha"] != main)
+    return (branch_commit_sha(api(token, "/branches/preview")) != preview
+            or branch_commit_sha(api(token, "/branches/main")) != main)
 
 
 
@@ -503,7 +834,7 @@ def deployment_replacement_allowed(token, number, base, head, merge, main):
     """Validate rollback evidence and the exact repair review, without push authority."""
     statuses = api(token, "/commits/" + base + "/statuses?per_page=100")
     receipt = next((s for s in statuses if s.get("context") == "macmini/deployment-v1"), None)
-    if not receipt or receipt.get("state") != "failure" or (receipt.get("creator") or {}).get("login") != OWNER:
+    if not receipt or commit_status_state(receipt) != "failure" or (receipt.get("creator") or {}).get("login") != OWNER:
         return False
     description = receipt.get("description") or ""
     receipt_match = re.fullmatch(
@@ -569,9 +900,9 @@ def deployment_replacement_allowed(token, number, base, head, merge, main):
 
 def replacement_allowed(token, number, base, head, merge):
     """Narrow exception: an explicitly rejected SHA and a specifically approved repair PR."""
-    if api(token, "/branches/preview")["commit"]["sha"] != base:
+    if branch_commit_sha(api(token, "/branches/preview")) != base:
         return False
-    main = api(token, "/branches/main")["commit"]["sha"]
+    main = branch_commit_sha(api(token, "/branches/main"))
     if not valid(main) or main == base:
         return False
     title = f"[BASE-REJECTION {base}]"
@@ -631,6 +962,9 @@ def gate_block(number, reason):
         "test_candidate_invalid", "test_status_response_invalid", "test_receipt_missing",
         "test_receipt_creator_missing", "test_receipt_creator_untrusted",
         "test_receipt_not_success", "test_receipt_candidate_mismatch", "test_status_request_failed",
+        "actions_receipt_missing", "actions_receipt_not_success", "actions_receipt_candidate_mismatch",
+        "actions_creator_untrusted", "actions_run_untrusted", "actions_workflow_untrusted",
+        "actions_job_untrusted",
     }:
         print(f"PR #{number}: preview gate blocked: exact_test_receipt_missing_or_invalid", flush=True)
         print(f"PR #{number}: preview gate detail: {reason}", flush=True)
@@ -640,11 +974,13 @@ def gate_block(number, reason):
 
 
 def authorization(token, number):
+    if isolated_drill():
+        return _isolated_authorization(token, number)
     pr = api(token, f"/pulls/{number}")
     if not eligible(pr):
         return gate_block(number, "github_merge_state_unstable" if pr.get("mergeable") is True and pr.get("mergeable_state") == "unstable" and not pr.get("draft") else "pr_ineligible")
     head, merge = pr["head"]["sha"], pr["merge_commit_sha"]
-    base = api(token, "/branches/preview")["commit"]["sha"]
+    base = branch_commit_sha(api(token, "/branches/preview"))
     if not valid(base):
         return gate_block(number, "invalid_preview_sha")
     commit = api(token, "/git/commits/" + merge)
@@ -682,9 +1018,9 @@ def authorization(token, number):
                 or checks.get("total_count") != len(checks["check_runs"])
                 or any(x.get("status") != "completed" or x.get("conclusion") != "success" for x in checks["check_runs"])):
             return gate_block(number, "github_check_run_blocked")
-        if not any(x.get("context") == "macmini/progress-v1" and x.get("state") == "pending" for x in statuses[:1] + [next((x for x in statuses if x.get("context") == "macmini/progress-v1"), {})]):
+        if not any(x.get("context") == "macmini/progress-v1" and commit_status_state(x) == "pending" for x in statuses[:1] + [next((x for x in statuses if x.get("context") == "macmini/progress-v1"), {})]):
             return gate_block(number, "github_unstable_unexplained")
-    if api(token, "/branches/preview")["commit"]["sha"] != base:
+    if branch_commit_sha(api(token, "/branches/preview")) != base:
         return gate_block(number, "preview_changed")
     return head, base, merge, required
 
@@ -707,7 +1043,8 @@ COORDINATOR_BUDGET_SECONDS = (
     + LOCAL_GIT_TIMEOUT_SECONDS * 4
     + MERGE_TREE_SECONDS * CANDIDATES_PER_ADVANCE)
 COORDINATOR_TIMEOUT_SECONDS = COORDINATOR_BUDGET_SECONDS + 60
-_GIT_VERBS = {"cat-file", "diff", "fetch", "init", "ls-tree", "merge-base", "push", "rev-parse", "show"}
+_GIT_VERBS = {"cat-file", "diff", "fetch", "init", "ls-tree", "merge-base", "push",
+              "rev-parse", "show", "update-ref"}
 _advance_deadline = None
 _git_groups = []
 
@@ -838,14 +1175,45 @@ def _stop_git_child(proc, detach):
         pass
 
 
+def _isolated_askpass():
+    """A private helper. The token stays in the child environment, never in the script or argv."""
+    global _ASKPASS_DIR
+    if _ASKPASS_DIR is not None:
+        return _ASKPASS_DIR.script
+    folder = TemporaryDirectory(prefix="macci-askpass-")
+    os.chmod(folder.name, 0o700)
+    path = str(Path(folder.name) / "askpass")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700)
+    with os.fdopen(fd, "w") as stream:
+        stream.write("#!/bin/sh\n"
+                     "case \"$1\" in\n"
+                     "*[Uu]sername*) printf '%s\\n' layho ;;\n"
+                     "*) printf '%s\\n' \"$MACCI_GIT_TOKEN\" ;;\n"
+                     "esac\n")
+    os.chmod(path, 0o700)
+    folder.script = path
+    _ASKPASS_DIR = folder
+    return path
+
+
+def _isolated_git_env():
+    token = read_token()
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("GIT_TRACE", "GIT_CONFIG")) and key != "GIT_CURL_VERBOSE"}
+    for key in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "all_proxy"):
+        env.pop(key, None)
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null",
+               GIT_ASKPASS=_isolated_askpass(), NO_PROXY="127.0.0.1", no_proxy="127.0.0.1",
+               MACCI_GIT_TOKEN=token)
+    return env
+
+
 def git(folder, *args, accepted_timeout=None):
     if __package__:
         from .runner import github_git_ssh
     else:
         from runner import github_git_ssh
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0",
-           "GIT_SSH_COMMAND": github_git_ssh(),
-           "GIT_CONFIG_NOSYSTEM": "1"}
     # Never pass a GitHub token as a command argument. Only a network git
     # call leaves this process group: its timeout must reap index-pack, and
     # the caller's SIGTERM handler reaps the session recorded in _git_groups.
@@ -853,7 +1221,15 @@ def git(folder, *args, accepted_timeout=None):
     verb = args[0] if args else ""
     detach = verb in _NETWORK_GIT
     timeout = accepted_timeout if accepted_timeout is not None else _git_timeout(args)
-    cmd = ["git", "-c", "core.hooksPath=/dev/null", "-C", str(folder), *args]
+    if isolated_drill() and detach:
+        env = _isolated_git_env()
+        cmd = ["git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
+               "-c", "http.followRedirects=false", "-C", str(folder), *args]
+    else:
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0",
+               "GIT_SSH_COMMAND": github_git_ssh(),
+               "GIT_CONFIG_NOSYSTEM": "1"}
+        cmd = ["git", "-c", "core.hooksPath=/dev/null", "-C", str(folder), *args]
     # Do not block SIGTERM across Popen: the child would inherit the mask and
     # ignore the timeout signal. Record the pid on the next line.
     proc = subprocess.Popen(
@@ -890,7 +1266,7 @@ def bind_tested_commit(folder, number, base, head, merge):
         return
     if git(folder, "rev-parse", "refs/macci/base") != base:
         raise ValueError("Preview moved")
-    git(folder, "fetch", "--no-tags", REMOTE, f"refs/pull/{number}/head:refs/macci/head")
+    git(folder, "fetch", "--no-tags", remote_url(), f"refs/pull/{number}/head:refs/macci/head")
     if git(folder, "rev-parse", "refs/macci/head") != head:
         raise ValueError("Head moved")
     built = _sibling("merge_refresh").deterministic_merge(folder, base, head)
@@ -924,7 +1300,7 @@ def definitive_push_rejection(exc):
         return False
     statuses=[line.split("\t") for line in output.splitlines() if len(line)>1 and line[1]=="\t"]
     return (len(statuses)==1 and len(statuses[0])==3 and statuses[0][0]=="!"
-            and statuses[0][1].endswith(":"+TARGET)
+            and statuses[0][1].endswith(":"+target_ref())
             and statuses[0][2] in ("[remote rejected] (pre-receive hook declined)",
                                    "[rejected] (non-fast-forward)", "[rejected] (fetch first)"))
 
@@ -965,10 +1341,25 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
     head, base, merge, required = gate
     with TemporaryDirectory(prefix="macci-preview-") as folder:
         git(folder, "init", "--bare")
-        git(folder, "fetch", "--no-tags", REMOTE,
-            f"refs/pull/{number}/merge:refs/macci/tested",
-            "refs/heads/preview:refs/macci/base")
-        bind_tested_commit(folder, number, base, head, merge)
+        if isolated_drill():
+            preview_ref = branch_name("preview")
+            git(folder, "fetch", "--no-tags", remote_url(),
+                f"refs/heads/{preview_ref}:refs/macci/base",
+                f"refs/pull/{number}/head:refs/macci/head")
+            if (git(folder, "rev-parse", "refs/macci/base") != base
+                    or git(folder, "rev-parse", "refs/macci/head") != head):
+                print(f"PR #{number}: candidate or dependency changed; no push", flush=True)
+                return False
+            built = _sibling("merge_refresh").deterministic_merge(folder, base, head)
+            if built != merge:
+                print(f"PR #{number}: candidate or dependency changed; no push", flush=True)
+                return False
+            git(folder, "update-ref", "refs/macci/tested", built)
+        else:
+            git(folder, "fetch", "--no-tags", REMOTE,
+                f"refs/pull/{number}/merge:refs/macci/tested",
+                "refs/heads/preview:refs/macci/base")
+            bind_tested_commit(folder, number, base, head, merge)
         try:
             verify_candidate(folder, base, head, merge, required)
         except (ValueError, subprocess.CalledProcessError):
@@ -1009,21 +1400,25 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
         if journal is not None:
             journal.prepare(number, head, base, merge, changed_files=changed_files)
         try:
-            git(folder, "push", "--porcelain", REMOTE, merge + ":" + TARGET,
+            git(folder, "push", "--porcelain", remote_url(), merge + ":" + target_ref(),
                 accepted_timeout=push_timeout)
         except subprocess.CalledProcessError as exc:
             if journal is not None and definitive_push_rejection(exc):
-                actual=api(token,"/branches/preview")["commit"]["sha"]
+                actual=branch_commit_sha(api(token,"/branches/"+branch_name("preview")))
                 if journal.reject_without_push(number,head,base,merge,actual):
                     print(f"PR #{number}: definitive push rejection recorded; fresh gates required",flush=True)
                     return False
             raise
-        actual = api(token, "/branches/preview")["commit"]["sha"]
+        actual = branch_commit_sha(api(token, "/branches/" + branch_name("preview")))
         if actual != merge:
             print(f"PR #{number}: preview changed after push; reconcile before further release", flush=True)
             return True
         if journal is not None:
             journal.confirm(number, head, base, merge, actual)
+        if isolated_drill():
+            # The production Preview checkout is a different repository. Do not wake it.
+            print(f"PR #{number}: isolated preview advanced to tested SHA {merge}; production updater not signalled", flush=True)
+            return True
         if request_preview_update():
             print(f"PR #{number}: Preview updater signalled", flush=True)
         else:
@@ -1074,7 +1469,7 @@ def _advance_locked(token, args):
         from preview_journal import PreviewJournal
         journal = PreviewJournal(ROOT / ("integration-queue.sqlite3" if managed_queue else "preview-integration.sqlite3"))
         # Never dispatch another push while an earlier outcome is unknown.
-        if not journal.reconcile(lambda: api(token, "/branches/preview")["commit"]["sha"]):
+        if not journal.reconcile(lambda: branch_commit_sha(api(token, "/branches/" + branch_name("preview")))):
             print("Preview coordinator blocked: unresolved integration journal", flush=True)
             return 1
     if managed_queue and journal is not None:
@@ -1088,7 +1483,7 @@ def _advance_locked(token, args):
                 current=api(token,"/pulls/"+match.group(1))
                 if current.get("number")==int(match.group(1)) and current.get("state")=="closed" and current.get("merged") is False:
                     journal.cancel_prepared(prepared["id"],prepared["head"],prepared["base"])
-    prs = all_pages(token, "/pulls?state=open&base=preview&sort=created&direction=asc")
+    prs = all_pages(token, "/pulls?state=open&base=" + branch_name("preview") + "&sort=created&direction=asc")
     for pr in prs:
         number = pr.get("number")
         if type(number) is not int or number <= 0 or pr.get("draft") is not False:
