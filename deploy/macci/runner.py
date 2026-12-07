@@ -1190,6 +1190,10 @@ def token_file():
     return shared_token_path() or ROOT / 'github-token'
 
 
+# Foundation mode uses the production Gitea credential; never a GitHub PAT.
+GITEA_TOKEN = Path.home() / ".config/v080-gitea/token"
+
+
 DEPLOY_CONTEXT = "macmini/deployment-v1"
 DEPLOY_TERMINAL = {"update_ok","update_test_build_failed","update_restart_failed",
                    "update_dependencies_failed","update_schema_failed","update_preflight_failed",
@@ -2034,7 +2038,10 @@ def main():
         with os.fdopen(args.isolated_token_fd, "rb") as stream:
             token = stream.read(513).decode("ascii").strip()
     else:
-        path = ROOT / "github-token" if ISOLATED else token_file()
+        if not ISOLATED and forge_target()[0] == "gitea":
+            path = GITEA_TOKEN
+        else:
+            path = ROOT / "github-token" if ISOLATED else token_file()
         token = private_receipt_file(path, 512).decode("ascii").strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{20,300}", token):
         raise SystemExit("Invalid credential format")
