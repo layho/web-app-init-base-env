@@ -32,8 +32,14 @@ REMOTE = "git@github.com:layho/web-app-init-base-env.git"
 # launchd sets neither variable. The repository and origin cannot be redirected.
 ISOLATED_ORIGIN = "http://127.0.0.1:3000"
 ISOLATED_REPO = "layho/v080-gitea-contract-test"
+FOUNDATION_REPO = "layho/web-app-init-base-env"
 ISOLATED_PREVIEW_DEFAULT = "c4-macci-full-base"
 ISOLATED_MAIN_DEFAULT = "c4-macci-full-main"
+# Explicit loopback repos only. The foundation repo uses its real branch names.
+_ISOLATED_REPOS = {
+    ISOLATED_REPO: (ISOLATED_PREVIEW_DEFAULT, ISOLATED_MAIN_DEFAULT),
+    FOUNDATION_REPO: ("preview", "main"),
+}
 ACTIONS_CONTEXT = "delivery-ci/exact-candidate"
 ACTIONS_JOB = "exact-candidate"
 # sha256 of the delivery-ci.yml that produced isolated Actions run 25.
@@ -71,11 +77,18 @@ def _safe_ref(value):
             and not value.endswith(".lock"))
 
 
+def isolated_repo():
+    repo = os.environ.get("MACCI_ISOLATED_REPO", "")
+    if repo not in _ISOLATED_REPOS:
+        return None
+    return repo
+
+
 def isolated_drill():
-    """True only for Codex's loopback contract repo. Any other origin stays closed."""
+    """True only for an allowed loopback repository. Any other origin stays closed."""
     if os.environ.get("MACCI_FORGE_API", "") != ISOLATED_ORIGIN:
         return False
-    if os.environ.get("MACCI_ISOLATED_REPO", "") != ISOLATED_REPO:
+    if isolated_repo() is None:
         return False
     try:
         from runner import forge_target
@@ -98,18 +111,27 @@ def branch_name(name):
         raise ValueError("Unexpected branch")
     if not isolated_drill():
         return name
+    preview_default, main_default = _ISOLATED_REPOS[isolated_repo()]
     if name == "preview":
-        return _isolated_ref("MACCI_ISOLATED_PREVIEW", ISOLATED_PREVIEW_DEFAULT)
-    return _isolated_ref("MACCI_ISOLATED_MAIN", ISOLATED_MAIN_DEFAULT)
+        chosen = _isolated_ref("MACCI_ISOLATED_PREVIEW", preview_default)
+        fixed = preview_default
+    else:
+        chosen = _isolated_ref("MACCI_ISOLATED_MAIN", main_default)
+        fixed = main_default
+    # The foundation repository has no drill branch. A leftover override must fail closed.
+    if isolated_repo() == FOUNDATION_REPO and chosen != fixed:
+        raise ValueError("foundation ref is fixed")
+    return chosen
 
 
 def active_repo():
-    return ISOLATED_REPO if isolated_drill() else REPO
+    repo = isolated_repo()
+    return repo if repo is not None and isolated_drill() else REPO
 
 
 def remote_url():
     if isolated_drill():
-        return ISOLATED_ORIGIN + "/" + ISOLATED_REPO + ".git"
+        return ISOLATED_ORIGIN + "/" + isolated_repo() + ".git"
     return REMOTE
 
 
@@ -284,7 +306,7 @@ def _isolated_eligible(pr):
             and pr.get("mergeable") is True
             and (pr.get("user") or {}).get("login") == OWNER
             and (pr.get("base") or {}).get("ref") == preview
-            and _same_repo(pr, ISOLATED_REPO)
+            and _same_repo(pr, active_repo())
             and type(pr.get("number")) is int and pr["number"] > 0
             and all(valid((pr.get(side) or {}).get("sha")) for side in ("head", "base")))
 
@@ -575,7 +597,7 @@ def _isolated_pr_integrated(token, candidate, head):
             continue
         if (pr.get("head") or {}).get("sha") != head or (pr.get("base") or {}).get("ref") != preview:
             continue
-        if not _same_repo(pr, ISOLATED_REPO):
+        if not _same_repo(pr, active_repo()):
             continue
         if pr.get("state") == "closed" and pr.get("merged") is not True:
             continue

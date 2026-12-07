@@ -91,6 +91,35 @@ def test_loopback_forge_alone_does_not_accept_gitea_omissions(monkeypatch):
     assert m.eligible(pr) is False
 
 
+def test_foundation_repo_keeps_preview_and_main(monkeypatch):
+    monkeypatch.setenv("MACCI_FORGE_API", m.ISOLATED_ORIGIN)
+    monkeypatch.setenv("MACCI_ISOLATED_REPO", m.FOUNDATION_REPO)
+    monkeypatch.delenv("MACCI_ISOLATED_PREVIEW", raising=False)
+    monkeypatch.delenv("MACCI_ISOLATED_MAIN", raising=False)
+    assert m.isolated_drill() is True
+    assert m.active_repo() == m.FOUNDATION_REPO
+    assert m.branch_name("preview") == "preview"
+    assert m.branch_name("main") == "main"
+    assert m.target_ref() == "refs/heads/preview"
+    assert m.remote_url() == m.ISOLATED_ORIGIN + "/" + m.FOUNDATION_REPO + ".git"
+    pr = {"state": "open", "draft": False, "mergeable": True, "user": {"login": m.OWNER},
+          "number": 1,
+          "base": {"ref": "preview", "sha": BASE, "repo": {"full_name": m.FOUNDATION_REPO}},
+          "head": {"sha": HEAD, "repo": {"full_name": m.FOUNDATION_REPO}}}
+    assert m.eligible(pr) is True
+    pr["base"]["repo"]["full_name"] = m.ISOLATED_REPO
+    pr["head"]["repo"]["full_name"] = m.ISOLATED_REPO
+    assert m.eligible(pr) is False
+    monkeypatch.setenv("MACCI_ISOLATED_PREVIEW", "delivery-base")
+    with pytest.raises(ValueError):
+        m.branch_name("preview")
+    monkeypatch.delenv("MACCI_ISOLATED_PREVIEW", raising=False)
+    monkeypatch.setenv("MACCI_ISOLATED_REPO", "layho/other")
+    assert m.isolated_drill() is False
+    assert m.active_repo() == m.REPO
+    assert m.remote_url() == m.REMOTE
+
+
 def test_display_host_cannot_open_the_drill(monkeypatch):
     monkeypatch.setenv("MACCI_FORGE_API", "https://git.layho.com")
     monkeypatch.setenv("MACCI_ISOLATED_REPO", m.ISOLATED_REPO)
