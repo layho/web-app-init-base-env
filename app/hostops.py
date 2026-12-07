@@ -25,7 +25,7 @@ _latest = None
 _clock = time.monotonic
 _wall_clock = time.time
 OPERATIONS = {"host.health", "service.inventory", "agent.snapshot"}
-SERVICES = {"macci.preview", "macci.publish", "macci.receipts"}
+SERVICES = {"web", "tunnel", "macci.preview", "macci.publish", "macci.receipts"}
 
 
 class StrictModel(BaseModel):
