@@ -106,6 +106,8 @@ def test_receipt_failure_reason_exposes_existing_trusted_log_marker(tmp_path, mo
         "label":labels[0],"last_exit_code":1})
     row = console.inventory_row("receipts")
     assert row["state"] == "last_exit_failed"
+    assert row["name"] == "部署状态回执"
+    assert "delivery-ci/exact-candidate" in row["duty"]
     assert "可信 Preview 证据目标不可用" in row["failure_reason"]
     assert row["action"] == "run"
     assert "不保证为本轮退出原因" in row["failure_reason"]
@@ -122,15 +124,24 @@ def test_missing_independent_preview_service_not_reported_as_healthy(monkeypatch
     assert row["action"] is None
 
 
+def test_retired_macci_worker_is_outside_the_default_inventory():
+    assert "macci" not in console.SERVICES
+    assert "publish" in console.SERVICES
+    assert "部署" in console.SERVICES["receipts"][0]
+    assert "delivery-ci/exact-candidate" in console.DUTY["receipts"]
+    assert "macmini/deployment-v1" in console.DUTY["receipts"]
+    assert "不跑测试" in console.DUTY["receipts"]
+
+
 def test_foreign_console_domain_is_diagnostic_only(monkeypatch):
     uid = os.getuid()
     other = uid + 1000
     monkeypatch.setattr(console, "diagnostic_domains", lambda: [f"gui/{uid}", "system", f"user/{uid}", f"gui/{other}"])
     def probe(*args):
-        if args[1] == f"gui/{other}/com.layho.macci":
+        if args[1] == f"gui/{other}/com.layho.macci-main-publish":
             return SimpleNamespace(returncode=0, stdout="state = running\npid = 42", stderr="")
         return SimpleNamespace(returncode=1, stdout="", stderr="could not find service")
     monkeypatch.setattr(console, "run_launchctl", probe)
-    row = console.probe(("com.layho.macci",))
+    row = console.probe(("com.layho.macci-main-publish",))
     assert row["state"] == "running"
-    assert console.action_for("macci", row)[0] is None
+    assert console.action_for("publish", row)[0] is None

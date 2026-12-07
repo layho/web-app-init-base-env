@@ -436,22 +436,14 @@ def failure_delivery_detail(number, head, base):
 
 
 def retry_failure_delivery(number, head, base):
-    import platform
-    import subprocess
     detail = failure_delivery_detail(number, head, base)
     if detail["delivery"] == "delivered":
         return {"state": "delivered"}
     if detail["delivery"] != "queued":
-        raise ValueError("未找到本次测试待发送回执，请同步任务并检查 MacCI 回执队列")
-    if platform.system() != "Darwin" or os.getuid() == 0:
-        raise ValueError("当前 Web 进程无法触发 MacCI 回执发送器")
-    # No forced restart, test execution, or change to candidate evidence.
-    result = subprocess.run(["/bin/launchctl", "kickstart", f"gui/{os.getuid()}/com.layho.macci-receipt-delivery"],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            timeout=5, check=False)
-    if result.returncode:
-        raise ValueError("回执发送器未接受请求，请检查宿主服务状态（退出码 "+str(result.returncode)+"）")
-    return {"state": "requested"}
+        raise ValueError("未找到本次测试待发送回执，请同步任务并检查历史队列")
+    # Gitea Actions writes delivery-ci/exact-candidate. Do not kick the
+    # deployment sender to replay a MacCI test comment.
+    raise ValueError("测试状态由 Gitea Actions 的 delivery-ci/exact-candidate 写入，不再由部署回执服务重发。部署失败会自动重试。")
 
 
 def explicit_issue_refs(body):

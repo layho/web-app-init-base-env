@@ -103,6 +103,18 @@ test('service detail is read-only and scoped by host and service id',async()=>{
   assert.ok(!drawer.includes('serviceApi.action'))
 })
 
+test('deployment receipt duty is visible and the test resend button is gone',async()=>{
+  const {readFile}=await import('node:fs/promises')
+  const consoleSource=await readFile(new URL('./HostServiceConsole.tsx',import.meta.url),'utf8')
+  const tasks=await readFile(new URL('./DevelopmentTasksPage.tsx',import.meta.url),'utf8')
+  const host=await readFile(new URL('./HostOpsPage.tsx',import.meta.url),'utf8')
+  assert.ok(consoleSource.includes('r.duty'))
+  assert.ok(tasks.includes('delivery-ci/exact-candidate'))
+  assert.ok(!tasks.includes('重新发送'))
+  assert.ok(host.includes('部署状态回执（不含 CI 测试）'))
+  assert.ok(host.includes('旧 MacCI 执行器（已停用）'))
+})
+
 test('detail drawers use the frozen responsive 460px width across modules',async()=>{
   const {readFile}=await import('node:fs/promises')
   for(const name of ['main.tsx','HostOpsTasks.tsx','HostServiceConsole.tsx','OperationsPage.tsx']){

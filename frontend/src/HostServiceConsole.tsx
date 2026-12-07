@@ -3,7 +3,7 @@ import { Alert, Button, Card, Drawer, Empty, Flex, Popconfirm, Space, Table, Tag
 import { serviceState } from './hostops-view.mjs'
 
 type Action = 'run' | 'restart'
-type Service = {service_id:string;name:string;label:string;state:string;pid?:number|null;runs?:number|null;last_exit_code?:number|null;interval_seconds?:number|null;last_log_at?:string|null;action?:Action|null;action_reason?:string|null;failure_reason?:string|null}
+type Service = {service_id:string;name:string;duty?:string;label:string;state:string;pid?:number|null;runs?:number|null;last_exit_code?:number|null;interval_seconds?:number|null;last_log_at?:string|null;action?:Action|null;action_reason?:string|null;failure_reason?:string|null}
 type Event = {at:string;code:string;sha:string;detail?:string}
 type Logs = {service_id:string;sources:{name:string;modified_at:string;lines:string[];omitted:number}[];events:Event[]}
 type Inventory = {services:Service[];observed_at:string;enabled:boolean}
@@ -54,10 +54,10 @@ export function HostServiceConsole({api}:{api:LocalServiceApi}) {
       {error&&<Alert type="error" showIcon message={error} style={{marginBottom:10}}/>}
       {notice&&<Alert type="info" showIcon message={notice} closable onClose={()=>setNotice('')} style={{marginBottom:10}}/>}
       {inventory&&!inventory.enabled&&<Alert type="warning" showIcon message="当前环境不支持本机服务控制" style={{marginBottom:10}}/>}
-      <Table<Service> size="small" rowKey="service_id" dataSource={inventory?.services??[]} loading={loading} pagination={false} scroll={{x:1120}}
+      <Table<Service> size="small" rowKey="service_id" dataSource={inventory?.services??[]} loading={loading} pagination={false} scroll={{x:1280}}
         locale={{emptyText:'尚未取得真实服务状态'}}
         columns={[
-          {title:'服务名称',width:225,render:(_,r)=><Flex vertical gap={2}><Typography.Text strong>{r.name}</Typography.Text><Typography.Text type="secondary" style={{fontSize:11,overflowWrap:'anywhere'}}>{r.label}</Typography.Text></Flex>},
+          {title:'服务名称',width:320,render:(_,r)=><Flex vertical gap={2}><Typography.Text strong>{r.name}</Typography.Text><Typography.Text type="secondary" style={{fontSize:11,overflowWrap:'anywhere'}}>{r.label}</Typography.Text>{r.duty&&<Typography.Text style={{fontSize:12,overflowWrap:'anywhere'}}>{r.duty}</Typography.Text>}</Flex>},
           {title:'运行状态',width:140,render:(_,r)=>{const state=serviceState(r.state);return <Tag color={state.color}>{state.label}</Tag>}},
           {title:'执行 / 退出码',width:125,render:(_,r)=><Flex vertical gap={2}><Typography.Text>次数：{r.runs??'未记录'}</Typography.Text><Typography.Text type={r.last_exit_code!=null&&r.last_exit_code!==0?'danger':'secondary'}>退出码：{r.last_exit_code??'未记录'}</Typography.Text></Flex>},
           {title:'最近日志更新',width:165,render:(_,r)=>date(r.last_log_at)},

@@ -17,7 +17,7 @@ type Host = { host_id: string; state: string; age_seconds?: number; snapshot: Sn
 type HostResponse = { hosts: Host[] }
 const serviceNames: Record<string,string> = {
   'macci.runner':'旧 MacCI 执行器（已停用）', 'macci.preview':'Preview 合并协调器',
-  'macci.publish':'Main 发布协调器', 'macci.receipts':'回执发送器', 'panel.merge':'Panel 合并协调器',
+  'macci.publish':'Main 发布协调器', 'macci.receipts':'部署状态回执（不含 CI 测试）', 'panel.merge':'Panel 合并协调器',
 }
 
 export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,canManage}: {load: (signal: AbortSignal) => Promise<HostResponse>; taskApi:TaskApi;evidenceApi:EvidenceApi;serviceApi:LocalServiceApi;canManage:boolean}) {
