@@ -112,13 +112,15 @@ def test_serve_request_refusal_is_audited(tmp_path, monkeypatch):
 
 
 def test_dispatch_uses_fixed_registry_only(tmp_path, monkeypatch):
+    # CI containers have no local operator account; act as the fixture user.
+    monkeypatch.setattr(m, "_operator_uid", lambda: os.getuid())
     root = tmp_path / "state"
     make_policy(root, uids=[501])
     with pytest.raises(m.MaintenanceError, match="not in the restart whitelist"):
         m._restart_service("web-ui")
     printed = []
     restarted = []
-    monkeypatch.setattr(m, "_bounded_launchctl_print", lambda label: printed.append(label) or {"label": label, "state": "loaded"})
+    monkeypatch.setattr(m, "_bounded_launchctl_print", lambda label, domain="system": printed.append(label) or {"label": label, "state": "loaded"})
     monkeypatch.setattr(m, "_restart_service", lambda component: restarted.append(component) or {"state": "restarted"})
     policy = m.read_policy(root)
     result = m.execute("diagnostics", "host-services", policy, root=root)
@@ -128,6 +130,7 @@ def test_dispatch_uses_fixed_registry_only(tmp_path, monkeypatch):
 
 
 def test_socket_roundtrip_identity_and_policy(tmp_path, monkeypatch):
+    monkeypatch.setattr(m, "_operator_uid", lambda: os.getuid())
     root = tmp_path / "state"
     make_policy(root, uids=[os.getuid()])
     # Unix socket paths are limited to ~104 bytes; deep pytest tmp dirs break
@@ -334,6 +337,10 @@ def test_authorize_prepares_state_before_the_service_boots(tmp_path, monkeypatch
     monkeypatch.setattr(m, "policy_path", lambda root: tmp_path / "missing-policy")
     monkeypatch.setattr(m, "read_policy", lambda root: {})
     monkeypatch.setattr(m, "STATE_ROOT", tmp_path / "state")
+    runtime_root = tmp_path / "runtime"
+    (runtime_root / "app").mkdir(parents=True)
+    (runtime_root / "app" / "__init__.py").write_text("", encoding="utf-8")
+    monkeypatch.setattr(m, "AGENT_RUNTIME_ROOT", runtime_root)
     monkeypatch.setattr(m, "_artifact", lambda root, files=None: ("a" * 64, None))
     monkeypatch.setattr(m, "agent_install", object())
     def fake_health(*a, **k):
@@ -388,7 +395,7 @@ def test_runtime_digest_check_fails_closed(monkeypatch):
         pass
     monkeypatch.setattr(m, "agent_install", Installer())
     monkeypatch.setattr(m, "_artifact", lambda root: ("b" * 64, {}))
-    with pytest.raises(m.MaintenanceError, match="digest does not match"):
+    with pytest.raises(m.MaintenanceError, match="cannot be verified|does not match"):
         m._runtime_digest_check(policy)
 
 
@@ -474,3 +481,42 @@ def test_replay_transaction_id_is_rejected(tmp_path):
     db.close()
     with pytest.raises(m.MaintenanceError, match="already used"):
         m.serve_request(request, 501, root=root)
+
+
+def test_service_domain_separates_system_and_operator_agents(monkeypatch):
+    monkeypatch.setattr(m, "_operator_uid", lambda: 501)
+    assert m._service_domain("agent") == "system"
+    assert m._service_domain("codex-executor") == "system"
+    assert m._service_domain("macci") == "gui/501"
+    assert m._service_domain("preview-merge") == "gui/501"
+    monkeypatch.setattr(m, "_operator_uid", lambda: None)
+    with pytest.raises(m.MaintenanceError, match="operator identity"):
+        m._service_domain("macci")
+def test_runtime_digest_check_reads_the_selected_generation(monkeypatch, tmp_path):
+    policy = {"trusted_digests": {"agent-runtime": "a" * 64}}
+    received = {}
+    monkeypatch.setattr(m, "agent_install", object())
+    monkeypatch.setattr(m, "AGENT_RUNTIME_ROOT", tmp_path)
+    (tmp_path / ("a" * 64)).mkdir()
+    (tmp_path / "current").symlink_to(tmp_path / ("a" * 64), target_is_directory=True)
+    monkeypatch.setattr(m, "_artifact", lambda root: (received.update(root=str(root)), ("a" * 64, {}))[1])
+    assert m._runtime_digest_check(policy) == "a" * 64
+    assert received["root"].endswith("/current")
+
+
+def test_runtime_digest_check_rejects_a_generation_mismatch(monkeypatch, tmp_path):
+    policy = {"trusted_digests": {"agent-runtime": "b" * 64}}
+    monkeypatch.setattr(m, "agent_install", object())
+    monkeypatch.setattr(m, "AGENT_RUNTIME_ROOT", tmp_path)
+    (tmp_path / ("a" * 64)).mkdir()
+    (tmp_path / "current").symlink_to(tmp_path / ("a" * 64), target_is_directory=True)
+    monkeypatch.setattr(m, "_artifact", lambda root: ("c" * 64, {}))
+    with pytest.raises(m.MaintenanceError, match="does not match its selection"):
+        m._runtime_digest_check(policy)
+
+
+def test_runtime_digest_check_rejects_an_unmanaged_selection(monkeypatch, tmp_path):
+    monkeypatch.setattr(m, "AGENT_RUNTIME_ROOT", tmp_path)
+    (tmp_path / "not-a-generation").mkdir()
+    with pytest.raises(m.MaintenanceError, match="cannot be verified"):
+        m._selected_runtime()

@@ -57,7 +57,27 @@ SYSTEM_SERVICES = {
     "receipts": "com.layho.macci-receipt-delivery",
     "hostops": "com.layho.hostops.agent",
 }
+# Host services the agent layer runs as the operator's LaunchAgents live in
+# the gui domain; only the agent runtime and its executor are system daemons.
+USER_DOMAIN_SERVICES = frozenset({"macci", "preview-merge", "main-publish", "receipts", "hostops"})
 RESTARTABLE = frozenset(SYSTEM_SERVICES)
+
+
+def _operator_uid():
+    try:
+        import pwd
+        return pwd.getpwnam("layho").pw_uid
+    except (KeyError, OSError, ImportError):
+        return None
+
+
+def _service_domain(component):
+    if component in USER_DOMAIN_SERVICES:
+        uid = _operator_uid()
+        if uid is None:
+            raise MaintenanceError("operator identity is unavailable")
+        return f"gui/{uid}"
+    return "system"
 COMPONENTS = ("agent-runtime", "agent-socket", "host-services", "credentials", "app-environments",
              "agent", "codex-executor", "macci", "preview-merge", "main-publish", "receipts", "hostops")
 ACTIONS = ("diagnostics", "service_restart", "agent_runtime_switch", "agent_runtime_rollback",
@@ -88,7 +108,7 @@ MAINTENANCE_FILES = (
     "deploy/agent_service/macos_executor.py",
     "deploy/app-init/credentials.py",
 )
-MAINTENANCE_DIGEST = "7e18f9709d16919ce2f5d6f2128ec5513bf66bdbd789cb4ec0fd55a654901139"
+MAINTENANCE_DIGEST = "d4e4af27589f6b25b5558471fd469004560d4ee2527ed30447fb5f2b5c3b5418"
 PLIST_DIGEST = "b02ddb47cda9f22f46f9ca6bd2f49b66ebd3c5b57834e9869533197eb758b2a0"
 
 
@@ -224,13 +244,13 @@ def peer_uid(connection):
     raise MaintenanceError("peer identity unavailable")
 
 
-def _bounded_launchctl_print(label, timeout=4):
+def _bounded_launchctl_print(label, timeout=4, domain="system"):
     """Fixed-argv read-only launchctl print; only fixed fields escape.
 
     Raw launchctl output can carry environment values and paths, so the
     response is reduced to state/pid/exit fields with no free text."""
     try:
-        result = subprocess.run(["/bin/launchctl", "print", f"system/{label}"],
+        result = subprocess.run(["/bin/launchctl", "print", f"{domain}/{label}"],
                                 capture_output=True, text=True, timeout=timeout,
                                 stdin=subprocess.DEVNULL, check=False)
     except (OSError, subprocess.SubprocessError):
@@ -248,8 +268,9 @@ def _restart_service(component):
     if component not in RESTARTABLE:
         raise MaintenanceError("component is not in the restart whitelist")
     label = SYSTEM_SERVICES[component]
+    domain = _service_domain(component)
     try:
-        result = subprocess.run(["/bin/launchctl", "kickstart", "-k", f"system/{label}"],
+        result = subprocess.run(["/bin/launchctl", "kickstart", "-k", f"{domain}/{label}"],
                                 capture_output=True, text=True, timeout=30,
                                 stdin=subprocess.DEVNULL, check=False)
     except (OSError, subprocess.SubprocessError) as error:
@@ -259,10 +280,32 @@ def _restart_service(component):
             "detail": (result.stderr or "")[-200:]}
 
 
+def _selected_runtime():
+    """The runtime root holds numbered generations; the selected one is the
+    current symlink target, and only that tree can be verified. A flat legacy
+    root (an artifact tree directly, pre-generation layout) is also valid."""
+    current = AGENT_RUNTIME_ROOT / "current"
+    try:
+        target = current.readlink() if current.is_symlink() else None
+    except OSError:
+        target = None
+    text = str(target) if target is not None else ""
+    if not re.fullmatch(r"[0-9a-f]{64}", text):
+        text = Path(text).name if text else ""
+    if re.fullmatch(r"[0-9a-f]{64}", text):
+        return current, text
+    if (AGENT_RUNTIME_ROOT / "app/__init__.py").is_file():
+        return AGENT_RUNTIME_ROOT, ""
+    raise MaintenanceError("agent runtime selection cannot be verified")
+
+
 def _runtime_digest_check(policy):
     if agent_install is None or _artifact is None:
         raise MaintenanceError("trusted agent installer unavailable")
-    observed = _artifact(AGENT_RUNTIME_ROOT)[0]
+    selected, target = _selected_runtime()
+    observed = _artifact(selected)[0]
+    if target and observed != target:
+        raise MaintenanceError("agent runtime generation does not match its selection")
     expected = policy["trusted_digests"].get("agent-runtime")
     if not expected or observed != expected:
         raise MaintenanceError("agent runtime digest does not match the authorized policy")
@@ -317,13 +360,15 @@ def execute(action, component, policy, *, root=STATE_ROOT, fields=None):
     """Dispatch one fixed action; every step stays inside the whitelist."""
     fields = fields or {}
     if action == "diagnostics":
-        return {"services": [_bounded_launchctl_print(label) for label in SYSTEM_SERVICES.values()]}
+        return {"services": [_bounded_launchctl_print(label, domain=_service_domain(name))
+                             for name, label in SYSTEM_SERVICES.items()]}
     if action == "policy_status":
         policy = read_policy(root)
         return {"policy_version": policy["version"],
                 "authorized_uids": policy["authorized_uids"]}
     if action == "health_check":
-        services = {name: _bounded_launchctl_print(label) for name, label in SYSTEM_SERVICES.items()}
+        services = {name: _bounded_launchctl_print(label, domain=_service_domain(name))
+                    for name, label in SYSTEM_SERVICES.items()}
         health = None
         if policy["trusted_digests"].get("agent-runtime") and agent_install is not None:
             health = agent_install.verify_health(agent_install.SOCK,
@@ -663,7 +708,8 @@ def authorize(authorized_uids, admin_uid, source=Path(".")):
         raise MaintenanceError("authorization requires the administrator identity")
     if agent_install is None or _artifact is None:
         raise MaintenanceError("trusted agent installer unavailable")
-    agent_digest = _artifact(AGENT_RUNTIME_ROOT)[0]
+    selected, _target = _selected_runtime()
+    agent_digest = _artifact(selected)[0]
     stage_maintenance(source, maintenance_digest(source))
     policy = default_policy(authorized_uids, admin_uid)
     policy["trusted_digests"] = {
@@ -722,7 +768,8 @@ def reconcile():
         rows.update({"expected_agent_runtime": expected, "installed_agent_runtime": observed,
                      "runtime_healthy": bool(healthy),
                      "drift": None if expected is None else (expected != observed)})
-    rows["services"] = {name: _bounded_launchctl_print(label) for name, label in SYSTEM_SERVICES.items()}
+    rows["services"] = {name: _bounded_launchctl_print(label, domain=_service_domain(name))
+                        for name, label in SYSTEM_SERVICES.items()}
     return rows
 
 
