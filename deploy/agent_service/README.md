@@ -94,3 +94,26 @@ W04 项目级队列保持独立。不同应用可共享执行额度，普通待�
 将应用的 Socket、应用凭据路径和 `BASE_GITHUB_BUDGET_ENABLED=true` 放进安装目录原有的私有 `.env`。基座与派生应用的 Web、同步和更新命令均从部署入口加载应用环境；升级保留安装目录的私有设置。独立运行的项目桥、来源轮询和升级协调器使用各自受保护的服务环境，MacCI Worker、回执投递与发布协调器使用各自服务配置和受信任的仓库路由。配置这些服务时使用已有部署和调度交接流程；应用启用开关不会替宿主 Worker 或发布协调器启用额度。
 
 用系统设置的 GitHub 额度页核对 Web 进程状态。只有本进程启用额度且有 `core`、`feedback` 绑定时，页面才显示已启用。宿主管理页中的登记记录和历史指标仅能证明配置或已经观察到的请求。逐个重启纳入范围的调用方后产生一次已获准的请求，通过 `consumer` 和与真实令牌对应的 `subject` 核对其新增计数及共享冷却。已启用的调用方在服务离线或绑定缺失时延后请求；仍未配置共享服务的应用继续使用兼容路径，页面会显示实际启用状态。
+
+
+## 多执行器与 DeepSeek / Grok 接入
+
+同一宿主可以并行运行多个执行器实例，它们共用同一签名 Agent Service 代次，但各自具有独立的执行器凭据、provider home 和模型 CLI。Agent Service 的额度冷却按 **账户** 生效：当 `codex-main` 的 Codex 账户进入 `provider_quota` 冷却时，待领取的执行会由其他不在冷却中的账户（`deepseek-main` / `grok-main`）自动领取，无需额外调度器。
+
+- `deepseek-main`：使用 Codex CLI 的 Responses provider 连接 DeepSeek（`model=deepseek-v4-pro`，独立 `codex-home`）。Codex 额度探测不适用于 DeepSeek，启动参数带 `--no-quota`；DeepSeek 的 402/429/insufficient balance 错误会被归类为 `provider_quota` 并触发同一账户冷却。
+- `grok-main`：使用 `--vendor grok` 和 Grok CLI 的专用 `GROK_HOME`；Grok 的 rate_limit/quota 错误已归类为 `provider_quota`。
+- 启动器固定当前 Agent Service 代次，代次移动后会 fail-closed 停止；升级运行时后需以 root 重新执行本工具。
+
+安装（root，先按部署要求准备 root-only 凭据与 provider home）：
+
+```sh
+python3 deploy/agent_service/executors.py --instance all --dry-run   # 审核生成的启动器与 plist
+python3 deploy/agent_service/executors.py --instance all             # 安装并 bootstrap 三个执行器
+```
+
+所需 root-only 文件（`/private/var/db/base-agent-executor/`，0400）：
+
+- `executor-token`、`deepseek-token`、`grok-token`：分别由 `/v1/execution/credential` 为 `codex-main`、`deepseek-main`、`grok-main` 签发；
+- `deepseek-api-key`：DeepSeek API Key，启动器以 `DEEPSEEK_API_KEY` 注入执行器进程，不落盘到非 root 目录。
+
+账户、Agent 与授权由控制器 API 注册：`/v1/resources`（account/agent）、`/v1/execution/credential`、`/v1/execution/grant`。DeepSeek/Grok 账户与 Codex 账户相互独立，因此 `provider_quota` 冷却不会阻塞其他账户领取。

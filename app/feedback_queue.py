@@ -27,9 +27,9 @@ def registered_label(repository):
     except HTTPException:
         return None
     for source in sources:
-        if (source.get("kind"), source.get("location"), source.get("scope")) == (
-            "github", repository, DEVELOPMENT_LABEL
-        ):
+        if (source.get("location"), source.get("scope")) == (
+            repository, DEVELOPMENT_LABEL
+        ) and source.get("kind") in {"github", "gitea"}:
             return DEVELOPMENT_LABEL
     return None
 
