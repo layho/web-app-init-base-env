@@ -17,8 +17,8 @@ export const METRICS = [
 ] as const
 
 export const HEALTH_ROWS = [
-  { key: 'github', label: 'GitHub 同步' },
-  { key: 'macci', label: 'MacCI 队列' },
+  { key: 'github', label: '任务同步' },
+  { key: 'macci', label: '测试回执' },
   { key: 'deploy', label: '部署服务' },
   { key: 'public', label: '公网访问' },
 ] as const

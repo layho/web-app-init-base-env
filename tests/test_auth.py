@@ -397,6 +397,93 @@ def test_draft_release_requires_admin_session_csrf_and_base_preview(client, monk
     }).status_code == 422
 
 
+def test_direct_loopback_and_lan_origins_keep_the_public_station(client, monkeypatch):
+    """Configured public origin stays required for tunneled clients.
+
+    A browser that connected straight to this process may use that process's
+    own host. Forwarded headers and a public client cannot borrow it.
+    """
+    from app import auth
+    monkeypatch.setattr(auth, "_login_attempts", {})
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://base.layho.com")
+    monkeypatch.setenv("APP_COOKIE_SECURE", "true")
+    monkeypatch.delenv("APP_ALLOWED_ORIGINS", raising=False)
+    body = {"username": "admin", "password": "A-very-strong-passphrase-123"}
+    with TestClient(app, base_url="http://127.0.0.1:18000", client=("127.0.0.1", 4321)) as local:
+        ok = local.post("/api/login", json=body, headers={"Origin": "http://127.0.0.1:18000"})
+        assert ok.status_code == 200, ok.text
+        cookie = ok.headers["set-cookie"].lower()
+        assert "webapp_session=" in cookie and "webapp_session_local" not in cookie
+        assert "secure" in cookie
+        forwarded = local.post("/api/login", json=body, headers={
+            "Origin": "http://127.0.0.1:18000", "X-Forwarded-For": "198.51.100.10"})
+        assert forwarded.status_code == 403
+        assert local.post("/api/login", json=body, headers={"Origin": "https://evil.example"}).status_code == 403
+    with TestClient(app, base_url="http://192.168.8.4:18000", client=("192.168.8.9", 4321)) as lan:
+        ok = lan.post("/api/login", json=body, headers={"Origin": "http://192.168.8.4:18000"})
+        assert ok.status_code == 200, ok.text
+        assert "secure" not in ok.headers["set-cookie"].lower()
+        assert lan.post("/api/login", json=body, headers={"Origin": "http://192.168.8.9:18000"}).status_code == 403
+        assert lan.post("/api/login", json=body, headers={"Origin": "http://files.lan"}).status_code == 403
+    with TestClient(app, base_url="http://127.0.0.1:18000", client=("8.8.8.8", 9)) as outsider:
+        stolen = outsider.post("/api/login", json=body, headers={"Origin": "http://127.0.0.1:18000"})
+        assert stolen.status_code == 403
+    monkeypatch.setenv("APP_ALLOWED_ORIGINS", "http://base.lan:18000, javascript:alert(1)")
+    with TestClient(app, base_url="https://base.layho.com", client=("1.1.1.1", 9)) as public:
+        allowed = public.post("/api/login", json=body, headers={
+            "Origin": "http://base.lan:18000", "X-Forwarded-For": "1.1.1.1"})
+        assert allowed.status_code == 200, allowed.text
+        assert "secure" not in allowed.headers["set-cookie"].lower()
+        denied = public.post("/api/login", json=body, headers={
+            "Origin": "http://evil.example", "X-Forwarded-For": "1.1.1.1"})
+        assert denied.status_code == 403
+        station = public.post("/api/login", json=body, headers={"Origin": "https://base.layho.com"})
+        assert station.status_code == 200
+        assert "secure" in station.headers["set-cookie"].lower()
+
+
+def test_accept_and_reject_use_the_direct_origin_without_dropping_csrf(client, monkeypatch, tmp_path):
+    import json
+    import app.main as api_main
+    from app import auth, release_acceptance, operations
+    monkeypatch.setattr(auth, "_login_attempts", {})
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://base.layho.com")
+    monkeypatch.setenv("APP_COOKIE_SECURE", "true")
+    sha = "b" * 40
+    monkeypatch.setenv("APP_RUNNING_SHA", sha)
+    monkeypatch.setattr(release_acceptance, "enabled", lambda: True)
+    notes = tmp_path / "release_notes.json"
+    notes.write_text(json.dumps([{"version": app.version, "acceptance_required": True}]))
+    monkeypatch.setattr(api_main, "RELEASE_NOTES", notes)
+    log = tmp_path / "logs" / "operations.tsv"
+    log.parent.mkdir()
+    log.write_text(f"2026-11-22T13:16:03Z\tupdate_ok\t{sha}\n")
+    monkeypatch.setattr(operations, "OPERATIONS_LOG", log)
+    calls = []
+    monkeypatch.setattr(release_acceptance, "submit",
+                        lambda candidate, version, deployed: calls.append(("accept", candidate)) or {"state": "queued"})
+    monkeypatch.setattr(release_acceptance, "reject",
+                        lambda candidate, version, reason, images: calls.append(("reject", candidate)) or {"state": "rejected"})
+    origin = {"Origin": "http://127.0.0.1:18000"}
+    body = {"username": "admin", "password": "A-very-strong-passphrase-123"}
+    payload = {"sha": sha, "version": app.version}
+    with TestClient(app, base_url="http://127.0.0.1:18000", client=("127.0.0.1", 4321)) as local:
+        login = local.post("/api/login", json=body, headers=origin)
+        assert login.status_code == 200, login.text
+        # Chrome stores a Secure cookie on http://127.0.0.1. The test client does not
+        # send that cookie back on plain HTTP, so the session is attached explicitly.
+        session = {"Cookie": login.headers["set-cookie"].split(";", 1)[0]}
+        csrf = {"X-CSRF-Token": login.json()["csrf_token"], **origin, **session}
+        assert local.post("/api/v1/releases/accept", json=payload, headers=session).status_code == 403
+        assert local.post("/api/v1/releases/accept", json=payload, headers={
+            "X-CSRF-Token": login.json()["csrf_token"], "Origin": "https://evil.example", **session}).status_code == 403
+        accepted = local.post("/api/v1/releases/accept", json=payload, headers=csrf)
+        assert accepted.status_code == 200, accepted.text
+        rejected = local.post("/api/v1/releases/reject", json={**payload, "reason": "页面验收不通过"}, headers=csrf)
+        assert rejected.status_code == 200, rejected.text
+    assert calls == [("accept", sha), ("reject", sha)]
+
+
 def test_runtime_branding_persists_and_updates_public_title_source(client, monkeypatch, tmp_path):
     from app import admin_settings
     store = tmp_path / "admin-settings.json"

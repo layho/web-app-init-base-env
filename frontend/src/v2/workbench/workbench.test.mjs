@@ -49,7 +49,7 @@ test('浅色五项导航当前是工作台，且没有假操作按钮', () => {
   assert.ok(nav.includes('aria-current="page"'))
   assert.ok(html.includes('data-shell="unwired"'))
   assert.ok(html.includes('系统运行总览、开发交付进度、版本状态与关键指标一目了然'))
-  assert.ok(html.includes('GitHub 同步') && html.includes('MacCI 队列') && html.includes('部署服务') && html.includes('公网访问'))
+  assert.ok(html.includes('任务同步') && html.includes('测试回执') && html.includes('部署服务') && html.includes('公网访问'))
   const buttons = html.match(/<button\b[^>]*>[\s\S]*?<\/button>/g) ?? []
   for (const label of ['检查更新', '立即部署', '提交需求', '验收通过', '新建任务']) {
     assert.equal(buttons.some(button => button.includes(label)), false, label)

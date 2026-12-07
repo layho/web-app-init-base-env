@@ -462,6 +462,10 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
              "id": x.id, "category": x.category, "message": x.message, "status": x.status,
              "attachments": feedback_attachments.listing("feedback", x.id),
              "github_issue_number": x.github_issue_number,
+             "issue_url": forge_page_url(x.github_issue_number, "issues"),
+             "pr_url": forge_page_url(
+                 feedback_progress.feedback_details(progress, x.id, x.github_issue_number).get("developer_pr"),
+                 "pulls"),
              "created_at": x.created_at.isoformat() if x.created_at else None,
              "synced_at": x.synced_at.isoformat() if x.synced_at else None,
              **feedback_progress.feedback_details(progress, x.id, x.github_issue_number),
@@ -474,6 +478,33 @@ def deployment_block_reason(sha):
     if status["rollback_failed"] or status["state"] not in {"update_ok", "update_no_change", "unknown"}:
         return "更新器尚无有效完成回执，请检查系统日志并刷新"
     return ""
+
+
+def forge_page_url(number, kind):
+    """Browser page for an issue or pull on the configured forge, or None."""
+    if type(number) is not int or not 0 < number < 10_000_000 or kind not in {"issues", "pulls"}:
+        return None
+    try:
+        from .forge_provider import issue_web_url
+        url = issue_web_url(release_acceptance.REPO, number)
+    except (ValueError, TypeError, OSError):
+        return None
+    if kind == "pulls":
+        slug = "/pulls/" if release_acceptance.forge_provider() == "gitea" else "/pull/"
+        if "/issues/" not in url:
+            return None
+        url = url.replace("/issues/", slug, 1)
+    if (url.startswith("https://github.com/") or url.startswith("http://127.0.0.1:")
+            or url.startswith("http://localhost:")):
+        return url
+    return None
+
+
+def forge_repository_url():
+    sample = forge_page_url(1, "issues")
+    if not isinstance(sample, str) or "/issues/" not in sample:
+        return None
+    return sample.rsplit("/issues/", 1)[0]
 
 
 def project_acceptance_features(aggregated):
@@ -497,7 +528,17 @@ def project_acceptance_features(aggregated):
         number = row.get("pr")
         if type(number) is not int or not 0 < number < 10_000_000:
             number = None
-        items.append({"pr": number, "title": title})
+        source = row.get("source")
+        if source not in {"github", "gitea", "legacy_import", "unlinked"}:
+            source = "github" if number else "unlinked"
+        item = {"pr": number, "title": title, "source": source}
+        url = row.get("url")
+        if isinstance(url, str) and (
+                url.startswith("https://github.com/")
+                or url.startswith("http://127.0.0.1:")
+                or url.startswith("http://localhost:")):
+            item["url"] = url
+        items.append(item)
     return {"features": items, "features_unavailable": False}
 
 
@@ -605,6 +646,11 @@ def release_notes(response: Response):
     versions = deployed_version_metadata([running_sha, acceptance.get("main_sha"),
                                           readiness.get("preview_sha"),
                                           *(row["sha"] for row in deployments)])
+    acceptance_body = {**acceptance, **readiness, **acceptance_feature_list(acceptance, running_sha),
+                       "ready": readiness["ready"] and acceptance.get("state") == "not_requested" and "is_published" in acceptance}
+    issue_url = forge_page_url(acceptance.get("issue"), "issues")
+    if issue_url:
+        acceptance_body["issue_url"] = issue_url
     return {
         "version": app.version,
         "running_sha": running_sha,
@@ -613,8 +659,7 @@ def release_notes(response: Response):
         "deployments": deployments,
         "candidate_mode": os.getenv("APP_BASE_PREVIEW") == "1",
         "candidate_updates": updates,
-        "acceptance": {**acceptance, **readiness, **acceptance_feature_list(acceptance, running_sha),
-                       "ready": readiness["ready"] and acceptance.get("state") == "not_requested" and "is_published" in acceptance},
+        "acceptance": acceptance_body,
     }
 
 
@@ -630,7 +675,7 @@ class ReleaseRejectIn(ReleaseAcceptanceIn):
 @app.post("/api/v1/releases/reject")
 def reject_release(req: ReleaseRejectIn, request: Request, db: Session = Depends(get_db)):
     auth.authorize_session(request, db)
-    if request.headers.get("origin") != os.getenv("APP_PUBLIC_ORIGIN") or not request.headers.get("origin"):
+    if not auth.origin_allowed(request, required=True):
         raise HTTPException(403, "请在基座验收站提交拒绝")
     notes = json.loads(RELEASE_NOTES.read_text(encoding="utf-8"))
     if notes[0]["version"] != req.version or not notes[0].get("acceptance_required"):
@@ -648,7 +693,7 @@ def reject_release(req: ReleaseRejectIn, request: Request, db: Session = Depends
 @app.post("/api/v1/releases/accept")
 def accept_release(req: ReleaseAcceptanceIn, request: Request, response: Response, db: Session = Depends(get_db)):
     auth.authorize_session(request, db)
-    if request.headers.get("origin") != os.getenv("APP_PUBLIC_ORIGIN") or not request.headers.get("origin"):
+    if not auth.origin_allowed(request, required=True):
         raise HTTPException(403, "请在基座验收站确认发布")
     if not release_acceptance.enabled():
         raise HTTPException(403, "仅基座验收站允许发起正式发布")
@@ -674,6 +719,9 @@ def project_info(response: Response, refresh: bool = False):
     info_file = Path(__file__).with_name("project_info.json")
     data = json.loads(info_file.read_text(encoding="utf-8"))
     data["foundation_version"] = foundation_version.snapshot(force=refresh)
+    repository_url = forge_repository_url()
+    if repository_url:
+        data["repository_url"] = repository_url
     return data
 
 
