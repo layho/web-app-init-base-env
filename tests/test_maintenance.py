@@ -112,13 +112,15 @@ def test_serve_request_refusal_is_audited(tmp_path, monkeypatch):
 
 
 def test_dispatch_uses_fixed_registry_only(tmp_path, monkeypatch):
+    # CI containers have no local operator account; act as the fixture user.
+    monkeypatch.setattr(m, "_operator_uid", lambda: os.getuid())
     root = tmp_path / "state"
     make_policy(root, uids=[501])
     with pytest.raises(m.MaintenanceError, match="not in the restart whitelist"):
         m._restart_service("web-ui")
     printed = []
     restarted = []
-    monkeypatch.setattr(m, "_bounded_launchctl_print", lambda label: printed.append(label) or {"label": label, "state": "loaded"})
+    monkeypatch.setattr(m, "_bounded_launchctl_print", lambda label, domain="system": printed.append(label) or {"label": label, "state": "loaded"})
     monkeypatch.setattr(m, "_restart_service", lambda component: restarted.append(component) or {"state": "restarted"})
     policy = m.read_policy(root)
     result = m.execute("diagnostics", "host-services", policy, root=root)
@@ -128,6 +130,7 @@ def test_dispatch_uses_fixed_registry_only(tmp_path, monkeypatch):
 
 
 def test_socket_roundtrip_identity_and_policy(tmp_path, monkeypatch):
+    monkeypatch.setattr(m, "_operator_uid", lambda: os.getuid())
     root = tmp_path / "state"
     make_policy(root, uids=[os.getuid()])
     # Unix socket paths are limited to ~104 bytes; deep pytest tmp dirs break
@@ -474,3 +477,14 @@ def test_replay_transaction_id_is_rejected(tmp_path):
     db.close()
     with pytest.raises(m.MaintenanceError, match="already used"):
         m.serve_request(request, 501, root=root)
+
+
+def test_service_domain_separates_system_and_operator_agents(monkeypatch):
+    monkeypatch.setattr(m, "_operator_uid", lambda: 501)
+    assert m._service_domain("agent") == "system"
+    assert m._service_domain("codex-executor") == "system"
+    assert m._service_domain("macci") == "gui/501"
+    assert m._service_domain("preview-merge") == "gui/501"
+    monkeypatch.setattr(m, "_operator_uid", lambda: None)
+    with pytest.raises(m.MaintenanceError, match="operator identity"):
+        m._service_domain("macci")
