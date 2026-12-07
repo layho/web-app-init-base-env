@@ -19,8 +19,8 @@
     },
     {
       "layer": "部署与同步",
-      "technology": "Mac、launchd、GitHub Issues",
-      "role": "部署任务构建、测试并核对运行 SHA。后台同步反馈和开发任务，浏览器不接触 GitHub 凭据。"
+      "technology": "Mac、launchd、Gitea Issues",
+      "role": "部署任务构建、测试并核对运行 SHA。后台同步反馈和开发任务，浏览器不接触 Gitea 凭据。"
     },
     {
       "layer": "公网入口",
@@ -31,7 +31,7 @@
   "workflow": [
     {
       "title": "登记需求",
-      "description": "在意见反馈提交业务场景、预期结果和约束，GitHub Issue 保留需求记录。"
+      "description": "在意见反馈提交业务场景、预期结果和约束，Gitea Issue 保留需求记录。"
     },
     {
       "title": "拆解与开发",
@@ -54,10 +54,10 @@
   "development_loop": [
     {
       "id": "feedback",
-      "title": "网页反馈转 GitHub Issue",
+      "title": "网页反馈转 Gitea Issue",
       "actor": "用户 / 后台",
       "cadence": "按需提交 · 同步",
-      "description": "反馈存入基座并同步到 GitHub Issue，记录真实需求、复现和验收标准。",
+      "description": "反馈存入基座并同步到 Gitea Issue，记录真实需求、复现和验收标准。",
       "mode": "input"
     },
     {
@@ -86,19 +86,19 @@
     },
     {
       "id": "macci",
-      "title": "MacCI 隔离测试精确候选",
+      "title": "Gitea Actions 隔离测试精确候选",
       "actor": "Mac mini",
       "cadence": "每分钟检查",
       "description": "测试 head/base/merge 精确候选，验证后端、前端和测试脚本，回写不可混用的 SHA 证据。",
       "mode": "automatic",
-      "failure": "pytest/构建失败禁止合并；GitHub merge ref 暂不可用按有限次数重试。"
+      "failure": "pytest/构建失败禁止合并；Gitea 合并候选 暂不可用按有限次数重试。"
     },
     {
       "id": "merge-preview",
       "title": "本机自动合并到 preview",
       "actor": "Mac mini",
       "cadence": "每分钟检查",
-      "description": "核验最新 MacCI 状态、父提交、tree 和授权标记，非强制合入经过测试的候选。",
+      "description": "核验最新 Gitea Actions 状态、父提交、tree 和授权标记，非强制合入经过测试的候选。",
       "mode": "automatic",
       "failure": "基线变化必须重新测试，冲突时停止合并并反馈。"
     },
@@ -116,7 +116,7 @@
       "title": "网页体验并点击「验收通过」",
       "actor": "用户",
       "cadence": "发布唯一人工确认",
-      "description": "确认功能和公网候选 SHA，与 GitHub 验收单及 MacCI 已测试版本一一对应。",
+      "description": "确认功能和公网候选 SHA，与 Gitea 验收单及 Gitea Actions 已测试版本一一对应。",
       "mode": "manual",
       "failure": "验收不通过继续反馈，不推进正式 main。"
     },
@@ -141,7 +141,7 @@
     {
       "id": "app-test-deploy",
       "title": "应用独立测试、合并和部署",
-      "actor": "应用 MacCI / 更新器",
+      "actor": "应用 Gitea Actions / 更新器",
       "cadence": "应用各自闭环",
       "description": "保留业务文件、配置、数据库和端口；在应用仓库测试升级候选并核验公网真实运行 SHA。",
       "mode": "automatic",
@@ -161,7 +161,7 @@
     "title": "公共基座操作指南",
     "summary": "以当前正式 main、Mac mini 已安装服务和公网运行 SHA 为准。基座研发走 preview → 网页验收 → main；普通应用独立升级，不共享数据库或部署端口。",
     "cautions": [
-      "GitHub 发布不等于 Mac mini 已部署；合并状态、MacCI 测试、运行 SHA 与网页验收必须分别核实。",
+      "Gitea 发布不等于 Mac mini 已部署；合并状态、Gitea Actions 测试、运行 SHA 与网页验收必须分别核实。",
       "不要手动清理更新锁、失败 SHA、私有 Token、LaunchDaemon 或应用数据库以强行推进发布。",
       "app-init 当前持久化默认路径为 ~/Applications/app-init/owner--repo；不要误认为会安装到当前工作目录或 ~/repo。"
     ],
@@ -169,11 +169,11 @@
       {
         "id": "before",
         "title": "01 · 初始化前检查",
-        "summary": "先确认 GitHub、Cloudflare、宿主服务和端口，再启动安装器。",
+        "summary": "先确认 Gitea、Cloudflare、宿主服务和端口，再启动安装器。",
         "steps": [
           {
             "title": "使用正式基座 main",
-            "detail": "使用已正式发布的基座来源，检查 GitHub 仓库是否为空；现有有提交的仓库不是重新生成空基座的目标。",
+            "detail": "使用已正式发布的基座来源，检查 Gitea 仓库是否为空；现有有提交的仓库不是重新生成空基座的目标。",
             "check": "记录来源完整 SHA、目标仓库、域名、旧服务及目标回源。"
           },
           {
@@ -183,7 +183,7 @@
           },
           {
             "title": "核对 Cloudflare 回源",
-            "detail": "域名/DNS 与 GitHub 仓库独立；当前 app-init 遇到同域名已有不同端口的 Tunnel 规则会拒绝初始化。",
+            "detail": "域名/DNS 与 Gitea 仓库独立；当前 app-init 遇到同域名已有不同端口的 Tunnel 规则会拒绝初始化。",
             "check": "保留已有映射，待新服务在独立端口通过验证后，再受控切换 Cloudflare 回源。",
             "caution": "不要为了通过检查提前删除已有域名记录或直接覆盖旧回源。"
           }
@@ -192,18 +192,18 @@
       {
         "id": "initialize",
         "title": "02 · 初始化应用",
-        "summary": "Mac mini 使用现有 SSH 与已安装工具；不重复配置 Token、Python 或 MacCI。",
+        "summary": "Mac mini 使用现有 SSH 与已安装工具；不重复配置 Token、Python 或 Gitea Actions。",
         "steps": [
           {
             "title": "启动 app-init",
             "detail": "普通 macOS 管理员账户运行 ~/bin/app-init；本地开发者可从固定正式 SHA 的基座副本运行 bash deploy/app-init/app-init（SSH 模式）。",
-            "check": "确认 GitHub 仓库、域名和安装路径均与预期一致。",
-            "caution": "公开 bootstrap 当前可能调用 GitHub CLI 网页认证；该方式不可用时不要反复重试，先使用已有 SSH 的内部入口。"
+            "check": "确认 Gitea 仓库、域名和安装路径均与预期一致。",
+            "caution": "公开 bootstrap 当前可能调用 Gitea CLI 网页认证；该方式不可用时不要反复重试，先使用已有 SSH 的内部入口。"
           },
           {
             "title": "生成和安装",
             "detail": "空仓库首次初始化生成独立应用、基座来源登记、登录、反馈、开发任务、更新记录和基座版本页签。",
-            "check": "核查 .app-init.json 的来源 SHA、应用配置和 GitHub main；不把 preview 当成正式来源。"
+            "check": "核查 .app-init.json 的来源 SHA、应用配置和 Gitea main；不把 preview 当成正式来源。"
           },
           {
             "title": "核验公网登录",
@@ -215,16 +215,16 @@
       {
         "id": "develop",
         "title": "03 · 开发与发布",
-        "summary": "网页反馈→GitHub Issue→独立 PR→MacCI→验收，不用 GitHub Actions。",
+        "summary": "网页反馈→Gitea Issue→独立 PR→Gitea Actions→验收，不用 Gitea Actions。",
         "steps": [
           {
             "title": "提交反馈和开发任务",
-            "detail": "从网页提交需求并同步到 GitHub Issues；在开发任务中查看负责人、进度、回执和关联 PR。",
+            "detail": "从网页提交需求并同步到 Gitea Issues；在开发任务中查看负责人、进度、回执和关联 PR。",
             "check": "关联 Issue、精确 HEAD SHA 和可执行验收条件。"
           },
           {
-            "title": "MacCI 测试及 preview",
-            "detail": "MacCI 每分钟检查准确 HEAD/base/merge；预审查授权且测试通过后，由本机自动合并 preview。",
+            "title": "Gitea Actions 测试及 preview",
+            "detail": "Gitea Actions 每分钟检查准确 HEAD/base/merge；预审查授权且测试通过后，由本机自动合并 preview。",
             "check": "测试记录与最新候选父提交、tree 一致；测试失败绝不合并。"
           },
           {
@@ -235,7 +235,7 @@
           {
             "title": "网页验收正式发布",
             "detail": "在 base.layho.com 体验候选并点击「验收通过」，本机主发布器核验回执后将准确候选非强制发布到 main。",
-            "check": "GitHub main SHA、验收 Issue 和运行候选 SHA 三者一致。"
+            "check": "Gitea main SHA、验收 Issue 和运行候选 SHA 三者一致。"
           }
         ]
       },
@@ -251,7 +251,7 @@
           },
           {
             "title": "应用单独测试部署",
-            "detail": "保留应用配置、业务文件、端口和数据；三方差异有冲突时暂停，独立 MacCI 测试后再合并应用 main。",
+            "detail": "保留应用配置、业务文件、端口和数据；三方差异有冲突时暂停，独立 Gitea Actions 测试后再合并应用 main。",
             "check": "确认应用公网 /api/version 的 SHA 与应用 main 一致；基座版本号与应用版本号彼此独立。"
           },
           {
@@ -268,7 +268,7 @@
         "steps": [
           {
             "title": "备份与停用旧自动化",
-            "detail": "删除 GitHub 仓库之前，保留必要的 Issues/代码备份，核对并停用针对旧仓库的定时开发任务、更新器和自动升级登记。",
+            "detail": "删除 Gitea 仓库之前，保留必要的 Issues/代码备份，核对并停用针对旧仓库的定时开发任务、更新器和自动升级登记。",
             "check": "旧仓库的历史提交、PR 和反馈不会因使用同名新仓库自动恢复。",
             "caution": "不要让旧本地 Git 分支或旧更新服务对同名新仓库自动拉取、推送或覆盖。"
           },
@@ -299,7 +299,7 @@
     "summary": "应用独立于公共基座正式发布；自动升级调度器仅创建草稿 PR，不会跳过测试或直接覆盖当前业务。",
     "cautions": [
       "当前 app-init 将应用默认安装到 ~/Applications/app-init/owner--repo；如需其他目录，必须先核对真实实现，不要凭当前终端目录判断。",
-      "GitHub 仓库删除不会停止 Mac mini 旧服务或改变 Cloudflare 隧道回源；同域名不同端口会触发冲突保护。"
+      "Gitea 仓库删除不会停止 Mac mini 旧服务或改变 Cloudflare 隧道回源；同域名不同端口会触发冲突保护。"
     ],
     "sections": [
       {
@@ -326,12 +326,12 @@
         "steps": [
           {
             "title": "提交需求",
-            "detail": "在意见反馈中明确场景和验收标准，由后台同步 GitHub Issue。",
+            "detail": "在意见反馈中明确场景和验收标准，由后台同步 Gitea Issue。",
             "check": "开发任务与 PR 标记真实进度，不能将需求同步等同于已交付。"
           },
           {
             "title": "审查并测试 PR",
-            "detail": "独立分支开发与 MacCI 精确 HEAD/base/merge 测试，失败不合并。",
+            "detail": "独立分支开发与 Gitea Actions 精确 HEAD/base/merge 测试，失败不合并。",
             "check": "通过后合并应用 main，等待本机更新器部署。"
           },
           {
@@ -370,7 +370,7 @@
           },
           {
             "title": "保留映射并在验收后切换",
-            "detail": "Cloudflare Tunnel 不随 GitHub 仓库删除而改变；如果新端口不同，必须受控修改旧域名回源。",
+            "detail": "Cloudflare Tunnel 不随 Gitea 仓库删除而改变；如果新端口不同，必须受控修改旧域名回源。",
             "check": "新 HTTP/HTTPS 登录与 SHA 完成验证后再结束旧服务。"
           }
         ]
@@ -383,7 +383,7 @@
       "title": "网页意见反馈同步 Issue",
       "actor": "用户 / 应用",
       "cadence": "按需提交 · 后台同步",
-      "description": "需求留在应用自己 GitHub 仓库，明确业务预期和验收条件。",
+      "description": "需求留在应用自己 Gitea 仓库，明确业务预期和验收条件。",
       "mode": "input"
     },
     {
@@ -396,7 +396,7 @@
     },
     {
       "id": "macci",
-      "title": "MacCI 精确候选测试",
+      "title": "Gitea Actions 精确候选测试",
       "actor": "Mac mini",
       "cadence": "每分钟检查",
       "description": "测试最新应用 PR 的 head/base/merge，并回传 pytest 与构建证据。",

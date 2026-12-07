@@ -51,6 +51,23 @@ def github(method, path, data=None, *, diagnostic=False):
                      consumer="feedback", critical=not diagnostic)
 
 
+def forge_label_ids(names):
+    """Translate label names to IDs for the local Gitea dialect."""
+    from app import release_acceptance
+    if release_acceptance.forge_provider() != "gitea":
+        return names
+    rows = github("GET", f"/repos/{REPO}/labels?per_page=100")
+    if not isinstance(rows, list):
+        raise ValueError("Unexpected forge label list")
+    mapping = {row.get("name"): row.get("id") for row in rows
+               if isinstance(row, dict) and isinstance(row.get("name"), str)
+               and type(row.get("id")) is int}
+    missing = [name for name in names if name not in mapping]
+    if missing:
+        raise ValueError("Gitea label missing or unreadable: " + ", ".join(missing))
+    return [mapping[name] for name in names]
+
+
 def read_progress(path):
     if os.getenv("BASE_GITHUB_BUDGET_ENABLED") == "true":
         return github("GET", path, diagnostic=True)
@@ -128,7 +145,7 @@ def main():
                     operation = "create"
                     data = {"title": f"{marker} {entry.category}", "body": issue_body(entry, feedback_source())}
                     if entry.status == feedback_queue.PENDING_DEVELOPMENT:
-                        data["labels"] = [label]
+                        data["labels"] = forge_label_ids([label])
                     result = github("POST", f"/repos/{REPO}/issues", data)
                 else:
                     result=exact
@@ -138,7 +155,8 @@ def main():
                         and not any(isinstance(item, dict) and item.get("name") == label
                                     for item in result.get("labels") or [])):
                     operation = "route"
-                    labels = github("POST", f"/repos/{REPO}/issues/{result['number']}/labels", {"labels": [label]})
+                    labels = github("POST", f"/repos/{REPO}/issues/{result['number']}/labels",
+                                     {"labels": forge_label_ids([label])})
                     if not isinstance(labels, list) or not any(
                         isinstance(item, dict) and item.get("name") == label for item in labels
                     ):
@@ -203,6 +221,20 @@ def refresh_progress():
             failed = True
             break
         except (urllib.error.URLError, ValueError, KeyError) as exc:
+            from app import release_acceptance
+            legacy = (release_acceptance.forge_provider() == "gitea"
+                      and (isinstance(exc, ValueError) or isinstance(exc, urllib.error.HTTPError)))
+            if legacy:
+                # Pre-migration rows point at GitHub issue numbers that the
+                # Gitea forge never had. Keep them visible as legacy records
+                # and never retry them against the new forge.
+                cache[str(issue_number)] = {
+                    "feedback_id": feedback_id,
+                    "checked_at": utcnow().isoformat(),
+                    "legacy": True,
+                    "overall_status": "legacy_migration_record",
+                }
+                continue
             failed = True
             print(f"Feedback progress refresh failed for issue {issue_number}: {type(exc).__name__}", flush=True)
     # Retain only entries tied to the currently visible feedback records.
