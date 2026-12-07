@@ -60,6 +60,7 @@ bash deploy/app-init/app-init --plan --repo owner/repo --domain hunter.layho.com
 - 应用目录：`~/Projects/app-init/owner--repo`；旧 `~/Applications/app-init/owner--repo` 沿用，不自动迁移，
   两处同时存在时中止核查。
 - 应用 `.env` 与应用 `.git/app-init-credentials`（HTTPS 模式）均为 0600。
+- 初始化完成后自动签发 Agent Service 应用凭据并写入 `.git/agent-service-token`，同时写回 `BASE_AGENT_*` 配置。
 
 ## 完成条件
 
