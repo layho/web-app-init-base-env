@@ -773,6 +773,23 @@ def test_gitea_exact_candidate_receipt_binds_the_merge(monkeypatch):
         "test_head": head, "test_base": base, "tested_merge": merge, "tree": tree}
 
 
+def test_gitea_nested_commit_tree_still_binds_the_receipt(monkeypatch):
+    head, base, merge, tree = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+    description = (
+        f"run=60 job=exact-candidate head={head} base={base} merge={merge} tree={tree}")
+    status = {"context": acceptance.ACTIONS_CONTEXT, "status": "success",
+              "description": description, "creator": None,
+              "created_at": "2026-12-07T10:01:32Z"}
+    commits = {merge: {"sha": merge, "parents": [{"sha": base}, {"sha": head}],
+                       "commit": {"tree": {"sha": tree}}}}
+    _gitea_receipt(monkeypatch, [status], commits)
+    assert acceptance.test_evidence(merge)["tree"] == tree
+    commits[merge] = {"sha": merge, "parents": [{"sha": base}, {"sha": head}]}
+    _gitea_receipt(monkeypatch, [status], commits)
+    with pytest.raises(acceptance.AcceptanceError, match="代码不一致"):
+        acceptance.test_evidence(merge)
+
+
 def test_gitea_receipt_rejects_foreign_creator_tree_mismatch_and_macci_only(monkeypatch):
     head, base, merge, tree = "1" * 40, "2" * 40, "3" * 40, "4" * 40
     description = (
