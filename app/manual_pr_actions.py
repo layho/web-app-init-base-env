@@ -52,7 +52,7 @@ def configured():
 def api(path):
     scope = action_scope()
     if scope is None:
-        raise ManualActionError("当前应用没有经过授权的本机 MacCI 协调器")
+        raise ManualActionError("当前应用没有经过授权的本机 Gitea Actions 协调器")
     try:
         if scope == (REPO, "preview"):
             return release_acceptance.api(path)
@@ -63,7 +63,7 @@ def api(path):
 
 def current_pr(number, head, base):
     if not configured():
-        raise ManualActionError("当前应用未授权执行基座 MacCI 操作")
+        raise ManualActionError("当前应用未授权执行基座 CI 操作")
     if (type(number) is not int or not 1 <= number <= 1000000
             or not all(isinstance(x, str) and SHA.fullmatch(x) for x in (head, base))):
         raise ManualActionError("PR 参数无效，请刷新页面")
@@ -89,11 +89,11 @@ def current_pr(number, head, base):
                 "GitHub 合并候选仍基于旧 preview（候选基线 " + str(parents[0])[:12] +
                 "，当前基线 " + base[:12] + "）。"
                 "刷新页面不会重新生成合并候选；请先安全更新 PR 开发分支到当前 preview，"
-                "再对新的 HEAD/base/merge 执行 MacCI。旧测试结果不得复用。"
+                "再对新的 HEAD/base/merge 执行 Gitea Actions。旧测试结果不得复用。"
             )
         raise ManualActionError(
             "GitHub 合并候选的父提交与当前 HEAD/base 不匹配；未触发测试。"
-            "请核对 PR mergeability 和当前分支，禁止复用旧 MacCI 回执。"
+            "请核对 PR mergeability 和当前分支，禁止复用旧 Gitea Actions 回执。"
         )
     return pr, merge_sha
 
@@ -205,14 +205,14 @@ def request_test(number, head, base):
             if os.getuid() == target["service_uid"]:
                 return queue_preview_test(number, head, base, target)
             if os.getuid() != target["reader_uid"]:
-                raise ManualActionError("当前服务身份不在 Preview/MacCI 目标配置中")
+                raise ManualActionError("当前服务身份不在 Preview/CI 目标配置中")
         else:
             try:
                 account = pwd.getpwuid(os.getuid()).pw_name
             except KeyError:
                 raise ManualActionError("无法确认本机 Preview 服务身份") from None
             if account in {"_basepreview", "basepreview"}:
-                raise ManualActionError("跨 UID MacCI 请求通道尚未配置，未提交测试")
+                raise ManualActionError("跨 UID CI 请求通道尚未配置，未提交测试")
     _, merge = current_pr(number, head, base)
     repo, _ = action_scope()
     trusted_runner(TEST_RUNNER)
@@ -255,7 +255,7 @@ def request_test(number, head, base):
             "head": head, "base": base, "candidate": merge,
             "requested_at": datetime.now(timezone.utc).isoformat(),
             "lock_handoff": handoff,
-            "message": ("已向本机测试程序发起指定 PR 的执行请求，请刷新确认实际 MacCI 回执"
+            "message": ("已向本机测试程序发起指定 PR 的执行请求，请刷新确认实际 Gitea Actions 回执"
                         if handoff else
                         "已调用旧版 MacCI Runner（兼容模式，可能被并行测试抢锁），"
                         "请升级本机 Runner 并核对实际测试回执")}

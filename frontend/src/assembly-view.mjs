@@ -119,7 +119,7 @@ export function credentialEntry() {
     slots: [
       {slot: 'web_pat', label: 'Web 凭据', status: 'unknown'},
       {slot: 'forge_pat', label: 'Forge 凭据', status: 'unknown'},
-      {slot: 'macci_pat', label: 'MacCI 凭据', status: 'unknown'},
+      {slot: 'macci_pat', label: 'CI 凭据', status: 'unknown'},
     ],
   }
 }
