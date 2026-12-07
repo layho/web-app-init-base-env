@@ -216,6 +216,14 @@
   "result = subprocess.check_output(",
   "result = subprocess.check_output([\"gh\", *args], text=True, env=github_environment())"
  ],
+ "scripts/activate_gitea.py": [
+  "result = subprocess.run(argv, input=data, capture_output=True, timeout=30,",
+  "return subprocess.run(argv, cwd=cwd, env={\"PATH\": \"/usr/bin:/bin:/usr/sbin:/sbin\",",
+  "subprocess.run((\"/bin/cp\", \"-p\", str(destination), str(staged)), check=True, timeout=10)"
+ ],
+ "scripts/forge_switch.py": [
+  "completed = subprocess.run("
+ ],
  "scripts/recover_context.py": [
   "return subprocess.check_output("
  ],
