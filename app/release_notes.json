@@ -1,5 +1,21 @@
 [
   {
+    "version": "0.8.6",
+    "title": "修复宿主 Gitea Token 自动发现",
+    "summary": "独立 app-init 入口在 macOS bash 3.2 下使用不兼容的正则区间，导致已配置的宿主 Token 未被识别。",
+    "changes": [
+      "bootstrap 改为长度检查 + 字符集校验，兼容 macOS bash 3.2。",
+      "已配置 ~/.config/v080-gitea/token 时不再提示输入 Token。"
+    ],
+    "acceptance_required": true,
+    "acceptance_status": "pending",
+    "validation_steps": [
+      "运行 ~/bin/app-init --gitea，确认直接进入仓库/域名输入，不询问 Token。",
+      "完成一次新应用初始化并验证登录/反馈。"
+    ],
+    "validation_note": "Token 文件仍需当前用户所有且权限 600。"
+  },
+  {
     "version": "0.8.5",
     "title": "App-init 复用宿主 Gitea 凭据",
     "summary": "Gitea 一键初始化不再要求手动输入 Token，默认复用宿主已配置的私有凭据；仅在凭据缺失时提示。",
