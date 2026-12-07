@@ -74,6 +74,25 @@ class Refused(RuntimeError):
     pass
 
 
+def runner_roster(rows):
+    if not isinstance(rows, list) or not rows:
+        raise Refused("approved Actions runner roster is empty or invalid")
+    roster = {}
+    for row in rows:
+        if (not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] <= 0
+                or row["id"] in roster or not isinstance(row.get("labels"), list) or not row["labels"]):
+            raise Refused("invalid or duplicate Actions runner")
+        roster[row["id"]] = row["labels"]
+    return roster
+
+
+def verify_runners(approved, response):
+    entries = response.get("runners") if isinstance(response, dict) else None
+    if (runner_roster(entries) != runner_roster(approved) or response.get("total_count") != len(entries)
+            or any(row.get("status") != "online" or row.get("disabled") is not False for row in entries)):
+        raise Refused("approved dedicated repository Actions runners are unavailable")
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -234,13 +253,7 @@ class Mac:
         if row.get("full_name") != REPO or type(row.get("has_actions")) is not bool:
             raise Refused("Gitea production repository identity could not be verified")
         if enabled is True or enabled is None:
-            runners = api(endpoint + "/actions/runners")
-            entries = runners.get("runners") if isinstance(runners, dict) else None
-            if (not isinstance(entries, list) or len(entries) != 1 or runners.get("total_count") != 1
-                    or not isinstance(entries[0], dict) or entries[0].get("id") != plan["actions_runner_id"]
-                    or entries[0].get("status") != "online" or entries[0].get("disabled") is not False
-                    or entries[0].get("labels") != plan["actions_runner_labels"]):
-                raise Refused("approved dedicated repository Actions runner is unavailable")
+            verify_runners(approved_runners(plan), api(endpoint + "/actions/runners"))
         if enabled is not None and row["has_actions"] != enabled:
             api(endpoint, data)
             if api(endpoint).get("has_actions") is not enabled:
@@ -354,15 +367,20 @@ class Mac:
         return {"path": str(output), "sha256": digest(mapping_bytes)}
 
 
+def approved_runners(plan):
+    if "actions_runners" in plan:
+        return plan["actions_runners"]
+    return [{"id": plan.get("actions_runner_id"), "labels": plan.get("actions_runner_labels")}]
+
+
 def load_plan(approved):
     private_directory(PACKAGE)
     plan = json.loads(checked_file(PACKAGE / "manifest.json", approved, private=True))
     if (plan["schema"] != 1 or plan["target"] != ORIGIN + "/" + REPO + ".git"
             or not SHA.fullmatch(plan["preview_sha"]) or not SHA.fullmatch(plan["main_sha"])
-            or not SHA256.fullmatch(plan["workflow_sha256"])
-            or type(plan["actions_runner_id"]) is not int or plan["actions_runner_id"] <= 0
-            or not isinstance(plan["actions_runner_labels"], list) or not plan["actions_runner_labels"]):
+            or not SHA256.fullmatch(plan["workflow_sha256"])):
         raise Refused("invalid production cutover manifest")
+    runner_roster(approved_runners(plan))
     files = plan["files"]
     if not {"preview_env", "preview_git", GUI[2]} <= files.keys() or not files.keys() <= FILES.keys():
         raise Refused("manifest does not cover the formal configuration")
