@@ -66,8 +66,8 @@ RESERVED_SHA256 = {
     # #231 changes only the listed GitHub transport entry points.
     "deploy/app-init/bootstrap.sh": "4a5838c709c72c868daae8123b9066539380f4319dc3649d680b1269da1feb5b",
     # Reviewed W07/W11 host preflight, isolated adapter, and generated helper files.
-    # Host service console and its regression tests are included in generated apps.
-    "deploy/app-init/app_init.py": "b8d1f294c0a574ce37fe7e454b2b8c4ef7272523d319290f0ebcdf8ae39ac37c",
+    # Host service console regression tests stay in generated apps. The host resource sampler is copied because hostops imports it.
+    "deploy/app-init/app_init.py": "2c4e83651a48a7d960baa0b91b67f3a33c477c4545f9519d571d6b028c630e4f",
     "deploy/app-init/upgrade_plan.py": "6f228711c2e0e317ded455ec51ae487f1d2ff45a2dd7f3a29111b23d09fa6765",
     "deploy/app-init/upgrade_pr.py": "357f07a8a622ab2b536e0901e9b93cceaa4a6f8177c79ee6e7dcaf9a6e1be88b",
     "deploy/app-init/upgrade_scheduler.py": "e0286d6fba41357de3f22c74aea729ea8f9fec4127660e0551ad0444a36d6a86",
