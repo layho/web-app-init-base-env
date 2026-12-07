@@ -75,7 +75,7 @@ bash deploy/base-preview.sh --verify
 ## 开发、测试及正式发布
 
 1. 固定一个活动版本、任务范围和唯一候选；开发集中提交，Draft 不代表发布授权。
-2. 对精确 Head/Base/Merge/Tree 执行隔离测试（Gitea Actions 预构建镜像）；变更候选必须重新核对可信状态与四元组。
+2. 对精确 Head/Base/Merge/Tree 执行隔离测试：切换前由现行 MacCI 执行并核对回执；切换后（目标，尚未上线）由 Gitea Actions 预构建镜像执行并核对可信状态与四元组。
 3. Ready 后仍需可信审查、现有冻结门禁和精确测试证据。preview 集成与部署分别核实。
 4. 按发布规范验收、推进 main、核对运行 SHA；业务应用随后通过正式基座升级机制接收更新。
 
@@ -86,7 +86,7 @@ bash deploy/base-preview.sh --verify
 ## 交付与验收机制（V0.8.0 现行）
 
 - 开发经 Issue/PR（两轮自主 Review；未完成 PR 用 `WIP:` 前缀）；精确候选为 head/base 双亲确定性合成，断言语义四元组 Head/Base/Merge/Tree。
-- CI：Gitea Actions（预构建镜像）执行离线全量测试并回写可信状态（run/job/四元组）；MacCI 保留生产精确候选与发布链。失败/旧候选/伪造状态一律拒绝。
+- CI：**切换前**由现行 MacCI 执行精确候选测试并核对回执；**切换后（目标，尚未上线）**由 Gitea Actions 预构建镜像执行离线全量测试并回写可信状态（run/job/四元组），旧 MacCI 执行器仅作回滚保障。失败/旧候选/伪造状态一律拒绝。
 - 自动合并 → Preview 部署（核对运行 SHA 与健康）→ 累计验收（真实浏览器与证据）→ Main 独立授权发布；不双写、不强推。
 - 详见 [迁移清单](docs/v080/24-migration-checklist.md)、[迁移契约](docs/v080/25-migration-contracts.md)、[集成队列](docs/v050-integration-queue.md)（历史机制）。
 
