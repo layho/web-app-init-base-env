@@ -741,7 +741,6 @@ function App({preference,onThemeChange}:AppearanceProps) {
           <header className="foundation-page-head"><span className="foundation-eyebrow">AGENT POOL / 执行资源</span><h1>Agent 管理</h1><p>会话、任务、能力与额度统一展示。</p></header>
           <Tabs activeKey={activeAgentTab} onChange={setAgentTab} items={[
             {key:'overview', label:'运行概览', children:activeAgentTab === 'overview' ? <Space direction="vertical" size="middle" style={{width:'100%'}}>
-          <Alert type="info" showIcon message="Agent 状态 · 只读" description="此入口不启用调度、不修改配置，也不授予宿主管理权限。仅在当前应用已有授权时读取本应用任务和事件。"/>
           {!capabilities ? <Alert type="warning" message="Agent 权限状态尚未确认" description="等待能力接口返回；系统会自动重试。"/> : <Descriptions column={1} size="small">
             <Descriptions.Item label="当前应用 Agent 访问权限">{capabilities.application_agent ? '已配置 · 实际连接见下方' : '未获确认或不可用'}</Descriptions.Item>
             <Descriptions.Item label="宿主管理权限">{capabilities.host_management ? '已配置' : '未获确认或不可用'}</Descriptions.Item>

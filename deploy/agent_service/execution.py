@@ -1118,7 +1118,8 @@ def activity(db, principal):
            LEFT JOIN executor_account_cooldowns cooldown ON cooldown.account=a.account
            LEFT JOIN executor_account_quota quota ON quota.account=a.account
            LEFT JOIN events event ON event.sequence = e.source_sequence
-           WHERE e.project=? AND e.environment=? ORDER BY e.id DESC LIMIT 50""",
+           WHERE e.project=? AND e.environment=? AND e.trigger NOT LIKE 'integration-%'
+           ORDER BY e.id DESC LIMIT 50""",
         (principal.project, principal.environment),
     ).fetchall()
     logs = db.execute(
@@ -1185,7 +1186,8 @@ def feedback_activity(db, principal):
            JOIN sources s ON s.project=st.project AND s.id=st.source
            JOIN projects p ON p.id=st.project AND p.repository=s.location
            LEFT JOIN executions e ON e.id=(SELECT max(id) FROM executions
-               WHERE project=st.project AND environment=s.environment AND task=st.task)
+               WHERE project=st.project AND environment=s.environment AND task=st.task
+                 AND trigger NOT LIKE 'integration-%')
            LEFT JOIN macci_candidates c ON c.project=st.project AND c.environment=s.environment
                AND c.task=st.task AND c.current=1
            WHERE st.project=? AND s.environment=? AND s.environment='preview'
