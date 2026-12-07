@@ -11,6 +11,15 @@ from app.main import app
 from app.models import AdminSession, AdminUser
 
 
+@pytest.fixture(autouse=True)
+def clean_login_attempts():
+    """A failed-login counter is process-global; keep this file self-contained."""
+    from app import auth
+    auth._login_attempts.clear()
+    yield
+    auth._login_attempts.clear()
+
+
 @pytest.fixture
 def client(monkeypatch, tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'db-auth.db'}", connect_args={"check_same_thread": False})
