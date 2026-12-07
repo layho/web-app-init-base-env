@@ -156,7 +156,50 @@ def validate(number, expected_head):
     return pr, preview
 
 
+def _release_gitea(number, expected_head):
+    """Gitea has no draft flag: a draft is the title prefix, Ready clears it."""
+    from urllib.request import ProxyHandler, Request, build_opener
+    import os
+    base = release_acceptance.forge_base()
+    token = (os.getenv("APP_FORGE_OWNER_TOKEN", "").strip()
+             or os.getenv("APP_GITHUB_PR_TOKEN", "").strip())
+    if not token:
+        raise DraftReleaseError("Gitea 所有者 Token 未配置，无法解除 Draft")
+    def call(method, path, payload=None):
+        data = json.dumps(payload).encode() if payload is not None else None
+        request = Request(base + path, data=data, method=method,
+                          headers={**release_acceptance.forge_headers(token),
+                                   "Content-Type": "application/json", "User-Agent": "base-owner-draft-release"})
+        opener = build_opener(ProxyHandler({}), release_acceptance.NoRedirect())
+        try:
+            with opener.open(request, timeout=15) as response:
+                return json.load(response)
+        except HTTPError as exc:
+            raise DraftReleaseError(f"Gitea-HTTP-{exc.code}：Draft 状态未改变") from None
+        except (URLError, OSError, ValueError):
+            raise DraftReleaseError("Gitea-网络：无法联系仓库服务") from None
+    pr = call("GET", f"/repos/{release_acceptance.REPO}/pulls/{number}")
+    head = pr.get("head") or {}
+    if (pr.get("state") != "open" or pr.get("draft") is not True
+            or (pr.get("base") or {}).get("ref") != "preview"
+            or (head.get("repo") or {}).get("full_name", "").lower() != release_acceptance.REPO.lower()
+            or head.get("sha") != expected_head):
+        raise DraftReleaseError("PR 已变化、不是基座 preview 草稿或已解除 Draft")
+    title = pr.get("title") or ""
+    stripped = re.sub(r"(?i)^(?:draft|wip)\s*[:：]?\s*", "", title).strip()
+    if not stripped:
+        raise DraftReleaseError("无法从标题推导 Ready 状态")
+    call("PATCH", f"/repos/{release_acceptance.REPO}/pulls/{number}", {"title": stripped})
+    confirmed = call("GET", f"/repos/{release_acceptance.REPO}/pulls/{number}")
+    if confirmed.get("draft") is not False:
+        raise DraftReleaseError("Gitea 未确认 Draft 状态变化，已安全停止")
+    return {"released": True, "number": number, "head": expected_head,
+            "merge_blocked": False, "message": "已解除 Draft（Gitea 标题标记），等待新基线测试及自动合并"}
+
+
 def release(number, expected_head):
+    if release_acceptance.forge_provider() == "gitea":
+        return _release_gitea(number, expected_head)
     pr, ancestor = validate(number, expected_head)
     # Confirm that the GitHub credentials act as the repo owner, rather than
     # letting a low-privilege integration silently produce ineffectual approval.

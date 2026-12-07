@@ -782,3 +782,12 @@ def test_gitea_ancestry_uses_the_local_history(monkeypatch):
     monkeypatch.setattr(acceptance.subprocess, "run", refused)
     with pytest.raises(acceptance.AcceptanceError, match="ANCESTRY"):
         acceptance.contains("not-a-sha", "b" * 40)
+
+
+def test_commit_identity_supports_both_dialects(monkeypatch):
+    from app import release_acceptance as ra
+    assert ra._commit_id({"sha": "a" * 40}) == "a" * 40          # GitHub
+    assert ra._commit_id({"id": "b" * 40}) == "b" * 40            # Gitea
+    assert ra._commit_id({"sha": "c" * 40, "id": "d" * 40}) == "c" * 40
+    with pytest.raises(ValueError):
+        ra._commit_id({})

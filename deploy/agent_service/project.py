@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
+import re
 import os
 import sqlite3
 from pathlib import Path
@@ -233,8 +234,16 @@ class Forge:
             raise ProjectError("multiple open PRs for the checked head")
         return matches[0] if matches else None
 
+    def _draft_title(self, title):
+        return title if re.match(r"(?i)^(?:draft|wip)\b", title.strip()) else "Draft: " + title
+
     def create(self, branch, title):
+        # GitHub accepts a typed draft flag; Gitea has no draft field and marks
+        # a pull request as draft from the title prefix instead.
         try:
+            if self.forge_provider == "gitea":
+                return self.api(f"repos/{self.repo}/pulls", "-f", f"title={self._draft_title(title)}",
+                                "-f", f"head={branch}", "-f", "base=preview")
             return self.api(f"repos/{self.repo}/pulls", "-f", f"title={title}",
                             "-f", f"head={branch}", "-f", "base=preview", "-F", "draft=true")
         except (subprocess.SubprocessError, OSError):
@@ -255,6 +264,17 @@ class Forge:
 
     def ready(self, pr, branch, head):
         current = self.check_pull(self.pull(pr["number"]), branch, head)
+        if current["draft"] and self.forge_provider == "gitea":
+            title = current.get("title") or ""
+            stripped = re.sub(r"(?i)^(?:draft|wip)\s*[:：]?\s*", "", title).strip()
+            if not stripped:
+                raise ProjectError("cannot derive a ready title")
+            self.api(f"repos/{self.repo}/pulls/{current['number']}", "--method", "PATCH",
+                     "-f", f"title={stripped}")
+            current = self.check_pull(self.pull(pr["number"]), branch, head)
+            if current["draft"]:
+                raise ProjectError("Gitea has not confirmed Ready")
+            return current
         if current["draft"]:
             try:
                 self.api("graphql", "-f", "query=mutation($id:ID!){markPullRequestReadyForReview(input:"

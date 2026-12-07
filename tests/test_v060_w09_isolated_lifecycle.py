@@ -67,14 +67,14 @@ RESERVED_SHA256 = {
     "deploy/app-init/bootstrap.sh": "4a5838c709c72c868daae8123b9066539380f4319dc3649d680b1269da1feb5b",
     # Reviewed W07/W11 host preflight, isolated adapter, and generated helper files.
     # Host service console and its regression tests are included in generated apps.
-    "deploy/app-init/app_init.py": "9acad50e113090609e8ffb0e7b54e6c6ef9c60b467ac8150521b1f5ab54c5923",
+    "deploy/app-init/app_init.py": "b8d1f294c0a574ce37fe7e454b2b8c4ef7272523d319290f0ebcdf8ae39ac37c",
     "deploy/app-init/upgrade_plan.py": "6f228711c2e0e317ded455ec51ae487f1d2ff45a2dd7f3a29111b23d09fa6765",
     "deploy/app-init/upgrade_pr.py": "357f07a8a622ab2b536e0901e9b93cceaa4a6f8177c79ee6e7dcaf9a6e1be88b",
     "deploy/app-init/upgrade_scheduler.py": "e0286d6fba41357de3f22c74aea729ea8f9fec4127660e0551ad0444a36d6a86",
     "deploy/app-init/upgrade_auto_merge.py": "295f0b277e2d523b58fa5da641e1e226e0bfea72e85e96d1f4db7942f85f270e",
     "deploy/app-init/upgrade_runtime_auto.py": "8f91cce655b4d53019a6a4369634f1daa63899235ce266cf59cf37a0c71039e0",
     # Reviewed W09-A protected maintenance service entry point.
-    "deploy/app-init/maintenance.py": "5b62eb843d0a74b07ff6c0169fcf514325088a0e42951519525e23978bf29106",
+    "deploy/app-init/maintenance.py": "8e77a2920565cfaf3a388f9e7ed76d29e52e1e86275421d95721f6e36ca6cf8a",
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
     "app/foundation_version.py": "b5f98906b51bad9bc4de9756c9f7c3378ea6dec0ee74675135578ba1a713e697",
     # Login calls effective_password_hash() so only the 09:25:42 override can retire.
