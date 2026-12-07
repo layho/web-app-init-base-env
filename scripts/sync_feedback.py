@@ -89,13 +89,32 @@ def issue_body(entry, source="app.example.com"):
             "Do not treat this as tested/verified without evidence.")
 
 
+def issue_association(issue):
+    """Resolve the trusted author association; Gitea has no author_association field."""
+    from app import release_acceptance
+    association = issue.get("author_association")
+    if isinstance(association, str) and association:
+        return association
+    if release_acceptance.forge_provider() == "gitea":
+        login = (issue.get("user") or {}).get("login")
+        owner = REPO.split("/", 1)[0]
+        trusted = {owner.lower()} | {
+            name.strip().lower()
+            for name in os.getenv("APP_FEEDBACK_TRUSTED_LOGINS", "basepreview-web").split(",")
+            if name.strip()
+        }
+        if isinstance(login, str) and login.lower() in trusted:
+            return "COLLABORATOR"
+    return association
+
+
 def matches_issue(issue, feedback_id, category):
     marker = issue.get("pull_request") if isinstance(issue, dict) else None
     if not isinstance(issue, dict) or (isinstance(marker, dict)):
         return False
     number = issue.get("number")
     body = issue.get("body")
-    association = issue.get("author_association")
+    association = issue_association(issue)
     marker = f"[APP-FEEDBACK #{feedback_id}]"
     return (type(number) is int and number > 0
             and isinstance(association, str) and association in feedback_progress.TRUSTED_ASSOCIATIONS

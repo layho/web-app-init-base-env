@@ -326,7 +326,7 @@ def run_refresh(force=False, immediate=False):
             return 1
         target = pr_tracking.target()
         previous = development_tasks.snapshot()
-        tracking = pr_tracking.snapshot() if target else {}
+        tracking = pr_tracking.sanitize_snapshot(pr_tracking.snapshot()) if target else {}
         if not force and not immediate and not recovering and not previous.get("stale") and not tracking.get("stale", True):
             if all(datetime.now(timezone.utc) - datetime.fromisoformat(x["synced_at"]) < development_tasks.REFRESH_INTERVAL for x in (previous, tracking)):
                 return 0
@@ -429,7 +429,8 @@ def run_refresh(force=False, immediate=False):
             if target == (release_acceptance.REPO, "preview"):
                 state["phase"] = "publication_history"
                 write_status(state)
-                main_sha = request("GET", "/repos/" + target[0] + "/branches/main")["commit"]["sha"]
+                main_commit = request("GET", "/repos/" + target[0] + "/branches/main")["commit"]
+                main_sha = main_commit.get("sha") or main_commit.get("id")
                 if not release_acceptance.valid_sha(main_sha):
                     raise ValueError("Invalid official main")
                 published = publication_history(request, target[0], main_sha, tracking, prs)
@@ -512,7 +513,7 @@ def refresh_active(lock_fd=None):
             return 0
         path=folder/"pr-active.json"
         try:
-            old=json.loads(path.read_text())
+            old=pr_tracking.sanitize_snapshot(json.loads(path.read_text()))
         except (OSError,ValueError):
             old={}
         stamp=pr_tracking.instant(old.get("synced_at"))
@@ -554,7 +555,7 @@ def refresh_active(lock_fd=None):
                 raise ValueError("Open PR pagination limit")
             # Resolve previously open PRs that just closed/merged, so the fast
             # overlay cannot leave a ghost Draft or pending merge indefinitely.
-            previous=pr_tracking.snapshot()
+            previous=pr_tracking.sanitize_snapshot(pr_tracking.snapshot())
             retained = pr_tracking.merge_observations(previous,old) if (old.get("repository"),old.get("branch"))==target else previous.get("prs",[])
             old_rows={p["number"]:p for p in retained}
             for number,row in old_rows.items():
