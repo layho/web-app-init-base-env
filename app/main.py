@@ -266,8 +266,10 @@ def notifications_list(response: Response):
                 "subscription_updates": "unsupported", "reason": type(error).__name__}
     if not isinstance(messages, list) or not isinstance(subscriptions, list):
         raise HTTPException(503, "通知记录格式未知")
+    # The authenticated Agent API supports PUT /notifications/subscriptions; the
+    # browser may offer changes whenever the application scope is available.
     return {"available": True, "messages": messages, "subscriptions": subscriptions,
-            "subscription_updates": "unsupported"}
+            "subscription_updates": "supported"}
 
 
 @app.get("/api/notifications/channels", dependencies=[Depends(authorize)])

@@ -91,7 +91,31 @@ def settings():
 def local_services(request: Request, response: Response, db: Session = Depends(get_db)):
     require_controller(request, db)
     response.headers["Cache-Control"] = "no-store"
-    return host_service_console.inventory()
+    inventory = host_service_console.inventory()
+    # Preview/Main/receipt coordinators are GUI-session jobs owned by the
+    # operator. A system-domain web worker cannot read that launchd domain, so
+    # fill only unknown states from the authenticated host snapshot.
+    try:
+        host, _ = settings()
+        age, snapshot = host_evidence(host)
+    except HTTPException:
+        age, snapshot = None, None
+    if age is not None and age <= 90 and snapshot:
+        observed = {row.get("service_id"): row for row in snapshot.get("services") or []
+                    if isinstance(row, dict)}
+        mapping = {"preview": "macci.preview", "publish": "macci.publish",
+                   "receipts": "macci.receipts", "web": "web", "tunnel": "tunnel"}
+        for row in inventory["services"]:
+            if row["state"] != "unknown":
+                continue
+            source = observed.get(mapping.get(row["service_id"], ""))
+            if source and source.get("state"):
+                row["state"] = source["state"]
+                row["last_exit_code"] = source.get("last_exit_code")
+        for row in inventory["services"]:
+            if row["service_id"] == "hostops" and row["state"] == "unknown":
+                row["state"] = "running"
+    return inventory
 
 
 @router.get("/local-services/{service_id}/logs")
