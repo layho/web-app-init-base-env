@@ -4,11 +4,20 @@ on:
     types: [opened, synchronize, reopened]
 
 jobs:
-  exact-candidate:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+  prepare:
+    runs-on: v080-ci-container
+    env:
+      PATH: /opt/testenv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      HOME: /tmp
+    timeout-minutes: 15
+    outputs:
+      head: ${{ steps.bind.outputs.head }}
+      base: ${{ steps.bind.outputs.base }}
+      merge: ${{ steps.merge.outputs.merge }}
+      tree: ${{ steps.merge.outputs.tree }}
     steps:
       - name: Bind the actual PR head/base (trusted forge read)
+        id: bind
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -17,24 +26,26 @@ jobs:
           test -n "${GITHUB_BASE_REF:-}" && test -n "${GITHUB_HEAD_REF:-}"
           test ! -S /var/run/docker.sock
           base_repo="http://host.docker.internal:3000/${GITHUB_REPOSITORY}.git"
-          rm -rf "$RUNNER_TEMP/ci" && mkdir -p "$RUNNER_TEMP/ci"
-          git init -q --bare "$RUNNER_TEMP/ci/repo.git"
-          git -C "$RUNNER_TEMP/ci/repo.git" config http.extraHeader "Authorization: token ${TOKEN}"
-          git -C "$RUNNER_TEMP/ci/repo.git" fetch -q --no-tags "$base_repo" \
+          rm -rf /tmp/ci && mkdir -p /tmp/ci
+          git init -q --bare /tmp/ci/repo.git
+          git -C /tmp/ci/repo.git config http.extraHeader "Authorization: token ${TOKEN}"
+          git -C /tmp/ci/repo.git fetch -q --no-tags "$base_repo" \
             "+refs/heads/${GITHUB_BASE_REF}:refs/ci/base" \
             "+refs/heads/${GITHUB_HEAD_REF}:refs/ci/head"
-          BASE_SHA=$(git -C "$RUNNER_TEMP/ci/repo.git" rev-parse refs/ci/base)
-          HEAD_SHA=$(git -C "$RUNNER_TEMP/ci/repo.git" rev-parse refs/ci/head)
+          BASE_SHA=$(git -C /tmp/ci/repo.git rev-parse refs/ci/base)
+          HEAD_SHA=$(git -C /tmp/ci/repo.git rev-parse refs/ci/head)
           test "$HEAD_SHA" = "$GITHUB_SHA" || { echo "PR head drifted from the event"; exit 1; }
           echo "head=$HEAD_SHA base=$BASE_SHA"
+          echo "head=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          echo "base=$BASE_SHA" >> "$GITHUB_OUTPUT"
           echo "HEAD_SHA=$HEAD_SHA" >> "$GITHUB_ENV"
           echo "BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
       - name: Compose the deterministic merge with the trusted base code
+        id: merge
         run: |
           set -euo pipefail
-          git -C "$RUNNER_TEMP/ci/repo.git" worktree add -q "$RUNNER_TEMP/ci/base" refs/ci/base
-          git -C "$RUNNER_TEMP/ci/repo.git" worktree add -q "$RUNNER_TEMP/ci/head" refs/ci/head
-          python3 - "$RUNNER_TEMP/ci" "$BASE_SHA" "$HEAD_SHA" <<'PY'
+          git -C /tmp/ci/repo.git worktree add -q /tmp/ci/base refs/ci/base
+          python - /tmp/ci "$BASE_SHA" "$HEAD_SHA" <<'PY'
           import subprocess, sys
           sys.path.insert(0, sys.argv[1] + "/base")
           from deploy.macci import merge_refresh
@@ -48,344 +59,117 @@ jobs:
           print(f"merge={merge} tree={tree}")
           open(sys.argv[1] + "/quad.env", "w").write(f"MERGE_SHA={merge}\nTREE={tree}\n")
           PY
-          . "$RUNNER_TEMP/ci/quad.env"
+          . /tmp/ci/quad.env
+          echo "merge=$MERGE_SHA" >> "$GITHUB_OUTPUT"
+          echo "tree=$TREE" >> "$GITHUB_OUTPUT"
           echo "MERGE_SHA=$MERGE_SHA" >> "$GITHUB_ENV"
           echo "TREE=$TREE" >> "$GITHUB_ENV"
-      - name: Build the candidate image from the candidate Dockerfile
+      - name: Archive the exact tree for the offline job and check the lock
         run: |
           set -euo pipefail
-          rm -rf "$RUNNER_TEMP/ci/context" && mkdir -p "$RUNNER_TEMP/ci/context"
-          git -C "$RUNNER_TEMP/ci/repo.git" archive --format=tar "$MERGE_SHA" | tar -x -C "$RUNNER_TEMP/ci/context"
-          python3 - "$RUNNER_TEMP/ci/context" "$RUNNER_TEMP/ci/runspec.json" <<'PY'
-          import ast, grp, json, os, pwd, shutil, subprocess, sys
-          from pathlib import Path, PurePosixPath
-
-          context = Path(sys.argv[1]).resolve()
-          runspec_path = Path(sys.argv[2])
-          if os.geteuid() != 0 or not Path("/usr/local/bin/node").is_file():
-              sys.exit("candidate build must run as root in the node:22-bookworm job image")
-          tree = ast.parse((context / "deploy/macci/runner.py").read_text())
-          dockerfile = None
-          for node in tree.body:
-              if isinstance(node, ast.Assign) and any(
-                      isinstance(target, ast.Name) and target.id == "DOCKERFILE" for target in node.targets):
-                  dockerfile = ast.literal_eval(node.value)
-          if not isinstance(dockerfile, str) or not dockerfile.strip():
-              sys.exit("candidate Dockerfile definition missing")
-          (context / "Dockerfile").write_text(dockerfile)
-
-          def fail(message):
-              sys.exit("candidate Dockerfile rejected: " + message)
-
-          logical = []
-          pending = ""
-          for raw in dockerfile.splitlines():
-              line = raw.strip()
-              if not line or line.startswith("#"):
-                  continue
-              if line.endswith("\\"):
-                  pending += line[:-1].rstrip() + " "
-                  continue
-              logical.append((pending + line).strip())
-              pending = ""
-          if pending:
-              fail("dangling line continuation")
-
-          image_env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
-          workdir = PurePosixPath("/")
-          user = "root"
-          command = None
-
-          def expand(value):
-              import re
-              def replace(match):
-                  name = match.group(1) or match.group(2)
-                  return image_env.get(name, "")
-              return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", replace, value)
-
-          def safe_relative(value):
-              path = PurePosixPath(value)
-              return (not path.is_absolute() and ".." not in path.parts
-                      and all("*" not in part and "?" not in part and part not in {"", "."} for part in path.parts))
-
-          def apply_owner(path, owner):
-              if owner is None:
-                  return
-              user_name, _, group_name = owner.partition(":")
-              uid = pwd.getpwnam(user_name).pw_uid
-              gid = grp.getgrnam(group_name).gr_gid if group_name else pwd.getpwnam(user_name).pw_gid
-              os.chown(path, uid, gid, follow_symlinks=False)
-
-          def place(src, dest, owner):
-              if src.is_symlink():
-                  dest.parent.mkdir(parents=True, exist_ok=True)
-                  if dest.exists() or dest.is_symlink():
-                      dest.unlink()
-                  dest.symlink_to(os.readlink(src))
-                  apply_owner(dest, owner)
-                  return
-              if src.is_dir():
-                  dest.mkdir(parents=True, exist_ok=True)
-                  apply_owner(dest, owner)
-                  for child in src.iterdir():
-                      place(child, dest / child.name, owner)
-                  return
-              dest.parent.mkdir(parents=True, exist_ok=True)
-              shutil.copy2(src, dest)
-              apply_owner(dest, owner)
-
-          for line in logical:
-              kind, _, args = line.partition(" ")
-              kind = kind.upper()
-              args = args.strip()
-              if kind == "FROM":
-                  if args != "node:22-bookworm" or workdir != PurePosixPath("/") or command is not None:
-                      fail("FROM must be the job image node:22-bookworm")
-              elif kind == "RUN":
-                  if not args:
-                      fail("empty RUN")
-                  env = dict(image_env)
-                  env.update(DEBIAN_FRONTEND="noninteractive", HOME="/root", LANG="C.UTF-8")
-                  subprocess.run(["bash", "-c", args], cwd=str(workdir), env=env, check=True)
-              elif kind == "WORKDIR":
-                  path = PurePosixPath(args)
-                  if not path.is_absolute() or ".." in path.parts:
-                      fail("WORKDIR must be an absolute path")
-                  workdir = path
-                  Path(workdir).mkdir(parents=True, exist_ok=True)
-              elif kind == "COPY":
-                  tokens = args.split()
-                  owner = None
-                  paths = []
-                  for token in tokens:
-                      if token.startswith("--chown="):
-                          owner = token.split("=", 1)[1]
-                          if not owner or ":" not in owner:
-                              fail("COPY chown must be user:group")
-                      elif token.startswith("--"):
-                          fail("unsupported COPY option")
-                      else:
-                          paths.append(token)
-                  if len(paths) < 2:
-                      fail("COPY needs a source and a destination")
-                  raw_dest = paths[-1]
-                  directory_dest = raw_dest.endswith("/")
-                  destination = PurePosixPath(raw_dest)
-                  if not destination.is_absolute():
-                      destination = workdir / destination
-                  if ".." in destination.parts:
-                      fail("COPY destination escapes the image")
-                  sources = paths[:-1]
-                  if not all(safe_relative(source) for source in sources):
-                      fail("COPY source must stay inside the build context")
-                  target_dir = directory_dest or len(sources) > 1 or Path(destination).is_dir()
-                  for source in sources:
-                      src = context / source
-                      if not src.exists() and not src.is_symlink():
-                          fail("COPY source is missing")
-                      dest = Path(destination) / src.name if target_dir else Path(destination)
-                      if source == ".":
-                          dest = Path(destination)
-                          for child in src.iterdir():
-                              place(child, dest / child.name, owner)
-                      else:
-                          place(src, dest, owner)
-              elif kind == "ENV":
-                  for item in args.split():
-                      key, separator, value = item.partition("=")
-                      if not separator or not key.replace("_", "").isalnum() or key[:1].isdigit():
-                          fail("ENV entry must be KEY=VALUE")
-                      image_env[key] = expand(value)
-              elif kind == "USER":
-                  if not args or ":" in args or not args.replace("_", "").replace("-", "").isalnum():
-                      fail("USER must be a single account name")
-                  user = args
-              elif kind == "CMD":
-                  if not args.startswith("["):
-                      fail("CMD must be the JSON exec form")
-                  parsed = json.loads(args)
-                  if not isinstance(parsed, list) or not parsed or not all(isinstance(item, str) for item in parsed):
-                      fail("CMD must be a list of strings")
-                  command = parsed
-              else:
-                  fail("unsupported instruction " + kind)
-          if command is None:
-              fail("CMD is missing")
-          account = pwd.getpwnam(user)
-          runspec_path.write_text(json.dumps({
-              "uid": account.pw_uid, "gid": account.pw_gid, "workdir": str(workdir),
-              "env": image_env, "cmd": command, "tree_tag": os.environ["TREE"],
-          }))
-          print("delivery-ci:" + os.environ["TREE"] + " rootfs ready")
-          PY
-      - name: Offline full test on the exact candidate tree
-        run: |
-          set -euo pipefail
-          trap 'rm -f /etc/ld.so.preload' EXIT
-          rm -rf "$RUNNER_TEMP/ci/repo.git" "$RUNNER_TEMP/ci/base" "$RUNNER_TEMP/ci/head" "$RUNNER_TEMP/ci/context"
+          run_dir="/ci-exchange/${GITHUB_RUN_ID}"
+          rm -rf "$run_dir"
+          mkdir -p "$run_dir/src"
+          git -C /tmp/ci/repo.git archive --format=tar "$MERGE_SHA" | tar -x -C "$run_dir/src"
+          rm -rf /tmp/ci
           if [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE/.git" ]; then
             rm -rf "$GITHUB_WORKSPACE/.git"
           fi
-          rm -f /root/.git-credentials /home/node/.git-credentials
+          rm -f "$HOME/.git-credentials" /tmp/.git-credentials
+          cd "$run_dir/src"
+          candidate=$(cat requirements.txt frontend/package-lock.json | sha256sum | cut -d' ' -f1)
+          test "$candidate" = "${V080_DEP_LOCK_SHA}" || { echo "dependency lock mismatch: candidate=$candidate image=$V080_DEP_LOCK_SHA"; exit 1; }
+          echo "dependency locks match the prebuilt image"
+  exact-candidate:
+    needs: prepare
+    runs-on: v080-ci-offline
+    env:
+      PATH: /opt/testenv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      HOME: /tmp
+    timeout-minutes: 45
+    steps:
+      - name: Offline full test on the exact candidate tree
+        run: |
+          set -euo pipefail
+          test "$(tr -d '\n' </proc/1/comm)" = "docker-init"
+          python - <<'PY'
+          import errno, socket, sys
+          probe = socket.socket()
+          probe.settimeout(2)
+          try:
+              probe.connect(("1.1.1.1", 80))
+          except OSError as exc:
+              if exc.errno != errno.ENETUNREACH:
+                  sys.exit(f"external network error is {exc.errno}, not unreachable")
+          else:
+              sys.exit("external network is reachable")
+          PY
+          echo "external network is unreachable"
           test ! -S /var/run/docker.sock
-          test ! -e /Users/layho/.config/v080-gitea/token
-          test ! -e /root/.config/v080-gitea/token
-          if [ -n "${GITHUB_TOKEN:-}" ] && grep -R -l -F -e "$GITHUB_TOKEN" /work >/dev/null 2>&1; then
-            echo "job token is present in the candidate tree"
+          if [ -e /Users/layho/.config/v080-gitea/token ] || [ -e /root/.config/v080-gitea/token ]; then
+            echo "host status token is visible in the job"
             exit 1
           fi
-          export DEBIAN_FRONTEND=noninteractive
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends gcc libc6-dev
-          cat > /tmp/delivery-ci-offline.c << 'C'
-          #define _GNU_SOURCE
-          #include <arpa/inet.h>
-          #include <dlfcn.h>
-          #include <errno.h>
-          #include <netinet/in.h>
-          #include <stdint.h>
-          #include <string.h>
-          #include <sys/socket.h>
-
-          static int loopback_only(const struct sockaddr *addr, socklen_t len) {
-              if (addr == NULL || len < (socklen_t)sizeof(sa_family_t))
-                  return 1;
-              if (addr->sa_family == AF_UNIX || addr->sa_family == AF_UNSPEC)
-                  return 1;
-              if (addr->sa_family == AF_INET) {
-                  if (len < (socklen_t)sizeof(struct sockaddr_in))
-                      return 0;
-                  return ((const struct sockaddr_in *)addr)->sin_addr.s_addr == htonl(INADDR_LOOPBACK);
-              }
-              if (addr->sa_family == AF_INET6) {
-                  if (len < (socklen_t)sizeof(struct sockaddr_in6))
-                      return 0;
-                  const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)addr;
-                  if (IN6_IS_ADDR_LOOPBACK(&in6->sin6_addr))
-                      return 1;
-                  if (IN6_IS_ADDR_V4MAPPED(&in6->sin6_addr)) {
-                      uint32_t mapped;
-                      memcpy(&mapped, in6->sin6_addr.s6_addr + 12, sizeof(mapped));
-                      return mapped == htonl(INADDR_LOOPBACK);
-                  }
-              }
-              return 0;
-          }
-
-          int connect(int fd, const struct sockaddr *addr, socklen_t len) {
-              static int (*real_connect)(int, const struct sockaddr *, socklen_t);
-              if (!real_connect)
-                  real_connect = dlsym(RTLD_NEXT, "connect");
-              if (!loopback_only(addr, len)) {
-                  errno = EPERM;
-                  return -1;
-              }
-              return real_connect(fd, addr, len);
-          }
-
-          ssize_t sendto(int fd, const void *buf, size_t n, int flags,
-                         const struct sockaddr *addr, socklen_t len) {
-              static ssize_t (*real_sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
-              if (!real_sendto)
-                  real_sendto = dlsym(RTLD_NEXT, "sendto");
-              if (addr != NULL && !loopback_only(addr, len)) {
-                  errno = EPERM;
-                  return -1;
-              }
-              return real_sendto(fd, buf, n, flags, addr, len);
-          }
-
-          ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) {
-              static ssize_t (*real_sendmsg)(int, const struct msghdr *, int);
-              if (!real_sendmsg)
-                  real_sendmsg = dlsym(RTLD_NEXT, "sendmsg");
-              if (msg != NULL && msg->msg_name != NULL &&
-                  !loopback_only((const struct sockaddr *)msg->msg_name, msg->msg_namelen)) {
-                  errno = EPERM;
-                  return -1;
-              }
-              return real_sendmsg(fd, msg, flags);
-          }
-
-          int sendmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags) {
-              static int (*real_sendmmsg)(int, struct mmsghdr *, unsigned int, int);
-              if (!real_sendmmsg)
-                  real_sendmmsg = dlsym(RTLD_NEXT, "sendmmsg");
-              if (msgvec != NULL) {
-                  for (unsigned int i = 0; i < vlen; i++) {
-                      struct msghdr *msg = &msgvec[i].msg_hdr;
-                      if (msg->msg_name != NULL &&
-                          !loopback_only((const struct sockaddr *)msg->msg_name, msg->msg_namelen)) {
-                          errno = EPERM;
-                          return -1;
-                      }
-                  }
-              }
-              return real_sendmmsg(fd, msgvec, vlen, flags);
-          }
-          C
-          gcc -shared -fPIC -O2 -o /etc/delivery-ci-offline.so /tmp/delivery-ci-offline.c -ldl
-          apt-get purge -y gcc cpp
-          echo /etc/delivery-ci-offline.so > /etc/ld.so.preload
-          python3 - "$RUNNER_TEMP/ci/runspec.json" << 'PY'
-          import json, os, pwd, socket, sys
-          from pathlib import Path
-
-          spec = json.loads(Path(sys.argv[1]).read_text())
-          try:
-              socket.create_connection(("1.1.1.1", 80), 3)
-          except PermissionError:
-              pass
-          else:
-              sys.exit("offline policy did not deny an external connection")
-          probe = socket.socket()
-          probe.bind(("127.0.0.1", 0))
-          probe.listen(1)
-          port = probe.getsockname()[1]
-          client = socket.create_connection(("127.0.0.1", port), 2)
-          client.close()
-          probe.close()
-          account = pwd.getpwuid(spec["uid"])
-          env = {key: value for key, value in spec["env"].items() if isinstance(key, str) and isinstance(value, str)}
-          env.setdefault("HOME", account.pw_dir)
-          env.setdefault("USER", account.pw_name)
-          env.setdefault("LOGNAME", account.pw_name)
-          program = spec["cmd"][0]
-          if "/" not in program:
-              found = None
-              for directory in env.get("PATH", "").split(":"):
-                  candidate = Path(directory) / program
-                  if candidate.is_file() and os.access(candidate, os.X_OK):
-                      found = str(candidate)
-                      break
-              if found is None:
-                  sys.exit("candidate command not found")
-              program = found
-          os.chdir(spec["workdir"])
-          try:
-              import resource
-              resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))
-          except (ValueError, OSError):
-              pass
-          libc = __import__("ctypes").CDLL(None, use_errno=True)
-          os.setgroups([spec["gid"]])
-          os.setgid(spec["gid"])
-          os.setuid(spec["uid"])
-          if libc.prctl(38, 1, 0, 0, 0) != 0:
-              sys.exit("no_new_privs was not set")
-          os.execve(program, spec["cmd"], env)
-          PY
+          src="/ci-exchange/${GITHUB_RUN_ID}/src"
+          test -d "$src"
+          cd /tmp
+          if [ -d /work/frontend/node_modules ]; then
+            rm -rf /tmp/ci-node-modules
+            mv /work/frontend/node_modules /tmp/ci-node-modules
+          fi
+          find /work -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          cp -a "$src"/. /work/
+          if [ -d /tmp/ci-node-modules ]; then
+            mkdir -p /work/frontend
+            rm -rf /work/frontend/node_modules
+            mv /tmp/ci-node-modules /work/frontend/node_modules
+          fi
+          test -d /work/frontend/node_modules
+          rm -rf /tmp/ci
+          if [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE/.git" ]; then
+            rm -rf "$GITHUB_WORKSPACE/.git"
+          fi
+          rm -f "$HOME/.git-credentials" /tmp/.git-credentials
+          cd /work
+          candidate=$(cat requirements.txt frontend/package-lock.json | sha256sum | cut -d' ' -f1)
+          test "$candidate" = "${V080_DEP_LOCK_SHA}" || { echo "dependency lock mismatch: candidate=$candidate image=$V080_DEP_LOCK_SHA"; exit 1; }
+          if [ -n "${GITHUB_TOKEN:-}" ]; then
+            if grep -R -l -F --exclude-dir=node_modules -e "$GITHUB_TOKEN" /work >/dev/null 2>&1; then
+              echo "job token is present in the candidate tree"
+              exit 1
+            fi
+          fi
+          unset GITHUB_TOKEN
+          python -m pytest -q || exit 41
+          python -m compileall -q app || exit 42
+          npm --prefix frontend run build || exit 43
+  publish:
+    needs: [prepare, exact-candidate]
+    if: always()
+    runs-on: v080-ci-container
+    env:
+      PATH: /opt/testenv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      HOME: /tmp
+    timeout-minutes: 5
+    steps:
       - name: Publish trusted test status bound to the run/job/quad
-        if: always()
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          rm -f /etc/ld.so.preload
-          conclusion="${{ job.status }}"
-          state=$([ "$conclusion" = "success" ] && echo success || echo failure)
-          description="run=${GITHUB_RUN_ID} job=${GITHUB_JOB} head=${HEAD_SHA:-none} base=${BASE_SHA:-none} merge=${MERGE_SHA:-none} tree=${TREE:-none}"
-          summary=$(python3 -c 'import json,sys; print(json.dumps({"state":sys.argv[1],"context":"delivery-ci/exact-candidate","description":sys.argv[2][:400]}))' "$state" "$description")
+          rm -rf "/ci-exchange/${GITHUB_RUN_ID}" /tmp/ci
+          head="${{ needs.prepare.outputs.head }}"
+          base="${{ needs.prepare.outputs.base }}"
+          merge="${{ needs.prepare.outputs.merge }}"
+          tree="${{ needs.prepare.outputs.tree }}"
+          result="${{ needs['exact-candidate'].result }}"
+          head=${head:-none}
+          base=${base:-none}
+          merge=${merge:-none}
+          tree=${tree:-none}
+          if [ "$result" = "success" ]; then state=success; else state=failure; fi
+          description="run=${GITHUB_RUN_ID} job=exact-candidate head=${head} base=${base} merge=${merge} tree=${tree}"
+          summary=$(python -c 'import json,sys; print(json.dumps({"state":sys.argv[1],"context":"delivery-ci/exact-candidate","description":sys.argv[2][:400]}))' "$state" "$description")
           curl -sf -X POST -H "Authorization: token ${TOKEN}" -H "Content-Type: application/json" \
             "http://host.docker.internal:3000/api/v1/repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}" \
             -d "$summary"

@@ -4,7 +4,7 @@
 验证仓库 `layho/v080-gitea-contract-test`，源码经 `preview-src`/`main-src` 分支注入，
 全程可信回环、无 GitHub 外网依赖。
 
-正式 Runner 后来取消了 host 标签。当前可信工作流 `.gitea/workflows/delivery-ci.yml` 使用 `runs-on: ubuntu-latest`，在官方 `docker://node:22-bookworm` 任务容器里执行候选 Dockerfile。不要为了让旧的 `runs-on: host` 重新入队而恢复 host 标签。下面的表格只描述当次 host 模式验证。
+正式 Runner 后来取消了 host 标签。当前可信工作流 `.gitea/workflows/delivery-ci.yml` 仍使用预构建镜像 `v080/ci-deps:20261207-v2`。联网准备和回执回写跑在 `v080-ci-container`；全量测试跑在 `v080-ci-offline`，该 Runner 使用 Docker `--network none` 与 `--init`。工作流不解释候选 Dockerfile，也不安装网络拦截器。不要为了让旧的 `runs-on: host` 重新入队而恢复 host 标签。下面的表格只描述当次 host 模式验证。
 
 ## 实测结果（可复现）
 
@@ -27,7 +27,7 @@
 关键点：
 - 步骤必须 `set -euo pipefail`（无 pipefail 时 `| tail` 会把失败吞成成功，实测 run 9 假成功）
 - LaunchAgent 必须显式配置 `PATH`（launchd 默认 PATH 无 `/usr/local/bin`，`docker` 会 exit 127）
-- 当次 host 验证依赖 `--labels host`。该标签现已取消；正式任务改在官方容器标签里构建和测试，不再挂载宿主 Docker socket。
+- 当次 host 验证依赖 `--labels host`。该标签现已取消；联网准备和回执在 `v080-ci-container`，全量测试在 `v080-ci-offline`。不再挂载宿主 Docker socket。
 
 ## MacCI 替代方案（最小实施，不重设计）
 

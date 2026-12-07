@@ -44,8 +44,9 @@ _ISOLATED_REPOS = {
 }
 ACTIONS_CONTEXT = "delivery-ci/exact-candidate"
 ACTIONS_JOB = "exact-candidate"
-# sha256 of .gitea/workflows/delivery-ci.yml. The runner no longer advertises host.
-TRUSTED_WORKFLOW_SHA256 = "31be8e5e85e1ba48886e55fc9a02b1a916136126127095b60ef1607dcd7ea6f8"
+# sha256 of .gitea/workflows/delivery-ci.yml.
+# Prepare and receipt use v080-ci-container. exact-candidate uses v080-ci-offline.
+TRUSTED_WORKFLOW_SHA256 = "e110b6e77c3ef8f3d7df8ef241574c20eff934c7fe7a9c3509e2f0443b721f61"
 _WORKFLOW_FILE = ".gitea/workflows/delivery-ci.yml"
 _REF_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,100}\Z")
 # Gitea 28.4 keeps the draft flag false. #504 marks those pulls with a title prefix.

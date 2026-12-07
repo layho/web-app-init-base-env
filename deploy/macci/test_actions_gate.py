@@ -68,14 +68,22 @@ def test_formal_delivery_workflow_is_the_trusted_bytes():
     assert hashlib.sha256(raw).hexdigest() == m.TRUSTED_WORKFLOW_SHA256
     text = raw.decode()
     assert "delivery-ci/exact-candidate" in text
+    assert "container-ci/exact-candidate" not in text
     assert "GITHUB_BASE_REF" in text and "GITHUB_HEAD_REF" in text
     assert "deterministic_merge" in text
-    assert "runs-on: ubuntu-latest" in text
+    assert "runs-on: v080-ci-container" in text
+    assert "runs-on: v080-ci-offline" in text
+    assert "docker-init" in text
+    assert "runs-on: ubuntu-latest" not in text
     assert "runs-on: host" not in text
+    assert "V080_DEP_LOCK_SHA" in text
     assert "host.docker.internal:3000" in text
     assert "127.0.0.1:3000" not in text
     assert "docker.sock" in text and "docker build" not in text and "docker run" not in text
-    assert "DOCKERFILE" in text and "ld.so.preload" in text
+    assert "--network" not in text and "ld.so.preload" not in text and "DOCKERFILE" not in text
+    assert "preview-src" not in text and "candidate-head" not in text
+    assert text.count("secrets.GITHUB_TOKEN") == 2
+    assert "job=exact-candidate" in text
     assert "delivery-base" not in text and "c4-macci-full" not in text
 
 
