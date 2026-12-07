@@ -96,6 +96,10 @@ def display_test_state(pr: dict) -> str:
     """Do not promote an explicit failed receipt check to a passed task."""
     test = pr.get("test") or {}
     state = test.get("state", "unknown")
+    if test.get("delivery_evidence") is True and state == "success":
+        # The PR is already contained in Preview; its successful receipt was
+        # bound to the previous Preview base, which is still delivery truth.
+        return "success"
     diagnostic = test.get("receipt_diagnostic")
     if (pr.get("merge_state") in {"open", "draft"} and state == "success"
             and isinstance(diagnostic, dict)
