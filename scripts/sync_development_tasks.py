@@ -248,13 +248,15 @@ def token_health(repository, request):
                     raise
         result[label]["elapsed_seconds"] = round(time.monotonic() - started, 2)
         result[label]["checked_at"] = datetime.now(timezone.utc).isoformat()
-    check("identity", lambda: request("GET", "/user"), lambda o: {"login": o["login"]})
+    provider = release_acceptance.forge_provider()
+    if provider != "gitea":
+        check("identity", lambda: request("GET", "/user"), lambda o: {"login": o["login"]})
     if os.getenv("BASE_GITHUB_BUDGET_ENABLED") == "true":
         from app.github_budget import local_core_window
         window = local_core_window()
         result["rate_limit"] = ({"state": "ok", "remaining": window["remaining"], "limit": window["limit"]}
                                 if window and window["remaining"] is not None else {"state": "unknown"})
-    else:
+    elif provider != "gitea":
         check("rate_limit", lambda: request("GET", "/rate_limit"),
               lambda o: {"remaining": o["resources"]["core"]["remaining"], "limit": o["resources"]["core"]["limit"]})
     check("repository", lambda: request("GET", "/repos/" + repository),
@@ -266,6 +268,8 @@ def token_health(repository, request):
         return {}
     check("issues", lambda: request("GET", "/repos/" + repository + "/issues?state=all&per_page=1"), list_fields)
     check("pulls", lambda: request("GET", "/repos/" + repository + "/pulls?state=open&per_page=1"), list_fields)
+    if provider == "gitea":
+        return result
     owner, name = repository.split("/")
     # GraphQL POST carries a fixed read query, never a mutation.
     query = 'query($owner:String!,$name:String!){viewer{login} repository(owner:$owner,name:$name){viewerPermission}}'

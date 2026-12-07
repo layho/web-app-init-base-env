@@ -56,6 +56,18 @@ def enabled():
     return target() is not None
 
 
+def forge_pull_url(repo, number):
+    from app import release_acceptance
+    base = release_acceptance.forge_base().rstrip("/")
+    if base == "https://api.github.com":
+        root = "https://github.com"
+    elif base.endswith("/api/v1"):
+        root = base[:-len("/api/v1")]
+    else:
+        root = base
+    return root.rstrip("/") + "/" + repo + "/pull/" + str(number)
+
+
 def instant(value):
     try:
         d = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -481,7 +493,8 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
     prs = list_all_prs(github, prefix) if listings is None else listings
     # The PR's base.sha can be stale after preview/main advances. A pending
     # test is valid only against the actual current target branch SHA.
-    latest_sha = github("GET", prefix + "/branches/" + branch)["commit"]["sha"]
+    branch_row = github("GET", prefix + "/branches/" + branch)["commit"]
+    latest_sha = branch_row.get("sha") or branch_row.get("id")
     if not valid_sha(latest_sha):
         raise ValueError("Invalid current branch")
     rows = []
@@ -497,11 +510,16 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
             continue
         if pr["base"]["ref"] != branch or (pr["head"].get("repo") or {}).get("full_name") != repo:
             continue
-        # GitHub's mergeable=dirty is the authoritative conflict gate.
+        # Forge conflict gate: GitHub exposes mergeable_state=dirty, Gitea only
+        # mergeable=false; both mean the open PR cannot be merged as-is.
         # /pulls/N/files lists PR-changed files, not necessarily the exact
         # conflicting hunks; label them as candidates, never as proven conflicts.
-        blocked = (pr.get("state") == "open" and pr.get("mergeable") is False
-                   and pr.get("mergeable_state") == "dirty")
+        from app import release_acceptance
+        if release_acceptance.forge_provider() == "gitea":
+            blocked = pr.get("state") == "open" and pr.get("mergeable") is False
+        else:
+            blocked = (pr.get("state") == "open" and pr.get("mergeable") is False
+                       and pr.get("mergeable_state") == "dirty")
         candidates = []
         file_total = pr.get("changed_files")
         if blocked:
@@ -581,7 +599,7 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
                 test["failure_report"] = failure_report(comments,repo,number,head,base,test)
         rows.append({"number": number, "observed_at": observed_at, "title": str(pr.get("title", ""))[:300],
                      "created_at": pr.get("created_at"), "github_updated_at": pr.get("updated_at"),
-                     "url": "https://github.com/" + repo + "/pull/" + str(number),
+                     "url": forge_pull_url(repo, number),
                      "owner": str((pr.get("user") or {}).get("login") or "未指定")[:100],
                      "linked_issues": explicit_issue_refs(pr.get("body")),
                      "head": head, "base": base, "head_branch": pr["head"].get("ref"),
