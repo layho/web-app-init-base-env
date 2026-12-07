@@ -46,3 +46,11 @@
 - 宿主 Docker socket 是 host runner 的信任边界；Linux 下建议官方 act_runner 容器或 dind。
 - brew services 的 `sh.brew.gitea-runner` 与手动 daemon 同身份会冲突（unregistered runner），
   统一使用标准 LaunchAgent。
+
+## 正式仓可信工作流来源（2026-12-07）
+
+- 可信来源 = 本仓默认分支的 `deploy/gitea-actions/workflow-template.yml`（本文件同分支合并后生效），正式仓安装路径 `.gitea/workflows/delivery-ci.yml`；`pull_request` 事件从**基线分支**读取工作流，PR 内容永不落地宿主。
+- 模板摘要（当前）：`sha256:d81d9a5fd266d45646580cd6e64ff3537e42f851c33534eea6ff6edd337c0374`；
+- Runner 安装脚本 `deploy/gitea-actions/setup-runner.sh`、读取客户端 `deploy/gitea-actions/actions_client.py` 同源。
+- 执行隔离边界：宿主仅执行（a）可信基线代码的 `git` 与 `merge_refresh` 合成、（b）docker build/run；候选内容仅在 `--network none --cap-drop ALL --no-new-privileges --pids-limit 256 --memory 3g --cpus 2` 的容器内运行；凭据仅通过 secrets/`http.extraHeader` 注入，不入 URL/argv/log。
+- 正式 Runner（layho/web-app-init-base-env）：ID 4、`v080-official-ci`、label `host`、online、UID 501 用户态 LaunchAgent `com.layho.gitea-runner-official`。
