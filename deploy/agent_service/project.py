@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
+import re
 import os
 import sqlite3
 from pathlib import Path
@@ -144,7 +145,7 @@ class Forge:
         Only read paths and single-PR/comment writes are used, so the mapping
         stays explicit: --method chooses GET/POST, repeated -f are the query
         parameters (GET) or the JSON body (POST)."""
-        method, params = "GET", {}
+        method, params = None, {}
         iterator = iter(fields)
         for token in iterator:
             if token == "--method":
@@ -154,6 +155,9 @@ class Forge:
                 params[key] = value
             else:
                 raise ProjectError("unsupported forge argument")
+        if method is None:
+            # gh api semantics: parameters imply POST, no parameters imply GET.
+            method = "POST" if params else "GET"
         token = (os.getenv("APP_FORGE_TOKEN", "").strip()
                  or os.getenv("APP_GITHUB_TOKEN", "").strip()
                  or os.getenv("APP_GITHUB_PR_TOKEN", "").strip())
@@ -233,11 +237,21 @@ class Forge:
             raise ProjectError("multiple open PRs for the checked head")
         return matches[0] if matches else None
 
+    def _draft_title(self, title):
+        # Gitea 28.4.0 marks a draft only for the WIP: title prefix (verified
+        # against the isolated repository); "Draft:" is not recognised.
+        return title if re.match(r"(?i)^wip\s*:", title.strip()) else "WIP: " + title
+
     def create(self, branch, title):
+        # GitHub accepts a typed draft flag; Gitea has no draft field and marks
+        # a pull request as draft from the title prefix instead.
         try:
+            if self.forge_provider == "gitea":
+                return self.api(f"repos/{self.repo}/pulls", "-f", f"title={self._draft_title(title)}",
+                                "-f", f"head={branch}", "-f", "base=preview")
             return self.api(f"repos/{self.repo}/pulls", "-f", f"title={title}",
                             "-f", f"head={branch}", "-f", "base=preview", "-F", "draft=true")
-        except (subprocess.SubprocessError, OSError):
+        except (subprocess.SubprocessError, OSError, ProjectError):
             existing = self.find(branch)
             if existing is None:
                 raise
@@ -255,6 +269,17 @@ class Forge:
 
     def ready(self, pr, branch, head):
         current = self.check_pull(self.pull(pr["number"]), branch, head)
+        if current["draft"] and self.forge_provider == "gitea":
+            title = current.get("title") or ""
+            stripped = re.sub(r"(?i)^wip\s*[:：]\s*", "", title).strip()
+            if not stripped:
+                raise ProjectError("cannot derive a ready title")
+            self.api(f"repos/{self.repo}/pulls/{current['number']}", "--method", "PATCH",
+                     "-f", f"title={stripped}")
+            current = self.check_pull(self.pull(pr["number"]), branch, head)
+            if current["draft"]:
+                raise ProjectError("Gitea has not confirmed Ready")
+            return current
         if current["draft"]:
             try:
                 self.api("graphql", "-f", "query=mutation($id:ID!){markPullRequestReadyForReview(input:"
@@ -268,7 +293,8 @@ class Forge:
         return current
 
     def preview_head(self):
-        return self.api(f"repos/{self.repo}/branches/preview")["commit"]["sha"]
+        commit = self.api(f"repos/{self.repo}/branches/preview")["commit"]
+        return commit.get("sha") or commit.get("id")
 
     def candidate(self, pr):
         base = self.preview_head()

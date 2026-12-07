@@ -46,7 +46,9 @@ def git(path, *args, github_login=False):
         env = github_environment()
         command += ["-c", "http.version=HTTP/1.1", "-c", "http.proxy=" + github_proxy_url()]
         env["GIT_SSH_COMMAND"] = github_ssh_command()
-    if github_login:
+    if github_login and _forge_provider() == "github":
+        # The gh helper only serves GitHub; a Gitea deployment uses the
+        # credential store configured by configure_service_git instead.
         command += ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
     return subprocess.check_output([*command, *args], text=True, **({"env": env} if env is not None else {})).strip()
 

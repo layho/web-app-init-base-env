@@ -117,10 +117,11 @@ def github_budget(request: Request, response: Response, db: Session = Depends(ge
     return {**snapshot, "runtime": "unbound" if missing else "enabled", "missing": missing}
 
 
-def call(scope, endpoint, data=None, *, allow_list=False):
+def call(scope, endpoint, data=None, *, allow_list=False, method=None):
     path, token = connection(scope)
     try:
-        return agent_request(path, "/v1/" + endpoint, token=token, data=data, allow_list=allow_list)
+        return agent_request(path, "/v1/" + endpoint, token=token, data=data, allow_list=allow_list,
+                             method=method)
     except RequestError as error:
         if error.status in (400, 404, 409, 413):
             raise HTTPException(error.status, str(error)) from None

@@ -73,13 +73,30 @@ def github_page(repo, parameters, token, *, budget_connection=None):
     return issues, has_next
 
 
+def issue_url(repo, number):
+    """Web URL of the issue on the configured trusted forge instance."""
+    base, provider = forge_config()
+    if provider == "gitea":
+        root = base[:-len("/api/v1")] if base.endswith("/api/v1") else base
+        return f"{root}/{repo}/issues/{number}"
+    return f"https://github.com/{repo}/issues/{number}"
+
+
 def event_from_issue(repo, source, issue):
     if not isinstance(issue, dict):
         raise RuntimeError("unexpected GitHub Issue row")
     number = issue.get("number")
     labels = issue.get("labels", [])
-    if issue.get("state") != "open" or "pull_request" in issue or issue.get("state_reason") == "duplicate":
+    if issue.get("state") != "open" or issue.get("state_reason") == "duplicate":
         return None
+    # GitHub omits pull_request for ordinary issues; Gitea serialises it as an
+    # explicit null. Only a real marker object means the row is a PR.
+    if "pull_request" in issue:
+        marker = issue["pull_request"]
+        if marker is not None and not isinstance(marker, dict):
+            raise RuntimeError("unexpected GitHub Issue pull_request marker")
+        if marker is not None:
+            return None
     if type(number) is not int or number < 1 or not isinstance(labels, list):
         raise RuntimeError("unexpected GitHub Issue identity")
     names = {label["name"].lower() for label in labels
@@ -90,7 +107,7 @@ def event_from_issue(repo, source, issue):
     if not isinstance(title, str) or not isinstance(body, str):
         raise RuntimeError("unexpected GitHub Issue content")
     payload = {
-        "url": f"https://github.com/{repo}/issues/{number}",
+        "url": issue_url(repo, number),
         "title": title[:256],
         "body": body[:4200],
     }

@@ -79,4 +79,11 @@ test_platform_registry.py 失败。
 
 `app/release_acceptance.py::contains` 在 Gitea provider 下用本地 `git merge-base --is-ancestor` 判定祖先（可信本地路径，不访问外网），已登记平台调用点基线。
 
-`scripts/forge_switch.py::plan` 的 `subprocess.run(` 只调用同仓库 `forge_cutover.py plan` 并保留退出码，不执行 push。该调用点已登记；正式切换窗口再复核参数与身份。
+| 命令范围 | 调用点 | 限制 |
+| --- | --- | --- |
+| macOS 切换探测和既有迁移入口 | `scripts/activate_gitea.py::Mac.run` | 无 shell argv，限定 PATH、关闭 stdin，探测和迁移分别限时，失败阻断 |
+| 配置替换进程、BSD `cp -p` | `scripts/activate_gitea.py::Mac.replace` 及其固定 Python 子程序 | 以目标配置所有者身份运行，经 stdin 传入配置，分别限时 30 秒和 10 秒，按清单核对结果摘要 |
+| Gitea 本地 refs 计划 | `scripts/forge_switch.py::plan` | 调用同仓库固定 `forge_cutover.py plan` 子命令，保留原退出码。该路径只计算计划，不执行 push |
+- `scripts/forge_switch.py`：`subprocess.run(` —— 临时/维护窗口的 forge 切换工具（Grok/Codex 交付），只经受信绑定调用；已登记到平台调用点基线，正式切换窗口再复核其参数与身份。
+
+- `scripts/activate_gitea.py`：`subprocess.run(` ×3（受信启动上下文的一次性激活工具，参数与身份在维护窗口核对）；`scripts/forge_switch.py` 同上登记。

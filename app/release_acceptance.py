@@ -81,6 +81,16 @@ def forge_provider():
     return "gitea" if _loopback_forge(value) else "github"
 
 
+def _commit_id(commit):
+    """Commit identity for both dialects: GitHub uses sha, Gitea uses id."""
+    if not isinstance(commit, dict):
+        raise ValueError("invalid commit object")
+    value = commit.get("sha") or commit.get("id")
+    if not isinstance(value, str) or not value:
+        raise ValueError("commit identity is missing")
+    return value
+
+
 def forge_headers(token):
     provider = forge_provider()
     return {"Authorization": ("token " if provider == "gitea" else "Bearer ") + token,
@@ -212,7 +222,7 @@ def valid_sha(value):
 
 
 def ref(name):
-    sha = api(f"/branches/{name}")["commit"]["sha"]
+    sha = _commit_id(api(f"/branches/{name}")["commit"])
     if not valid_sha(sha):
         raise AcceptanceError("GitHub 分支 SHA 无效")
     return sha
@@ -220,7 +230,7 @@ def ref(name):
 
 def test_evidence(candidate):
     commit = api(f"/git/commits/{candidate}")
-    parents = [p["sha"] for p in commit["parents"]]
+    parents = [_commit_id(p) for p in commit["parents"]]
     if len(parents) != 2 or not all(valid_sha(p) for p in parents):
         raise AcceptanceError("当前版本缺少经过 MacCI 验证的合并候选")
     base, head = parents
@@ -243,9 +253,9 @@ def test_evidence(candidate):
     if not match or match[1] != base:
         raise AcceptanceError("测试回执与候选基线不一致")
     tested = api(f"/git/commits/{match[2]}")
-    if [p["sha"] for p in tested["parents"]] != parents or tested["tree"]["sha"] != commit["tree"]["sha"]:
+    if [_commit_id(p) for p in tested["parents"]] != parents or _commit_id(tested["tree"]) != _commit_id(commit["tree"]):
         raise AcceptanceError("当前运行代码与测试通过的代码不一致")
-    return {"test_head": head, "test_base": base, "tested_merge": match[2], "tree": commit["tree"]["sha"]}
+    return {"test_head": head, "test_base": base, "tested_merge": match[2], "tree": _commit_id(commit["tree"])}
 
 
 def features(baseline, candidate, *, consumer="delivery"):
@@ -277,7 +287,7 @@ def features(baseline, candidate, *, consumer="delivery"):
             continue
         match = re.search(r"Merge pull request #([0-9]{1,7})\b", title) or re.search(r"\(#([0-9]{1,7})\)", title)
         number = int(match[1]) if match else None
-        sha = commit.get("sha")
+        sha = commit.get("sha") or commit.get("id")
         if number is None and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha):
             # Coordinator merges name the head sha, not the pull request; ask
             # GitHub which pull request the commit belongs to (bounded).
