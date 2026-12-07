@@ -1151,6 +1151,23 @@ def activity(db, principal):
     return {"executions": executions, "logs": [dict(row) for row in logs]}
 
 
+def granted_agents(db, principal):
+    """Return this application's read-only authorized executor identities.
+
+    It deliberately exposes no account, quota, host or other project data; the
+    authorization itself is already readable by the application owner in the
+    host UI, and the app needs its own granted names to render them accurately.
+    """
+    rows = db.execute(
+        """SELECT g.agent, a.vendor, a.model, a.effort, a.enabled
+           FROM executor_grants g JOIN agents a ON a.id=g.agent
+           WHERE g.project=? AND g.environment=?
+           ORDER BY a.priority, g.agent""",
+        (principal.project, principal.environment),
+    ).fetchall()
+    return {"grants": [dict(row) for row in rows]}
+
+
 def feedback_activity(db, principal):
     """Return only this Preview's registered feedback issue and checked candidate."""
     rows = db.execute(
@@ -1172,7 +1189,7 @@ def feedback_activity(db, principal):
            LEFT JOIN macci_candidates c ON c.project=st.project AND c.environment=s.environment
                AND c.task=st.task AND c.current=1
            WHERE st.project=? AND s.environment=? AND s.environment='preview'
-             AND s.kind IN ('github', 'gitea') AND s.scope='preview-demand' AND p.repository='layho/web-app-init-base-env'
+             AND s.kind IN ('github', 'gitea') AND s.scope='preview-demand'
            ORDER BY e.id DESC LIMIT 100""", (principal.project, principal.environment)
     ).fetchall()
     return {"feedback": [dict(row) for row in rows if row["external_id"].isascii() and row["external_id"].isdigit()]}

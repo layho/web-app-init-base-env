@@ -155,7 +155,8 @@ def update(change: Change, request: Request, response: Response, db: Session = D
 def project(request: Request, response: Response, db: Session = Depends(get_db)):
     verify(request, response, db)
     return {**call("application", "identity"), **call("application", "sources"),
-            **call("application", "execution/activity"), **call("application", "delivery/status")}
+            **call("application", "execution/activity"), **call("application", "delivery/status"),
+            "grants": call("application", "grants")["grants"]}
 
 class ProjectAction(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)

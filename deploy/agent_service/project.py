@@ -485,14 +485,21 @@ class Project:
             jobs = self.call("execution/checked")["jobs"]
             if not jobs:
                 return None
-            job = jobs[0]
-            candidate = self.publish(job)
-            if candidate is None:
-                return None
-            self.call("execution/delivered", {"id": job["id"], "candidate": candidate})
-            return candidate
-
-
+            first_error = None
+            for job in jobs:
+                try:
+                    candidate = self.publish(job)
+                except Exception as error:
+                    if first_error is None:
+                        first_error = error
+                    continue
+                if candidate is None:
+                    continue
+                self.call("execution/delivered", {"id": job["id"], "candidate": candidate})
+                return candidate
+            if first_error is not None:
+                raise first_error
+            return None
 
 
 def watch_problem(error):

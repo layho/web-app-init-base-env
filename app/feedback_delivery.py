@@ -115,7 +115,9 @@ def timeline(feedback, prs=None):
             events["tests"] = tested.get("finished_at") or delivery_at
         if not events["merged"]:
             events["merged"] = linked.get("merged_at") or delivery_at
-        if not events["deployed"] and (deployment.get("state") not in {"failed", "not_merged"} or linked.get("published_in_main")):
+        if not events["deployed"] and (linked.get("delivered_preview")
+                                        or deployment.get("state") not in {"failed", "not_merged"}
+                                        or linked.get("published_in_main")):
             events["deployed"] = deployment.get("at") or delivery_at
     steps = []
     stages = (*STAGES, "published") if linked and linked.get("release_acceptance_enabled") else STAGES

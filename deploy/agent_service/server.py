@@ -70,6 +70,7 @@ HOST_ROUTES = {
     ("POST", "/v1/execution/instruction"): ("application", execution.instruct, ("id", "instruction_id", "text")),
     ("GET", "/v1/execution/activity"): ("application", execution.activity, ()),
     ("GET", "/v1/execution/feedback"): ("application", execution.feedback_activity, ()),
+    ("GET", "/v1/grants"): ("application", execution.granted_agents, ()),
     ("GET", "/v1/execution/checked"): ("application", execution.pending_checks, ()),
     ("POST", "/v1/execution/checked"): ("executor", execution.checked, ("id", "generation", "lease", "head")),
     ("POST", "/v1/execution/delivered"): ("application", macci.submit_checked_candidate, ("id", "candidate")),

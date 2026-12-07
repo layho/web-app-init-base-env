@@ -235,7 +235,14 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | No
     result = []
     for task in real_issues:
         number = task["number"]
+        activity = (executions or {}).get(str(number)) if isinstance(executions, dict) else None
+        executor_agent = activity.get("agent") if isinstance(activity, dict) else None
+        executor_state = activity.get("state") if isinstance(activity, dict) else None
         referenced = set(task.get("linked_prs") or [])
+        # The Agent candidate receipt binds the tested PR to this task even
+        # when the forge Issue/PR does not carry a textual back-reference.
+        if isinstance(activity, dict) and type(activity.get("pr")) is int:
+            referenced.add(activity["pr"])
         referenced |= {p["number"] for p in prs if number in pr_linked_issues(p)}
         linked = [by_number[n] for n in sorted(referenced) if n in by_number]
         attached.update(p["number"] for p in linked)
@@ -245,9 +252,6 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | No
         tests = [display_test_state(p) for p in active]
         merges = [p.get("merge_state", "unknown") for p in active]
         deploys = [(p.get("deployment") or {}).get("state", "unverified") for p in active]
-        activity = (executions or {}).get(str(number)) if isinstance(executions, dict) else None
-        executor_agent = activity.get("agent") if isinstance(activity, dict) else None
-        executor_state = activity.get("state") if isinstance(activity, dict) else None
         if task.get("issue_missing"):
             stage = "关联 Issue 待同步"
         elif not active and activity and task.get("status") not in {"已完成", "已关闭"}:
