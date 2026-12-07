@@ -56,14 +56,14 @@ def main():
         raise SystemExit("Invalid downstream repository")
     os.environ["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
     try:
-        if not upgrade.remote_ref("git@github.com:" + args.check_repo + ".git", "refs/heads/main"):
+        if not upgrade.remote_ref(upgrade.app_git_url(args.check_repo), "refs/heads/main"):
             raise ValueError("No downstream main")
         print("SSH repository access passed", flush=True)
         try:
             token = upgrade.read_token()
             existing_token = True
         except FileNotFoundError:
-            token = getpass.getpass("Paste dedicated GitHub PR token (hidden): ").strip()
+            token = getpass.getpass("Paste dedicated forge PR token (hidden): ").strip()
             existing_token = False
         if not upgrade.valid_token(token):
             raise ValueError("Invalid token format")
@@ -71,7 +71,7 @@ def main():
         if not isinstance(identity, dict) or not identity.get("login"):
             raise ValueError("GitHub identity unavailable")
         upgrade.pull_rows(args.check_repo, token=token)
-        print("GitHub REST token and downstream PR read access passed (PR write is verified by actual creation)", flush=True)
+        print("Forge REST token and downstream PR read access passed (PR write is verified by actual creation)", flush=True)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise SystemExit("Preflight failed: " + (str(exc) if type(exc) is ValueError else type(exc).__name__)) from None
     run(sys.executable, "-B", str(HERE.parents[1] / "tests/test_upgrade_scheduler.py"))
@@ -97,13 +97,26 @@ def main():
         job = {"Label": scheduler.LABEL, "ProgramArguments": [sys.executable, str(runtime/"upgrade_scheduler.py"), "tick"],
                "WorkingDirectory": str(runtime), "StartInterval": scheduler.INTERVAL, "RunAtLoad": True,
                "EnvironmentVariables": {"HOME": str(Path.home()), "PATH": PATH, "GH_PROMPT_DISABLED": "1",
-                                        "GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": "ssh -o BatchMode=yes"},
+                                        "GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
+                                        **({key: os.environ[key] for key in (
+                                            "APP_FORGE_PROVIDER", "APP_FORGE_BASE_URL", "APP_FORGE_TOKEN_FILE")
+                                            if os.environ.get(key)})},
                "StandardOutPath": str(root/"scheduler.log"), "StandardErrorPath": str(root/"scheduler.stderr.log")}
+        plist_change = False
         if runtime.exists() or plist.exists():
             if runtime.is_symlink() or plist.is_symlink() or not runtime.is_dir() or not plist.is_file():
                 raise SystemExit("Partial or unsafe installation; inspect existing state")
-            if plistlib.loads(plist.read_bytes()) != job:
-                raise SystemExit("LaunchAgent configuration differs; never overwrite")
+            existing_job = plistlib.loads(plist.read_bytes())
+            if existing_job != job:
+                # The only reviewed migration is adding forge source/token
+                # environment to the historical GitHub LaunchAgent. All other
+                # differences remain operator-review-only.
+                base_job = {**job, "EnvironmentVariables": {
+                    key: value for key, value in job["EnvironmentVariables"].items()
+                    if not key.startswith("APP_FORGE_")}}
+                if existing_job != base_job or not args.upgrade:
+                    raise SystemExit("LaunchAgent configuration differs; never overwrite")
+                plist_change = True
             known = ("upgrade_scheduler.py", "upgrade_pr.py", "upgrade_plan.py")
             originals = {}
             for name in known:
@@ -168,9 +181,22 @@ def main():
                 plistlib.dump(job, f)
             plist.chmod(0o600)
             run("plutil", "-lint", str(plist))
+        if plist_change:
+            with NamedTemporaryFile(dir=plist.parent, delete=False) as tmp:
+                path = Path(tmp.name)
+                try:
+                    tmp.write(plistlib.dumps(job))
+                    tmp.flush(); os.fsync(tmp.fileno())
+                finally:
+                    tmp.close()
+            path.chmod(0o600)
+            os.replace(path, plist)
+            run("plutil", "-lint", str(plist))
         probe = subprocess.run(["launchctl","print",domain+"/"+scheduler.LABEL],capture_output=True,timeout=15)
         if probe.returncode != 0:
             run("launchctl","bootstrap",domain,str(plist))
+        elif plist_change:
+            run("launchctl","kickstart","-k",domain+"/"+scheduler.LABEL)
     # Record the exact accepted main that supplied this installed host runtime.
     # Never modify app registry, GitHub token, or its LaunchAgent here.
     def atomic_control(path, data):

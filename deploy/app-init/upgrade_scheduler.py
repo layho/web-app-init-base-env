@@ -174,7 +174,7 @@ def tick_app(repo, entry, target, force=False):
     mode = entry["mode"]
     auto_merge.deny("not_checked")
     try:
-        app_sha = upgrade.remote_ref("git@github.com:" + repo + ".git", "refs/heads/main")
+        app_sha = upgrade.remote_ref(upgrade.app_git_url(repo), "refs/heads/main")
         if not app_sha:
             return record(repo, mode, target, None, "no_main")
         if mode == "observe":
