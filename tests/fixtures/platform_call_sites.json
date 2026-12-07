@@ -152,7 +152,7 @@
     "proc = subprocess.run(args, input=data, capture_output=True, timeout=timeout,"
   ],
   "deploy/app-init/upgrade_runtime_auto.py": [
-    "subprocess.run([\"git\", *upgrade.github_git_config(), \"clone\", \"--quiet\", \"--single-branch\",",
+    "subprocess.run([\"git\", *upgrade.git_network_config(), \"clone\", \"--quiet\", \"--single-branch\",",
     "subprocess.run([sys.executable, \"-B\", str(installer),"
   ],
   "deploy/app-init/upgrade_scheduler.py": [
