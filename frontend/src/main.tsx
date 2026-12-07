@@ -792,8 +792,8 @@ function App({preference,onThemeChange}:AppearanceProps) {
         </Space>
       ) : page === 'network' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
-          <div className="workspace-page-heading"><Typography.Title level={3}>网络管理</Typography.Title><Typography.Text type="secondary">当前已接入的 GitHub API 额度与调用诊断</Typography.Text></div>
-          <Card title="GitHub API">{(capabilities?.application_agent || capabilities?.host_management) && <GitHubBudget
+          <div className="workspace-page-heading"><Typography.Title level={3}>网络管理</Typography.Title><Typography.Text type="secondary">当前已接入的 代码平台 API 额度与调用诊断</Typography.Text></div>
+          <Card title="代码平台 API">{(capabilities?.application_agent || capabilities?.host_management) && <GitHubBudget
           key={capabilities.host_management ? 'controller' : 'application'}
           load={signal => api('/api/hostops/v1/agent-pool/github-budget', {signal})}/>}</Card>
           {networkSnapshot?.clash && <Alert type="info" showIcon message="节点切换不在本页" description={`${networkSnapshot.clash.reason} 当前监听：${networkSnapshot.clash.state ?? '未知'}。`} />}

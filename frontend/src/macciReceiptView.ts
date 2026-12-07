@@ -3,13 +3,13 @@ export type ReceiptDiagnostic = {
 }
 
 const guidance: Record<string, [string, string]> = {
-  test_receipt_missing: ['缺少 MacCI 回执', '先同步当前 PR；没有回执时检查 MacCI 服务和测试队列。'],
-  test_receipt_creator_missing: ['回执身份缺失', '核对 GitHub 原始 statuses 接口及 MacCI 凭据，不要使用缺少身份的成功信号。'],
-  test_receipt_creator_untrusted: ['回执身份不可信', '核对 MacCI 凭据归属，使用可信身份重新测试。'],
-  test_receipt_not_success: ['最新 MacCI 回执未通过', '查看最新测试阶段或失败报告，修复后重新测试。'],
+  test_receipt_missing: ['缺少 Gitea Actions 回执', '先同步当前 PR；没有回执时检查 Gitea Actions 运行器与测试队列。'],
+  test_receipt_creator_missing: ['回执身份缺失', '核对 Gitea 原始 statuses 接口与 CI 凭据，不要使用缺少身份的成功信号。'],
+  test_receipt_creator_untrusted: ['回执身份不可信', '核对 CI 凭据归属，使用可信身份重新测试。'],
+  test_receipt_not_success: ['最新 Gitea Actions 回执未通过', '查看最新测试阶段或失败报告，修复后重新测试。'],
   test_candidate_invalid: ['候选 SHA 尚未确定', '刷新 PR，核对当前目标基线与合并候选。'],
   test_receipt_candidate_mismatch: ['回执与当前候选不一致', '刷新目标分支，针对当前 HEAD/base/merge 重新测试。'],
-  test_status_response_invalid: ['回执响应不可核实', '检查同步状态及 GitHub API，再刷新。'],
+  test_status_response_invalid: ['回执响应不可核实', '检查同步状态及 代码平台 API，再刷新。'],
   test_status_request_failed: ['回执请求失败', '检查同步状态、网络和 API 凭据，再刷新。'],
 }
 
@@ -33,7 +33,7 @@ export function receiptPresentation(diagnostic: ReceiptDiagnostic | undefined, s
   const reason = table ? diagnostic?.reason : null
   const fallback = diagnostic?.source === 'gitea_exact_candidate'
     ? ['可信回执待核实', '请立即同步当前 PR，核对最新 Gitea Actions 精确候选回执。']
-    : ['可信回执待核实', '请立即同步当前 PR，核对最新 MacCI 原始回执。']
+    : ['可信回执待核实', '请立即同步当前 PR，核对最新 Gitea Actions 原始回执。']
   const [label, hint] = reason && table && Object.prototype.hasOwnProperty.call(table, reason) ? table[reason] : fallback
   return {matched: false, label, hint}
 }
