@@ -1,4 +1,4 @@
-"""Push pending Web App admin feedback to GitHub Issues; no GitHub token in browser."""
+"""Push pending Web App admin feedback to the configured forge."""
 import json, os, urllib.request, urllib.parse, urllib.error
 from datetime import timedelta, timezone
 from sqlalchemy import select
@@ -13,6 +13,41 @@ REPO = "layho/web-app-init-base-env" if os.getenv("APP_PREVIEW_FEEDBACK") == "1"
 API = "https://api.github.com"
 TOKEN = os.getenv("APP_GITHUB_FEEDBACK_TOKEN", "")
 MAX_RESPONSE = 2_000_000
+GITEA_PAGE_SIZE = 50
+
+
+class GiteaResponseError(ValueError):
+    """A local validation failure whose message is safe to log."""
+
+
+def gitea_issue_writers():
+    # Gitea issues have a user ID rather than a GitHub author association.
+    # Assignable users have repository write access and are visible with the
+    # existing repository token scope.
+    users = github("GET", f"/repos/{REPO}/assignees")
+    if not isinstance(users, list) or any(
+        not isinstance(user, dict) or type(user.get("id")) is not int or user["id"] <= 0
+        for user in users
+    ):
+        raise GiteaResponseError("Unexpected Gitea repository assignees response")
+    return {user["id"] for user in users}
+
+
+def gitea_label_id(name):
+    page = 1
+    while True:
+        labels = github("GET", f"/repos/{REPO}/labels?limit={GITEA_PAGE_SIZE}&page={page}")
+        if not isinstance(labels, list):
+            raise GiteaResponseError("Unexpected Gitea repository labels response")
+        for item in labels:
+            if isinstance(item, dict) and item.get("name") == name:
+                label_id = item.get("id")
+                if type(label_id) is not int or label_id <= 0:
+                    raise GiteaResponseError(f"Gitea label {name!r} has no valid ID in {REPO}")
+                return label_id
+        if len(labels) < GITEA_PAGE_SIZE:
+            raise GiteaResponseError(f"Gitea label {name!r} was not found in {REPO}")
+        page += 1
 
 def feedback_token():
     return (os.getenv("APP_GITHUB_TOKEN", "").strip()
@@ -72,38 +107,48 @@ def issue_body(entry, source="app.example.com"):
             "Do not treat this as tested/verified without evidence.")
 
 
-def matches_issue(issue, feedback_id, category):
-    marker = issue.get("pull_request") if isinstance(issue, dict) else None
-    if not isinstance(issue, dict) or (isinstance(marker, dict)):
+def matches_feedback_marker(issue, feedback_id, category):
+    if not isinstance(issue, dict) or isinstance(issue.get("pull_request"), dict):
         return False
     number = issue.get("number")
     body = issue.get("body")
-    association = issue.get("author_association")
     marker = f"[APP-FEEDBACK #{feedback_id}]"
     return (type(number) is int and number > 0
-            and isinstance(association, str) and association in feedback_progress.TRUSTED_ASSOCIATIONS
             and issue.get("title") in (marker, f"{marker} {category}")
             and isinstance(body, str)
             and body.splitlines()[:3] == [f"Source: {feedback_source()} admin feedback",
                                          f"Internal feedback ID: {feedback_id}", f"Category: {category}"])
 
 
-def find_existing_issue(entry):
+def matches_issue(issue, feedback_id, category, *, gitea_writers=None):
+    if not matches_feedback_marker(issue, feedback_id, category):
+        return False
+    if gitea_writers is None:
+        association = issue.get("author_association")
+        return isinstance(association, str) and association in feedback_progress.TRUSTED_ASSOCIATIONS
+    author = issue.get("user")
+    author_id = author.get("id") if isinstance(author, dict) else None
+    return type(author_id) is int and author_id in gitea_writers
+
+
+def find_existing_issue(entry, *, gitea_writers=None):
     # An issue can only be created after its feedback row. Allow for clock skew
     # and include closed issues so a retry cannot reopen or duplicate them.
     created_at = entry.created_at
     if created_at.tzinfo is None:
         created_at = created_at.replace(tzinfo=timezone.utc)
     since = (created_at.astimezone(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    page_size = 100
+    size_param, page_size = (
+        ("limit", GITEA_PAGE_SIZE) if gitea_writers is not None else ("per_page", 100)
+    )
     page = 1
     while True:
-        query = urllib.parse.urlencode({"state": "all", "since": since, "per_page": page_size, "page": page})
+        query = urllib.parse.urlencode({"state": "all", "since": since, size_param: page_size, "page": page})
         issues = github("GET", f"/repos/{REPO}/issues?{query}")
         if not isinstance(issues, list):
             raise ValueError("Unexpected GitHub issue list")
         for issue in issues:
-            if matches_issue(issue, entry.id, entry.category):
+            if matches_issue(issue, entry.id, entry.category, gitea_writers=gitea_writers):
                 return issue
         if len(issues) < page_size:
             return None
@@ -114,6 +159,10 @@ def main():
     if not feedback_token():
         print("GitHub feedback token missing; items remain queued")
         return
+    is_gitea = release_acceptance.forge_provider() == "gitea"
+    forge_name = "Gitea" if is_gitea else "GitHub"
+    gitea_writers = None
+    label_value = None
     with SessionLocal() as db:
         label = feedback_queue.registered_label(REPO)
         statuses = ("pending", feedback_queue.PENDING_DEVELOPMENT) if label else ("pending",)
@@ -123,25 +172,34 @@ def main():
             marker=f"[APP-FEEDBACK #{entry.id}]"
             operation = "lookup"
             try:
-                exact = find_existing_issue(entry)
+                if is_gitea and gitea_writers is None:
+                    gitea_writers = gitea_issue_writers()
+                exact = find_existing_issue(entry, gitea_writers=gitea_writers)
                 if exact is None:
                     operation = "create"
                     data = {"title": f"{marker} {entry.category}", "body": issue_body(entry, feedback_source())}
                     if entry.status == feedback_queue.PENDING_DEVELOPMENT:
-                        data["labels"] = [label]
+                        if label_value is None:
+                            label_value = gitea_label_id(label) if is_gitea else label
+                        data["labels"] = [label_value]
                     result = github("POST", f"/repos/{REPO}/issues", data)
                 else:
                     result=exact
-                if not matches_issue(result, entry.id, entry.category):
+                if not matches_issue(result, entry.id, entry.category, gitea_writers=gitea_writers):
                     raise ValueError("Unverified feedback issue")
                 if (entry.status == feedback_queue.PENDING_DEVELOPMENT and result.get("state") != "closed"
                         and not any(isinstance(item, dict) and item.get("name") == label
                                     for item in result.get("labels") or [])):
                     operation = "route"
-                    labels = github("POST", f"/repos/{REPO}/issues/{result['number']}/labels", {"labels": [label]})
+                    if label_value is None:
+                        label_value = gitea_label_id(label) if is_gitea else label
+                    labels = github("POST", f"/repos/{REPO}/issues/{result['number']}/labels",
+                                    {"labels": [label_value]})
                     if not isinstance(labels, list) or not any(
                         isinstance(item, dict) and item.get("name") == label for item in labels
                     ):
+                        if is_gitea:
+                            raise GiteaResponseError(f"Gitea did not acknowledge the label {label!r}")
                         raise ValueError("GitHub did not acknowledge the registered development label")
                 entry.github_issue_number=result["number"]
                 entry.status="synced"
@@ -151,7 +209,9 @@ def main():
             except (urllib.error.URLError,ValueError,KeyError) as exc:
                 db.rollback()
                 if isinstance(exc, urllib.error.HTTPError):
-                    reason = f"GitHub HTTP {exc.code}"
+                    reason = f"{forge_name} HTTP {exc.code}"
+                elif isinstance(exc, GiteaResponseError):
+                    reason = str(exc)
                 else:
                     detail = str(getattr(exc, "reason", "") or "")
                     reason = detail if detail.startswith("GH-REST-") else describe_transport_failure(exc)
@@ -164,6 +224,9 @@ def refresh_progress():
     if not feedback_token():
         return 0
     cache = feedback_progress.load_cache()
+    is_gitea = release_acceptance.forge_provider() == "gitea"
+    gitea_repo = f"{release_acceptance.forge_base()}/repos/{REPO}" if is_gitea else None
+    gitea_writers = None
     now = utcnow()
     with SessionLocal() as db:
         rows = db.scalars(select(UserFeedback).where(UserFeedback.github_issue_number.is_not(None))
@@ -173,22 +236,47 @@ def refresh_progress():
     def checked_at(link):
         entry = feedback_progress.current_entry(cache, *link[:2])
         return feedback_progress.parse_time(entry.get("checked_at")) or now - timedelta(days=36500)
-    due = [link for link in linked if now - checked_at(link) >= feedback_progress.REFRESH_INTERVAL]
+
+    def legacy_key(feedback_id, number):
+        # Issue numbers can overlap across forges, even for different feedback rows.
+        return f"legacy:{feedback_id}:{number}"
+
+    due = [
+        link for link in linked
+        if (not is_gitea or cache.get(legacy_key(*link[:2])) != gitea_repo)
+        and now - checked_at(link) >= feedback_progress.REFRESH_INTERVAL
+    ]
     failed = False
     for feedback_id, issue_number, category in sorted(due, key=checked_at)[:15]:
         try:
-            issue = read_progress(f"/repos/{REPO}/issues/{issue_number}")
-            if not matches_issue(issue, feedback_id, category) or issue["number"] != issue_number:
-                cache.pop(str(issue_number), None)
+            path = f"/repos/{REPO}/issues/{issue_number}"
+            try:
+                issue = read_progress(path)
+            except urllib.error.HTTPError as exc:
+                if is_gitea and exc.code == 404:
+                    cache[legacy_key(feedback_id, issue_number)] = gitea_repo
+                    continue
+                raise
+            if (is_gitea and isinstance(issue, dict) and issue.get("number") == issue_number
+                    and not matches_feedback_marker(issue, feedback_id, category)):
+                cache[legacy_key(feedback_id, issue_number)] = gitea_repo
+                continue
+            if is_gitea and gitea_writers is None:
+                gitea_writers = gitea_issue_writers()
+            if (not matches_issue(issue, feedback_id, category, gitea_writers=gitea_writers)
+                    or issue["number"] != issue_number):
+                if not is_gitea:
+                    cache.pop(str(issue_number), None)
                 raise ValueError("Unverified feedback issue link")
             comments = []
             page = 1
+            size_param, page_size = ("limit", GITEA_PAGE_SIZE) if is_gitea else ("per_page", 100)
             while True:
-                batch = read_progress(f"/repos/{REPO}/issues/{issue_number}/comments?per_page=100&page={page}")
+                batch = read_progress(f"{path}/comments?{size_param}={page_size}&page={page}")
                 if not isinstance(batch, list):
                     raise ValueError("Unexpected GitHub comments response")
                 comments.extend(batch)
-                if len(batch) < 100:
+                if len(batch) < page_size:
                     break
                 page += 1
                 if page > 50:
@@ -206,7 +294,10 @@ def refresh_progress():
             failed = True
             print(f"Feedback progress refresh failed for issue {issue_number}: {type(exc).__name__}", flush=True)
     # Retain only entries tied to the currently visible feedback records.
-    cache = {str(number): cache[str(number)] for _, number, _ in linked if str(number) in cache}
+    keys = {str(number) for _, number, _ in linked}
+    if is_gitea:
+        keys.update(legacy_key(feedback_id, number) for feedback_id, number, _ in linked)
+    cache = {key: value for key, value in cache.items() if key in keys}
     feedback_progress.save_cache(cache)
     return 1 if failed else 0
 

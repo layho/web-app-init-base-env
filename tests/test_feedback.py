@@ -157,6 +157,127 @@ def test_feedback_worker_retries_and_reuses_existing_issue(client, monkeypatch):
     assert calls == ["GET", "POST", "GET", "GET"]
 
 
+@pytest.mark.parametrize("mode", ["create", "route", "missing", "invalid"])
+def test_gitea_feedback_routes_bug_using_repository_label_id(client, monkeypatch, capsys, mode):
+    from app import feedback_queue
+
+    repo = feedback_queue.FOUNDATION_REPOSITORY
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setattr(sync_feedback, "TOKEN", "local-test-only")
+    monkeypatch.setattr(sync_feedback, "REPO", repo)
+    monkeypatch.setattr(feedback_queue.pr_tracking, "target", lambda: (repo, "preview"))
+    monkeypatch.setattr(feedback_queue.agent_pool, "call", lambda _, route: {
+        "identity": {"repository": repo, "environment": "preview"},
+        "sources": {"sources": [{"kind": "github", "location": repo, "scope": "preview-demand"}]},
+    }[route])
+    origin = {"Origin": "https://app.example.com"}
+    login = client.post("/api/login", headers=origin, json={
+        "username": "admin", "password": "secure-password-for-tests-123",
+    })
+    feedback = client.post(
+        "/api/v1/feedback",
+        headers={**origin, "X-CSRF-Token": login.json()["csrf_token"]},
+        json={"category": "bug", "message": "Gitea feedback regression"},
+    ).json()
+    assert feedback["status"] == feedback_queue.PENDING_DEVELOPMENT
+    issue = {
+        "number": 42, "state": "open", "labels": [], "user": {"id": 10},
+        "title": f"[APP-FEEDBACK #{feedback['id']}] bug",
+        "body": (f"Source: {sync_feedback.feedback_source()} admin feedback\n"
+                 f"Internal feedback ID: {feedback['id']}\nCategory: bug"),
+    }
+    repo_path = f"/repos/{repo}"
+    label = {"id": 17, "name": "preview-demand"}
+    posts = []
+
+    def github(method, path, data=None):
+        if method == "GET":
+            if path == f"{repo_path}/assignees":
+                return [{"id": 10}]
+            if path.startswith(f"{repo_path}/issues?"):
+                return [issue] if mode == "route" else []
+            if path == f"{repo_path}/labels?limit=50&page=1":
+                return [{"id": i, "name": f"other-{i}"} for i in range(100, 150)]
+            assert path == f"{repo_path}/labels?limit=50&page=2"
+            if mode == "missing":
+                return []
+            if mode == "invalid":
+                return [{**label, "id": "17"}]
+            return [label]
+        assert method == "POST"
+        assert data["labels"] == [17]
+        posts.append(path)
+        if mode == "route":
+            return [label]
+        assert data["title"] == issue["title"]
+        return {**issue, "body": data["body"], "labels": [label]}
+
+    monkeypatch.setattr(sync_feedback, "github", github)
+    error = {"missing": "was not found", "invalid": "has no valid ID"}.get(mode)
+    assert sync_feedback.main() == (1 if error else 0)
+    saved = client.get("/api/v1/feedback").json()[0]
+    if error:
+        assert posts == []
+        assert saved["status"] == feedback_queue.PENDING_DEVELOPMENT
+        assert saved["github_issue_number"] is None
+        assert f"Gitea label 'preview-demand' {error}" in capsys.readouterr().out
+    else:
+        assert posts == [f"{repo_path}/issues/42/labels" if mode == "route" else f"{repo_path}/issues"]
+        assert saved["status"] == "synced"
+        assert saved["github_issue_number"] == 42
+
+
+def test_gitea_progress_skips_legacy_links_on_later_runs(client, monkeypatch, capsys):
+    from urllib.error import HTTPError
+    from app.models import UserFeedback, utcnow
+
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setattr(sync_feedback, "TOKEN", "local-test-only")
+    with sync_feedback.SessionLocal() as db:
+        legacy_missing, legacy_collision, gitea_feedback = [
+            UserFeedback(category="bug", message="Progress check", status="synced",
+                         github_issue_number=number, synced_at=utcnow())
+            for number in (246, 13, 13)
+        ]
+        db.add_all([legacy_missing, legacy_collision, gitea_feedback])
+        db.commit()
+        missing_id, collision_id, active_id = legacy_missing.id, legacy_collision.id, gitea_feedback.id
+
+    repo_path = f"/repos/{sync_feedback.REPO}"
+    calls = []
+
+    def read_progress(path):
+        calls.append(path)
+        if path == f"{repo_path}/issues/246":
+            raise HTTPError(path, 404, "Not Found", {}, None)
+        if path == f"{repo_path}/issues/13":
+            return {
+                "number": 13, "user": {"id": 10}, "title": f"[APP-FEEDBACK #{active_id}] bug",
+                "body": (f"Source: {sync_feedback.feedback_source()} admin feedback\n"
+                         f"Internal feedback ID: {active_id}\nCategory: bug"),
+            }
+        assert path == f"{repo_path}/issues/13/comments?limit=50&page=1"
+        return []
+
+    monkeypatch.setattr(sync_feedback, "read_progress", read_progress)
+    monkeypatch.setattr(sync_feedback, "github", lambda method, path: (
+        [{"id": 10}] if (method, path) == ("GET", f"{repo_path}/assignees") else pytest.fail(path)
+    ))
+    assert sync_feedback.refresh_progress() == 0
+    assert calls.count(f"{repo_path}/issues/246") == 1
+    assert calls.count(f"{repo_path}/issues/13") == 2
+    cache = feedback_progress.load_cache()
+    assert cache["13"]["feedback_id"] == active_id
+    assert f"legacy:{missing_id}:246" in cache
+    assert f"legacy:{collision_id}:13" in cache
+    calls.clear()
+    assert sync_feedback.refresh_progress() == 0
+    assert calls == []
+    assert "Feedback progress refresh failed" not in capsys.readouterr().out
+
+
 def test_feedback_developer_reply_refresh_preserves_last_good_state(client, monkeypatch):
     from datetime import timedelta
     from urllib.error import URLError
