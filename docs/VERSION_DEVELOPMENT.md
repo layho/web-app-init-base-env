@@ -43,7 +43,10 @@
 - 按 #231 新流程，普通候选在自查及本地测试通过后自动 Ready，精确 MacCI 测试通过后自动部署 Preview。用户验收触发已授权的 Main 发布。独立 AI 审查不再是新流程的一环。旧运行时的现行保护须经隔离验证、所有权交接和必要授权后迁移；历史记录保留。前端显式送测沿用现有权限与精确候选校验。
 - 此规则需随受信任 MacCI runtime 更新部署后才生效；不能将候选分支代码提交视为宿主调度器已升级。
 
-## Mac mini 容器构建与网络故障处理
+## CI 执行环境（Gitea Actions 与 MacCI）
+
+- 日常精确候选测试由 Gitea Actions 预构建镜像执行（离线、非 root、锁文件一致性校验）；正式生产候选与发布链由 MacCI 保留。两者均以精确四元组与可信状态为准。
+- 以下 Mac mini 容器构建与代理链路说明保留为 MacCI 运行与排障依据。
 
 - 当前宿主运行 Clash（日本节点），HTTP/Mixed 端口为 7897。系统代理和 TUN 关闭，Codex 使用专用代理，GitHub 优先直连。宿主代理地址为 `http://127.0.0.1:7897`，Docker Desktop 构建容器经实测可使用 `http://host.docker.internal:7897`。节点和端口变化后先重新探测。
 - 下载超时、断连或 DNS 失败时，先定位失败发生在镜像拉取、BuildKit 的构建步骤还是测试容器。检查 `docker info` 的 daemon 代理与 `docker buildx ls` 的实际 builder，再分别从宿主和容器验证 Docker Hub、PyPI 索引以及具体 wheel 的下载 URL。Docker Hub 的 `/v2/` 返回 401 表示服务可达，PyPI 文件站的根路径返回 404 时应继续验证具体文件。

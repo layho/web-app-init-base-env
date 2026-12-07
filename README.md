@@ -83,11 +83,12 @@ V0.5.0 的 Draft 暂停自动送测规则须在新版可信 Runner 安装后才�
 
 参见 [版本开发规范](docs/VERSION_DEVELOPMENT.md)、[版本计划](docs/RELEASE_PLAN.md)、[preview 协调器](deploy/macci/PREVIEW-MERGE.md)、[main 发布器](deploy/macci/MAIN-PUBLISH.md)。
 
-## V0.5.0 集成队列与异常恢复
+## 交付与验收机制（V0.8.0 现行）
 
-新版候选提供持久化预约、精确候选证据、合并 journal、过期 lease 识别及待对账保护。未知 push 结果不得自动重推；只有可信宿主证据可确认集成。已确认集成不等于部署或发布。
-
-宿主运行模块与 Web 版本分别更新。安装固定可信安装器前独立审查其摘要，安装时验证 runner、merge_preview 和 preview_journal 的各自摘要。管理模式由可信本机配置显式启用；首个活动版本自动初始化，版本切换不得仅凭 PR 标题或网页请求。具体配置、回滚及限制见 [集成队列](docs/v050-integration-queue.md)、[宿主升级](deploy/macci/UPGRADE.md)。
+- 开发经 Issue/PR（两轮自主 Review；未完成 PR 用 `WIP:` 前缀）；精确候选为 head/base 双亲确定性合成，断言语义四元组 Head/Base/Merge/Tree。
+- CI：Gitea Actions（预构建镜像）执行离线全量测试并回写可信状态（run/job/四元组）；MacCI 保留生产精确候选与发布链。失败/旧候选/伪造状态一律拒绝。
+- 自动合并 → Preview 部署（核对运行 SHA 与健康）→ 累计验收（真实浏览器与证据）→ Main 独立授权发布；不双写、不强推。
+- 详见 [迁移清单](docs/v080/24-migration-checklist.md)、[迁移契约](docs/v080/25-migration-contracts.md)、[集成队列](docs/v050-integration-queue.md)（历史机制）。
 
 ## 应用模块开发及基座升级
 
