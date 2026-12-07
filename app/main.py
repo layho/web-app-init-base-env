@@ -284,7 +284,8 @@ def notifications_channel_upsert(body: ChannelUpsert, response: Response):
     try:
         return agent_pool.call("application", "notifications/channels",
                                {"channel": body.channel, "name": body.name,
-                                "config": body.config, "enabled": body.enabled})
+                                "config": body.config, "enabled": body.enabled},
+                               method="PUT")
     except (RequestError, ServiceUnavailable, HTTPException) as error:
         raise HTTPException(503, "渠道登记失败：" + type(error).__name__) from None
 
@@ -329,7 +330,8 @@ def notifications_subscription(event: str, enabled: bool, quiet_start: int = 0, 
     try:
         return agent_pool.call("application", "notifications/subscriptions",
                                {"event": event, "enabled": enabled, "quiet_start": quiet_start,
-                                "quiet_end": quiet_end, "digest": digest, "digest_hour": digest_hour})
+                                "quiet_end": quiet_end, "digest": digest, "digest_hour": digest_hour},
+                               method="PUT")
     except (RequestError, ServiceUnavailable, HTTPException) as error:
         raise HTTPException(503, "Agent 服务暂不可用：" + type(error).__name__) from None
 
