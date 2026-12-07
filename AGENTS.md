@@ -6,6 +6,7 @@
 - **切换后（目标，尚未上线）**：Gitea Issues/PR 协作；Gitea Actions 为**唯一 CI 测试执行机制**；协调器、updater、publisher 保持现有实现；旧 MacCI 执行器在正式切换验证通过前保留为回滚路径，通过后停用。
 - **编号**：迁移后新编号由平台**实际分配**，不假定从 1 开始；映射在首批 Issue 创建后回填，过渡期以 `GitHub#<n>` 引用旧记录。
 - 统一权威清单：[迁移清单](docs/v080/24-migration-checklist.md)（G0–G13、归档清单、编号映射）；用户授权与接口契约：[迁移契约](docs/v080/25-migration-contracts.md)。
+- 应用初始化统一标准：[操作指南](docs/APP_INIT_GUIDE.md)、[技术规范](docs/APP_INIT_SPEC.md)、[测试与验收标准](docs/APP_INIT_ACCEPTANCE.md)、[异常诊断与卸载](docs/APP_INIT_TROUBLESHOOTING.md)。
 
 ## 开发规则（用户确认）
 

@@ -720,6 +720,106 @@ def find_port(start):
     raise RuntimeError("没有可用的应用端口")
 
 
+def probe_port(port):
+    """Return free/in-use/unknown; never claim a conflict the host forbids."""
+    import errno
+
+    with socket.socket() as probe:
+        try:
+            probe.bind(("127.0.0.1", int(port)))
+        except OSError as error:
+            return "in-use" if error.errno == errno.EADDRINUSE else "unknown"
+        return "free"
+
+
+def preview_domain(domain):
+    """Project the pre- namespace from the production domain, never reverse."""
+    domain = str(domain).strip().lower().rstrip(".")
+    need(re.fullmatch(DOMAIN_PATTERN, domain), "域名格式不正确")
+    need(not domain.startswith(("pre-", "pre.")), "正式域名不能以 pre- 开头")
+    return "pre-" + domain
+
+
+def plan_initialization(home, repository, title, domain):
+    """Project a new application initialization without writing anything.
+
+    Returns the derived configuration the interactive installer would use,
+    plus the conflicts observable without privileged access. Blocking
+    conflicts mark resources owned by another application that the installer
+    must refuse to overwrite; informational entries require review only.
+    """
+    repository = str(repository).strip().lower()
+    need(re.fullmatch(REPO_PATTERN, repository), "仓库格式应为 owner/repo")
+    domain = str(domain).strip().lower().rstrip(".")
+    need(re.fullmatch(DOMAIN_PATTERN, domain), "域名格式不正确")
+    need(not domain.startswith(("pre-", "pre.")), "正式域名不能以 pre- 开头")
+    title = (str(title).strip() if title else repository.split("/")[1])
+    need(bool(title) and len(title) <= 128, "应用显示名称不能为空")
+
+    label = "com.appinit." + hashlib.sha256(repository.encode()).hexdigest()[:12]
+    candidate_port = 18000 + int(label.rsplit(".", 1)[-1], 16) % 8000
+    pre_domain = "pre-" + domain
+    slug = repository.replace("/", "--")
+    preferred = Path(home) / "Projects" / "app-init" / slug
+    legacy = Path(home) / "Applications" / "app-init" / slug
+
+    conflicts = []
+    existing = None
+    if preferred.exists() and legacy.exists():
+        conflicts.append({"kind": "directory", "blocking": True,
+                          "detail": f"新旧两处应用目录同时存在：{preferred} / {legacy}"})
+    else:
+        existing = preferred if preferred.exists() else (legacy if legacy.exists() else None)
+        if existing is not None:
+            metadata = {}
+            metadata_path = existing / ".app-init.json"
+            if metadata_path.is_file():
+                try:
+                    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    metadata = {}
+                if not isinstance(metadata, dict):
+                    metadata = {}
+            if metadata.get("repository") and metadata.get("repository") != repository:
+                conflicts.append({"kind": "directory", "blocking": True,
+                                  "detail": f"目录 {existing} 已属于 {metadata.get('repository')}，不可复用"})
+            elif metadata.get("domain") and metadata.get("domain") != domain:
+                conflicts.append({"kind": "domain", "blocking": True,
+                                  "detail": f"目录 {existing} 已绑定域名 {metadata.get('domain')}，与输入不一致"})
+    port_states = {}
+    for environment, port in (("main", candidate_port), ("preview", candidate_port + 1000)):
+        state = probe_port(port)
+        port_states[environment] = {"port": port, "status": state}
+        if state == "in-use":
+            conflicts.append({"kind": "port", "blocking": True,
+                              "detail": f"{environment} 端口 {port} 已被占用"})
+        elif state == "unknown":
+            conflicts.append({"kind": "port", "blocking": False,
+                              "detail": f"{environment} 端口 {port} 无法探测，安装时重新核对"})
+    return {
+        "schema": 1,
+        "repository": repository,
+        "title": title,
+        "domain": domain,
+        "preview_domain": pre_domain,
+        "label": label,
+        "install_directory": str(existing or preferred),
+        "reuse_existing": existing is not None,
+        "forge_provider": _forge_provider(),
+        "environments": {
+            "main": {"domain": domain, "port": port_states["main"]["port"],
+                     "port_status": port_states["main"]["status"],
+                     "database": f"{label}_main", "workspace": f"{label}-main"},
+            "preview": {"domain": pre_domain, "port": port_states["preview"]["port"],
+                        "port_status": port_states["preview"]["status"],
+                        "database": f"{label}_preview", "workspace": f"{label}-preview",
+                        "planned_only": True},
+        },
+        "services": [f"{label}.web", f"{label}.db", f"{label}.updater", f"{label}.feedback"],
+        "conflicts": conflicts,
+    }
+
+
 def enroll_foundation_scheduler(root, meta):
     """Register an initialized app only with an already installed local scheduler."""
     source = Path.home() / ".local/share/macmini-foundation-upgrades/runtime/upgrade_scheduler.py"
@@ -782,6 +882,19 @@ def _control_adapter(command: str) -> int:
     return module.main([command])
 
 
+def plan_command(args):
+    """Read-only initialization plan and conflict detection (stage five)."""
+    repository = (args.repo or input("仓库 (owner/repo)：")).strip()
+    need(re.fullmatch(REPO_PATTERN, repository), "仓库格式应为 owner/repo")
+    domain = (args.domain or input("正式域名：")).strip()
+    title = args.title
+    if args.title is None and sys.stdin.isatty():
+        title = input("应用显示名称（默认使用仓库名）：").strip() or None
+    plan = plan_initialization(Path.home(), repository, title, domain)
+    print(json.dumps(plan, ensure_ascii=False, indent=2, sort_keys=True), flush=True)
+    return 0 if not any(item.get("blocking") for item in plan["conflicts"]) else 1
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed-only", action="store_true", help="仅在 GitHub 初始化仓库")
@@ -789,10 +902,16 @@ def main():
     parser.add_argument("--github-https", action="store_true", help="通过 GitHub 浏览器登录初始化仓库")
     parser.add_argument("--host-preflight", action="store_true", help="只读检查当前宿主的平台、依赖及可用磁盘")
     parser.add_argument("--control-adapter", choices=["status", "plan", "record"], help="只运行隔离生命周期适配器")
+    parser.add_argument("--plan", action="store_true", help="只读生成初始化计划与冲突检测，不写入")
+    parser.add_argument("--repo", help="计划模式仓库 owner/repo（仅与 --plan 连用）")
+    parser.add_argument("--domain", help="计划模式正式域名（仅与 --plan 连用）")
+    parser.add_argument("--title", help="计划模式应用显示名称（仅与 --plan 连用）")
     args = parser.parse_args()
     if args.host_preflight:
-        if args.install_deps or args.seed_only or args.github_https or args.control_adapter:
+        if args.install_deps or args.seed_only or args.github_https or args.control_adapter or args.plan:
             parser.error("--host-preflight must run alone")
+        if args.repo or args.domain or args.title:
+            parser.error("--repo/--domain/--title require --plan")
         sys.dont_write_bytecode = True
         sys.path.insert(0, str(SOURCE))
         from app.control_lifecycle.platform import host_preflight
@@ -800,7 +919,15 @@ def main():
         print(json.dumps(report, sort_keys=True))
         return 0 if report["checks_passed"] else 2
     if args.control_adapter:
+        if args.plan or args.repo or args.domain or args.title:
+            parser.error("--control-adapter must run alone")
         return _control_adapter(args.control_adapter)
+    if args.plan:
+        if args.install_deps or args.seed_only or args.github_https:
+            parser.error("--plan must run alone")
+        return plan_command(args)
+    if args.repo or args.domain or args.title:
+        parser.error("--repo/--domain/--title require --plan")
     os.umask(0o077)
     try:
         print("app-init | 修复版 R3（支持单独补验公网）", flush=True)

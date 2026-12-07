@@ -1,5 +1,24 @@
 [
   {
+    "version": "0.8.3",
+    "title": "App-init 标准化流程与全链路实测",
+    "summary": "App-init 用户指南、技术规范、验收标准与异常排查文档体系；初始化全链路实测、问题自主修复及版本/制品校验。",
+    "changes": [
+      "新增 docs/APP_INIT_GUIDE.md、APP_INIT_SPEC.md、APP_INIT_ACCEPTANCE.md、APP_INIT_TROUBLESHOOTING.md。",
+      "App-init 启动版本检查、宿主环境预检、应用信息输入与 Preview/Main 双环境初始化流程标准化。",
+      "全链路实测与自主修复：开发任务执行、CI、Preview 部署、验收发布与异常恢复。",
+      "清理过时 GitHub/MacCI 执行器与旧版单环境说明，README/AGENTS/VERSION_DEVELOPMENT 统一引用。"
+    ],
+    "acceptance_required": true,
+    "acceptance_status": "pending",
+    "validation_steps": [
+      "按 APP_INIT_GUIDE 在宿主执行一次标准化初始化并核对预检结果。",
+      "核对文档与 app-init 实际代码/版本行为一致。",
+      "核对 CI 回执、Preview 部署 SHA、验收与 Main 发布。"
+    ],
+    "validation_note": "Linux 原生部署不在本版本范围；Docker 测试能力保留。"
+  },
+  {
     "version": "0.8.2",
     "title": "通知中心业务完善",
     "summary": "通知订阅矩阵、全局/项目规则、渠道实例、静默时段、严重级别、站内归档清理与投递审计。",
