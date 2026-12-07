@@ -186,7 +186,7 @@ def _release_gitea(number, expected_head):
             or head.get("sha") != expected_head):
         raise DraftReleaseError("PR 已变化、不是基座 preview 草稿或已解除 Draft")
     title = pr.get("title") or ""
-    stripped = re.sub(r"(?i)^(?:draft|wip)\s*[:：]?\s*", "", title).strip()
+    stripped = re.sub(r"(?i)^wip\s*[:：]\s*", "", title).strip()
     if not stripped:
         raise DraftReleaseError("无法从标题推导 Ready 状态")
     call("PATCH", f"/repos/{release_acceptance.REPO}/pulls/{number}", {"title": stripped})

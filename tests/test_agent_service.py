@@ -1245,7 +1245,7 @@ def test_project_gitea_uses_title_draft_and_patch_ready(monkeypatch):
     def api(path, *fields):
         calls.append((path, fields))
         if path.endswith("/pulls"):
-            return {"number": 3, "title": "Draft: task", "draft": True}
+            return {"number": 3, "title": "WIP: task", "draft": True}
         if path.endswith("/pulls/3"):
             return {"number": 3, "title": "task", "draft": False}
         return {"number": 3, "title": "task", "draft": True, "base": {"ref": "preview"},
@@ -1253,9 +1253,9 @@ def test_project_gitea_uses_title_draft_and_patch_ready(monkeypatch):
                 "state": "open"}
     monkeypatch.setattr(forge, "api", api)
     created = forge.create("task/x", "task")
-    assert calls[0][1][1] == "title=Draft: task"
+    assert calls[0][1][1] == "title=WIP: task"
     assert "-F" not in calls[0][1]
-    state = {"number": 3, "title": "Draft: task", "draft": True}
+    state = {"number": 3, "title": "WIP: task", "draft": True}
     def pull(number):
         return dict(state)
     def api2(path, *fields):
@@ -1268,7 +1268,7 @@ def test_project_gitea_uses_title_draft_and_patch_ready(monkeypatch):
     monkeypatch.setattr(forge, "pull", pull)
     monkeypatch.setattr(forge, "api", api2)
     monkeypatch.setattr(forge, "check_pull", lambda pr, branch, head=None: pr)
-    pr = {"number": 3, "title": "Draft: task", "draft": True}
+    pr = {"number": 3, "title": "WIP: task", "draft": True}
     ready = forge.ready(pr, "task/x", "a" * 40)
     assert ready["draft"] is False
     assert any(c[0].endswith("/pulls/3") and "--method" in c[1] for c in calls)
