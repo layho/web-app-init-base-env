@@ -13,6 +13,8 @@ import subprocess
 from datetime import datetime, timezone
 
 SERVICES = {
+    "web": "com.layho.basepreview.web",
+    "tunnel": "com.cloudflare.cloudflared",
     "macci.preview": "com.layho.macci-preview-merge",
     "macci.publish": "com.layho.macci-main-publish",
     "macci.receipts": "com.layho.macci-receipt-delivery",
