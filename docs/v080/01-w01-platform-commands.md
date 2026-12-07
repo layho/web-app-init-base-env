@@ -31,10 +31,10 @@ tests/test_platform_registry.py 强制：新增未登记的 subprocess/os 调用
 | stat | 无外部调用（均用 `os.stat/lstat/fstat`） | 维持标准库 |
 | sed/grep/find/date/timeout | 无外部调用（标准库/正则实现） | 不引入 |
 | readlink/realpath | 无外部调用（`os.path.realpath`、`Path.readlink`、`os.readlink`） | 维持标准库 |
-| launchctl | 9 处（host_service_console、manual_pr_actions、pr_tracking、agent_service/install、hostops/install、hostops/service_recovery、macci/install-application-main、macmini/release） | 全部固定 argv、Darwin 专用、各自封装超时与错误；已登记，逐步收敛 |
+| launchctl | host_service_console、manual_pr_actions、agent_service/install、hostops/install、hostops/service_recovery、macci/install-application-main、macmini/release | 全部固定 argv、Darwin 专用、各自封装超时与错误；已登记，逐步收敛。pr_tracking 不再 kickstart 回执发送器 |
 | chmod +a / chmod -N / ls -lde | agent_service/install、macos_ipc_probe | BSD ACL 专用；已登记 |
 | id -G | macos_ipc_probe | Darwin 专用；已登记 |
-| codesign / sysctl | agent_service/install、preview_observer | Darwin 专用；已登记 |
+| codesign / sysctl | agent_service/install、preview_observer、app/host_resources.py | Darwin 专用；已登记。资源采样只用 hw.memsize、hw.ncpu、kern.boottime |
 | docker info / docker buildx ls | app/network_center.py | 固定 argv、无 shell、超时 4 秒；只读查询本地 daemon 与 builder。缺失或退出码 127 记为未配置，不创建 builder，不改 daemon 代理，命令输出正文不入库 |
 | git merge-tree / commit-tree / rev-parse | deploy/macci/merge_refresh.py | 固定 argv，仅在 GitHub merge ref 与当前 preview 不一致时重建精确提交；冲突返回空，不把祖先当作成功 |
 | git fetch / push 进程组 | deploy/macci/merge_preview.py、runner.py、publish_main.py、merge_application.py | 只有网络 git 单独成会话。协调器、主分支发布器和派生应用发布器在 SIGTERM 时回收已记录的会话；装不下的 fetch/push 不启动。本地 git 与 Docker 构建/测试留在调用方进程组，超时只结束直接子进程 |
@@ -78,6 +78,10 @@ test_platform_registry.py 失败。
 ## 新增调用点（Gitea 迁移）
 
 `app/release_acceptance.py::contains` 在 Gitea provider 下用本地 `git merge-base --is-ancestor` 判定祖先（可信本地路径，不访问外网），已登记平台调用点基线。
+
+## 新增调用点（宿主资源采样）
+
+`app/host_resources.py` 在 Preview Web 进程内每 5 秒只读采集 Mac mini 资源。一条 `subprocess.run` 固定 argv、无 shell、超时 2 秒，只调用 `/usr/sbin/sysctl`、`/usr/bin/vm_stat`、`/usr/sbin/netstat`。CPU 用 libSystem `host_statistics`（本机没有 `kern.cp_time`）。非 Darwin，或发现 `/.dockerenv`、`/run/.containerenv`、容器 cgroup 时拒绝采样，不把容器计数当作宿主。签名心跳里的 `cpu_percent` 仍保持为空。
 
 | 命令范围 | 调用点 | 限制 |
 | --- | --- | --- |

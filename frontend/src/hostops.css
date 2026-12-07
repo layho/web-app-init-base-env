@@ -5,6 +5,9 @@
 .hostops-terminal {background:#111827;color:#86efac;border-radius:8px;padding:14px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:360px;overflow:auto;margin:0;font:12px/1.6 ui-monospace,monospace;}
 
 .foundation-host-metrics{grid-template-columns:repeat(4,minmax(0,1fr));gap:13px}
+html .workspace-content .foundation-host-metrics .task-kpi strong{overflow-wrap:anywhere}
+html .workspace-content .foundation-host-metrics article.host-resource-failed strong{font-size:13px;line-height:1.35;letter-spacing:0;font-weight:600}
+html .workspace-content .foundation-host-metrics .host-resource-detail{white-space:normal;overflow:visible;text-overflow:clip}
 .foundation-host-metrics .ant-card-head{border:0;min-height:40px}
 .foundation-host-metrics .ant-card-body{padding:4px 16px 14px}
 .foundation-host-metrics h4.ant-typography{font-size:27px;line-height:1.2;letter-spacing:-.035em}

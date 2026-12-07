@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
-import { DashboardOutlined, DatabaseOutlined, HddOutlined, CheckCircleOutlined, ReloadOutlined } from '@ant-design/icons'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { DashboardOutlined, DatabaseOutlined, HddOutlined, CheckCircleOutlined, ReloadOutlined, LineChartOutlined, ClockCircleOutlined, WifiOutlined } from '@ant-design/icons'
 import { Alert, Button, Card, Descriptions, Drawer, Empty, Flex, Progress, Space, Table, Tabs, Tag, Typography } from 'antd'
-import { capabilityLabel, diskView, hostState, serviceCounts, serviceState } from './hostops-view.mjs'
+import { capabilityLabel, hostState, resourceCards, serviceCounts, serviceState } from './hostops-view.mjs'
 import './hostops.css'
 import { HostOpsTasks } from './HostOpsTasks'
 import type { TaskApi } from './HostOpsTasks'
@@ -15,19 +15,30 @@ type Service = { service_id: string; state: string; last_exit_code?: number | nu
 type Snapshot = { system: string; architecture: string; disk: Disk | null; services: Service[]; capabilities: string[] }
 type Host = { host_id: string; state: string; age_seconds?: number; snapshot: Snapshot | null }
 type HostResponse = { hosts: Host[] }
+type ResourceCard = { label: string; value: string; percent: number | null; detail: string; failed: boolean }
+type ResourceView = { observedAt: string | null; note: string; cards: ResourceCard[] }
+const resourceIcons: Record<string, ReactNode> = {
+  'CPU 使用率': <DashboardOutlined/>, '内存使用': <DatabaseOutlined/>, '磁盘剩余': <HddOutlined/>,
+  '系统负载': <LineChartOutlined/>, '运行时间': <ClockCircleOutlined/>, '网络速率': <WifiOutlined/>,
+}
 const serviceNames: Record<string,string> = {
   'macci.runner':'旧 MacCI 执行器（已停用）', 'macci.preview':'Preview 合并协调器',
   'macci.publish':'Main 发布协调器', 'macci.receipts':'部署状态回执（不含 CI 测试）', 'panel.merge':'Panel 合并协调器',
 }
 
-export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,canManage}: {load: (signal: AbortSignal) => Promise<HostResponse>; taskApi:TaskApi;evidenceApi:EvidenceApi;serviceApi:LocalServiceApi;canManage:boolean}) {
+export function HostOpsPage({load,resources,taskApi,evidenceApi,serviceApi,canManage}: {load: (signal: AbortSignal) => Promise<HostResponse>; resources: (signal: AbortSignal) => Promise<unknown>; taskApi:TaskApi;evidenceApi:EvidenceApi;serviceApi:LocalServiceApi;canManage:boolean}) {
   const loader = useRef(load)
   loader.current = load
+  const resourceLoader = useRef(resources)
+  resourceLoader.current = resources
   const controller = useRef<AbortController | null>(null)
+  const resourceController = useRef<AbortController | null>(null)
   const [hosts,setHosts] = useState<Host[]>([])
   const [error,setError] = useState('')
   const [loading,setLoading] = useState(true)
   const [lastRead,setLastRead] = useState<number | null>(null)
+  const [resourceView,setResourceView] = useState<ResourceView>(() => resourceCards(null) as ResourceView)
+  const [resourceError,setResourceError] = useState('')
   const [selectedTab,setTab] = useState('overview')
   const [selectedService,setSelectedService]=useState<{hostId:string;serviceId:string}|null>(null)
   const tab = canManage ? selectedTab : 'overview'
@@ -57,6 +68,25 @@ export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,canManage}: {lo
       }
     }
   }
+  async function refreshResources() {
+    if (resourceController.current) return
+    const request = new AbortController()
+    resourceController.current = request
+    try {
+      const sample = await resourceLoader.current(request.signal)
+      if (request.signal.aborted) return
+      setResourceView(resourceCards(sample) as ResourceView)
+      setResourceError('')
+    } catch (e) {
+      if (!request.signal.aborted) {
+        const message = e instanceof Error && e.message ? e.message : '请求失败'
+        setResourceError(message)
+        setResourceView(current => current.observedAt ? current : resourceCards({blocked: message}) as ResourceView)
+      }
+    } finally {
+      if (resourceController.current === request) resourceController.current = null
+    }
+  }
   useEffect(() => {
     void refresh()
     const timer = window.setInterval(() => void refresh(), 15000)
@@ -66,10 +96,18 @@ export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,canManage}: {lo
       controller.current = null
     }
   }, [])
+  useEffect(() => {
+    void refreshResources()
+    const timer = window.setInterval(() => void refreshResources(), 5000)
+    return () => {
+      window.clearInterval(timer)
+      resourceController.current?.abort()
+      resourceController.current = null
+    }
+  }, [])
   const host = hosts[0]
   const state = hostState(host?.state)
   const snapshot = host?.snapshot
-  const disk = diskView(snapshot?.disk)
   const counts = serviceCounts(snapshot?.services)
   const detailHost=hosts.find(h=>h.host_id===selectedService?.hostId)
   const detailService=detailHost?.snapshot?.services.find(s=>s.service_id===selectedService?.serviceId)
@@ -93,19 +131,19 @@ export function HostOpsPage({load,taskApi,evidenceApi,serviceApi,canManage}: {lo
     <Tabs activeKey={tab} onChange={setTab} items={[
       {key:'overview',label:'运行概览',children:<Flex vertical gap="middle">
         {host?.state === 'stale' && <Alert type="warning" showIcon message="心跳已过期，下列数据为历史快照，并非当前运行证据"/>}
+        {resourceError && <Alert type="warning" showIcon message={resourceError}/>}
         <div className="task-kpis foundation-host-metrics">
           {[
-            {label:'CPU 使用率',value:'未上报',icon:<DashboardOutlined/>,detail:'缺少实时资源回执'},
-            {label:'内存使用',value:'未上报',icon:<DatabaseOutlined/>,detail:'缺少实时资源回执'},
-            {label:'磁盘剩余',value:disk?disk.free+' GiB':'未上报',icon:<HddOutlined/>,detail:disk?'总容量 '+disk.total+' GiB':'未取得磁盘回执'},
-            {label:'服务状态',value:counts ? <Flex gap={12} wrap="wrap">
+            ...resourceView.cards.map(card => ({...card, icon: resourceIcons[card.label]})),
+            {label:'服务状态', value: counts ? <Flex gap={12} wrap="wrap">
               <div><strong>{counts.running}</strong><span className="task-stat-detail">运行中</span></div>
               <div><strong>{counts.idle}</strong><span className="task-stat-detail">正常空闲</span></div>
               <div><strong>{counts.abnormal}</strong><span className="task-stat-detail">异常</span></div>
-            </Flex> : '未上报',icon:<CheckCircleOutlined/>,detail:'按服务回执统计'},
-          ].map(item=><article key={item.label} className="task-kpi task-tone-todo"><span className="task-stat-label"><span>{item.label}</span><span className="task-stat-icon">{item.icon}</span></span>{typeof item.value === 'string' ? <strong>{item.value}</strong> : item.value}<span className="task-stat-detail">{item.detail}{host?.state==='stale'?' · 历史快照':''}</span></article>)}
+            </Flex> : '未上报', percent: null, failed: false, icon:<CheckCircleOutlined/>, detail:'按服务回执统计'},
+          ].map(item=><article key={item.label} className={item.failed ? 'task-kpi task-tone-todo host-resource-failed' : 'task-kpi task-tone-todo'}><span className="task-stat-label"><span>{item.label}</span><span className="task-stat-icon">{item.icon}</span></span>{typeof item.value === 'string' ? <strong>{item.value}</strong> : item.value}{item.percent != null && <Progress percent={item.percent} size="small"/>}<span className={item.failed ? 'task-stat-detail host-resource-detail' : 'task-stat-detail'}>{item.detail}{item.label==='服务状态' && host?.state==='stale'?' · 历史快照':''}</span></article>)}
         </div>
-        <Card size="small" title="宿主连接与系统环境"><Space wrap><Typography.Text strong>{host?.host_id??'未连接'}</Typography.Text><Tag color={state.color}>{state.label}</Tag><Typography.Text>{snapshot?.system??'系统未上报'} · {snapshot?.architecture??'架构未上报'}</Typography.Text><Typography.Text type="secondary">心跳年龄：{host?.age_seconds==null?'未上报':host.age_seconds+' 秒'}</Typography.Text>{disk&&<Progress percent={disk.percent} size="small" style={{width:130}}/>}</Space></Card>
+        <Typography.Text type="secondary">最后采集：{resourceView.observedAt ? new Date(resourceView.observedAt).toLocaleString('zh-CN',{hour12:false}) : '尚未完成'} · {resourceView.note} · 每 5 秒刷新</Typography.Text>
+        <Card size="small" title="宿主连接与系统环境"><Space wrap><Typography.Text strong>{host?.host_id??'未连接'}</Typography.Text><Tag color={state.color}>{state.label}</Tag><Typography.Text>{snapshot?.system??'系统未上报'} · {snapshot?.architecture??'架构未上报'}</Typography.Text><Typography.Text type="secondary">心跳年龄：{host?.age_seconds==null?'未上报':host.age_seconds+' 秒'}</Typography.Text></Space></Card>
         <Card size="small" title="宿主服务" extra={canManage && <Button type="link" onClick={()=>setTab('services')}>查看服务清单、执行与日志</Button>}>{serviceTable}</Card>
         <Card size="small" title="Agent 能力"><Space wrap>{snapshot?.capabilities.length ? snapshot.capabilities.map(c=><Tag key={c}>{capabilityLabel(c)}</Tag>) : '暂无能力上报'}</Space></Card>
       </Flex>},

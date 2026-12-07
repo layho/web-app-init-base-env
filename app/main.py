@@ -30,10 +30,29 @@ def start_network_center():
         return
 
 
+def start_host_resources():
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return
+    try:
+        from .host_resources import sampler
+        sampler.start()
+    except (OSError, ValueError):
+        return
+
+
 @asynccontextmanager
 async def app_lifespan(_app):
     start_network_center()
-    yield
+    start_host_resources()
+    try:
+        yield
+    finally:
+        if not os.getenv("PYTEST_CURRENT_TEST"):
+            try:
+                from .host_resources import sampler
+                sampler.stop()
+            except (OSError, ValueError):
+                pass
 
 
 RELEASE_NOTES = Path(__file__).with_name("release_notes.json")

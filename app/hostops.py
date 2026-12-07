@@ -10,7 +10,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from . import auth, host_service_console
+from . import auth, host_resources, host_service_console
 from .agent_pool import configured_host_identity, host_diagnostics_available, require_controller, router as agent_pool_router
 import logging
 import subprocess
@@ -204,6 +204,16 @@ def hosts(request: Request, response: Response, db: Session = Depends(get_db)):
     age,data=host_evidence(host)
     state="never_seen" if age is None else "online" if age<=90 else "stale"
     return {"hosts":[{"host_id":host,"state":state,"age_seconds":age,"snapshot":data}]}
+
+
+@router.get("/resources")
+def resources(request: Request, response: Response, db: Session = Depends(get_db)):
+    if host_diagnostics_available():
+        auth.authorize_session(request, db)
+    else:
+        require_controller(request, db)
+    response.headers["Cache-Control"] = "no-store"
+    return host_resources.sampler.current()
 
 
 class TaskRequest(StrictModel):

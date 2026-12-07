@@ -5,6 +5,9 @@
  "app/github_budget.py": [
   "process = subprocess.run([*command, \"--include\", path, *fields], capture_output=True, timeout=60,"
  ],
+ "app/host_resources.py": [
+  "completed = subprocess.run(argv, check=False, capture_output=True, text=True, timeout=2)"
+ ],
  "app/host_service_console.py": [
   "return subprocess.run([\"/bin/launchctl\", *args], stdin=subprocess.DEVNULL,"
  ],
@@ -27,9 +30,6 @@
  ],
  "app/platform_adapter.py": [
   "completed = subprocess.run("
- ],
- "app/pr_tracking.py": [
-  "result = subprocess.run([\"/bin/launchctl\", \"kickstart\", f\"gui/{os.getuid()}/com.layho.macci-receipt-delivery\"],"
  ],
  "app/release_acceptance.py": [
   "result = subprocess.run(",

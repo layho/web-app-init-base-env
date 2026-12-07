@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {capabilityLabel,diskView,hostState,serviceCounts,serviceState} from './hostops-view.mjs'
+import {capabilityLabel,diskView,hostState,resourceCards,serviceCounts,serviceState} from './hostops-view.mjs'
 test('missing and stale heartbeats never render as online',()=>{
   assert.equal(hostState(undefined).color,'default')
   assert.equal(hostState('stale').color,'warning')
@@ -113,6 +113,55 @@ test('deployment receipt duty is visible and the test resend button is gone',asy
   assert.ok(!tasks.includes('重新发送'))
   assert.ok(host.includes('部署状态回执（不含 CI 测试）'))
   assert.ok(host.includes('旧 MacCI 执行器（已停用）'))
+})
+
+function sample() {
+  return {
+    observed_at: '2026-12-07T12:00:00Z', blocked: null,
+    cpu: {percent: 12.5, cores: 10, error: null},
+    memory: {total_bytes: 2**30, used_bytes: 2**29, percent: 50, error: null},
+    disk: {path: '/', total_bytes: 2**30, used_bytes: 2**29, free_bytes: 2**29, percent: 50, error: null},
+    load: {one: 2, five: 3, fifteen: 4, error: null},
+    uptime: {seconds: 90000, error: null},
+    network: {rx_bytes_per_sec: 2048, tx_bytes_per_sec: 512, interfaces: ['en1'], error: null},
+  }
+}
+test('resource cards show readings and never stay on 未上报',()=>{
+  const pending = resourceCards(null)
+  assert.equal(pending.observedAt, null)
+  assert.ok(pending.cards.every(card => card.value === '正在读取宿主资源' && card.percent === null))
+  assert.ok(!JSON.stringify(pending).includes('未上报'))
+  const blocked = resourceCards({blocked: '检测到容器环境，拒绝采用容器资源计数'})
+  assert.ok(blocked.cards.every(card => card.value === '检测到容器环境，拒绝采用容器资源计数' && card.percent === null))
+  const view = resourceCards(sample())
+  assert.equal(view.cards.find(card => card.label === 'CPU 使用率').value, '12.5%')
+  assert.equal(view.cards.find(card => card.label === 'CPU 使用率').percent, 13)
+  assert.equal(view.cards.find(card => card.label === '内存使用').percent, 50)
+  assert.ok(view.cards.find(card => card.label === '内存使用').detail.includes('活动 + 联动 + 压缩器'))
+  assert.equal(view.cards.find(card => card.label === '磁盘剩余').value, '0.5 GiB')
+  assert.equal(view.cards.find(card => card.label === '系统负载').percent, 20)
+  assert.equal(view.cards.find(card => card.label === '运行时间').percent, null)
+  assert.equal(view.cards.find(card => card.label === '网络速率').value, '↓ 2.0 KiB/s ↑ 512 B/s')
+  assert.ok(!JSON.stringify(view).includes('未上报'))
+  const broken = resourceCards({...sample(), memory: {total_bytes: 10, used_bytes: 11, percent: 110, error: null}})
+  assert.equal(broken.cards.find(card => card.label === '内存使用').value, '采样结果无效')
+  assert.equal(broken.cards.find(card => card.label === '内存使用').percent, null)
+  const failed = resourceCards({...sample(), cpu: {percent: 1, cores: 10, error: 'host_statistics 失败（5）'}})
+  assert.equal(failed.cards.find(card => card.label === 'CPU 使用率').value, 'host_statistics 失败（5）')
+  assert.equal(failed.cards.find(card => card.label === 'CPU 使用率').percent, null)
+  const noCores = resourceCards({...sample(), cpu: {percent: 12.5, cores: null, error: null}})
+  assert.equal(noCores.cards.find(card => card.label === '系统负载').percent, null)
+})
+test('host overview polls the resource cache every five seconds',async()=>{
+  const {readFile} = await import('node:fs/promises')
+  const host = await readFile(new URL('./HostOpsPage.tsx', import.meta.url), 'utf8')
+  const main = await readFile(new URL('./main.tsx', import.meta.url), 'utf8')
+  assert.ok(host.includes('5000'))
+  assert.ok(host.includes('15000'))
+  assert.ok(host.includes('最后采集'))
+  assert.ok(host.includes('resourceCards'))
+  assert.ok(!host.includes('缺少实时资源回执'))
+  assert.ok(main.includes("resources={signal => api('/api/hostops/v1/resources', {signal})}"))
 })
 
 test('detail drawers use the frozen responsive 460px width across modules',async()=>{
