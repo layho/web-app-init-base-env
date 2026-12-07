@@ -295,6 +295,63 @@ class ChannelUpsert(BaseModel):
     config: dict = Field(default_factory=dict)
 
 
+class ChannelInstanceIn(BaseModel):
+    channel: str
+    name: str = ""
+    enabled: bool = True
+    config: dict = Field(default_factory=dict)
+    instance_id: int | None = None
+
+
+class NotificationQuery(BaseModel):
+    before: int | None = None
+    after: int | None = None
+    created_after: int | None = None
+    limit: int = 50
+    event: str | None = None
+    severity: str | None = None
+    read: bool | None = None
+    archived: bool | None = None
+
+
+class NotificationBulk(BaseModel):
+    sequences: list[int] = Field(default_factory=list)
+    all: bool = False
+
+
+class SubscriptionRule(BaseModel):
+    event: str
+    enabled: bool = True
+    quiet_start: int = 0
+    quiet_end: int = 0
+    digest: bool = False
+    digest_hour: int = 9
+    channels: list[str] = Field(default_factory=lambda: ["inapp"])
+    recipients: list[str] = Field(default_factory=list)
+
+
+class NotificationSettingsIn(BaseModel):
+    default_recipients: list[str] | None = None
+    recipient_groups: list[str] | None = None
+    timezone: str | None = None
+    quiet_start: int | None = None
+    quiet_end: int | None = None
+    weekday_enabled: bool | None = None
+    weekend_enabled: bool | None = None
+    severity_normal: bool | None = None
+    severity_important: bool | None = None
+    severity_urgent: bool | None = None
+    urgent_break_quiet: bool | None = None
+
+
+class DeliveryQuery(BaseModel):
+    limit: int = 100
+    channel: str | None = None
+    state: str | None = None
+    event: str | None = None
+    after: int | None = None
+
+
 @app.put("/api/notifications/channels", dependencies=[Depends(authorize)])
 def notifications_channel_upsert(body: ChannelUpsert, response: Response):
     """Register or edit one delivery channel; secrets are never part of config."""
@@ -337,6 +394,20 @@ def notifications_read(sequence: int, response: Response):
         raise HTTPException(503, "Agent 服务暂不可用：" + type(error).__name__) from None
 
 
+@app.get("/api/notifications/subscriptions", dependencies=[Depends(authorize)])
+def notifications_subscriptions(response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        return {"available": False, "subscriptions": [], "reason": "当前实例未配置 Agent 服务权限"}
+    try:
+        return {"available": True,
+                "subscriptions": agent_pool.call("application", "notifications/subscriptions",
+                                                 allow_list=True)}
+    except (RequestError, ServiceUnavailable, HTTPException) as error:
+        return {"available": False, "subscriptions": [], "reason": type(error).__name__}
+
+
 @app.put("/api/notifications/subscriptions", dependencies=[Depends(authorize)])
 def notifications_subscription(event: str, enabled: bool, quiet_start: int = 0, quiet_end: int = 0,
                                digest: bool = False, digest_hour: int = 9, response: Response = None):
@@ -357,6 +428,279 @@ def notifications_subscription(event: str, enabled: bool, quiet_start: int = 0, 
         raise HTTPException(503, "Agent 服务暂不可用：" + type(error).__name__) from None
 
 
+
+
+@app.post("/api/notifications/query", dependencies=[Depends(authorize)])
+def notifications_query(body: NotificationQuery, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    payload = body.model_dump(exclude_none=True)
+    try:
+        return agent_pool.call("application", "notifications/query", payload, allow_list=True)
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "通知查询失败：" + type(error).__name__) from None
+
+
+@app.get("/api/notifications/stats", dependencies=[Depends(authorize)])
+def notifications_stats(response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        return {"today": 0, "delivered": 0, "abnormal": 0, "unread": 0, "available": False}
+    try:
+        return {**agent_pool.call("application", "notifications/stats"), "available": True}
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        return {"today": 0, "delivered": 0, "abnormal": 0, "unread": 0,
+                "available": False, "reason": type(error).__name__}
+
+
+@app.post("/api/notifications/detail", dependencies=[Depends(authorize)])
+def notifications_detail(sequence: int, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/detail", {"sequence": sequence})
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "通知详情读取失败：" + type(error).__name__) from None
+
+
+@app.post("/api/notifications/read-all", dependencies=[Depends(authorize)])
+def notifications_read_all(response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/read-all", {})
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "全部标记已读失败：" + type(error).__name__) from None
+
+
+@app.post("/api/notifications/archive", dependencies=[Depends(authorize)])
+def notifications_archive(body: NotificationBulk, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/archive",
+                               {"sequences": body.sequences, "all": body.all})
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "归档失败：" + type(error).__name__) from None
+
+
+@app.post("/api/notifications/clear", dependencies=[Depends(authorize)])
+def notifications_clear(body: NotificationBulk, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/clear",
+                               {"sequences": body.sequences, "all": body.all})
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "清理失败：" + type(error).__name__) from None
+
+
+@app.put("/api/notifications/subscriptions/rule", dependencies=[Depends(authorize)])
+def notifications_subscription_rule(body: SubscriptionRule, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/subscriptions/rule",
+                               body.model_dump(), method="PUT")
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "订阅规则保存失败：" + type(error).__name__) from None
+
+
+@app.post("/api/notifications/subscriptions/delete", dependencies=[Depends(authorize)])
+def notifications_subscription_delete(event: str, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/subscriptions/delete", {"event": event})
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "订阅规则删除失败：" + type(error).__name__) from None
+
+
+@app.post("/api/notifications/subscriptions/reset", dependencies=[Depends(authorize)])
+def notifications_subscription_reset(response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/subscriptions/reset", {})
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "恢复默认订阅失败：" + type(error).__name__) from None
+
+
+@app.get("/api/notifications/settings", dependencies=[Depends(authorize)])
+def notifications_settings(response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        return {"available": False, "default_recipients": [], "recipient_groups": [],
+                "timezone": "Asia/Shanghai", "quiet_start": 0, "quiet_end": 0,
+                "weekday_enabled": True, "weekend_enabled": True,
+                "severity_normal": True, "severity_important": True,
+                "severity_urgent": True, "urgent_break_quiet": True}
+    try:
+        return {**agent_pool.call("application", "notifications/settings"), "available": True}
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        return {"available": False, "default_recipients": [], "recipient_groups": [],
+                "timezone": "Asia/Shanghai", "quiet_start": 0, "quiet_end": 0,
+                "weekday_enabled": True, "weekend_enabled": True,
+                "severity_normal": True, "severity_important": True,
+                "severity_urgent": True, "urgent_break_quiet": True,
+                "reason": type(error).__name__}
+
+
+@app.put("/api/notifications/settings", dependencies=[Depends(authorize)])
+def notifications_settings_update(body: NotificationSettingsIn, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/settings",
+                               body.model_dump(exclude_none=True), method="PUT")
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "通知设置保存失败：" + type(error).__name__) from None
+
+
+@app.get("/api/notifications/channels/list", dependencies=[Depends(authorize)])
+def notifications_channels_list(response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        return {"available": False, "channels": []}
+    try:
+        return {"available": True,
+                "channels": agent_pool.call("application", "notifications/channels/list", allow_list=True)}
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        return {"available": False, "channels": [], "reason": type(error).__name__}
+
+
+@app.put("/api/notifications/channels/instance", dependencies=[Depends(authorize)])
+def notifications_channel_instance(body: ChannelInstanceIn, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/channels/instance", body.model_dump(),
+                               method="PUT")
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "渠道实例保存失败：" + type(error).__name__) from None
+
+
+@app.post("/api/notifications/channels/test-instance", dependencies=[Depends(authorize)])
+def notifications_channel_test_instance(channel: str, instance_id: int | None = None,
+                                        response: Response = None):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/channels/test-instance",
+                               {"channel": channel, "instance_id": instance_id})
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "渠道测试失败：" + type(error).__name__) from None
+
+
+@app.post("/api/notifications/channels/delete", dependencies=[Depends(authorize)])
+def notifications_channel_delete(instance_id: int, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/channels/delete", {"id": instance_id})
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "渠道删除失败：" + type(error).__name__) from None
+
+
+@app.post("/api/notifications/channels/references", dependencies=[Depends(authorize)])
+def notifications_channel_references(instance_id: int, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/channels/references", {"id": instance_id})
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "关联关系读取失败：" + type(error).__name__) from None
+
+
+@app.post("/api/notifications/deliveries", dependencies=[Depends(authorize)])
+def notifications_deliveries(body: DeliveryQuery, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        return {"available": False, "deliveries": []}
+    try:
+        return {"available": True,
+                "deliveries": agent_pool.call("application", "notifications/deliveries",
+                                              body.model_dump(exclude_none=True), allow_list=True)}
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        return {"available": False, "deliveries": [], "reason": type(error).__name__}
+
+
+@app.post("/api/notifications/deliveries/retry", dependencies=[Depends(authorize)])
+def notifications_delivery_retry(sequence: int, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/deliveries/retry", {"sequence": sequence})
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "投递重试失败：" + type(error).__name__) from None
 
 
 

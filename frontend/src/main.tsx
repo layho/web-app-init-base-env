@@ -2,16 +2,13 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { AppstoreOutlined, HistoryOutlined, ProfileOutlined, CloudDownloadOutlined, UnorderedListOutlined, RobotOutlined, ApiOutlined, SettingOutlined, UserOutlined, SunOutlined, CheckOutlined, BellOutlined, ClusterOutlined } from '@ant-design/icons'
-import { Alert, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Flex, Form, Input, Modal, Popover, Select, Space, Switch, Table, Tabs, Tag, Typography, theme } from 'antd'
+import { Alert, Badge, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Flex, Form, Input, Modal, Popover, Select, Space, Switch, Table, Tabs, Tag, Typography, theme } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import 'antd/dist/reset.css'
 import { ReleasePage, SystemLogPage } from './OperationsPage'
 import type { ReleaseHistory, SystemLogs } from './OperationsPage'
-type NotifyMessage = {sequence:number;event:string;severity:string;title:string;body:string;created:number;read:number}
-type NotifySubscription = {event:string;enabled:boolean;quiet_start:number;quiet_end:number;digest:boolean}
-type NotificationsPayload = {available:boolean;messages:NotifyMessage[];subscriptions:NotifySubscription[];subscription_updates?:string}
-type ChannelPayload = {available:boolean;channels:unknown[]}
 import { DevelopmentTasksPage, workspaceDisplayMetrics } from './DevelopmentTasksPage'
+import { NotificationCenter } from './NotificationCenter'
 import type { TaskSnapshot } from './DevelopmentTasksPage'
 import { FoundationVersionPanel } from './ProjectInfoPage'
 import type { ProjectInfo } from './ProjectInfoPage'
@@ -21,7 +18,7 @@ import { HostOpsPage } from './HostOpsPage'
 import { AgentPool, AgentProjectStatus, GitHubBudget } from './AgentPool'
 import { SessionHistory } from './SessionHistory'
 import { ModuleNav } from './ModuleNav'
-import { channelRows, credentialEntry, qualityEvidence, quietWindow, subscriptionRows } from './assembly-view.mjs'
+import { credentialEntry, qualityEvidence } from './assembly-view.mjs'
 import { WorkspaceShell } from './WorkspaceShell'
 import { LoginPage } from './LoginPage'
 import { FeedbackDelivery } from './FeedbackDelivery'
@@ -222,8 +219,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const taskReadSequence=useRef(0)
   const taskAppliedSequence=useRef(0)
   const [systemLogs, setSystemLogs] = useState<SystemLogs | null>(null)
-  const [notifications, setNotifications] = useState<NotificationsPayload | null>(null)
-  const [channels, setChannels] = useState<ChannelPayload | null>(null)
+  const [notificationUnread, setNotificationUnread] = useState(0)
   const operationRead = useRef<Record<string, number>>({})
   const [networkSnapshot, setNetworkSnapshot] = useState<NetworkSnapshot | null>(null)
   const [networkLoading, setNetworkLoading] = useState(false)
@@ -510,16 +506,6 @@ function App({preference,onThemeChange}:AppearanceProps) {
         if (!still()) return
         setSystemLogs(value)
       }
-      else if (key === 'notifications') {
-        const [notes, channelStatus] = await Promise.allSettled([
-          api<NotificationsPayload>('/api/notifications'),
-          api<ChannelPayload>('/api/notifications/channels'),
-        ])
-        if (!still()) return
-        setChannels(channelStatus.status === 'fulfilled' ? channelStatus.value : null)
-        if (notes.status === 'rejected') throw notes.reason
-        setNotifications(notes.value)
-      }
       else if (key === 'network') {
         const value = await api<NetworkSnapshot>('/api/network/status')
         if (!still()) return
@@ -588,6 +574,19 @@ function App({preference,onThemeChange}:AppearanceProps) {
     }, 3000)
     return () => window.clearInterval(timer)
   }, [page, session, networkSnapshot?.queue?.pending, networkSnapshot?.queue?.running])
+  useEffect(() => {
+    if (!session) return
+    let active = true
+    const refreshUnread = () => {
+      void api<{unread?: number; available?: boolean}>('/api/notifications/stats')
+        .then(value => { if (active && Number.isFinite(value.unread)) setNotificationUnread(value.unread as number) })
+        .catch(() => {})
+    }
+    refreshUnread()
+    const timer = window.setInterval(refreshUnread, 30000)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [session])
+
   function navigate(key: Page) {
     if ((key === 'hostops' && !showHostOps) || (key === 'network' && !showGitHubBudget)) key = 'workspace'
     if (key !== 'hostops' && (window.location.hash === '#hostops' || /^\/hostops\/?$/.test(window.location.pathname))) {
@@ -602,14 +601,8 @@ function App({preference,onThemeChange}:AppearanceProps) {
     setSelectedFeedbackId(null)
     setNotice(null)
     if (key === 'feedback') void loadFeedback()
-    if (key === 'releases' || key === 'logs' || key === 'tasks' || key === 'notifications' || key === 'network') void loadOperations(key)
+    if (key === 'releases' || key === 'logs' || key === 'tasks' || key === 'network') void loadOperations(key)
   }
-  const markNotificationRead = async (sequence:number) => {
-    if (!session) return
-    await api(`/api/notifications/read?sequence=${sequence}`, {method:'POST'}, session.csrf_token)
-    setNotifications(current => current ? {...current, messages: current.messages.map(row => row.sequence === sequence ? {...row, read:1} : row)} : current)
-  }
-
   if (loading) return <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center' }}>正在验证登录状态…</div>
   if (!session) return <LoginPage brand={branding.reference_name} busy={busy} notice={notice} onLogin={login}
     themeControl={<ThemeSelect preference={preference} onThemeChange={onThemeChange}/>}/>
@@ -631,6 +624,9 @@ function App({preference,onThemeChange}:AppearanceProps) {
       onProfile={() => { setSettingsTab('password');navigate('settings') }}
       onHelp={()=>{setHelpSnapshot(null);setHelpError(null);setHelpOpen(true)}}
       headerActions={<>
+        <Badge count={notificationUnread} size="small" offset={[-2, 2]}>
+          <Button size="small" type="text" icon={<BellOutlined />} aria-label={notificationUnread ? `通知中心，${notificationUnread} 条未读` : '通知中心'} onClick={() => navigate('notifications')} />
+        </Badge>
         <ThemeSelect preference={preference} onThemeChange={onThemeChange}/>
         {deployStatus && <Popover trigger={['click']} title="更新及部署详情" content={deployStatus.event ? <Space direction="vertical" size={0}>
            <span>{new Date(deployStatus.event.at).toLocaleString()} · {deployStatus.event.sha.slice(0,8)}{deployStatus.locked ? ' · 更新锁占用' : ''}</span>
@@ -768,48 +764,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
           ]}/>
         </Space>
       ) : page === 'notifications' ? (
-        <Space direction="vertical" size="middle" style={{width:'100%'}}>
-          <div className="workspace-page-heading"><Typography.Title level={3}>通知中心</Typography.Title><Typography.Text type="secondary">真实事件通知；未接入或未配置如实显示</Typography.Text></div>
-          {notifications?.available === false && <Alert type="info" showIcon message="当前实例未接入公共通知服务（Agent 服务未配置）" />}
-          {notifications?.available === true && <Card title="站内消息" extra={<Button size="small" loading={loadingOperations === 'notifications'} disabled={loadingOperations === 'notifications'} onClick={()=>void loadOperations('notifications')}>刷新</Button>}>
-            {notifications.messages.length === 0 ? <Empty description="暂无消息" image={Empty.PRESENTED_IMAGE_SIMPLE} />
-            : notifications.messages.slice(0,50).map(row => <div key={row.sequence} style={{padding:'8px 0',borderBottom:'1px solid #f0f0f0'}}>
-              <Flex align="center" justify="space-between">
-                <Space size={8}><Tag color={{error:'error',warning:'warning',success:'success',info:'default'}[row.severity] ?? 'default'}>{row.event}</Tag>
-                  <Typography.Text strong={row.read !== 1}>{row.title}</Typography.Text></Space>
-                <Typography.Text type="secondary">{new Date(row.created*1000).toLocaleString('zh-CN',{hour12:false})}</Typography.Text>
-              </Flex>
-              <Typography.Paragraph type="secondary" ellipsis={{rows:2}} style={{margin:'4px 0'}}>{row.body}</Typography.Paragraph>
-              {row.read !== 1 && <Button size="small" type="link" onClick={()=>void markNotificationRead(row.sequence)}>标记已读</Button>}
-            </div>)}
-          </Card>}
-          {notifications && <Card title="订阅">
-            {subscriptionRows(notifications).state === 'unavailable' && <Alert type="info" showIcon message="订阅状态未接入"/>}
-            {subscriptionRows(notifications).state === 'unknown' && <Alert type="warning" showIcon message="订阅记录格式未知"/>}
-            {subscriptionRows(notifications).state === 'empty' && <Empty description="尚未配置订阅" image={Empty.PRESENTED_IMAGE_SIMPLE}/>}
-            {subscriptionRows(notifications).state === 'ready' && <Table size="small" pagination={false} rowKey="event" dataSource={subscriptionRows(notifications).rows} columns={[
-              {title:'事件', dataIndex:'event'},
-              {title:'启用', dataIndex:'enabled', render:(value:boolean|null)=>value===null?'未知':value?'是':'否'},
-              {title:'免打扰', render:(_, row)=>quietWindow(row.quietStart, row.quietEnd)},
-              {title:'摘要', dataIndex:'digest', render:(value:boolean|null)=>value===null?'未知':value?'是':'否'},
-            ]}/>}
-            <Typography.Paragraph type="secondary" style={{marginTop:12, marginBottom:0}}>{subscriptionRows(notifications).updates === 'unknown' ? '订阅是否可修改：未知。' : '订阅变更未接通。当前传输不能调用公共通知服务的写入接口，本页不提供开关。'}</Typography.Paragraph>
-          </Card>}
-          <Card title="渠道状态">
-            {channels === null && <Alert type={loadingOperations === 'notifications' ? 'info' : 'warning'} showIcon message={loadingOperations === 'notifications' ? '正在读取渠道状态' : '渠道状态未知'} description={loadingOperations === 'notifications' ? undefined : '读取失败。不把未知显示成未配置。'}/>}
-            {channels && channelRows(channels).state === 'unavailable' && <Alert type="info" showIcon message="当前实例未接入通知渠道"/>}
-            {channels && channelRows(channels).state === 'unknown' && <Alert type="warning" showIcon message="渠道状态格式未知"/>}
-            {channels && channelRows(channels).state === 'ready' && <Table size="small" pagination={false} rowKey="channel" dataSource={channelRows(channels).rows} columns={[
-              {title:'渠道', dataIndex:'channel', width:100},
-              {title:'名称', dataIndex:'name', render:(value:string)=>value||'未命名'},
-              {title:'登记', dataIndex:'present', render:(value:boolean)=>value?'已登记':'未登记'},
-              {title:'启用', dataIndex:'enabled', render:(value:boolean|null)=>value===null?'未知':value?'是':'否'},
-              {title:'校验', dataIndex:'verified', render:(value:string)=>value==='verified'?'已校验':value==='unverified'?'未校验':'未知'},
-              {title:'配置', dataIndex:'configured', render:(value:boolean)=>value?'有配置':'无配置'},
-            ]}/>}
-            <Typography.Paragraph type="secondary" style={{marginTop:12, marginBottom:0}}>不显示地址、收件人、用户名或秘密。真实投递凭据仍待授权。</Typography.Paragraph>
-          </Card>
-        </Space>
+        <NotificationCenter api={api} csrf={session.csrf_token} onNavigate={key => navigate(key as Page)} onUnreadChange={setNotificationUnread} />
       ) : page === 'network' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
           <div className="workspace-page-heading"><Typography.Title level={3}>网络管理</Typography.Title><Typography.Text type="secondary">当前已接入的 代码平台 API 额度与调用诊断</Typography.Text></div>
