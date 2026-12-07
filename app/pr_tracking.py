@@ -601,6 +601,15 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
     latest_sha = branch_row.get("sha") or branch_row.get("id")
     if not valid_sha(latest_sha):
         raise ValueError("Invalid current branch")
+    main_sha = latest_sha if branch == "main" else None
+    if main_sha is None:
+        try:
+            main_row = github("GET", prefix + "/branches/main")["commit"]
+            candidate_main = main_row.get("sha") or main_row.get("id")
+            if valid_sha(candidate_main):
+                main_sha = candidate_main
+        except (OSError, ValueError, KeyError, TypeError):
+            main_sha = None
     rows = []
     contained = {}
     cached = cached or {}
@@ -650,6 +659,9 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
             base = parents[0] if len(parents) == 2 and parents[1] == head and valid_sha(parents[0]) else None
         delivered = (not merged and pr.get("state") == "open" and not pr.get("draft")
                      and branch_contains_head(github, prefix, latest_sha, head, contained))
+        published = bool(delivered and valid_sha(main_sha)
+                         and (main_sha == latest_sha
+                              or branch_contains_head(github, prefix, main_sha, head, contained)))
         if (merged and old.get("merge_sha") == merge and old.get("head") == head
                 and old.get("github_updated_at") == pr.get("updated_at")
                 and pr.get("updated_at") and old.get("base") == base
@@ -657,7 +669,7 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
             # Historical success is display evidence, never merge authority.
             # Manual refresh bypasses this cache.
             rows.append({**old, "observed_at": observed_at, "title": str(pr.get("title", ""))[:300],
-                         "delivered_preview": delivered,
+                         "delivered_preview": delivered, "published_in_main": published,
                          "linked_issues": explicit_issue_refs(pr.get("body"))})
             continue
         statuses = github("GET", prefix + "/commits/" + head + "/statuses?per_page=100")
@@ -712,6 +724,7 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
                      "linked_issues": explicit_issue_refs(pr.get("body")),
                      "head": head, "base": base, "head_branch": pr["head"].get("ref"),
                      "base_branch": pr["base"].get("ref"), "delivered_preview": delivered,
+                     "published_in_main": published,
                      "test": test, "log": log,
                      "head_status": head_status_diagnostic(statuses),
                      "merge_state": "merged" if merged else "closed" if pr.get("state") == "closed" else "draft" if pr.get("draft") else "open",
@@ -766,7 +779,13 @@ def snapshot(data=None):
     published = data.get("published_commits", {}) if current == (REPO, "preview") else {}
     for row in data["prs"]:
         sha = row.get("merge_sha")
-        row["published_in_main"] = bool(row.get("merge_state") == "merged" and valid_sha(sha) and published.get(sha) is True)
+        if row.get("merge_state") == "merged":
+            row["published_in_main"] = bool(valid_sha(sha) and published.get(sha) is True)
+        else:
+            # Direct-push delivery leaves the PR open. collect() records
+            # whether the current Main/Preview already contains its head.
+            row["delivered_preview"] = bool(row.get("delivered_preview") is True)
+            row["published_in_main"] = bool(row.get("published_in_main") is True)
         event = next((e for e in events if sha and e["sha"] == sha and e["code"] in {"install_ok", "update_ok", "rollback", "install_failed"}), None)
         if current == (REPO, "preview") and row.get("merge_state") == "merged" and valid_sha(sha):
             row["release_acceptance_enabled"] = True

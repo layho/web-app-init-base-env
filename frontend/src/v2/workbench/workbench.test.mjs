@@ -130,6 +130,11 @@ test('overview and task page use matching four-stat counts without counting uncl
     {status:'开发中',test_state:'pending'},{status:'受阻'},{status:'待验收',merge_state:'merged',deployment_state:'running'},
   ]}
   assert.deepEqual(workspaceDisplayMetrics(snapshot),{tasks:7,active:2,review:1,done:1,blocked:1})
+  const delivered={...snapshot,tasks:[...snapshot.tasks,
+    {status:'待验收',merge_state:'open',delivered_preview:true},
+    {status:'待验收',merge_state:'open',published_in_main:true,delivered_preview:true},
+  ]}
+  assert.deepEqual(workspaceDisplayMetrics(delivered),{tasks:9,active:2,review:2,done:2,blocked:1})
   assert.equal(workspaceDisplayMetrics(null),null)
   assert.equal(workspaceDisplayMetrics({...snapshot,synced_at:null}),null)
 })
