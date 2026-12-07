@@ -10,7 +10,7 @@ from fastapi import HTTPException, Request, Response
 from sqlalchemy import select, delete
 from sqlalchemy.orm import Session
 from .models import AdminSession, utcnow
-from . import admin_credentials, admin_settings
+from . import admin_settings
 
 COOKIE_NAME = "webapp_session"
 TTL_HOURS = 12
@@ -98,6 +98,7 @@ def require_origin(request: Request):
 def login(request: Request, response: Response, db: Session, username: str, password: str):
     require_origin(request)
     expected_user = os.getenv("APP_ADMIN_USERNAME", "admin")
+    from . import admin_credentials
     database_auth = admin_credentials.db_auth_enabled()
     encoded = ""
     if not database_auth:
@@ -217,6 +218,7 @@ def change_password(request: Request, db: Session, old_password: str, new_passwo
     authorize_session(request, db)
     if len(new_password) < 12 or len(new_password) > 256:
         raise HTTPException(422, "新密码长度须为 12–256 个字符")
+    from . import admin_credentials
     if admin_credentials.db_auth_enabled():
         if hmac.compare_digest(old_password, new_password):
             raise HTTPException(422, "新密码不能与当前密码相同")
