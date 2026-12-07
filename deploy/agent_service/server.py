@@ -27,6 +27,8 @@ ROUTES = {
     ("POST", "/v1/register"): ("controller", "register", ("project", "environment", "repository")),
     ("POST", "/v1/credential"): ("controller", "credential", ("project", "environment", "enabled")),
     ("POST", "/v1/source"): ("controller", "source", ("project", "source", "kind", "location", "scope", "environment")),
+    ("POST", "/v1/source/control"): ("controller", "source_control", ("project", "source", "environment", "action")),
+    ("POST", "/v1/application/control"): ("controller", "application_control", ("project", "environment", "action")),
     ("POST", "/v1/source/link"): ("controller", "link_source", ("project", "source", "external_id", "task")),
     ("POST", "/v1/resources"): ("controller", "resource", None),
     ("GET", "/v1/pool"): ("controller", "pool", ()),

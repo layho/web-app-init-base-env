@@ -27,11 +27,14 @@ CREATE TABLE IF NOT EXISTS host (
 CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, repository TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS applications (
     project TEXT NOT NULL REFERENCES projects(id), environment TEXT NOT NULL,
-    credential TEXT UNIQUE, enrolled INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project, environment)
+    credential TEXT UNIQUE, enrolled INTEGER NOT NULL DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 1, suspended INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (project, environment)
 );
 CREATE TABLE IF NOT EXISTS sources (
     project TEXT NOT NULL REFERENCES projects(id), id TEXT NOT NULL,
     kind TEXT NOT NULL, location TEXT NOT NULL, scope TEXT NOT NULL, environment TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (project, id),
     FOREIGN KEY (project, environment) REFERENCES applications(project, environment)
 );
@@ -145,6 +148,7 @@ class Store:
             for statement in (SCHEMA + extensions).split(";"):
                 if statement.strip():
                     db.execute(statement)
+            self._migrate(db)
             existing = db.execute("SELECT identity FROM host").fetchone()
             if existing:
                 if existing["identity"] != host_id:
@@ -183,8 +187,15 @@ class Store:
         existing = db.execute("SELECT repository FROM projects WHERE id = ?", (project,)).fetchone()
         if existing["repository"] != repo:
             raise ServiceError(409, "project repository differs from its registration")
-        db.execute("INSERT OR IGNORE INTO applications (project, environment) VALUES (?, ?)",
-                   (project, env))
+        # A removed application stays in the table so execution history can
+        # remain. Registering it again makes that row visible once more.
+        db.execute(
+            """INSERT INTO applications (project, environment) VALUES (?, ?)
+               ON CONFLICT(project, environment) DO UPDATE SET
+                 active = 1,
+                 suspended = CASE WHEN applications.active = 0 THEN 0 ELSE applications.suspended END""",
+            (project, env),
+        )
         return {"project": project, "environment": env, "repository": repo}
 
     def credential(self, db, project, env, enabled):
@@ -216,12 +227,12 @@ class Store:
     def source(self, db, project, source, kind, location, scope, env):
         project, source, scope = map(identifier, (project, source, scope))
         env = environment(env)
-        if kind == "github":
+        if kind in ("github", "gitea"):
             scope = scope.lower()
             location = repository(location)
             registered = db.execute("SELECT repository FROM projects WHERE id = ?", (project,)).fetchone()
             if not registered or registered["repository"] != location:
-                raise ServiceError(400, "GitHub source differs from project repository")
+                raise ServiceError(400, "issue source differs from project repository")
         elif kind in ("feedback", "custom"):
             if not isinstance(location, str) or len(location) > 1000:
                 raise ServiceError(400, "invalid source URL")
@@ -240,14 +251,236 @@ class Store:
         ).fetchone()
         if existing:
             if tuple(existing) != (kind, location, scope, env):
-                raise ServiceError(409, "source identity is already registered with different settings")
+                # GitHub and Gitea name the same repository. Switching the
+                # recorded kind is the formal source change; location stays.
+                same_repo = (existing["kind"] in ("github", "gitea") and kind in ("github", "gitea")
+                             and existing["location"] == location and existing["scope"] == scope
+                             and existing["environment"] == env)
+                if not same_repo:
+                    raise ServiceError(409, "source identity is already registered with different settings")
+                try:
+                    db.execute("UPDATE sources SET kind = ? WHERE project = ? AND id = ?", (kind, project, source))
+                except sqlite3.IntegrityError as error:
+                    raise ServiceError(409, "source ownership or project registration conflict") from error
+                self._audit(db, project, env, source, "source-kind", kind)
         else:
             try:
-                db.execute("INSERT INTO sources VALUES (?, ?, ?, ?, ?, ?)",
-                           (project, source, kind, location, scope, env))
+                db.execute(
+                    """INSERT INTO sources (project, id, kind, location, scope, environment)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (project, source, kind, location, scope, env),
+                )
             except sqlite3.IntegrityError as error:
                 raise ServiceError(409, "source ownership or project registration conflict") from error
         return {"source": source}
+
+    def _column(self, db, table, name):
+        if table not in {"sources", "applications"}:
+            raise ServiceError(500, "unknown registration table")
+        return any(row[1] == name for row in db.execute(f"PRAGMA table_info({table})"))
+
+    def _add_column(self, db, table, name, statement):
+        if not self._column(db, table, name):
+            db.execute(statement)
+
+    def _migrate(self, db):
+        """Keep older state databases able to disable, remove and record Gitea sources."""
+        self._add_column(db, "sources", "enabled",
+                         "ALTER TABLE sources ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
+        self._add_column(db, "applications", "active",
+                         "ALTER TABLE applications ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
+        self._add_column(db, "applications", "suspended",
+                         "ALTER TABLE applications ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0")
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS registration_audit (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL,
+               project TEXT NOT NULL, environment TEXT NOT NULL,
+               subject TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL)"""
+        )
+        db.execute(
+            """CREATE UNIQUE INDEX IF NOT EXISTS gitea_owner ON sources(location, scope)
+               WHERE kind = 'gitea'"""
+        )
+        # Only the foundation project's own preview/main issue source changes
+        # kind. Other applications, including soak trials and Panel, stay as stored.
+        rows = db.execute(
+            """SELECT s.project, s.id, s.environment, s.location, s.scope FROM sources s
+               JOIN projects p ON p.id = s.project
+               WHERE s.project = ? AND p.repository = ? AND s.environment IN ('preview', 'main')
+                 AND s.kind = 'github'""",
+            ("base", "layho/web-app-init-base-env"),
+        ).fetchall()
+        for row in rows:
+            # A conflicting Gitea owner must not stop the service from starting.
+            clash = db.execute(
+                """SELECT 1 FROM sources WHERE kind = 'gitea' AND location = ? AND scope = ?
+                   AND NOT (project = ? AND id = ?)""",
+                (row["location"], row["scope"], row["project"], row["id"]),
+            ).fetchone()
+            if clash:
+                continue
+            db.execute("UPDATE sources SET kind = 'gitea' WHERE project = ? AND id = ?",
+                       (row["project"], row["id"]))
+            self._audit(db, row["project"], row["environment"], row["id"], "source-kind", "gitea")
+
+    def _audit(self, db, project, env, subject, action, detail):
+        db.execute(
+            """INSERT INTO registration_audit (at, project, environment, subject, action, detail)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+             project, env, subject, action, detail[:200]),
+        )
+
+    def _table(self, db, name):
+        return db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,),
+        ).fetchone() is not None
+
+    def _protected_application(self, db, project):
+        if project == "base" or "panel" in project.lower():
+            return True
+        row = db.execute("SELECT repository FROM projects WHERE id = ?", (project,)).fetchone()
+        return bool(row and row["repository"] == "layho/web-app-init-base-env")
+
+    def _busy(self, db, project, env, source=None):
+        if self._table(db, "executions"):
+            statement = """SELECT 1 FROM executions
+                           WHERE project = ? AND environment = ? AND state IN ('pending', 'leased')"""
+            arguments = [project, env]
+            if source is not None:
+                statement += " AND task IN (SELECT task FROM source_tasks WHERE project = ? AND source = ?)"
+                arguments.extend((project, source))
+            if db.execute(statement + " LIMIT 1", arguments).fetchone():
+                return True
+        if source is None and self._table(db, "macci_delivery_slots") and db.execute(
+            "SELECT 1 FROM macci_delivery_slots WHERE project = ? AND environment = ? LIMIT 1",
+            (project, env),
+        ).fetchone():
+            return True
+        return False
+
+    def _clear_dedicated_bindings(self, db, project, env):
+        """Drop this application's own grants and bindings. Shared quota subjects stay."""
+        db.execute(
+            "UPDATE applications SET credential = NULL WHERE project = ? AND environment = ?",
+            (project, env),
+        )
+        for table in ("executor_grants", "executor_autodevelop", "macci_credentials",
+                      "github_budget_bindings", "github_budget_leases"):
+            if self._table(db, table):
+                db.execute(f"DELETE FROM {table} WHERE project = ? AND environment = ?", (project, env))
+
+    def _require_application(self, db, project, env):
+        row = db.execute(
+            "SELECT active, suspended FROM applications WHERE project = ? AND environment = ?",
+            (project, env),
+        ).fetchone()
+        if row is None:
+            raise ServiceError(404, "application registration missing")
+        return row
+
+    def application_control(self, db, project, env, action):
+        project, env = identifier(project), environment(env)
+        if action not in ("disable", "enable", "remove"):
+            raise ServiceError(400, "invalid application action")
+        self._require_application(db, project, env)
+        if self._protected_application(db, project) and action in ("disable", "remove"):
+            raise ServiceError(409, "formal application cannot be disabled or removed")
+        if action in ("disable", "remove") and self._busy(db, project, env):
+            raise ServiceError(409, "running tasks must finish before this application changes")
+        if action == "enable":
+            db.execute(
+                """UPDATE applications SET suspended = 0, active = 1
+                   WHERE project = ? AND environment = ?""",
+                (project, env),
+            )
+            db.execute(
+                "UPDATE sources SET enabled = 1 WHERE project = ? AND environment = ?",
+                (project, env),
+            )
+            self._audit(db, project, env, project, "application-enable", "scheduling restored")
+            return {"project": project, "environment": env, "action": action}
+        self._clear_dedicated_bindings(db, project, env)
+        db.execute(
+            "UPDATE sources SET enabled = 0 WHERE project = ? AND environment = ?",
+            (project, env),
+        )
+        if action == "disable":
+            db.execute(
+                "UPDATE applications SET suspended = 1 WHERE project = ? AND environment = ?",
+                (project, env),
+            )
+            self._audit(db, project, env, project, "application-disable",
+                        "dedicated bindings revoked; history retained")
+            return {"project": project, "environment": env, "action": action}
+        if self._table(db, "source_cursors"):
+            db.execute(
+                """DELETE FROM source_cursors WHERE project = ? AND source IN
+                   (SELECT id FROM sources WHERE project = ? AND environment = ?)""",
+                (project, project, env),
+            )
+        if self._table(db, "source_tasks"):
+            db.execute(
+                """DELETE FROM source_tasks WHERE project = ? AND source IN
+                   (SELECT id FROM sources WHERE project = ? AND environment = ?)""",
+                (project, project, env),
+            )
+        db.execute("DELETE FROM sources WHERE project = ? AND environment = ?", (project, env))
+        if self._table(db, "github_budget_stats"):
+            db.execute(
+                "DELETE FROM github_budget_stats WHERE project = ? AND environment = ?",
+                (project, env),
+            )
+        db.execute(
+            """UPDATE applications SET active = 0, suspended = 1, enrolled = 0
+               WHERE project = ? AND environment = ?""",
+            (project, env),
+        )
+        self._audit(db, project, env, project, "application-remove",
+                    "registration hidden; executions and events retained")
+        return {"project": project, "environment": env, "action": action}
+
+    def source_control(self, db, project, source, env, action):
+        project, source = identifier(project), identifier(source)
+        env = environment(env)
+        if action not in ("disable", "enable", "remove", "use_gitea"):
+            raise ServiceError(400, "invalid source action")
+        row = db.execute(
+            "SELECT kind, location, scope, environment, enabled FROM sources WHERE project = ? AND id = ?",
+            (project, source),
+        ).fetchone()
+        if row is None or row["environment"] != env:
+            raise ServiceError(404, "source registration missing")
+        protected = self._protected_application(db, project)
+        if protected and action in ("disable", "remove"):
+            raise ServiceError(409, "formal task source cannot be disabled or removed")
+        if action == "use_gitea":
+            if row["kind"] not in ("github", "gitea"):
+                raise ServiceError(409, "only an issue source can switch to Gitea")
+            if row["kind"] != "gitea":
+                try:
+                    db.execute("UPDATE sources SET kind = 'gitea' WHERE project = ? AND id = ?", (project, source))
+                except sqlite3.IntegrityError as error:
+                    raise ServiceError(409, "source ownership or project registration conflict") from error
+                self._audit(db, project, env, source, "source-kind", "gitea")
+            return {"source": source, "kind": "gitea"}
+        if action == "enable":
+            db.execute("UPDATE sources SET enabled = 1 WHERE project = ? AND id = ?", (project, source))
+            self._audit(db, project, env, source, "source-enable", row["kind"])
+            return {"source": source, "enabled": True}
+        if action == "disable":
+            db.execute("UPDATE sources SET enabled = 0 WHERE project = ? AND id = ?", (project, source))
+            self._audit(db, project, env, source, "source-disable", row["kind"])
+            return {"source": source, "enabled": False}
+        if self._busy(db, project, env, source):
+            raise ServiceError(409, "running tasks must finish before removal")
+        if self._table(db, "source_cursors"):
+            db.execute("DELETE FROM source_cursors WHERE project = ? AND source = ?", (project, source))
+        if self._table(db, "source_tasks"):
+            db.execute("DELETE FROM source_tasks WHERE project = ? AND source = ?", (project, source))
+        db.execute("DELETE FROM sources WHERE project = ? AND id = ?", (project, source))
+        self._audit(db, project, env, source, "source-remove", row["kind"])
+        return {"source": source, "removed": True}
 
     def resource(self, db, data):
         fields = set(data)
@@ -284,14 +517,23 @@ class Store:
     def pool(self, db):
         resources = self.resources(db)
         resources["applications"] = [dict(row) for row in db.execute(
-            """SELECT a.project, a.environment, a.enrolled, p.repository
-               FROM applications a JOIN projects p ON p.id=a.project ORDER BY a.project, a.environment""",
+            """SELECT a.project, a.environment, a.enrolled, a.suspended, p.repository
+               FROM applications a JOIN projects p ON p.id=a.project
+               WHERE a.active = 1 ORDER BY a.project, a.environment""",
         )]
         resources["grants"] = [dict(row) for row in db.execute(
             "SELECT project, environment, agent FROM executor_grants ORDER BY project, environment, agent",
         )]
         resources["sources"] = [dict(row) for row in db.execute(
-            "SELECT project, environment, id, kind, location, scope FROM sources ORDER BY project, environment, id",
+            """SELECT s.project, s.environment, s.id, s.kind, s.location, s.scope, s.enabled
+               FROM sources s JOIN applications a
+                 ON a.project = s.project AND a.environment = s.environment
+               WHERE a.active = 1
+               ORDER BY s.project, s.environment, s.id""",
+        )]
+        resources["registration_audit"] = [dict(row) for row in db.execute(
+            """SELECT at, project, environment, subject, action, detail FROM registration_audit
+               ORDER BY id DESC LIMIT 20""",
         )]
         resources["cooldowns"] = [dict(row) for row in db.execute(
             "SELECT account, until_epoch FROM executor_account_cooldowns WHERE until_epoch>? ORDER BY account",
@@ -302,7 +544,7 @@ class Store:
 
     def app_sources(self, db, principal):
         rows = db.execute(
-            """SELECT s.id, s.kind, s.location, s.scope, c.since FROM sources s
+            """SELECT s.id, s.kind, s.location, s.scope, s.enabled, c.since FROM sources s
                LEFT JOIN source_cursors c ON c.project = s.project AND c.source = s.id
                WHERE s.project = ? AND s.environment = ? ORDER BY s.id""",
             (principal.project, principal.environment),
@@ -313,9 +555,9 @@ class Store:
         source = identifier(source)
         if not isinstance(since, str) or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", since) is None:
             raise ServiceError(400, "invalid source cursor")
-        if not any(row["id"] == source and row["kind"] == "github"
+        if not any(row["id"] == source and row["kind"] in ("github", "gitea") and row["enabled"]
                    for row in self.app_sources(db, principal)["sources"]):
-            raise ServiceError(404, "GitHub source is not authorized for this environment")
+            raise ServiceError(404, "issue source is not authorized for this environment")
         try:
             time = datetime.fromisoformat(since.replace("Z", "+00:00"))
         except ValueError as error:

@@ -757,6 +757,15 @@ def test_web_pool_actions_and_exact_acceptance_use_scoped_service_tokens(service
     assert client.post(url, json=action).json()["delivery"]["state"] == "accepted"
     call("delivery/report", token=web_token, merge=exact["merge"], state="complete")
     assert client.get(url).json()["delivery"]["state"] == "complete"
+    busy = client.post(web_route, json={"action": "application_control", "values": {
+        "project": "web", "environment": "preview", "action": "remove"}})
+    assert busy.status_code == 409 and "running tasks" in busy.text
+    removed = client.post(web_route, json={"action": "application_control", "values": {
+        "project": "other", "environment": "preview", "action": "remove"}})
+    assert removed.status_code == 200
+    assert "other" not in {row["project"] for row in removed.json()["applications"]}
+    assert any(row["action"] == "application-remove" and row["project"] == "other"
+               for row in removed.json()["registration_audit"])
     call("credential", **binding, enabled=False)
     assert client.get(capability).json() == {"host_management": True, "application_agent": False, "host_diagnostics": False}
     assert client.get(url).status_code == 503
@@ -1272,3 +1281,115 @@ def test_project_gitea_uses_title_draft_and_patch_ready(monkeypatch):
     ready = forge.ready(pr, "task/x", "a" * 40)
     assert ready["draft"] is False
     assert any(c[0].endswith("/pulls/3") and "--method" in c[1] for c in calls)
+
+
+def test_foundation_preview_source_switches_to_gitea_without_touching_other_apps(tmp_path):
+    from deploy.agent_service.store import Store
+
+    store = Store(tmp_path / "state.sqlite3")
+    store.initialize("test-host", secrets.token_urlsafe(32))
+    with store.transaction() as db:
+        store.register(db, "base", "preview", "layho/web-app-init-base-env")
+        store.register(db, "base", "main", "layho/web-app-init-base-env")
+        store.source(db, "base", "preview-demand", "github", "layho/web-app-init-base-env",
+                     "preview-demand", "preview")
+        store.source(db, "base", "main-demand", "github", "layho/web-app-init-base-env",
+                     "main-demand", "main")
+        store.register(db, "base-v070-soak-a", "preview", "layho/base-v070-soak-a")
+        store.source(db, "base-v070-soak-a", "codex-trial", "github", "layho/base-v070-soak-a",
+                     "codex-trial", "preview")
+        store.register(db, "office-panel", "standalone", "example/panel")
+        store.source(db, "office-panel", "issues", "github", "example/panel", "ready", "standalone")
+    store.initialize("test-host")
+    with store.transaction() as db:
+        kinds = {(row["project"], row["id"]): row["kind"] for row in db.execute("SELECT project, id, kind FROM sources")}
+    assert kinds[("base", "preview-demand")] == "gitea"
+    assert kinds[("base", "main-demand")] == "gitea"
+    assert kinds[("base-v070-soak-a", "codex-trial")] == "github"
+    assert kinds[("office-panel", "issues")] == "github"
+
+
+def test_gitea_kind_uses_loopback_and_github_kind_keeps_the_configured_forge(monkeypatch):
+    from deploy.agent_service.github import forge_for, issue_url
+
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    assert forge_for("gitea") == ("http://127.0.0.1:3000/api/v1", "gitea")
+    assert forge_for("github") == ("http://127.0.0.1:3000/api/v1", "gitea")
+    assert issue_url("layho/web-app-init-base-env", 5, "gitea") == (
+        "http://127.0.0.1:3000/layho/web-app-init-base-env/issues/5"
+    )
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "github")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "https://api.github.com")
+    assert issue_url("a/b", 5, "github") == "https://github.com/a/b/issues/5"
+    with pytest.raises(RuntimeError, match="loopback"):
+        forge_for("gitea")
+
+
+def test_trial_removal_checks_running_work_and_keeps_other_registrations(service):
+    call, provision, _, _, _, _ = service
+    soak = provision("base-v070-soak-a", "preview", "layho/base-v070-soak-a")
+    provision("other-app", "standalone", "example/other-app")
+    provision("office-panel", "standalone", "example/panel")
+    call("source", project="base-v070-soak-a", source="codex-trial", kind="github",
+         location="layho/base-v070-soak-a", scope="codex-trial", environment="preview")
+    call("source", project="office-panel", source="issues", kind="github",
+         location="example/panel", scope="ready", environment="standalone")
+    call("execution/automatic", project="base-v070-soak-a", environment="preview", enabled=True)
+    call("resources", account="shared-account", concurrency=1)
+    call("resources", agent="codex-main", vendor="codex", account="shared-account",
+         model=None, effort=None, enabled=True)
+    call("execution/credential", agent="codex-main", enabled=True)
+    call("execution/grant", project="base-v070-soak-a", environment="preview", agent="codex-main", enabled=True)
+    call("github/budget/bind", project="base-v070-soak-a", environment="preview",
+         consumer="source", subject="shared-subject", reserve=1)
+    call("github/budget/bind", project="other-app", environment="standalone",
+         consumer="source", subject="shared-subject", reserve=1)
+    assert call("github/budget/reserve", token=soak, consumer="source", bucket="core",
+                operation="read", critical=False)["admitted"] is True
+    call("events", token=soak, source="codex-trial", external_id="10", event_id="opened",
+         payload={"title": "trial"})
+    for action in ("remove", "disable"):
+        with pytest.raises(RequestError, match="running tasks"):
+            call("application/control", project="base-v070-soak-a", environment="preview", action=action)
+    with pytest.raises(RequestError, match="running tasks"):
+        call("source/control", project="base-v070-soak-a", source="codex-trial",
+             environment="preview", action="remove")
+    job = call("execution/activity", token=soak)["executions"][0]
+    assert job["state"] == "pending"
+    call("execution/control", token=soak, id=job["id"], action="cancel")
+    call("application/control", project="base-v070-soak-a", environment="preview", action="remove")
+    pool = call("pool")
+    assert {row["project"] for row in pool["applications"]} == {"other-app", "office-panel"}
+    assert {(row["project"], row["kind"]) for row in pool["sources"]} == {("office-panel", "github")}
+    assert any(row["id"] == "codex-main" for row in pool["agents"])
+    assert any(row["id"] == "shared-account" for row in pool["accounts"])
+    assert any(row["action"] == "application-remove" and row["project"] == "base-v070-soak-a"
+               for row in pool["registration_audit"])
+    budget = call("github/budget/host")
+    assert all(row.get("project") != "base-v070-soak-a" for row in budget["windows"] + budget["metrics"])
+    assert any(row.get("project") == "other-app" and row.get("subject") == "shared-subject"
+               for row in budget["windows"])
+    assert call("execution/credential", agent="codex-main", enabled=True)["token"]
+    with pytest.raises(RequestError, match="formal application"):
+        call("application/control", project="office-panel", environment="standalone", action="remove")
+    restored = provision("base-v070-soak-a", "preview", "layho/base-v070-soak-a")
+    visible = call("pool")
+    assert any(row["project"] == "base-v070-soak-a" and row["suspended"] == 0
+               for row in visible["applications"])
+    assert all(row["id"] != "codex-trial" for row in visible["sources"])
+    history = call("execution/activity", token=restored)
+    assert any(row["state"] == "stopped" and row["reason"] == "operator_cancelled"
+               for row in history["executions"])
+    assert any(item.get("external_id") == "10" for item in call("events", token=restored)["events"])
+    provision("base", "preview", "layho/web-app-init-base-env")
+    call("source", project="base", source="issues", kind="github",
+         location="layho/web-app-init-base-env", scope="preview-demand", environment="preview")
+    with pytest.raises(RequestError, match="formal application"):
+        call("application/control", project="base", environment="preview", action="disable")
+    with pytest.raises(RequestError, match="formal task source"):
+        call("source/control", project="base", source="issues", environment="preview", action="remove")
+    assert call("source/control", project="base", source="issues", environment="preview",
+                action="use_gitea")["kind"] == "gitea"
+    recorded = next(row for row in call("pool")["sources"] if row["project"] == "base")
+    assert recorded["kind"] == "gitea" and recorded["location"] == "layho/web-app-init-base-env"
