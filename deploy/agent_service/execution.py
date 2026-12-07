@@ -1159,6 +1159,10 @@ def feedback_activity(db, principal):
                    JOIN executions history ON history.id=a.execution
                    WHERE history.project=st.project AND history.environment=s.environment
                      AND history.task=st.task AND a.stage='claimed') AS claimed_at,
+                  (SELECT min(a.timestamp) FROM execution_activity a
+                   JOIN executions history ON history.id=a.execution
+                   WHERE history.project=st.project AND history.environment=s.environment
+                     AND history.task=st.task AND a.stage='session_opened') AS started_at,
                   c.pr, c.head, c.merge
            FROM source_tasks st
            JOIN sources s ON s.project=st.project AND s.id=st.source
