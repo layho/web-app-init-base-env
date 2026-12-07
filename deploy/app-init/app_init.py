@@ -428,12 +428,31 @@ def ensure_forge_repository(repository, token):
     if existing is not None:
         return
     owner, name = repository.split("/", 1)
-    login = forge_provider_identity(token)
-    endpoint = "/user/repos" if login.lower() == owner.lower() else f"/orgs/{owner}/repos"
-    forge_api("POST", endpoint, token, {
-        "name": name, "private": True, "auto_init": False,
-        "default_branch": "main", "description": "应用基座初始化",
-    })
+    identity = forge_api("GET", "/user", token)
+    login = identity.get("login") if isinstance(identity, dict) else None
+    need(isinstance(login, str) and login, "无法读取代码平台当前账号")
+    if login.lower() == owner.lower():
+        endpoint = "/user/repos"
+    else:
+        owner_info = forge_api("GET", "/users/" + owner, token, allow_missing=True)
+        if owner_info is None:
+            raise RuntimeError(
+                f"代码平台账号/组织 {owner} 不存在：请检查仓库地址是否为 {login}/{name}")
+        if isinstance(owner_info, dict) and owner_info.get("is_organization"):
+            endpoint = f"/orgs/{owner}/repos"
+        elif identity.get("is_admin"):
+            endpoint = f"/admin/users/{owner}/repos"
+        else:
+            raise RuntimeError(
+                f"当前 Token 账号 {login} 无权在 {owner} 下创建仓库；请使用该账号/组织有权限的 Token")
+    try:
+        forge_api("POST", endpoint, token, {
+            "name": name, "private": True, "auto_init": False,
+            "default_branch": "main", "description": "应用基座初始化",
+        })
+    except HTTPError as error:
+        raise RuntimeError(
+            f"无法创建代码平台仓库 {repository}（HTTP {error.code}）；请检查仓库 owner、权限和 Token") from None
     print(f"已创建代码平台仓库 {repository}", flush=True)
 
 
@@ -1116,6 +1135,11 @@ def main():
         if not args.seed_only:
             config_path = Path.home() / ".config" / "app-init" / "cloudflare.json"
             config = load_cloudflare_config(config_path)
+            # Detect domain/tunnel conflicts before creating a repository or
+            # prompting for credentials. A used domain must fail cleanly while
+            # the host is still untouched.
+            port = find_port(18000 + int(label.rsplit(".", 1)[-1], 16) % 8000)
+            map_domain(config, domain, port)
             username = prompt("管理员用户名：", "APP_INIT_USERNAME").strip()
             need(0 < len(username) <= 128, "管理员用户名不能为空")
             password = prompt("管理员密码（隐藏输入）：", "APP_INIT_PASSWORD", secret=True)
@@ -1146,7 +1170,6 @@ def main():
             if is_new_app:
                 github_login = (not gitea) and remote == https_remote
                 refs = git(SOURCE, "ls-remote", remote, github_login=github_login)
-                port = find_port(18000 + int(label.rsplit(".", 1)[-1], 16) % 8000)
                 with TemporaryDirectory(prefix=".app-init-", dir=apps) as path:
                     staging = Path(path) / "repo"
                     if not refs and config:
