@@ -75,14 +75,15 @@ CLI 参数（`app-init`）：
 
 ### 阶段八：Gitea 仓库及 CI 初始化
 
-- 状态：**待接线**（Gitea 切换尚未上线）。
+- 状态：**部分**（单环境已实现；Actions/Runner/分支保护仍待接线）。
 - 已实现：`_forge_provider` / `_forge_api_base` 依据 `APP_FORGE_PROVIDER`、`APP_FORGE_BASE_URL` 识别 Gitea 传输；`require_github_push` 与 `configure_service_git` 已有 Gitea 分支。
-- 待接线：创建/接入 Gitea 仓库、main/preview 分支保护、Gitea Actions、Runner 注册、可信状态回写与新仓库真实触发 Actions 的验证。
-- 现状说明：`deploy()` 内 Issues 可达性检查仍硬编码 `api.github.com`，正式切换前不宣称 Gitea 初始化已交付。
+- 已实现：`--gitea` 自动创建仓库、Gitea API 权限/Issues 校验、HTTPS push、为生成应用注入 `APP_FORGE_*`、公网 HTTPS 登录/反馈同步验证。
+- 待接线：main/preview 分支保护、Gitea Actions 工作流/Runner 注册、可信测试回执与新仓库 Actions 实测。
+- 现状说明：单环境 Gitea 新应用初始化可用；双环境及自动开发交付接入尚未完成。
 
 ### 阶段九：双环境初始化
 
-- 状态：**待接线**。
+- 状态：**待接线**（双环境自动开通尚未交付；当前可用的是单环境初始化）。
 - 已实现：`dual_environment.py` 提供纯计划能力（`derive_pre_domain`、`environment_plan`、`register_plan`、`inventory_existing`、`migration_plan`、`apply_plan` 的 dry-run/journal），`port_reservation.py` 提供原子端口预留；均有专项测试。
 - 当前事实：主 `app-init` 交互流程仍按单环境（track=main）安装；Preview 环境由基座自身的 `deploy/base-preview.sh` 与 Preview 协调器承担。
 - 待接线：把双环境规划接入 app-init 实际开通（独立检出、独立数据库/账号、独立端口、独立 Web 服务、独立会话与凭据、真实迁移与隔离验证）。

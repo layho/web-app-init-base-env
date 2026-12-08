@@ -1,5 +1,25 @@
 [
   {
+    "version": "0.8.4",
+    "title": "Gitea 新应用一键初始化",
+    "summary": "App-init 支持本机 Gitea 自动建仓、基座推送、服务安装、公网 HTTPS 登录与反馈同步验证；保留 GitHub 历史路径。",
+    "changes": [
+      "新增 `app-init --gitea` 单环境一键初始化：自动创建空仓库并提供 HTTPS remote。",
+      "生成应用自动注入 APP_FORGE_PROVIDER/BASE_URL/TOKEN，反馈同步与 PR 跟踪直接使用 Gitea。",
+      "Gitea 模式跳过 GitHub 代理/SSH，使用一次性凭据 helper 完成初始 clone/push，不在 remote 中保存令牌。",
+      "初始化安装数据库、Web、更新器、反馈同步服务，并实测公网 HTTPS 登录、运行 SHA 和反馈 Issue。",
+      "新增无交互/headless 安装与验证支持（APP_INIT_* 环境变量、APP_INIT_SUDO_PASSWORD）。"
+    ],
+    "acceptance_required": true,
+    "acceptance_status": "pending",
+    "validation_steps": [
+      "用 `app-init --gitea` 对一个新仓库完成初始化。",
+      "验证公网 HTTPS 登录、反馈同步、运行 SHA 与更新/反馈服务。",
+      "确认双环境、Gitea Actions 与 Agent Service 自动接入仍为后续范围。"
+    ],
+    "validation_note": "本版本交付单环境 Gitea 初始化；双环境与 Actions/Agent 自动接入不在本版本宣称完成。"
+  },
+  {
     "version": "0.8.3",
     "title": "App-init 标准化流程与全链路实测",
     "summary": "App-init 用户指南、技术规范、验收标准与异常排查文档体系；初始化全链路实测、问题自主修复及版本/制品校验。",

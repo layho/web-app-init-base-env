@@ -501,3 +501,46 @@ def test_gitea_push_check_uses_the_rest_permissions(monkeypatch):
             return Reply()
     monkeypatch.setattr(urllib_request, "build_opener", lambda *a: Opener())
     app_init.require_github_push("a/b", install=False)  # must not need gh/brew
+
+
+def test_gitea_forge_remote_and_issue_url(monkeypatch):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    assert app_init.forge_remote("owner/app") == "http://127.0.0.1:3000/owner/app.git"
+    assert app_init.forge_issue_url("owner/app", 7) == "http://127.0.0.1:3000/owner/app/issues/7"
+
+
+def test_gitea_repository_is_created_when_missing(monkeypatch):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    calls = []
+    def fake(method, path, token, data=None, *, allow_missing=False):
+        calls.append((method, path, data))
+        if method == "GET" and path == "/repos/owner/new-app":
+            return None
+        if path == "/user":
+            return {"login": "owner"}
+        return {}
+    monkeypatch.setattr(app_init, "forge_api", fake)
+    app_init.ensure_forge_repository("owner/new-app", "token")
+    assert calls[0] == ("GET", "/repos/owner/new-app", None)
+    assert calls[1] == ("GET", "/user", None)
+    assert calls[2][0] == "POST" and calls[2][1] == "/user/repos"
+    assert calls[2][2]["name"] == "new-app" and calls[2][2]["default_branch"] == "main"
+
+
+def test_gitea_git_uses_one_shot_credential_helper(monkeypatch):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setenv("APP_FORGE_TOKEN", "secret-token")
+    captured = {}
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        captured["env"] = kwargs.get("env")
+        return ""
+    monkeypatch.setattr(app_init.subprocess, "check_output", fake_run)
+    app_init.git("/tmp/repo", "ls-remote", "origin")
+    command = captured["command"]
+    assert any("credential.helper=!f()" in item for item in command)
+    assert all("secret-token" not in item for item in command)
+    assert captured["env"]["GIT_TERMINAL_PROMPT"] == "0"

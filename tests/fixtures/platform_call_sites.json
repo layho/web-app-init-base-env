@@ -103,19 +103,18 @@
   "response = subprocess.run([*cmd, url], input=json.dumps(data).encode() if data is not None else b\"\",",
   "result = subprocess.run(command, capture_output=True, text=True, env=github_environment())",
   "return subprocess.check_output([*command, *args], text=True, **({\"env\": env} if env is not None else {})).strip()",
+  "return subprocess.run([\"/usr/bin/sudo\", \"-S\", \"-p\", \"\", *args],",
+  "return subprocess.run([\"sudo\", *args], check=False)",
   "subprocess.run(",
   "subprocess.run([\"bash\", manager, \"prepare\"], env=env, check=True)",
   "subprocess.run([\"bash\", manager, \"verify\"], env=env, check=True)",
   "subprocess.run([\"brew\", \"install\", \"gh\"], check=True)",
   "subprocess.run([\"gh\", \"auth\", \"login\", \"--hostname\", \"github.com\",",
-  "subprocess.run([\"sudo\", \"install\", \"-o\", \"root\", \"-g\", \"wheel\", \"-m\", \"644\",",
-  "subprocess.run([\"sudo\", \"launchctl\", \"bootout\", f\"system/{label}\"], check=True)",
-  "subprocess.run([\"sudo\", \"launchctl\", \"bootstrap\", \"system\", plist], check=True)",
   "subprocess.run([postgres / \"initdb\", \"-D\", cluster, \"-A\", \"trust\", \"-U\", \"app_owner\"], check=True)",
   "subprocess.run([sys.executable, \"-m\", \"venv\", venv], check=True)",
   "subprocess.run([sys.executable, str(source), \"register\", \"--repo\", meta[\"repository\"], \"--mode\", \"create\"],",
   "subprocess.run(command, check=True)",
-  "wait_for(\"\u6570\u636e\u5e93\u542f\u52a8\", lambda: subprocess.run("
+  "wait_for(\"数据库启动\", lambda: subprocess.run("
  ],
  "deploy/app-init/credentials.py": [
   "result = subprocess.run(item[\"restart_command\"].split(), capture_output=True,"

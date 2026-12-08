@@ -14,11 +14,18 @@ App-init 将空仓库初始化成独立运行、可登录、可反馈、可升�
 bash ~/bin/app-init
 ```
 
-入口检查网络与权限、拉取公开基座并启动安装。当前基座从 GitHub `main` 获取；Gitea 为切换后目标，
-尚未上线。基座开发者可从本地副本运行内部入口：
+入口检查网络与权限、拉取基座并启动安装。新应用推荐使用本机 Gitea：
 
 ```bash
-bash deploy/app-init/app-init --install-deps
+bash ~/bin/app-init --gitea
+```
+
+它通过 Gitea API 自动创建仓库，使用 HTTPS 推送基座，安装数据库/Web/更新/反馈服务并验证公网 HTTPS 登录与反馈同步。
+基座开发者可从本地副本运行内部入口：
+
+```bash
+APP_FORGE_PROVIDER=gitea APP_FORGE_BASE_URL=http://127.0.0.1:3000/api/v1 \
+APP_FORGE_TOKEN=... bash deploy/app-init/app-init --gitea
 ```
 
 内部入口默认使用 SSH；需要 HTTPS + 浏览器授权时追加 `--github-https`。
@@ -29,7 +36,8 @@ bash deploy/app-init/app-init --install-deps
 |---|---|
 | `--install-deps` | 用 Homebrew 安装缺失依赖（node、postgresql@17） |
 | `--seed-only` | 仅生成并推送应用基座，不安装服务 |
-| `--github-https` | 通过 GitHub 浏览器登录初始化仓库 |
+| `--gitea` | 使用本机 Gitea 一键初始化新应用（自动创建仓库） |
+| `--github-https` | 通过 GitHub 浏览器登录初始化仓库（历史路径） |
 | `--host-preflight` | 只读检查宿主平台、依赖及可用磁盘（退出码 0 通过、2 缺项） |
 | `--plan --repo O/R --domain 域名 [--title 名称]` | 只读生成初始化计划与冲突检测，不写入 |
 | `--control-adapter status\|plan\|record` | 只运行隔离生命周期适配器 |
