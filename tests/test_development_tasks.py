@@ -797,3 +797,14 @@ def test_delivered_but_not_published_open_pr_is_review_not_active():
     row = development_tasks.unified_tasks([], {"prs": [pr]})[0]
     assert row["delivered_preview"] is True
     assert row["delivery_state"] == "delivered_preview"
+
+
+def test_delivered_pr_success_with_stale_receipt_is_not_hidden():
+    pr = {"number": 114, "head": "a" * 40, "merge_state": "open",
+          "delivered_preview": True, "published_in_main": False,
+          "test": {"state": "success", "delivery_evidence": True,
+                   "receipt_diagnostic": {"source": "gitea_exact_candidate",
+                                          "reason": "test_candidate_invalid",
+                                          "matches": False}}}
+    from app import development_tasks
+    assert development_tasks.display_test_state(pr) == "success"
