@@ -423,6 +423,67 @@ def test_generated_application_validates_test_journal_dependency(tmp_path):
     app_init.validate_generated_application(root)
 
 
+def test_preview_domain_projects_and_rejects_prefixed_domain():
+    assert app_init.preview_domain("panel.layho.com") == "pre-panel.layho.com"
+    with pytest.raises(RuntimeError, match="不能以 pre- 开头"):
+        app_init.preview_domain("pre-panel.layho.com")
+
+
+def test_plan_initialization_projects_dual_environments(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_init, "probe_port", lambda port: "free")
+    plan = app_init.plan_initialization(tmp_path, "Example/Demo-App", "Demo App", "demo.example.com")
+    assert plan["repository"] == "example/demo-app"
+    assert plan["title"] == "Demo App"
+    assert plan["domain"] == "demo.example.com"
+    assert plan["preview_domain"] == "pre-demo.example.com"
+    assert plan["forge_provider"] in {"github", "gitea"}
+    assert plan["install_directory"] == str(tmp_path / "Projects" / "app-init" / "example--demo-app")
+    assert plan["reuse_existing"] is False
+    main_env = plan["environments"]["main"]
+    preview_env = plan["environments"]["preview"]
+    assert main_env["domain"] == "demo.example.com"
+    assert preview_env["domain"] == "pre-demo.example.com"
+    assert preview_env["port"] == main_env["port"] + 1000
+    assert preview_env["planned_only"] is True
+    assert main_env["database"] != preview_env["database"]
+    assert not plan["conflicts"]
+
+
+def test_plan_initialization_reports_directory_owner_conflict(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_init, "probe_port", lambda port: "free")
+    existing = tmp_path / "Projects" / "app-init" / "example--demo-app"
+    existing.mkdir(parents=True)
+    (existing / ".app-init.json").write_text(json.dumps({"repository": "other/app", "domain": "demo.example.com"}))
+    plan = app_init.plan_initialization(tmp_path, "example/demo-app", None, "demo.example.com")
+    assert plan["reuse_existing"] is True
+    assert any(item["kind"] == "directory" and item["blocking"] for item in plan["conflicts"])
+
+
+def test_plan_initialization_reports_in_use_port_as_blocking(tmp_path, monkeypatch):
+    seen = {}
+
+    def probe_port(port):
+        seen[port] = True
+        return "in-use"
+
+    monkeypatch.setattr(app_init, "probe_port", probe_port)
+    plan = app_init.plan_initialization(tmp_path, "example/demo-app", None, "demo.example.com")
+    assert any(item["kind"] == "port" and item["blocking"] for item in plan["conflicts"])
+    assert seen and all(port >= 18000 for port in seen)
+
+
+def test_plan_command_exits_nonzero_only_on_blocking_conflicts(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(app_init, "probe_port", lambda port: "free")
+    monkeypatch.setattr(app_init.Path, "home", lambda: tmp_path)
+    args = type("Args", (), {"repo": "example/demo-app", "domain": "demo.example.com", "title": None})()
+    assert app_init.plan_command(args) == 0
+    out = capsys.readouterr().out
+    assert "demo.example.com" in out and json.loads(out)
+
+    monkeypatch.setattr(app_init, "probe_port", lambda port: "in-use")
+    assert app_init.plan_command(args) == 1
+
+
 def test_gitea_push_check_uses_the_rest_permissions(monkeypatch):
     import json
     import urllib.request as urllib_request

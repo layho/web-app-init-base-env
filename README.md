@@ -1,6 +1,6 @@
 # Web App Init Base Env
 
-面向 macOS 的 Web 应用初始化与持续交付基座。将空 GitHub 仓库初始化为独立运行、可登录、可反馈、可升级的 Web 应用。技术栈为 React、TypeScript、Ant Design、FastAPI、PostgreSQL。
+面向 macOS 的 Web 应用初始化与持续交付基座。将空仓库初始化为独立运行、可登录、可反馈、可升级的 Web 应用。技术栈为 React、TypeScript、Ant Design、FastAPI、PostgreSQL。
 
 ## 版本与功能
 
@@ -32,13 +32,13 @@ V0.8.0 开发进行中（macOS 优先，Linux 宿主延期；CI 以 Gitea Action
 
 | 何时使用 | 准备什么 | 去哪里获取或输入 |
 |---|---|---|
-| 每个新项目 | 空 GitHub 仓库，启用 Issues；一个有推送权限的 GitHub 账号 | 创建仓库时跳过 README、许可证和 .gitignore。输入 `owner/repo` 后，按提示在浏览器授权首次推送。 |
-| 每个新项目 | 一个限该仓库的细粒度 GitHub Token | GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens。选择正确的 Resource owner，在 Only select repositories 选目标仓库。Repository permissions 中选 Issues 读写、Contents 只读。生成后在终端隐藏输入。 |
+| 每个新项目 | 空仓库，启用 Issues；一个有推送权限的账号 | 创建仓库时跳过 README、许可证和 .gitignore。输入 `owner/repo` 后按提示授权首次推送。切换前使用 GitHub，切换后目标为 Gitea。 |
+| 每个新项目 | 一个限该仓库的写权限 Token | GitHub 使用细粒度 Token（Repository permissions 选 Issues 读写、Contents 只读）；Gitea 使用 `APP_FORGE_TOKEN`（切换后目标）。生成后在终端隐藏输入。 |
 | 每个新项目 | 应用子域名、管理员用户名和新密码 | 选该 DNS 区域下可用的子域名。自行设置应用密码（12–256 个字符），用于网站登录。 |
 | 每台 Mac 首次配置 | Cloudflare Account ID、Zone ID、Tunnel ID 和 API Token | 域名概览的 API 区域可复制前两个 ID。Tunnel ID 取自这台 Mac 正在运行的远程管理隧道。令牌授予指定域名 DNS Edit，以及隧道所在账户的 Cloudflare One Connector: cloudflared Edit。已有本机配置会自动复用。 |
 | 安装系统服务时 | 当前 Mac 管理员的登录密码 | 在终端看到 sudo 的 `Password:` 时输入，输入过程中屏幕无回显。 |
 
-Cloudflare 的连接器运行令牌供 `cloudflared` 服务连接隧道。初始化程序提示的 Cloudflare API Token 用于编辑域名记录和回源规则。密码和令牌仅在本机交互输入。 [GitHub 令牌说明](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) · [Cloudflare 隧道说明](https://developers.cloudflare.com/tunnel/get-started/)
+Cloudflare 的连接器运行令牌供 `cloudflared` 服务连接隧道。初始化程序提示的 Cloudflare API Token 用于编辑域名记录和回源规则。密码和令牌仅在本机交互输入。完整操作流程以 [App-init 操作指南](docs/APP_INIT_GUIDE.md) 为准。 [GitHub 令牌说明](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) · [Cloudflare 隧道说明](https://developers.cloudflare.com/tunnel/get-started/)
 
 ## 快速开始：创建新应用
 
@@ -48,7 +48,7 @@ Cloudflare 的连接器运行令牌供 `cloudflared` 服务连接隧道。初始
 bash ~/bin/app-init
 ```
 
-准备空仓库、域名及目标 Mac 上的 Cloudflare Tunnel。脚本检查 GitHub 网络和权限，需要时提示代理及浏览器授权；输入管理员及仓库凭据。安装路径默认 `~/Projects/app-init/owner--repo`，旧安装路径继续保留。支持 Apple Silicon 与 Intel Mac，Python 3.10+、Node.js/npm、PostgreSQL 工具及所需系统服务。详细参数、权限和依赖见 [macOS 安装说明](deploy/app-init/README.md)。
+准备空仓库、域名及目标 Mac 上的 Cloudflare Tunnel。脚本检查网络和权限（切换前 GitHub，切换后目标 Gitea），需要时提示代理及浏览器授权；输入管理员及仓库凭据。安装路径默认 `~/Projects/app-init/owner--repo`，旧安装路径继续保留。支持 Apple Silicon 与 Intel Mac，Python 3.10+、Node.js/npm、PostgreSQL 工具及所需系统服务。执行任何写入前可先只读生成计划并做冲突检测：`bash deploy/app-init/app-init --plan --repo OWNER/REPO --domain 域名`。详细操作见 [App-init 操作指南](docs/APP_INIT_GUIDE.md)、[技术规范](docs/APP_INIT_SPEC.md)、[验收标准](docs/APP_INIT_ACCEPTANCE.md) 与 [异常恢复](docs/APP_INIT_TROUBLESHOOTING.md)，安装参数与权限见 [macOS 安装说明](deploy/app-init/README.md)。
 
 新应用跟踪自己的 main；五分钟更新器及网页手动更新使用同一交付机制。检查更新只读，不等于部署。
 
@@ -119,6 +119,10 @@ W07 目前仅有隔离状态机证据，Preview 实机验收仍需宿主适配�
 
 ## 文档导航
 
+- [App-init 操作指南](docs/APP_INIT_GUIDE.md)
+- [App-init 技术规范](docs/APP_INIT_SPEC.md)
+- [App-init 测试与验收标准](docs/APP_INIT_ACCEPTANCE.md)
+- [App-init 异常诊断、恢复与卸载](docs/APP_INIT_TROUBLESHOOTING.md)
 - [协作规范](docs/AGENT_COLLABORATION.md)
 - [版本开发规范](docs/VERSION_DEVELOPMENT.md)
 - [版本计划](docs/RELEASE_PLAN.md)
