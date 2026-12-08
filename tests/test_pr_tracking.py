@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 import os
 from app import pr_tracking as p
+from app import development_tasks
 
 H, B, M = "a"*40, "b"*40, "c"*40
 
@@ -93,6 +94,8 @@ def test_collect_normal_app_prs_exact_main_without_cross_repo():
                     "base": {"ref": "preview", "sha": B},
                     "head": {"sha": H, "repo": {"full_name": repo}},
                     "draft": False, "merged_at": None, "merge_commit_sha": None}
+        if "/compare/" in path:
+            return {"total_commits": 1}
         if path.endswith("/statuses?per_page=100"):
             return [status("success", "2026-11-22T03:15:20Z")]
         raise AssertionError(path)
@@ -128,6 +131,8 @@ def test_known_merge_candidate_rejects_a_different_terminal_status():
             exact = status("failure", "2026-11-22T03:16:20Z", merge=other, phase="pytest-failed")
             wrong["creator"] = exact["creator"] = {"login": "layho"}
             return [wrong, exact]
+        if "/compare/" in path:
+            return {"total_commits": 1}
         if path.endswith("/comments?per_page=100"):
             return []
         raise AssertionError(path)
@@ -152,6 +157,8 @@ def test_known_merge_candidate_does_not_revive_a_different_status():
                     "head": {"sha": H, "repo": {"full_name": repo}},
                     "draft": False, "merged_at": None, "merge_commit_sha": other,
                     "mergeable": True, "mergeable_state": "clean"}
+        if "/compare/" in path:
+            return {"total_commits": 1}
         if path.endswith("/statuses?per_page=100"):
             stale = status("success", "2026-11-22T03:15:20Z", merge=M)
             stale["creator"] = {"login": "layho"}
@@ -159,6 +166,36 @@ def test_known_merge_candidate_does_not_revive_a_different_status():
         raise AssertionError(path)
     rows = p.collect(github, repo, "preview")
     assert rows[0]["test"]["state"] == "unknown"
+
+
+def test_delivered_open_pr_is_marked_already_in_preview():
+    repo = "layho/web-app-init-base-env"
+    def github(method, path, data=None):
+        if path.endswith("/branches/preview"):
+            return {"commit": {"sha": B}}
+        if "/pulls?" in path:
+            return [{"number": 93, "title": "Delivered PR", "state": "open",
+                     "base": {"ref": "preview", "sha": B},
+                     "head": {"sha": H, "repo": {"full_name": repo}},
+                     "draft": False, "merged_at": None, "merge_commit_sha": None}]
+        if path.endswith("/pulls/93"):
+            return {"number": 93, "title": "Delivered PR", "state": "open",
+                    "base": {"ref": "preview", "sha": B},
+                    "head": {"sha": H, "repo": {"full_name": repo}},
+                    "draft": False, "merged_at": None, "merge_commit_sha": None,
+                    "mergeable": True, "mergeable_state": "clean",
+                    "user": {"login": "layho"}}
+        if "/compare/" in path:
+            return {"total_commits": 0}
+        if path.endswith("/statuses?per_page=100"):
+            return []
+        raise AssertionError(path)
+    rows = p.collect(github, repo, "preview")
+    assert len(rows) == 1
+    assert rows[0]["delivered_preview"] is True
+    task = development_tasks.unified_tasks([], {"prs": rows})[0]
+    assert task["delivery_status"] == "已交付 · 预览已包含"
+    assert task["status"] == "待验收"
 
 
 def test_tracking_cache_never_leaks_another_application(tmp_path, monkeypatch):

@@ -120,6 +120,8 @@ def pr_stage(pr: dict) -> tuple[str, str]:
         return "已关闭", "已关闭"
     if merge == "merged" and pr.get("published_in_main"):
         return "代码已正式发布", "已完成"
+    if merge in {"open", "draft"} and pr.get("delivered_preview"):
+        return "已交付 · 预览已包含", "待验收"
     if (pr.get("conflict") or {}).get("blocked"):
         return "合并冲突", "受阻"
     if merge == "draft" and test.get("state") in {"failure","error"}:

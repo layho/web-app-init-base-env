@@ -157,6 +157,15 @@ def test_unified_tasks_disambiguate_same_number_for_issue_and_pr():
     assert len(result) == 2
 
 
+def test_delivered_open_pr_no_longer_waits_for_test_receipt():
+    prs = [{"number": 93, "title": "Delivered", "url": "url",
+            "test": {"state": "unknown"}, "merge_state": "open",
+            "delivered_preview": True, "deployment": {"state": "not_merged"}}]
+    task = development_tasks.unified_tasks([], {"prs": prs})[0]
+    assert task["delivery_status"] == "已交付 · 预览已包含"
+    assert task["status"] == "待验收"
+
+
 def test_unified_tasks_handles_missing_or_partial_tracking():
     issue = development_tasks.parse_issue(ISSUE, "owner/repo")
     assert len(development_tasks.unified_tasks([issue], {})) == 1
