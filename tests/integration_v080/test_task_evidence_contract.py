@@ -31,6 +31,8 @@ def collected(monkeypatch, body, *, cached=None):
         calls.append(path)
         if path.endswith("/branches/preview"):
             return {"commit": {"sha": BASE}}
+        if path.endswith("/branches/main"):
+            return {"commit": {"sha": BASE}}
         if path.endswith(f"/git/commits/{MERGE}"):
             return {"parents": [{"sha": BASE}, {"sha": HEAD}]}
         if path.endswith(f"/commits/{HEAD}/statuses?per_page=100"):
@@ -52,8 +54,8 @@ def test_cold_and_incremental_refresh_preserve_scoped_issue_association(monkeypa
             "Issue: https://github.com/fixture/other/issues/999")
     fresh, cold_calls = collected(monkeypatch, body)
     warm, warm_calls = collected(monkeypatch, body, cached={42: fresh})
-    assert len(cold_calls) == 3
-    assert warm_calls == [f"/repos/{REPO}/branches/preview"]
+    assert len(cold_calls) == 4
+    assert warm_calls == [f"/repos/{REPO}/branches/preview", f"/repos/{REPO}/branches/main"]
     if (fresh["linked_issues"], warm["linked_issues"]) != ([313], [313]):
         raise AssociationDrift((fresh["linked_issues"], warm["linked_issues"]))
 

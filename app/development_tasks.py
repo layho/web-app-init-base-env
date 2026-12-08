@@ -118,6 +118,8 @@ def pr_stage(pr: dict) -> tuple[str, str]:
     deploy = (pr.get("deployment") or {}).get("state") or "unverified"
     if merge == "closed":
         return "已关闭", "已关闭"
+    if pr.get("published_in_main"):
+        return "代码已正式发布 · 历史 PR 记录", "已完成"
     if merge == "merged" and pr.get("published_in_main"):
         return "代码已正式发布", "已完成"
     if merge in {"open", "draft"} and pr.get("delivered_preview"):
@@ -154,10 +156,12 @@ def delivery_state(pr):
     accepted = (pr.get("acceptance") or {}).get("decision")
     if merge == "closed":
         return "closed"
-    if merge != "merged":
-        return "not_merged" if merge in {"open", "draft"} else "unverified"
     if pr.get("published_in_main"):
         return "published"
+    if merge != "merged":
+        if pr.get("delivered_preview"):
+            return "delivered_preview"
+        return "not_merged" if merge in {"open", "draft"} else "unverified"
     if accepted == "rejected":
         return "rejected"
     if deploy == "failed":
@@ -175,8 +179,8 @@ def aggregate_delivery(prs, linked):
         return "closed" if linked else "not_started"
     if len(states) == 1:
         return next(iter(states))
-    for state in ("failed", "rejected", "not_merged", "unverified", "awaiting_deploy",
-                  "awaiting_acceptance", "awaiting_main"):
+    for state in ("failed", "rejected", "not_merged", "unverified", "delivered_preview",
+                  "awaiting_deploy", "awaiting_acceptance", "awaiting_main"):
         if state in states:
             return state
     return "deployed" if states <= {"deployed", "running"} else "mixed"
@@ -235,8 +239,10 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
             stage = "关联 PR 已关闭 · 待重新开发"
         elif not linked:
             stage = task.get("status", "未记录开发状态")
-        elif active and all(p.get("merge_state") == "merged" and p.get("published_in_main") for p in active):
+        elif active and all(p.get("published_in_main") for p in active):
             stage = "关联代码已正式发布 · 需求待结项"
+        elif active and all(p.get("delivered_preview") for p in active):
+            stage = "已交付 · 预览已包含"
         elif any((p.get("conflict") or {}).get("blocked") for p in active):
             stage = "关联代码存在冲突"
         elif any(x in {"failure", "error"} for x in tests):
@@ -267,6 +273,8 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
             "delivery_state": aggregate_delivery(active, linked),
             "deployment_state": "running" if deploys and all(x == "running" for x in deploys) else
                                 "unverified" if deploys else None,
+            "delivered_preview": bool(active) and all(p.get("delivered_preview") is True for p in active),
+            "published_in_main": bool(active) and all(p.get("published_in_main") is True for p in active),
         })
     for pr in prs:
         if pr["number"] in attached:
@@ -294,6 +302,8 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
             "merge_state": pr.get("merge_state", "unknown"),
             "delivery_state": delivery_state(pr),
             "deployment_state": deploy, "head": pr.get("head"), "base": pr.get("base"),
+            "delivered_preview": pr.get("delivered_preview") is True,
+            "published_in_main": pr.get("published_in_main") is True,
         })
     return result
 
@@ -303,4 +313,5 @@ def pr_detail(pr: dict) -> dict:
     return {"delivery_state": delivery_state(pr), **{key: pr.get(key) for key in
             ("number", "title", "url", "owner", "head", "base", "test",
              "merge_state", "merge_sha", "merged_at", "deployment", "conflict",
-             "linked_issues", "review_state", "reviewed_at", "accepted_at", "acceptance", "published_in_main")}}
+             "linked_issues", "review_state", "reviewed_at", "accepted_at", "acceptance",
+             "published_in_main", "delivered_preview")}}

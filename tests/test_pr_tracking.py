@@ -114,6 +114,8 @@ def test_known_merge_candidate_rejects_a_different_terminal_status():
     def github(method, path, data=None):
         if path.endswith("/branches/preview"):
             return {"commit": {"sha": B}}
+        if path.endswith("/branches/main"):
+            return {"commit": {"sha": B}}
         if "/pulls?" in path:
             return [{"number": 11, "title": "Exact merge", "state": "open",
                      "base": {"ref": "preview", "sha": B},
@@ -147,6 +149,8 @@ def test_known_merge_candidate_does_not_revive_a_different_status():
     def github(method, path, data=None):
         if path.endswith("/branches/preview"):
             return {"commit": {"sha": B}}
+        if path.endswith("/branches/main"):
+            return {"commit": {"sha": B}}
         if "/pulls?" in path:
             return [{"number": 12, "state": "open", "base": {"ref": "preview", "sha": B},
                      "head": {"sha": H, "repo": {"full_name": repo}},
@@ -173,6 +177,8 @@ def test_delivered_open_pr_is_marked_already_in_preview():
     def github(method, path, data=None):
         if path.endswith("/branches/preview"):
             return {"commit": {"sha": B}}
+        if path.endswith("/branches/main"):
+            return {"commit": {"sha": B}}
         if "/pulls?" in path:
             return [{"number": 93, "title": "Delivered PR", "state": "open",
                      "base": {"ref": "preview", "sha": B},
@@ -193,9 +199,12 @@ def test_delivered_open_pr_is_marked_already_in_preview():
     rows = p.collect(github, repo, "preview")
     assert len(rows) == 1
     assert rows[0]["delivered_preview"] is True
+    assert rows[0]["published_in_main"] is True
     task = development_tasks.unified_tasks([], {"prs": rows})[0]
-    assert task["delivery_status"] == "已交付 · 预览已包含"
-    assert task["status"] == "待验收"
+    assert task["delivery_state"] == "published"
+    assert task["published_in_main"] is True
+    assert task["delivery_status"] == "代码已正式发布 · 历史 PR 记录"
+    assert task["status"] == "已完成"
 
 
 def test_tracking_cache_never_leaks_another_application(tmp_path, monkeypatch):
@@ -226,6 +235,8 @@ def test_dirty_draft_is_blocked_even_when_old_macci_was_successful():
     def github(method, path, data=None):
         calls.append(path)
         if path.endswith("/branches/preview"):
+            return {"commit": {"sha": new_base}}
+        if path.endswith("/branches/main"):
             return {"commit": {"sha": new_base}}
         if "/pulls?state=all" in path:
             return [{"number": 71, "state": "open"}]

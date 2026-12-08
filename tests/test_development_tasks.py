@@ -765,3 +765,25 @@ def test_upgrade_source_url_is_provider_aware(monkeypatch):
     monkeypatch.delenv("APP_FORGE_BASE_URL")
     importlib.reload(upgrade_pr)
     assert upgrade_pr.SOURCE_URL == "https://github.com/layho/web-app-init-base-env.git"
+
+
+def test_published_open_pr_is_done_not_active():
+    pr = {"number": 93, "merge_state": "open", "published_in_main": True,
+          "delivered_preview": True, "test": {"state": "unknown"},
+          "delivery_state": "published"}
+    assert development_tasks.pr_stage(pr) == ("代码已正式发布 · 历史 PR 记录", "已完成")
+    assert development_tasks.delivery_state(pr) == "published"
+    row = development_tasks.unified_tasks([], {"prs": [pr]})[0]
+    assert row["status"] == "已完成"
+    assert row["published_in_main"] is True
+    assert row["delivery_state"] == "published"
+
+
+def test_delivered_but_not_published_open_pr_is_review_not_active():
+    pr = {"number": 94, "merge_state": "open", "delivered_preview": True,
+          "test": {"state": "unknown"}}
+    assert development_tasks.pr_stage(pr) == ("已交付 · 预览已包含", "待验收")
+    assert development_tasks.delivery_state(pr) == "delivered_preview"
+    row = development_tasks.unified_tasks([], {"prs": [pr]})[0]
+    assert row["delivered_preview"] is True
+    assert row["delivery_state"] == "delivered_preview"
