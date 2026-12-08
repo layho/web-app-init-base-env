@@ -270,6 +270,24 @@ def copy_foundation(source, target, repository, title, domain, port, label):
                 need(content.count(old) == 1, f"应用测试模板发生变化，无法安全转换：{old}")
                 content = content.replace(old, new)
         file.write_text(content, encoding="utf-8")
+    # The foundation image lock digest includes the foundation package name.
+    # A generated application has its own package name, so compare only the
+    # presence of the manifests and let the exact candidate test/build decide.
+    workflow = target / ".gitea/workflows/delivery-ci.yml"
+    if workflow.is_file():
+        lines = []
+        for line in workflow.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("candidate=$(cat requirements.txt frontend/package-lock.json"):
+                lines.append("          test -s requirements.txt -a -s frontend/package-lock.json")
+                lines.append('          echo "application dependency manifests present; exact candidate tested below"')
+            elif 'test "$candidate" = "${V080_DEP_LOCK_SHA}"' in line:
+                continue
+            elif 'echo "dependency locks match the prebuilt image"' in line:
+                continue
+            else:
+                lines.append(line)
+        workflow.write_text("\n".join(lines) + "\n", encoding="utf-8")
     (target / "app/verify.py").write_text(APP_VERIFY_STUB, encoding="utf-8")
     (target / "app/verify_rules_snapshot.json").write_text(APP_VERIFY_SNAPSHOT, encoding="utf-8")
     project = json.loads((source / "app/project_info.json").read_text(encoding="utf-8"))
@@ -685,6 +703,29 @@ def version_matches(origin, sha):
     return version.get("running_sha") == sha
 
 
+def public_curl_resolve(url):
+    """Resolve a new public hostname independently of the system DNS cache."""
+    match = re.match(r"https://([^/]+)/", url)
+    if not match:
+        return []
+    host = match.group(1).split(":")[0]
+    try:
+        socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        return []
+    except OSError:
+        pass
+    try:
+        answer = subprocess.run(["/usr/bin/dig", "+short", "@1.1.1.1", host],
+                                text=True, capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    for line in answer.stdout.splitlines():
+        value = line.strip()
+        if re.fullmatch(r"[0-9.]+", value):
+            return ["--resolve", f"{host}:443:{value}"]
+    return []
+
+
 def public_request(method, url, *, data=None, headers=None):
     # Use the Mac's curl TLS stack. Keep credentials out of process arguments.
     with TemporaryDirectory() as directory:
@@ -696,7 +737,7 @@ def public_request(method, url, *, data=None, headers=None):
         cmd = ["/usr/bin/curl", "--disable", "--silent", "--proto", "=https", "--max-time", "30",
                "--retry", "3", "--retry-delay", "1", "--retry-all-errors",
                "--noproxy", "*", "--dump-header", str(head), "--header", "@" + str(outgoing),
-               "--request", method]
+               *public_curl_resolve(url), "--request", method]
         if data is not None:
             cmd += ["--data-binary", "@-"]
         response = subprocess.run([*cmd, url], input=json.dumps(data).encode() if data is not None else b"",

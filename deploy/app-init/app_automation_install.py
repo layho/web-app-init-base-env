@@ -92,6 +92,20 @@ def install(args):
               "    ;;\nesac\nexit 0\n" % forge_path)
     private_file(helper_path, helper, mode=0o700)
 
+    # The shared project bridge helper is process-local: an installed app
+    # service can point it at its own forge token without sharing the base
+    # token or changing the pinned Agent runtime artifact.
+    base_helper = Path(PREVIEW) / ".config/basepreview/gitea-git-credential"
+    if base_helper.is_file():
+        text = base_helper.read_text(encoding="utf-8")
+        if "BASE_PROJECT_TOKEN_FILE" not in text:
+            text = text.replace(
+                "    TOKEN_FILE=/Users/_basepreview/.config/basepreview/agent-forge-token",
+                "    TOKEN_FILE=${BASE_PROJECT_TOKEN_FILE:-/Users/_basepreview/.config/basepreview/agent-forge-token}")
+            base_helper.write_text(text, encoding="utf-8")
+            os.chmod(base_helper, 0o700)
+            os.chown(base_helper, BASE_PREVIEW.pw_uid, BASE_PREVIEW.pw_gid)
+
     # Workspace must be visible to both the project bridge and executors.
     root = WORKSPACES / project
     preview = root / "preview"
@@ -106,6 +120,7 @@ def install(args):
            "APP_FORGE_BASE_URL": "http://127.0.0.1:3000/api/v1",
            "APP_FORGE_TOKEN_FILE": str(forge_path),
            "BASE_PROJECT_GIT_CREDENTIAL_HELPER": str(helper_path),
+           "BASE_PROJECT_TOKEN_FILE": str(forge_path),
            "APP_VERIFY_PYTHON": "/usr/bin/python3",
            "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1",
            "LC_ALL": "C"}

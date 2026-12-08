@@ -75,11 +75,12 @@ CLI 参数（`app-init`）：
 
 ### 阶段八：Gitea 仓库及 CI 初始化
 
-- 状态：**部分**（单环境已实现；Actions/Runner/分支保护仍待接线）。
+- 状态：**已实现**（单环境；Runner 由宿主统一安装为全局 runner，分支保护仍由宿主策略维护）。
 - 已实现：`_forge_provider` / `_forge_api_base` 依据 `APP_FORGE_PROVIDER`、`APP_FORGE_BASE_URL` 识别 Gitea 传输；`require_github_push` 与 `configure_service_git` 已有 Gitea 分支。
 - 已实现：`--gitea` 自动创建仓库、Gitea API 权限/Issues 校验、HTTPS push、为生成应用注入 `APP_FORGE_*`、公网 HTTPS 登录/反馈同步验证。
-- 待接线：main/preview 分支保护、Gitea Actions 工作流/Runner 注册、可信测试回执与新仓库 Actions 实测。
-- 现状说明：单环境 Gitea 新应用初始化可用；双环境及自动开发交付接入尚未完成。
+- 已实现：生成应用包含 `delivery-ci` exact-candidate 工作流、确定性合并模块与应用质量门；初始化时创建 `preview` 分支。新应用 CI 复用宿主全局 `v080-ci-container`/`v080-ci-offline` runner，不再按仓库单独注册。
+- 已实测：新应用 PR 由 Gitea Actions 生成 `delivery-ci/exact-candidate` 回执，协调器仅合并回执绑定的精确候选并推进 main，updater 完成部署。
+- 不属于 app-init 的宿主职责：runner 进程、容器镜像和 `/ci-exchange` 卷由宿主运维预置；app-init 不创建或升级 runner。
 
 ### 阶段九：双环境初始化
 
@@ -103,11 +104,14 @@ CLI 参数（`app-init`）：
 - 完成条件：本机健康、DNS 解析、HTTPS 访问、Tunnel 回源、登录、会话保持、Origin 白名单与 CSRF 校验由 `verify_public` 实际走公网验证。
 - Preview 域名（`pre-` 前缀）路由随双环境开通一并接线。
 
-### 阶段十二：公共 Agent Service 接入
+### 阶段十二：公共 Agent Service 接入与自动化开发运行时
 
-- 状态：**部分**。
+- 状态：**已实现**（单环境；Agent 实例授权仍由应用所有者在基座页面确认）。
 - `discover_agent_service` 读取已授权宿主授权文件并调用 `deploy/agent_service/enrollment.discover`，返回 `registered`/`unavailable`/`not_configured` 等状态；不复用时不阻断应用。
-- 待接线：应用/环境注册、专属凭据、Gitea 任务来源、Agent 资源授权、自动领取与回执关联的完整自动接入。
+- 已实现：应用/Preview 环境注册、专属 Agent 凭据、Gitea 任务来源 `preview-demand` 与标签、来源轮询、每应用 project 桥、每应用精确候选协调器。
+- 已实现：`app_automation_install.py` 安装 `preview-poll.<project>`、`project.<project>`、`app-coordinator.<project>` 三套 LaunchDaemon；项目工作区、Gitea forge 凭据和 git credential helper 均按应用隔离。
+- 实测链路：反馈 Issue → Agent 执行并 commit → PR → `delivery-ci/exact-candidate` → 协调器推进 preview/main → app updater 部署；hunter 与新建 `automation-app` 均已完成。
+- 所有者仍需在基座“智能体/实例授权”中为应用勾选可用执行器；app-init 不绕过该授权。
 
 ### 阶段十三：通知服务接入
 
