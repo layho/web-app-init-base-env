@@ -601,6 +601,9 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
                          "executor_label": "等待 Agent 领取",
                          "next_trigger_label": "Agent poller 约每 60 秒轮询"}
         delivery = {**delivery, **extra}
+        # Accepted/closed state is observed after the first projection; rerun
+        # the evidence-only timeline so the acceptance stage is not stale.
+        delivery = {**feedback_delivery.timeline(feedback, prs), **extra}
         if extra.get("issue_url", "") is None:
             issue_url = None
         else:

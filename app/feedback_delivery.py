@@ -33,6 +33,7 @@ def with_execution(feedback, execution):
     for field in ("developer_agent", "developer_actor"):
         result[field] = execution.get("agent") or result.get(field)
     result["claimed_at"] = observed_time(execution.get("claimed_at")) or result.get("claimed_at")
+    result["development_started_at"] = observed_time(execution.get("started_at")) or result.get("development_started_at")
     # The host currently records claim and checked events. Keep the actual
     # coding-start timestamp empty when there is no matching receipt.
     if type(execution.get("pr")) is int and valid_sha(execution.get("head")) and valid_sha(execution.get("merge")):
