@@ -67,7 +67,7 @@ CREATE TABLE IF NOT EXISTS notification_settings (
     severity_normal INTEGER NOT NULL DEFAULT 1,
     severity_important INTEGER NOT NULL DEFAULT 1,
     severity_urgent INTEGER NOT NULL DEFAULT 1,
-    urgent_break_quiet INTEGER NOT NULL DEFAULT 1,
+    urgent_break_quiet INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (project, environment),
     FOREIGN KEY (project, environment) REFERENCES applications(project, environment)
 );
@@ -188,7 +188,7 @@ def ensure_schema(db):
             severity_normal INTEGER NOT NULL DEFAULT 1,
             severity_important INTEGER NOT NULL DEFAULT 1,
             severity_urgent INTEGER NOT NULL DEFAULT 1,
-            urgent_break_quiet INTEGER NOT NULL DEFAULT 1,
+            urgent_break_quiet INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (project, environment),
             FOREIGN KEY (project, environment) REFERENCES applications(project, environment)
         )""")
@@ -220,7 +220,7 @@ def settings_for(db, project, environment):
         return {"default_recipients": [], "recipient_groups": [], "timezone": DEFAULT_TIMEZONE,
                 "quiet_start": 0, "quiet_end": 0, "weekday_enabled": True,
                 "weekend_enabled": True, "severity_normal": True, "severity_important": True,
-                "severity_urgent": True, "urgent_break_quiet": True}
+                "severity_urgent": True, "urgent_break_quiet": False}
     return {"default_recipients": _json_list(row["default_recipients"]),
             "recipient_groups": _json_list(row["recipient_groups"]),
             "timezone": row["timezone"] or DEFAULT_TIMEZONE,
@@ -787,7 +787,9 @@ def clear_endpoint(db, principal, data):
 
 def _channels_arg(channels):
     if channels is None:
-        return ["inapp"]
+        # Backward compatibility: a subscription created without an explicit
+        # channel list keeps receiving on every enabled configured channel.
+        return ["inapp", "smtp", "wecom", "webhook"]
     if isinstance(channels, str):
         channels = _json_list(channels, ["inapp"])
     return [str(item) for item in channels if str(item) in ("inapp", "smtp", "wecom", "webhook")] or ["inapp"]
