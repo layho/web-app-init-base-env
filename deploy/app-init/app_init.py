@@ -585,9 +585,9 @@ def install_job(root, label, args, *, interval=None, keepalive=False, watch=None
         with TemporaryDirectory() as directory:
             temporary = Path(directory) / "job.plist"
             temporary.write_bytes(expected)
-        installed = run_sudo(["install", "-o", "root", "-g", "wheel", "-m", "644",
-                              str(temporary), str(plist)])
-        need(installed.returncode == 0, "无法安装系统服务配置")
+            installed = run_sudo(["install", "-o", "root", "-g", "wheel", "-m", "644",
+                                  str(temporary), str(plist)])
+            need(installed.returncode == 0, "无法安装系统服务配置")
     bootstrapped = run_sudo(["launchctl", "bootstrap", "system", str(plist)])
     need(bootstrapped.returncode == 0, "无法注册系统服务")
 
