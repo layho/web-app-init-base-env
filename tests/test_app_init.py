@@ -544,3 +544,25 @@ def test_gitea_git_uses_one_shot_credential_helper(monkeypatch):
     assert any("credential.helper=!f()" in item for item in command)
     assert all("secret-token" not in item for item in command)
     assert captured["env"]["GIT_TERMINAL_PROMPT"] == "0"
+
+
+def test_gitea_token_is_reused_from_private_host_config(tmp_path, monkeypatch):
+    monkeypatch.delenv("APP_FORGE_TOKEN", raising=False)
+    monkeypatch.delenv("APP_GITHUB_FEEDBACK_TOKEN", raising=False)
+    monkeypatch.delenv("APP_INIT_TOKEN", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    token = "a" * 40
+    folder = tmp_path / ".config" / "v080-gitea"
+    folder.mkdir(parents=True)
+    path = folder / "token"
+    path.write_text(token + "\n")
+    path.chmod(0o600)
+    assert app_init.configured_gitea_token() == token
+    path.chmod(0o644)
+    assert app_init.configured_gitea_token() == ""
+
+
+def test_gitea_token_env_wins_over_host_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("APP_FORGE_TOKEN", "b" * 40)
+    assert app_init.configured_gitea_token() == "b" * 40
