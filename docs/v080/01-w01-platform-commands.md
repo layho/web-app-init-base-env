@@ -93,3 +93,6 @@ test_platform_registry.py 失败。
 - `scripts/activate_gitea.py`：`subprocess.run(` ×3（受信启动上下文的一次性激活工具，参数与身份在维护窗口核对）；`scripts/forge_switch.py` 同上登记。
 
 - `deploy/agent_service/project.py`：`proc = subprocess.run(` —— Quality Guard 受信子进程（固定 argv `python -I -B -c <runner>`，解释器取 `APP_VERIFY_PYTHON` 或服务 Python，cwd=被检工作区，env 经前缀白名单清洗后注入 `VERIFY_ROOT`/`PYTHONPATH`，超时 1800 秒）；stderr/stdout 只取尾部诊断，不重放 shell。
+
+
+- `deploy/agent_service/executors.py`：可信执行器安装器（仅 root）。`subprocess.run(["/bin/launchctl", ...])` 只对固定 label 执行 bootout/bootstrap；`os.execve` 在 drop 到 `_basecodex` 后以固定 argv 启动 Agent Service executor，不执行 shell、不接受调用方参数。该工具不进入服务运行路径。

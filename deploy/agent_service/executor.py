@@ -295,6 +295,8 @@ def main():
     parser.add_argument("--grok-home", type=Path)
     parser.add_argument("--provider-proxy")
     parser.add_argument("--execution-guards", type=Path)
+    parser.add_argument("--no-quota", action="store_true",
+                        help="executor uses a non-OpenAI provider; do not poll Codex rate limits")
     parser.add_argument("--check-command", nargs=argparse.REMAINDER)
     parser.add_argument("--watch", action="store_true")
     args = parser.parse_args()
@@ -322,7 +324,7 @@ def main():
                 refresh_quota()
 
         quota_worker = None
-        if args.vendor == "codex":
+        if args.vendor == "codex" and not args.no_quota:
             refresh_quota()
             if args.watch:
                 quota_worker = Thread(target=quota_loop, daemon=True)
