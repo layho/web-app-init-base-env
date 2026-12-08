@@ -566,3 +566,39 @@ def test_gitea_token_env_wins_over_host_file(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("APP_FORGE_TOKEN", "b" * 40)
     assert app_init.configured_gitea_token() == "b" * 40
+
+
+def test_gitea_repository_owner_typo_is_reported_clearly(monkeypatch):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    def fake(method, path, token, data=None, *, allow_missing=False):
+        if method == "GET" and path.startswith("/repos/"):
+            return None
+        if path == "/user":
+            return {"login": "layho", "is_admin": True}
+        if path == "/users/layh":
+            return None
+        raise AssertionError((method, path))
+    monkeypatch.setattr(app_init, "forge_api", fake)
+    with pytest.raises(RuntimeError, match="layh 不存在.*layho/xz"):
+        app_init.ensure_forge_repository("layh/xz", "token")
+
+
+def test_agent_project_slug_is_repository_scoped():
+    assert app_init._agent_project("layho/xz-ti-hunter") == "xz-ti-hunter"
+    assert app_init._agent_project("layho/Xiong Zhan.App") == "xiong-zhan-app"
+    assert app_init._agent_project("layho/!!!") == "app"
+
+
+def test_agent_env_values_are_appended_without_overwriting(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("APP_PUBLIC_ORIGIN=https://example.test\n")
+    env.chmod(0o600)
+    app_init._ensure_env_values(env, {
+        "BASE_AGENT_SOCKET": "/private/var/db/base-agent/socket/service.sock",
+        "APP_PUBLIC_ORIGIN": "https://ignored.test",
+    })
+    text = env.read_text()
+    assert text.count("APP_PUBLIC_ORIGIN=") == 1
+    assert "BASE_AGENT_SOCKET=/private/var/db/base-agent/socket/service.sock" in text
+    assert env.stat().st_mode & 0o777 == 0o600

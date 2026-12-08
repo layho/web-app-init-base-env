@@ -9,7 +9,8 @@ App-init 把一个空仓库初始化成独立运行、可登录、可反馈、�
 - 仅支持 macOS 原生宿主（Apple Silicon 与 Intel，标准 Homebrew 路径）；Linux 宿主延期，未交付。
 - 使用有管理权限的普通 macOS 用户运行，不要用 root 直接运行完整初始化。
 - **Gitea 单环境一键初始化已实现**：本机 Gitea 可自动创建空仓库、推送基座、安装本机服务、配置公网 HTTPS 并验证登录/反馈同步。
-- 双环境（独立 Preview/Main）、Gitea Actions Runner 自动开通、公共 Agent Service/通知服务自动接入仍待接线。
+- 初始化完成后自动签发应用凭据并登记公共 Agent Service（可用时），基座页面可直接授权实例。
+- 双环境（独立 Preview/Main）、Gitea Actions Runner 自动开通、通知服务自动接入仍待接线。
 - GitHub 路径保留用于历史迁移，不再是当前基座的主路径。
 
 ## 首次使用准备

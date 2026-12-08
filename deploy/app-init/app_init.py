@@ -428,12 +428,31 @@ def ensure_forge_repository(repository, token):
     if existing is not None:
         return
     owner, name = repository.split("/", 1)
-    login = forge_provider_identity(token)
-    endpoint = "/user/repos" if login.lower() == owner.lower() else f"/orgs/{owner}/repos"
-    forge_api("POST", endpoint, token, {
-        "name": name, "private": True, "auto_init": False,
-        "default_branch": "main", "description": "应用基座初始化",
-    })
+    identity = forge_api("GET", "/user", token)
+    login = identity.get("login") if isinstance(identity, dict) else None
+    need(isinstance(login, str) and login, "无法读取代码平台当前账号")
+    if login.lower() == owner.lower():
+        endpoint = "/user/repos"
+    else:
+        owner_info = forge_api("GET", "/users/" + owner, token, allow_missing=True)
+        if owner_info is None:
+            raise RuntimeError(
+                f"代码平台账号/组织 {owner} 不存在：请检查仓库地址是否为 {login}/{name}")
+        if isinstance(owner_info, dict) and owner_info.get("is_organization"):
+            endpoint = f"/orgs/{owner}/repos"
+        elif identity.get("is_admin"):
+            endpoint = f"/admin/users/{owner}/repos"
+        else:
+            raise RuntimeError(
+                f"当前 Token 账号 {login} 无权在 {owner} 下创建仓库；请使用该账号/组织有权限的 Token")
+    try:
+        forge_api("POST", endpoint, token, {
+            "name": name, "private": True, "auto_init": False,
+            "default_branch": "main", "description": "应用基座初始化",
+        })
+    except HTTPError as error:
+        raise RuntimeError(
+            f"无法创建代码平台仓库 {repository}（HTTP {error.code}）；请检查仓库 owner、权限和 Token") from None
     print(f"已创建代码平台仓库 {repository}", flush=True)
 
 
@@ -571,12 +590,16 @@ def check_dependencies(install):
 LAUNCH_DAEMONS = Path("/Library/LaunchDaemons")
 
 
-def run_sudo(args):
+def run_sudo(args, *, capture=False, noninteractive=False):
     """Interactive sudo by default; headless tests may provide a password."""
     password = os.getenv("APP_INIT_SUDO_PASSWORD", "")
+    options = {"capture_output": True} if capture else {}
     if password:
         return subprocess.run(["/usr/bin/sudo", "-S", "-p", "", *args],
-                              input=password + "\n", text=True, check=False)
+                              input=password + "\n", text=True, check=False, **options)
+    if noninteractive:
+        return subprocess.run(["/usr/bin/sudo", "-n", *args], text=True,
+                              check=False, **options)
     return subprocess.run(["sudo", *args], check=False)
 
 
@@ -982,17 +1005,92 @@ def enroll_foundation_scheduler(root, meta):
     return True
 
 
-def discover_agent_service(root, meta):
-    """Discover a pre-authorized host registration without requiring an Agent."""
+def _agent_project(repository):
+    name = str(repository).split("/")[-1].lower()
+    project = re.sub(r"[^a-z0-9-]+", "-", name).strip("-")[:40].strip("-")
+    return project or "app"
+
+
+def _ensure_env_values(path, values):
+    """Append missing key=value lines without disturbing existing secrets."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    present = {line.split("=", 1)[0] for line in lines if "=" in line and not line.lstrip().startswith("#")}
+    missing = [f"{key}={value}" for key, value in values.items() if key not in present]
+    if missing:
+        path.write_text("\n".join([*lines, *missing]) + "\n", encoding="utf-8")
+        path.chmod(0o600)
+
+
+def enroll_agent_service(root, meta):
+    """Issue an app credential and enroll this app in the local Agent Service."""
     sys.path.insert(0, str(SOURCE))
     try:
-        from deploy.agent_service.enrollment import discover
+        from deploy.agent_service.client import RequestError, request
+    except ImportError:
+        print("公共 Agent Service 客户端不可用；应用仍可手动运行。", flush=True)
+        return "unavailable"
     finally:
         sys.path.pop(0)
-    status, _identity = discover(meta, root / ".git" / "agent-service-token")
-    if status not in ("registered", "unavailable"):
-        print(f"公共 Agent Service 未接入（{status}），应用仍可手动运行。", flush=True)
-    return status
+    socket_path = Path("/private/var/db/base-agent/socket/service.sock")
+    if not socket_path.exists():
+        print("公共 Agent Service 未接入（unavailable）；应用仍可手动运行。", flush=True)
+        return "unavailable"
+    repository = meta["repository"]
+    environment = meta.get("environment", "preview")
+    project = _agent_project(repository)
+    token_file = root / ".git" / "agent-service-token"
+    status = None
+    token = None
+    try:
+        if token_file.is_file() and not token_file.is_symlink() and not token_file.stat().st_mode & 0o077:
+            try:
+                candidate = token_file.read_text(encoding="ascii").strip()
+            except PermissionError:
+                # A credential created by a previous operator as root must be
+                # handed to the application user before the app can read it.
+                run_sudo(["chown", f"{os.getuid()}:{os.getgid()}", str(token_file)],
+                         noninteractive=True)
+                candidate = token_file.read_text(encoding="ascii").strip()
+            if re.fullmatch(r"[A-Za-z0-9_-]{20,300}", candidate):
+                token = candidate
+        if token:
+            try:
+                request(socket_path, "/v1/enroll", token=token,
+                        data={"repository": repository, "environment": environment})
+                status = "registered"
+            except RequestError:
+                token = None
+        if token is None:
+            controller_path = Path("/private/var/db/base-agent/config/controller-token")
+            read = run_sudo(["cat", str(controller_path)], capture=True, noninteractive=True)
+            if read.returncode != 0 or not read.stdout.strip():
+                print("公共 Agent Service 登记未完成（controller credential unavailable）；应用仍可手动运行。", flush=True)
+                return "not_configured"
+            controller = read.stdout.strip()
+            request(socket_path, "/v1/register", token=controller, data={
+                "project": project, "environment": environment, "repository": repository})
+            credential = request(socket_path, "/v1/credential", token=controller, data={
+                "project": project, "environment": environment, "enabled": True})
+            token = credential.get("token") if isinstance(credential, dict) else None
+            if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{20,300}", token):
+                raise RuntimeError("Agent Service 未返回有效应用凭据")
+            token_file.parent.mkdir(parents=True, exist_ok=True)
+            token_file.write_text(token + "\n", encoding="ascii")
+            token_file.chmod(0o600)
+            request(socket_path, "/v1/enroll", token=token,
+                    data={"repository": repository, "environment": environment})
+            status = "registered"
+        _ensure_env_values(root / ".env", {
+            "BASE_AGENT_SOCKET": str(socket_path),
+            "BASE_AGENT_APP_TOKEN_FILE": str(token_file),
+        })
+        if meta.get("label"):
+            run_sudo(["launchctl", "kickstart", "-k", f"system/{meta['label']}.web"])
+        print(f"已登记公共 Agent Service：{project}/{environment}（可在基座页面授权实例）。", flush=True)
+        return status or "registered"
+    except (OSError, RuntimeError, UnicodeError) as error:
+        print(f"公共 Agent Service 登记未完成（{type(error).__name__}）；应用仍可手动运行。", flush=True)
+        return "not_configured"
 
 
 def application_directory(home: Path, repo_name: str) -> Path:
@@ -1110,12 +1208,17 @@ def main():
                 with initialization_lock(apps / ".init-lock"):
                     verify_public(root, domain, git(root, "rev-parse", "HEAD"), username, password, repo_name)
                     enroll_foundation_scheduler(root, meta)
-                    discover_agent_service(root, meta)
+                    enroll_agent_service(root, meta)
                 return 0
         config = None
         if not args.seed_only:
             config_path = Path.home() / ".config" / "app-init" / "cloudflare.json"
             config = load_cloudflare_config(config_path)
+            # Detect domain/tunnel conflicts before creating a repository or
+            # prompting for credentials. A used domain must fail cleanly while
+            # the host is still untouched.
+            port = find_port(18000 + int(label.rsplit(".", 1)[-1], 16) % 8000)
+            map_domain(config, domain, port)
             username = prompt("管理员用户名：", "APP_INIT_USERNAME").strip()
             need(0 < len(username) <= 128, "管理员用户名不能为空")
             password = prompt("管理员密码（隐藏输入）：", "APP_INIT_PASSWORD", secret=True)
@@ -1146,7 +1249,6 @@ def main():
             if is_new_app:
                 github_login = (not gitea) and remote == https_remote
                 refs = git(SOURCE, "ls-remote", remote, github_login=github_login)
-                port = find_port(18000 + int(label.rsplit(".", 1)[-1], 16) % 8000)
                 with TemporaryDirectory(prefix=".app-init-", dir=apps) as path:
                     staging = Path(path) / "repo"
                     if not refs and config:
@@ -1168,7 +1270,7 @@ def main():
                 sync_rollback_test_fix(root)
                 deploy(root, meta, password, username, token, config)
                 enroll_foundation_scheduler(root, meta)
-                discover_agent_service(root, meta)
+                enroll_agent_service(root, meta)
         return 0
     except (RuntimeError, OSError, ValueError, KeyError, EOFError, subprocess.SubprocessError) as error:
         print(f"初始化中止：{error}", file=sys.stderr)

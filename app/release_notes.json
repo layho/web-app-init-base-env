@@ -1,5 +1,43 @@
 [
   {
+    "version": "0.8.7",
+    "title": "App-init 自动登记 Agent Service",
+    "summary": "新应用初始化完成后自动签发应用凭据并完成 Agent Service enrollment，基座页面可直接授权实例。",
+    "changes": [
+      "app-init 通过本机 controller 凭据自动 register/credential/enroll 新应用。",
+      "自动写入 .git/agent-service-token（0600）和 BASE_AGENT_* 应用配置。",
+      "登记后自动重启 Web 服务；应用出现在基座“应用授权”，授权按钮不再因待登记而禁用。",
+      "无法读取 controller 凭据时安全降级，不阻断应用初始化。"
+    ],
+    "acceptance_required": true,
+    "acceptance_status": "pending",
+    "validation_steps": [
+      "用 app-init 初始化新应用，确认基座显示“已登记”。",
+      "确认“授权实例”可用并授予 Agent。",
+      "确认无 controller 权限时应用仍可运行。"
+    ]
+  },
+  {
+    "version": "0.8.6",
+    "title": "修复宿主 Gitea Token 自动发现",
+    "summary": "独立入口兼容 macOS bash 3.2 的 Token 自动发现，并在建仓/建服务前给出明确的仓库 owner 与域名冲突校验。",
+    "changes": [
+      "bootstrap 改为长度检查 + 字符集校验，兼容 macOS bash 3.2。",
+      "已配置 ~/.config/v080-gitea/token 时不再提示输入 Token。",
+      "仓库 owner 拼写错误/不存在时给出可读错误，不再抛裸 HTTP 404。",
+      "域名已映射到其他应用时在创建仓库/服务之前失败，避免半初始化。"
+    ],
+    "acceptance_required": true,
+    "acceptance_status": "pending",
+    "validation_steps": [
+      "运行 ~/bin/app-init --gitea，确认不询问 Token。",
+      "输入不存在的 owner，确认提示 owner 不存在而非 HTTP 404。",
+      "输入已占用域名，确认在建仓前提示冲突。",
+      "用正确的新仓库/新域名完成初始化。"
+    ],
+    "validation_note": "Token 文件仍需当前用户所有且权限 600。"
+  },
+  {
     "version": "0.8.5",
     "title": "App-init 复用宿主 Gitea 凭据",
     "summary": "Gitea 一键初始化不再要求手动输入 Token，默认复用宿主已配置的私有凭据；仅在凭据缺失时提示。",
