@@ -633,7 +633,8 @@ def public_request(method, url, *, data=None, headers=None):
         need(all("\r" not in v and "\n" not in v for v in fields.values()), "请求头格式异常")
         outgoing.write_text("".join(f"{k}: {v}\n" for k, v in fields.items()))
         cmd = ["/usr/bin/curl", "--disable", "--silent", "--proto", "=https", "--max-time", "15",
-               "--dump-header", str(head), "--header", "@" + str(outgoing), "--request", method]
+               "--noproxy", "*", "--dump-header", str(head), "--header", "@" + str(outgoing),
+               "--request", method]
         if data is not None:
             cmd += ["--data-binary", "@-"]
         response = subprocess.run([*cmd, url], input=json.dumps(data).encode() if data is not None else b"",
