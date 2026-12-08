@@ -585,9 +585,11 @@ def install_job(root, label, args, *, interval=None, keepalive=False, watch=None
         with TemporaryDirectory() as directory:
             temporary = Path(directory) / "job.plist"
             temporary.write_bytes(expected)
-            subprocess.run(["sudo", "install", "-o", "root", "-g", "wheel", "-m", "644",
-                            temporary, plist], check=True)
-    subprocess.run(["sudo", "launchctl", "bootstrap", "system", plist], check=True)
+        installed = run_sudo(["install", "-o", "root", "-g", "wheel", "-m", "644",
+                              str(temporary), str(plist)])
+        need(installed.returncode == 0, "无法安装系统服务配置")
+    bootstrapped = run_sudo(["launchctl", "bootstrap", "system", str(plist)])
+    need(bootstrapped.returncode == 0, "无法注册系统服务")
 
 
 def wait_for(description, check, timeout=120, *, error_log=None):
