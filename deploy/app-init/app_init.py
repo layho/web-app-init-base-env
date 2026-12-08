@@ -212,6 +212,12 @@ def copy_foundation(source, target, repository, title, domain, port, label):
             content = content.replace("Web App Foundation", html.escape(title))
         elif name in {"app/main.py", "tests/test_auth.py"}:
             content = content.replace('"Web App Foundation"', json.dumps(title, ensure_ascii=False))
+        if name == "tests/test_development_tasks.py":
+            # This assertion exercises the foundation's own deploy/app-init copy,
+            # which is intentionally not part of a generated application.
+            content = re.sub(
+                r"\ndef test_upgrade_source_url_is_provider_aware\(.*?(?=\ndef |\Z)",
+                "\n", content, flags=re.S)
         if name == "tests/test_auth.py":
             # Base acceptance rules differ from generated applications. Never copy
             # foundation-only release/workflow expectations into downstream tests.
