@@ -260,3 +260,22 @@ def test_exact_release_acceptance_and_publication_are_distinct():
     assert row["current_stage"]=="rejected"
     assert row["steps"][8]["state"]=="failed"
     assert row["steps"][9]["state"]=="pending"
+
+
+def test_direct_delivery_pr_completes_timeline_without_execution_receipt():
+    pr = {"number": 104, "head": SHA, "linked_issues": [25], "merge_state": "open",
+          "created_at": "2026-12-08T08:05:00+00:00",
+          "observed_at": "2026-12-08T08:12:00+00:00",
+          "delivered_preview": True, "published_in_main": True,
+          "test": {"state": "unknown"},
+          "deployment": {"state": "not_merged", "at": None}}
+    feedback = {**BASE, "developer_pr": None, "delivered_sha": None,
+                "overall_status": "accepted", "accepted_at": "2026-12-08T08:19:00+00:00"}
+    row = delivery.timeline(feedback, [pr])
+    assert row["evidence"]["pr"] == 104
+    assert row["submission_diagnostic"] == "verified"
+    states = {step["key"]: step["state"] for step in row["steps"]}
+    assert states["pr"] == states["tests"] == states["merged"] == states["deployed"] == "complete"
+    assert states["accepted"] == "complete"
+    assert row["current_stage"] == "complete"
+    assert [step["label"] for step in row["steps"]] [1] == "同步 Gitea"

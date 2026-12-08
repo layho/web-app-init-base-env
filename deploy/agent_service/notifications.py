@@ -290,16 +290,59 @@ def sync(db, *, now=None):
     return total
 
 
+def _task_titles(db, project, environment, tasks):
+    """Read the human source title for task hashes without mutating notifications."""
+    wanted = sorted({task for task in tasks if isinstance(task, str) and task})
+    if not wanted:
+        return {}
+    rows = db.execute(
+        """SELECT task, document FROM events
+           WHERE project=? AND environment=? AND task IN ({})
+           ORDER BY sequence DESC""".format(",".join("?" for _ in wanted)),
+        (project, environment, *wanted),
+    ).fetchall()
+    titles = {}
+    for row in rows:
+        if row["task"] in titles:
+            continue
+        try:
+            document = json.loads(row["document"])
+            payload = document.get("payload") if isinstance(document, dict) else None
+            title = payload.get("title") if isinstance(payload, dict) else None
+        except (ValueError, TypeError, AttributeError):
+            continue
+        if (isinstance(title, str) and 1 <= len(title.strip()) <= 200
+                and not any(ord(char) < 32 or ord(char) == 127 for char in title.strip())
+                and not title.strip().startswith("[APP-FEEDBACK ")):
+            titles[row["task"]] = title.strip()
+    return titles
+
+
 def list_messages(db, principal, before=None, limit=50):
     limit = max(1, min(int(limit or 50), 100))
     before = int(before) if isinstance(before, int) else None
     rows = db.execute(
-        """SELECT sequence, event, severity, title, body, created, read FROM notification_messages
+        """SELECT sequence, event, severity, title, body, created, read, task
+           FROM notification_messages
            WHERE project=? AND environment=? AND (? IS NULL OR sequence < ?)
            ORDER BY sequence DESC LIMIT ?""",
         (principal.project, principal.environment, before, before, limit),
     ).fetchall()
-    return [dict(row) for row in rows]
+    titles = _task_titles(db, principal.project, principal.environment,
+                          [row["task"] for row in rows])
+    result = []
+    for row in rows:
+        item = dict(row)
+        title = titles.get(row["task"])
+        if title:
+            hashed = row["task"]
+            item["title"] = item["title"].replace(hashed, title)
+            item["body"] = item["body"].replace(hashed, title)
+            item["task_title"] = title
+        else:
+            item["task_title"] = None
+        result.append(item)
+    return result
 
 
 def mark_read(db, principal, sequence):

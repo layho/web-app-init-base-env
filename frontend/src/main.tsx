@@ -101,12 +101,12 @@ const navigation = [
   { key: 'feedback', label: '需求管理', icon: <ProfileOutlined /> },
   { key: 'tasks', label: '开发任务', icon: <UnorderedListOutlined /> },
   { key: 'releases', label: '更新记录', icon: <HistoryOutlined /> },
-  { key: 'logs', label: '运行诊断', icon: <ProfileOutlined /> },
+  { key: 'logs', label: '运行诊断', icon: <ProfileOutlined />, hidden: true },
   { key: 'agents', label: 'Agent 管理', icon: <RobotOutlined /> },
   { key: 'hostops', label: '宿主机管理', icon: <CloudDownloadOutlined /> },
   { key: 'network', label: '网络管理', icon: <ApiOutlined /> },
   { key: 'notifications', label: '通知中心', icon: <BellOutlined /> },
-  { key: 'modules', label: '业务模块', icon: <ClusterOutlined /> },
+  { key: 'modules', label: '业务模块', icon: <ClusterOutlined />, hidden: true },
   { key: 'settings', label: '系统设置', icon: <SettingOutlined /> },
 ] as const
 
@@ -707,7 +707,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
       </section>) : page === 'workspace' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
           <WorkbenchPage embedded onOpenTasks={()=>navigate('tasks')} {...overviewEvidence(displayedTasks,deployStatus,systemLogs?.events ?? null)} metrics={workspaceDisplayMetrics(developmentTasks)} snapshotAt={developmentTasks?.synced_at} snapshotStale={displayedTasks?.stale ?? true} project={projectInfo} running={versionUnavailable ? null : runningVersion} versions={{running: versionUnavailable ? null : runningVersion?.version}} />
-          <Space wrap><Button onClick={() => void loadOperations('tasks', true)} loading={loadingOperations === 'tasks'} disabled={Boolean(developmentTasks?.github_retry_at && developmentTasks.github_retry_at * 1000 > Date.now())}>刷新任务数据</Button><Button type="primary" onClick={() => navigate('tasks')}>开发任务</Button><Button onClick={() => {navigate('feedback');openFeedbackDraft()}}>提交需求</Button><Button onClick={() => navigate('releases')}>更新记录</Button><Button onClick={() => navigate('logs')}>运行诊断</Button></Space>
+          <Space wrap><Button onClick={() => void loadOperations('tasks', true)} loading={loadingOperations === 'tasks'} disabled={Boolean(developmentTasks?.github_retry_at && developmentTasks.github_retry_at * 1000 > Date.now())}>刷新任务数据</Button><Button type="primary" onClick={() => navigate('tasks')}>开发任务</Button><Button onClick={() => {navigate('feedback');openFeedbackDraft()}}>提交需求</Button><Button onClick={() => navigate('releases')}>更新记录</Button></Space>
         </Space>
       ) : page === 'tasks' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>

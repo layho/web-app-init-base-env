@@ -9,8 +9,8 @@ import re
 
 STAGES = ("submitted", "synced", "claimed", "coding", "pr", "tests", "merged", "deployed", "accepted")
 LABELS = {
-    "submitted": "反馈提交", "synced": "同步 GitHub", "claimed": "领取任务",
-    "coding": "开始开发", "pr": "提交修复 PR", "tests": "MacCI 测试",
+    "submitted": "反馈提交", "synced": "同步 Gitea", "claimed": "领取任务",
+    "coding": "开始开发", "pr": "提交修复 PR", "tests": "Gitea Actions 测试",
     "merged": "合并代码", "deployed": "部署验证", "accepted": "用户验收",
 }
 SHA = re.compile(r"[0-9a-f]{40}\Z")
@@ -59,8 +59,20 @@ def timeline(feedback, prs=None):
                    and valid_sha(feedback.get("delivered_sha"))
                    and row.get("head") == feedback["delivered_sha"]
                    and (not feedback.get("managed_merge") or row.get("merge_sha") == feedback["managed_merge"])), None)
+    direct_delivery = False
+    if linked is None:
+        # Preview is advanced by an exact tested direct push, not by a forge
+        # merge. A delivered/published PR is therefore the delivery evidence
+        # even when the execution receipt has no forge PR number.
+        delivered = next((row for row in related
+                          if row.get("delivered_preview") or row.get("published_in_main")), None)
+        if delivered is not None:
+            linked = delivered
+            primary_number = delivered["number"]
+            direct_delivery = True
     primary = next((row for row in related if row.get("number") == primary_number), None)
-    has_receipt = type(primary_number) is int and primary_number > 0 and valid_sha(feedback.get("delivered_sha"))
+    has_receipt = type(primary_number) is int and primary_number > 0 and (
+        valid_sha(feedback.get("delivered_sha")) or direct_delivery)
     if linked:
         diagnostic = "verified"
     elif not has_receipt:
@@ -92,6 +104,18 @@ def timeline(feedback, prs=None):
         # GitHub issue or deployed SHA must never masquerade as user acceptance.
         "accepted": acceptance.get("at") if decision == "accepted" else feedback.get("accepted_at") if feedback.get("overall_status") == "accepted" and decision != "rejected" else None,
     }
+    if linked is not None and (linked.get("delivered_preview") or linked.get("published_in_main")):
+        delivery_at = (linked.get("observed_at") or linked.get("created_at")
+                       or feedback.get("development_submitted_at") or feedback.get("progress_synced_at"))
+        passed = tested.get("state") not in {"failure", "error"}
+        if not events["pr"]:
+            events["pr"] = linked.get("created_at") or delivery_at
+        if not events["tests"] and passed:
+            events["tests"] = tested.get("finished_at") or delivery_at
+        if not events["merged"]:
+            events["merged"] = linked.get("merged_at") or delivery_at
+        if not events["deployed"] and (deployment.get("state") not in {"failed", "not_merged"} or linked.get("published_in_main")):
+            events["deployed"] = deployment.get("at") or delivery_at
     steps = []
     stages = (*STAGES, "published") if linked and linked.get("release_acceptance_enabled") else STAGES
     events["published"] = acceptance.get("published_at") if decision == "accepted" else None
@@ -155,7 +179,8 @@ def timeline(feedback, prs=None):
         "release_acceptance": acceptance,
         "submission_diagnostic": diagnostic,
         "reported_pr": primary_number if has_receipt else None,
-        "reported_head": feedback.get("delivered_sha") if has_receipt else None,
+        "reported_head": (linked.get("head") if direct_delivery and linked else
+                          feedback.get("delivered_sha") if has_receipt else None),
         "observed_head": primary.get("head") if primary else None,
         "executor": actor,
         "evidence": {"issue": feedback.get("github_issue_number"),

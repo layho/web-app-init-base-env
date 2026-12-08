@@ -7,7 +7,7 @@ import './workspace.css'
 import { workspaceSearch } from './workspace-search'
 import type { SearchTask, SearchResult } from './workspace-search'
 const { Header, Sider, Content } = Layout
-type NavigationItem<Key extends string> = {key:Key;label:string;icon:ReactNode}
+type NavigationItem<Key extends string> = {key:Key;label:string;icon:ReactNode;hidden?:boolean}
 type WorkspaceShellProps<Key extends string> = {
   appName:string;brandMark:string;username:string;activePage:Key;
   navigation:readonly NavigationItem<Key>[];onNavigate:(key:Key)=>void;
@@ -24,7 +24,7 @@ export function WorkspaceShell<Key extends string>({
   const [quickQuery,setQuickQuery]=useState('')
   const quickTrigger=useRef<HTMLButtonElement>(null)
   const quickInput=useRef<InputRef>(null)
-  const searchResults=workspaceSearch(quickQuery,navigation,searchTasks)
+  const searchResults=workspaceSearch(quickQuery,navigation.filter(item=>!item.hidden),searchTasks)
   function openSearch(){setQuickQuery('');setQuickOpen(true)}
   function chooseSearch(result:SearchResult<Key>){setQuickOpen(false);if(result.kind==='page')onNavigate(result.key);else onTaskSearch(result.key)}
   useEffect(()=>{const keydown=(e:KeyboardEvent)=>{if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'&&!e.repeat){if(document.querySelector('[aria-modal="true"]'))return;e.preventDefault();quickTrigger.current?.click()}};window.addEventListener('keydown',keydown);return()=>window.removeEventListener('keydown',keydown)},[])
@@ -36,11 +36,14 @@ export function WorkspaceShell<Key extends string>({
     rail.addEventListener('change',update);mobile.addEventListener('change',update);compact.addEventListener('change',update);update()
     return()=>{rail.removeEventListener('change',update);mobile.removeEventListener('change',update);compact.removeEventListener('change',update)}
   },[])
-  const pageTitle=navigation.find(item=>item.key===activePage)?.label
+  const visibleNavigation=navigation.filter(item=>!item.hidden)
+  const pageTitle=visibleNavigation.find(item=>item.key===activePage)?.label
+  const appModuleItems=visibleNavigation.filter(item=>String(item.key).startsWith('app-module-'))
+  const appModuleChildren=appModuleItems.length?appModuleItems.map(item=>({...item,title:item.label})):[{key:'__app-modules-empty',label:'暂无业务模块',disabled:true}]
   const nav=(collapsed:boolean)=><nav aria-label="主导航"><Menu className="workspace-menu" mode="inline"
     inlineCollapsed={collapsed} selectedKeys={[activePage]}
-    items={[{type:"group",label:collapsed?null:"工作空间",children:navigation.filter(item=>!["hostops","network","settings"].includes(item.key)).map(item=>({...item,title:item.label}))},{type:"group",label:collapsed?null:"系统管理",children:navigation.filter(item=>["hostops","network","settings"].includes(item.key)).map(item=>({...item,title:item.label}))}]}
-    onClick={({key})=>{const item=navigation.find(page=>page.key===key);if(item){setMobileOpen(false);onNavigate(item.key)}}}/></nav>
+    items={[{type:"group",label:collapsed?null:"工作空间",children:visibleNavigation.filter(item=>!["hostops","network","settings"].includes(item.key)&&!String(item.key).startsWith('app-module-')).map(item=>({...item,title:item.label}))},{type:"group",label:collapsed?null:"业务模块",children:appModuleChildren},{type:"group",label:collapsed?null:"系统管理",children:visibleNavigation.filter(item=>["hostops","network","settings"].includes(item.key)).map(item=>({...item,title:item.label}))}]}
+    onClick={({key})=>{const item=visibleNavigation.find(page=>page.key===key);if(item){setMobileOpen(false);onNavigate(item.key)}}}/></nav>
   return <Layout className="workspace-shell">
     <Sider className="workspace-sider" theme="light" width={medium?198:222} collapsedWidth={66} collapsed={narrow} trigger={null}>
       <div className="workspace-brand" aria-label={appName}><span className="workspace-mark" aria-hidden="true">{brandMark}</span><span className="workspace-name">{appName}</span></div>
