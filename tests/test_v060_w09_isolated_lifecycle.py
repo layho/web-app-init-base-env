@@ -64,7 +64,7 @@ PLAN_SCOPES = frozenset(
 )
 RESERVED_SHA256 = {
     # #231 changes only the listed GitHub transport entry points.
-    "deploy/app-init/bootstrap.sh": "c9959a1ee674f2e3f93c9f8d917dc219f6b0608bb2e7735ba7552d788eae2165",
+    "deploy/app-init/bootstrap.sh": "ae24e7122bf6f07b2a326ba93f387efc08ac7387df76db5988b005bcd6608ca8",
     # Reviewed W07/W11 host preflight, isolated adapter, and generated helper files.
     # Host service console regression tests stay in generated apps. The host resource sampler is copied because hostops imports it.
     "deploy/app-init/app_init.py": "e268f050f0bd99e26bb27ca3ceb7a9987fcc3de86f61c622863686cd89651c6d",

@@ -33,7 +33,9 @@ if [[ "$gitea_mode" == 1 ]]; then
     for token_file in "$HOME/.config/v080-gitea/token" "$HOME/.config/gitea/token" "$HOME/.config/app-init/gitea-token"; do
       if [[ -f "$token_file" && -r "$token_file" ]]; then
         gitea_token="$(tr -d '\r\n' <"$token_file")"
-        [[ "$gitea_token" =~ ^[A-Za-z0-9_-]{20,300}$ ]] && break
+        if [[ ${#gitea_token} -ge 20 && ${#gitea_token} -le 300 && "$gitea_token" =~ ^[A-Za-z0-9_-]+$ ]]; then
+          break
+        fi
         gitea_token=""
       fi
     done
