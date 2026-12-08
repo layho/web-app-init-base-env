@@ -290,7 +290,7 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | No
             "pr_number": None, "pr_numbers": [p["number"] for p in linked],
             "prs": [pr_detail(p) for p in linked],
             "owner": (task.get("owner") if task.get("owner") not in (None, "", "未指定")
-                      else (active[0].get("owner") if active else None) or executor_agent or "未指定"),
+                      else executor_agent or "未指定"),
             "executor_agent": executor_agent, "executor_state": executor_state,
             "delivery_status": stage,
             "test_failures": test_failures(active),
