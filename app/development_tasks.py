@@ -211,6 +211,11 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
     repo = tracking.get("repository") if isinstance(tracking, dict) else None
     if isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         for n in missing:
+            referencing = [p for p in prs if n in pr_linked_issues(p)]
+            if referencing and all(p.get("merge_state") == "closed" for p in referencing):
+                # A closed historical attempt must not leave a phantom task
+                # behind after its Issue is intentionally removed.
+                continue
             real_issues.append({"number": n, "title": "关联 Issue 待同步",
                 "url": _issue_url(repo, n), "owner": "待同步",
                 "status": "待同步", "issue_missing": True, "completed_steps": 0,

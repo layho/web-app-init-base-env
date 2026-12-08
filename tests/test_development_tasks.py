@@ -329,6 +329,16 @@ def test_missing_issue_is_visible_and_not_misrepresented_as_independent_pr():
     assert rows[0]["delivery_status"] == "关联 Issue 待同步"
 
 
+def test_removed_issue_referenced_only_by_closed_history_leaves_no_phantom_task():
+    rows = development_tasks.unified_tasks([], {"repository": "owner/repo", "prs": [
+        {"number": 33, "linked_issues": [5], "merge_state": "closed"}]})
+    assert not any(row.get("issue_missing") for row in rows)
+    rows = development_tasks.unified_tasks([], {"repository": "owner/repo", "prs": [
+        {"number": 33, "linked_issues": [5], "merge_state": "closed"},
+        {"number": 34, "linked_issues": [5], "merge_state": "open"}]})
+    assert [row["issue_missing"] for row in rows if row.get("issue_missing")] == [True]
+
+
 def test_token_health_uses_read_queries_and_sanitized_results(monkeypatch):
     from app import release_acceptance
     def request(method, path):
