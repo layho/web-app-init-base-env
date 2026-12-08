@@ -486,3 +486,38 @@ def test_exact_outbox_retry_uses_existing_sender_not_test_runner(tmp_path, monke
     test["failure_report"]={"run_id":run,"failures":[]}
     assert p.retry_failure_delivery(19,H,B)=={"state":"delivered"}
     assert path.is_file()
+
+
+def test_collect_surfaces_gitea_actions_success_as_test_evidence(monkeypatch):
+    repo = "layho/web-app-init-base-env"
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    tree = "e" * 40
+    actions = {"context": "delivery-ci/exact-candidate", "status": "success",
+               "description": f"run=118 job=exact-candidate head={H} base={B} merge={M} tree={tree}",
+               "creator": None, "created_at": "2026-12-08T10:26:00Z"}
+    def github(method, path, data=None):
+        if path.endswith("/branches/preview"):
+            return {"commit": {"sha": B}}
+        if path.endswith("/branches/main"):
+            return {"commit": {"sha": B}}
+        if "/pulls?" in path:
+            return [{"number": 114, "title": "Notification centre", "state": "open",
+                     "base": {"ref": "preview", "sha": B},
+                     "head": {"sha": H, "repo": {"full_name": repo}},
+                     "draft": False, "merged_at": None, "merge_commit_sha": None}]
+        if path.endswith("/pulls/114"):
+            return {"number": 114, "title": "Notification centre", "state": "open",
+                    "base": {"ref": "preview", "sha": B},
+                    "head": {"sha": H, "repo": {"full_name": repo}},
+                    "draft": False, "merged_at": None, "merge_commit_sha": None,
+                    "mergeable": True, "mergeable_state": "clean",
+                    "user": {"login": "basepreview-agent"}, "body": ""}
+        if "/compare/" in path:
+            return {"total_commits": 1}
+        if path.endswith("/statuses?per_page=100"):
+            return [actions]
+        raise AssertionError(path)
+    rows = p.collect(github, repo, "preview")
+    assert rows[0]["test"]["state"] == "success"
+    assert rows[0]["test"]["tested_merge"] == M

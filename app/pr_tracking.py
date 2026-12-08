@@ -707,7 +707,13 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
             exact_statuses = [item for item in statuses
                               if item.get("context") == CONTEXT
                               and STATUS.fullmatch(item.get("description") or "")]
-        test = evidence(exact_statuses, base) if valid_sha(base) else {"state": "unknown"}
+        # Gitea Actions writes its delivery-ci/exact-candidate receipt with a
+        # structured description, not the legacy macmini/isolated-tests-v1
+        # context. Pass all statuses to the forge-aware evidence projector so
+        # a real Actions success is not hidden behind "waiting for receipt".
+        from app import release_acceptance
+        test_statuses = statuses if release_acceptance.forge_provider() == "gitea" else exact_statuses
+        test = evidence(test_statuses, base) if valid_sha(base) else {"state": "unknown"}
         if pr.get("state") == "open":
             test["progress"] = advisory_progress(statuses,base,pr.get("merge_commit_sha"),test,owner)
             test["receipt_diagnostic"] = receipt_diagnostic(statuses, base, pr.get("merge_commit_sha"), owner)
