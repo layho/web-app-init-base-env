@@ -715,8 +715,10 @@ def checked(db, principal, job, generation, token, head):
 
 def pending_checks(db, principal):
     rows = db.execute(
-        """SELECT e.id, e.task, c.head AS checked_head FROM execution_checks c
+        """SELECT e.id, e.task, c.head AS checked_head, event.document AS event_document
+           FROM execution_checks c
            JOIN executions e ON e.id=c.execution
+           JOIN events event ON event.sequence=e.source_sequence
            JOIN projects p ON p.id=e.project
            WHERE e.project=? AND e.environment=? AND c.delivered=0
            AND NOT EXISTS (
@@ -730,7 +732,24 @@ def pending_checks(db, principal):
            )
            ORDER BY e.id LIMIT 50""", (principal.project, principal.environment),
     ).fetchall()
-    return {"jobs": [dict(row) for row in rows]}
+    jobs = []
+    for row in rows:
+        title = None
+        try:
+            document = json.loads(row["event_document"])
+            payload = document.get("payload") if isinstance(document, dict) else None
+            candidate = payload.get("title") if isinstance(payload, dict) else None
+            if (isinstance(candidate, str) and 1 <= len(candidate.strip()) <= 200
+                    and not any(ord(char) < 32 or ord(char) == 127 for char in candidate.strip())
+                    and not candidate.strip().startswith("[APP-FEEDBACK ")):
+                title = candidate.strip()
+        except (ValueError, TypeError):
+            title = None
+        job = {"id": row["id"], "task": row["task"], "checked_head": row["checked_head"]}
+        if title is not None:
+            job["title"] = title
+        jobs.append(job)
+    return {"jobs": jobs}
 
 
 

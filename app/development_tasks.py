@@ -59,7 +59,10 @@ def parse_issue(issue: dict, repository: str, comments: list[dict] | None = None
         "claimed_at": claimed_at, "development_started_at": started_at,
         "agent": claim, "github_actor": receipt["developer_actor"],
         "feedback_progress": receipt,
-        "origin": "feedback" if issue.get("title", "").startswith("[APP-FEEDBACK #") else "issue",
+        "origin": "feedback" if (
+            issue.get("title", "").startswith("[APP-FEEDBACK #")
+            or ("Internal feedback ID:" in body and body.startswith("Source: "))
+        ) else "issue",
         "number": number,
         "title": issue["title"],
         "url": _issue_url(repository, number),

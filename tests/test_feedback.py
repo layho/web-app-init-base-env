@@ -369,3 +369,35 @@ def test_draft_is_editable_and_never_synced_until_submit(client, monkeypatch):
     assert sync_feedback.main() == 0
     assert calls == ["GET","POST"]
     assert client.get("/api/v1/feedback").json()[0]["github_issue_number"] == 99
+
+
+def test_feedback_task_name_version_and_markdown_are_persisted(client):
+    from app import feedback_tasks
+    origin = {"Origin": "https://app.example.com"}
+    login = client.post("/api/login", json={"username": "admin", "password": "secure-password-for-tests-123"}, headers=origin)
+    headers = {**origin, "X-CSRF-Token": login.json()["csrf_token"]}
+    payload = {"category": "suggestion", "message": "# 标题\n\n**加粗** 与 - 列表",
+               "task_name": "可识别的任务名称", "version_enabled": True}
+    created = client.post("/api/v1/feedback", json=payload, headers=headers)
+    assert created.status_code == 200
+    rows = client.get("/api/v1/feedback").json()
+    row = next(item for item in rows if item["id"] == created.json()["id"])
+    assert row["task_name"] == "可识别的任务名称"
+    assert row["version"] == feedback_tasks.next_version()
+    assert row["version_enabled"] is True
+    assert row["message"].startswith("# 标题")
+
+    draft = client.post("/api/v1/feedback/drafts", headers=headers,
+                        json={"category": "suggestion", "message": "", "task_name": "草稿任务", "version_enabled": False})
+    assert draft.status_code == 200
+    draft_id = draft.json()["id"]
+    edited = client.put(f"/api/v1/feedback/drafts/{draft_id}", headers=headers,
+                        json={"category": "suggestion", "message": "草稿正文", "task_name": "草稿任务改名", "version_enabled": True})
+    assert edited.status_code == 200
+    submitted = client.post(f"/api/v1/feedback/drafts/{draft_id}/submit", headers=headers,
+                            json={"category": "suggestion", "message": "草稿正文最终内容", "task_name": "草稿任务改名", "version_enabled": True})
+    assert submitted.status_code == 200
+    rows = client.get("/api/v1/feedback").json()
+    row = next(item for item in rows if item["id"] == draft_id)
+    assert row["task_name"] == "草稿任务改名"
+    assert row["version"] == feedback_tasks.next_version()

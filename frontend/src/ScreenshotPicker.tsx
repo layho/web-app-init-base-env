@@ -1,6 +1,6 @@
 import {useState} from 'react'
 import {Alert, Button, Image, Space, Typography, Upload} from 'antd'
-export function ScreenshotPicker({value,onChange,disabled=false}:{value:string[];onChange:(v:string[])=>void;disabled?:boolean}){
+export function ScreenshotPicker({value=[],onChange=()=>undefined,disabled=false}:{value?:string[];onChange?:(v:string[])=>void;disabled?:boolean}){
   const [error,setError]=useState('')
   const [reading,setReading]=useState(false)
   async function add(files:File[]){

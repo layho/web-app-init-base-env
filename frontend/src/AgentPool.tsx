@@ -26,7 +26,7 @@ export type ApplicationAgentApi = {
   act: (change: ProjectAction) => Promise<unknown>
 }
 const environments = ['preview', 'main', 'standalone'].map(value => ({value}))
-const sourceKinds = ['gitea', 'github', 'feedback', 'custom'].map(value => ({value, label: {gitea:'Gitea', github:'GitHub', feedback:'反馈', custom:'自定义'}[value]}))
+const sourceKinds = ['gitea', 'github', 'feedback', 'custom'].map(value => ({value, label: {gitea:'Gitea', github:'Gitea（旧来源）', feedback:'反馈', custom:'自定义'}[value]}))
 const protectedApplication = (row: {project: string; repository?: string}) =>
   row.project === 'base' || row.repository === 'layho/web-app-init-base-env' || row.project.toLowerCase().includes('panel')
 const commandLabels: Record<string, string> = {

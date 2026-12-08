@@ -146,7 +146,7 @@ test('feature marks separate gitea pulls, historical github pulls and deferred i
     {pr: null, title: 'plain commit', source: 'unlinked'},
   ]})
   const html = renderToStaticMarkup(createElement(ReleasePage, {data, loading: false}))
-  assert.match(html, /历史 GitHub PR #12/)
+  assert.match(html, /历史 PR #12/)
   assert.match(html, /href="http:\/\/127\.0\.0\.1:3000\/layho\/web-app-init-base-env\/pulls\/49"/)
   assert.match(html, />PR #49</)
   assert.doesNotMatch(html, /evil\.example/)

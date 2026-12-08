@@ -15,12 +15,12 @@ export function parseExpanded(value:unknown):string[]{
 // Title labels are not authoritative release assignments.
 export function versionLabel(title:string):string{
   const match=/^\s*\[V(\d+\.\d+\.\d+)\]/i.exec(title)
-  return match?'V'+match[1]:'未标注版本'
+  return match?'V'+match[1]:'临时任务'
 }
 export function compareVersions(a:string,b:string):number{
   if(a===b)return 0
-  if(a==='未标注版本')return 1
-  if(b==='未标注版本')return -1
+  if(a==='临时任务')return 1
+  if(b==='临时任务')return -1
   const av=a.slice(1).split('.').map(Number),bv=b.slice(1).split('.').map(Number)
   return bv[0]-av[0]||bv[1]-av[1]||bv[2]-av[2]
 }

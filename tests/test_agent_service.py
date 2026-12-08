@@ -492,7 +492,8 @@ def test_checked_worker_scopes_mac_ci_handoff_to_actual_committed_head(service, 
     call("execution/grant", project="checked", environment="preview", agent="codex", enabled=True)
     call("source", project="checked", source="issues", kind="github", location="example/checked",
          scope="ready", environment="preview")
-    source = call("events", token=app, source="issues", external_id="7", event_id="opened", payload={})
+    source = call("events", token=app, source="issues", external_id="7", event_id="opened",
+                  payload={"title": "[V0.8.1] 可识别的任务名称"})
     call("execution/request", token=app, sequence=source["sequence"])
     branch = task_branch(source["task"])
     checkout = tmp_path / "checked" / "preview" / source["task"]
@@ -515,7 +516,8 @@ def test_checked_worker_scopes_mac_ci_handoff_to_actual_committed_head(service, 
     )
     head = git(checkout, "rev-parse", "HEAD")
     assert call("execution/checked", token=app)["jobs"] == [
-        {"id": outcome["execution"], "task": source["task"], "checked_head": head}
+        {"id": outcome["execution"], "task": source["task"], "checked_head": head,
+         "title": "[V0.8.1] 可识别的任务名称"}
     ]
     exact = dict(pr=7, head=head, base="b" * 40, merge="c" * 40, tree="d" * 40)
     with pytest.raises(RequestError, match="scoped local check"):
