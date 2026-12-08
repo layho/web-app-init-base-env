@@ -45,8 +45,14 @@ def git(path, *args, github_login=False):
     if args[0] in {"clone", "fetch", "ls-remote", "push"}:
         if _forge_provider() == "gitea":
             # Local Gitea is reached directly; GitHub proxy/SSH transports do
-            # not apply to a LAN/Loopback forge.
+            # not apply to a LAN/Loopback forge. The one-shot credential helper
+            # keeps the token out of the remote URL and repository config.
             env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+            if env.get("APP_FORGE_TOKEN"):
+                command += [
+                    "-c", "credential.helper=",
+                    "-c", "credential.helper=!f() { echo username=x-access-token; echo password=${APP_FORGE_TOKEN}; }; f",
+                ]
         else:
             env = github_environment()
             command += ["-c", "http.version=HTTP/1.1", "-c", "http.proxy=" + github_proxy_url()]
