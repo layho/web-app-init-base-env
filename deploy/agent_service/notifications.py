@@ -278,9 +278,8 @@ def save_settings(db, project, environment, *, default_recipients=None, recipien
 
 
 def _minutes_in_zone(stamp, zone_name):
-    zone_name = zone_name or DEFAULT_TIMEZONE
     try:
-        if ZoneInfo is not None:
+        if zone_name and ZoneInfo is not None:
             zone = ZoneInfo(zone_name)
             dt = datetime.fromtimestamp(stamp, zone)
             return dt.hour * 60 + dt.minute, dt.weekday(), dt
@@ -320,6 +319,10 @@ def enabled(db, project, environment, event, now=None):
     if not row["enabled"]:
         return False
     settings = settings_for(db, project, environment)
+    if _settings_row(db, project, environment) is None:
+        # No explicit project settings: quiet hours keep the legacy host-local
+        # semantics. The UI still offers Asia/Shanghai as the editable default.
+        settings = {**settings, "timezone": None}
     severity = severity_of(event)
     level = SEVERITY_LEVEL.get(severity, "normal")
     if level == "normal" and not settings["severity_normal"]:
