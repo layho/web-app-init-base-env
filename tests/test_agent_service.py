@@ -677,7 +677,7 @@ def test_expired_worker_is_reclaimed_only_after_inherited_guard_released(service
     finally:
         child.terminate()
         child.wait(timeout=3)
-    replacement = ipc(socket, "/v1/execution/claim", token=tokens["backup"], data={})["assignment"]
+    replacement = ipc(socket, "/v1/execution/claim", token=tokens["first"], data={})["assignment"]
     assert replacement["guard"] == guard
     assert replacement["recovered_from"] == "executor_interrupted"
     assert replacement["generation"] == original["generation"] + 1
@@ -815,6 +815,64 @@ def test_pending_followup_uses_backup_when_original_agent_is_unavailable(service
     assert assigned["id"] == instruction["execution"]
     assert assigned["recovered_from"] == "preferred_agent_unavailable"
     assert assigned["session"] is None
+
+
+def test_scheduling_priority_order_and_policy_persistence(service):
+    call, provision, process, start, socket, _ = service
+    binding = {"project": "scheduling", "environment": "preview"}
+    app = provision("scheduling", "preview", "example/scheduling")
+    call("source", **binding, source="issues", kind="github", location="example/scheduling", scope="ready")
+    call("resources", concurrency=3)
+    tokens = {}
+    for account in ("deepseek-acct", "grok-acct", "codex-acct"):
+        call("resources", account=account, concurrency=1)
+    for name, account in (("deepseek", "deepseek-acct"), ("grok", "grok-acct"), ("codex", "codex-acct")):
+        call("resources", agent=name, vendor="codex", account=account, model=None, effort=None, enabled=True)
+        tokens[name] = call("execution/credential", agent=name, enabled=True)["token"]
+        call("execution/grant", **binding, agent=name, enabled=True)
+    # Executors poll before work arrives; presence is what makes them schedulable.
+    for name in ("deepseek", "grok", "codex"):
+        assert ipc(socket, "/v1/execution/claim", token=tokens[name], data={})["assignment"] is None
+    event = call("events", token=app, source="issues", external_id="1", event_id="open",
+                 payload={"title": "优先级任务"})
+    call("execution/request", token=app, sequence=event["sequence"])
+    assert ipc(socket, "/v1/execution/claim", token=tokens["codex"], data={}) == {
+        "assignment": None, "reason": "priority_wait"}
+    assert ipc(socket, "/v1/execution/claim", token=tokens["grok"], data={}) == {
+        "assignment": None, "reason": "priority_wait"}
+    first = ipc(socket, "/v1/execution/claim", token=tokens["deepseek"], data={})["assignment"]
+    assert first["task"] == event["task"]
+    fence = {key: first[key] for key in ("id", "generation", "lease")}
+    call("execution/finish", token=tokens["deepseek"], **fence, outcome="completed")
+    call("scheduling", priorities=[{"agent": "codex", "priority": 0},
+                                   {"agent": "grok", "priority": 1},
+                                   {"agent": "deepseek", "priority": 2}],
+         parallel_enabled=False, max_parallel=5)
+    # New top-priority executor polls, then the old top-priority instance must yield.
+    assert ipc(socket, "/v1/execution/claim", token=tokens["codex"], data={})["assignment"] is None
+    event2 = call("events", token=app, source="issues", external_id="2", event_id="open2",
+                  payload={"title": "第二个任务"})
+    call("execution/request", token=app, sequence=event2["sequence"])
+    assert ipc(socket, "/v1/execution/claim", token=tokens["deepseek"], data={}) == {
+        "assignment": None, "reason": "priority_wait"}
+    second = ipc(socket, "/v1/execution/claim", token=tokens["codex"], data={})["assignment"]
+    assert second["task"] == event2["task"]
+    assert ipc(socket, "/v1/execution/claim", token=tokens["grok"], data={}) == {
+        "assignment": None, "reason": "parallel_disabled"}
+    pool = call("pool")
+    codex = next(agent for agent in pool["agents"] if agent["id"] == "codex")
+    assert codex["status"] == "busy"
+    assert codex["current_task_title"] == "第二个任务"
+    assert pool["scheduling"]["max_parallel"] == 5
+    assert pool["scheduling"]["parallel_enabled"] == 0
+    process.terminate()
+    process.wait(timeout=5)
+    start()
+    pool = call("pool")
+    assert {agent["id"]: agent["priority"] for agent in pool["agents"]} == {
+        "codex": 0, "grok": 1, "deepseek": 2}
+    assert pool["scheduling"]["max_parallel"] == 5
+    assert pool["scheduling"]["parallel_enabled"] == 0
 
 
 def test_web_pause_holds_lease_until_worker_stops_then_resumes_with_new_fence(service):
@@ -1447,3 +1505,248 @@ def test_quota_backoff_is_bounded_for_far_future_reset(service):
         until = db.execute(
             "SELECT until_epoch FROM executor_account_cooldowns WHERE account='shared'").fetchone()[0]
     assert until <= now + QUOTA_MAX_BACKOFF_SECONDS + 5
+
+
+def _open_task(call, app, binding, external_id, payload):
+    event = call("events", token=app, source="issues", external_id=external_id,
+                 event_id="event-" + external_id, payload=payload)
+    call("execution/request", token=app, sequence=event["sequence"])
+    return event
+
+
+def _finish(call, token, assignment):
+    fence = {key: assignment[key] for key in ("id", "generation", "lease")}
+    call("execution/finish", token=token, **fence, outcome="completed")
+    return fence
+
+
+def test_dispatch_priority_parallel_quota_dependency_and_queue(service):
+    """Real local Agent Service: priority, parallel work, quota handoff and queueing."""
+    call, provision, process, start, socket, _ = service
+    binding = {"project": "dispatch", "environment": "preview"}
+    app = provision("dispatch", "preview", "example/dispatch")
+    call("source", **binding, source="issues", kind="github", location="example/dispatch", scope="ready")
+    call("resources", concurrency=3)
+    tokens = {}
+    for name in ("deepseek", "grok", "codex", "custom"):
+        call("resources", account=name + "-acct", concurrency=1)
+        call("resources", agent=name, vendor="codex", account=name + "-acct", model=None, effort=None, enabled=True)
+        tokens[name] = call("execution/credential", agent=name, enabled=True)["token"]
+        call("execution/grant", **binding, agent=name, enabled=True)
+        assert ipc(socket, "/v1/execution/claim", token=tokens[name], data={})["assignment"] is None
+    pool = call("pool")
+    assert {row["id"]: row["priority"] for row in pool["agents"]} == {
+        "deepseek": 0, "grok": 1, "codex": 2, "custom": 3}
+    assert all(row["quota_state"] == "unknown" and row["claim_allowed"] is True for row in pool["agents"])
+    assert all(row["status"] != "quota" for row in pool["agents"])
+    call("resources", agent="custom", vendor="codex", account="custom-acct", model=None, effort=None, enabled=False)
+    with pytest.raises(RequestError, match="disabled"):
+        ipc(socket, "/v1/execution/claim", token=tokens["custom"], data={})
+    call("resources", agent="custom", vendor="codex", account="custom-acct", model=None, effort=None, enabled=True)
+    assert ipc(socket, "/v1/execution/claim", token=tokens["custom"], data={})["assignment"] is None
+    with pytest.raises(RequestError, match="out of scope"):
+        call("scheduling", token=app, parallel_enabled=False)
+
+    single = _open_task(call, app, binding, "1", {"title": "单个任务"})
+    assert ipc(socket, "/v1/execution/claim", token=tokens["grok"], data={})["reason"] == "priority_wait"
+    first = ipc(socket, "/v1/execution/claim", token=tokens["deepseek"], data={})["assignment"]
+    assert first["task"] == single["task"]
+    _finish(call, tokens["deepseek"], first)
+
+    left = _open_task(call, app, binding, "2", {"title": "并行甲"})
+    right = _open_task(call, app, binding, "3", {"title": "并行乙"})
+    held = ipc(socket, "/v1/execution/claim", token=tokens["deepseek"], data={})["assignment"]
+    other = ipc(socket, "/v1/execution/claim", token=tokens["grok"], data={})["assignment"]
+    assert {held["task"], other["task"]} == {left["task"], right["task"]}
+    assert held["id"] != other["id"]
+    busy = next(row for row in call("pool")["agents"] if row["id"] == "deepseek")
+    assert busy["status"] == "busy" and busy["claim_allowed"] is False
+    assert busy["current_task_title"] in {"并行甲", "并行乙"}
+    _finish(call, tokens["deepseek"], held)
+    _finish(call, tokens["grok"], other)
+
+    earlier = _open_task(call, app, binding, "4", {"title": "前置任务"})
+    blocked = _open_task(call, app, binding, "5", {"title": "后续任务", "depends_on": ["4"]})
+    leading = ipc(socket, "/v1/execution/claim", token=tokens["deepseek"], data={})["assignment"]
+    assert leading["task"] == earlier["task"]
+    assert ipc(socket, "/v1/execution/claim", token=tokens["grok"], data={})["reason"] == "dependency_wait"
+    _finish(call, tokens["deepseek"], leading)
+    assert ipc(socket, "/v1/execution/claim", token=tokens["grok"], data={})["reason"] == "priority_wait"
+    followed = ipc(socket, "/v1/execution/claim", token=tokens["deepseek"], data={})["assignment"]
+    assert followed["task"] == blocked["task"]
+    _finish(call, tokens["deepseek"], followed)
+
+    shared = {"paths": ["src/app.py"]}
+    conflict_a = _open_task(call, app, binding, "6", {"title": "冲突甲", **shared})
+    conflict_b = _open_task(call, app, binding, "7", {"title": "冲突乙", **shared})
+    owner = ipc(socket, "/v1/execution/claim", token=tokens["deepseek"], data={})["assignment"]
+    assert owner["task"] == conflict_a["task"]
+    assert ipc(socket, "/v1/execution/claim", token=tokens["grok"], data={})["reason"] == "conflict_wait"
+    _finish(call, tokens["deepseek"], owner)
+    assert ipc(socket, "/v1/execution/claim", token=tokens["grok"], data={})["reason"] == "priority_wait"
+    second = ipc(socket, "/v1/execution/claim", token=tokens["deepseek"], data={})["assignment"]
+    assert second["task"] == conflict_b["task"]
+    _finish(call, tokens["deepseek"], second)
+
+    quota_task = _open_task(call, app, binding, "8", {"title": "额度转派"})
+    active = ipc(socket, "/v1/execution/claim", token=tokens["deepseek"], data={})["assignment"]
+    fence = {key: active[key] for key in ("id", "generation", "lease")}
+    session = "33333333-3333-3333-3333-333333333333"
+    call("execution/heartbeat", token=tokens["deepseek"], **fence, session=session)
+    call("execution/quota", token=tokens["deepseek"],
+         windows=[{"used_percent": 100, "window_minutes": 300, "resets_at": int(time.time()) + 3600}])
+    exhausted = next(row for row in call("pool")["agents"] if row["id"] == "deepseek")
+    assert exhausted["quota_state"] == "exhausted" and exhausted["quota_resets_at"]
+    assert exhausted["status"] == "busy"
+    assert call("execution/defer", token=tokens["deepseek"], **fence, reason="provider_quota")["state"] == "pending"
+    cooled = next(row for row in call("pool")["agents"] if row["id"] == "deepseek")
+    assert cooled["status"] == "quota" and cooled["claim_allowed"] is False
+    assert ipc(socket, "/v1/execution/claim", token=tokens["deepseek"], data={})["reason"] == "account_cooldown"
+    taken = ipc(socket, "/v1/execution/claim", token=tokens["grok"], data={})["assignment"]
+    assert taken["id"] == active["id"] and taken["task"] == quota_task["task"]
+    assert taken["recovered_from"] == "provider_quota" and taken["session"] is None
+    assert taken["continuation"]["from_agent"] == "deepseek"
+    assert taken["continuation"]["branch"] == "agent/" + quota_task["task"]
+    assert taken["continuation"]["previous_session"] == session
+    call("execution/quota", token=tokens["deepseek"],
+         windows=[{"used_percent": 10, "window_minutes": 300, "resets_at": int(time.time()) + 3600}])
+    assert ipc(socket, "/v1/execution/claim", token=tokens["deepseek"], data={})["assignment"] is None
+    grok_fence = {key: taken[key] for key in ("id", "generation", "lease")}
+    call("execution/quota", token=tokens["grok"],
+         windows=[{"used_percent": 100, "window_minutes": 300, "resets_at": int(time.time()) + 3600}])
+    assert call("execution/defer", token=tokens["grok"], **grok_fence, reason="provider_quota")["state"] == "pending"
+    inherited = ipc(socket, "/v1/execution/claim", token=tokens["codex"], data={})["assignment"]
+    assert inherited["id"] == active["id"] and inherited["continuation"]["from_agent"] == "grok"
+    assert ipc(socket, "/v1/execution/claim", token=tokens["deepseek"], data={})["assignment"] is None
+    timeline = next(row for row in call("execution/activity", token=app)["executions"] if row["id"] == active["id"])
+    assert [item["stage"] for item in timeline["timeline"]] == [
+        "claimed", "session_opened", "provider_quota", "claimed", "reassigned", "provider_quota", "claimed", "reassigned"]
+    _finish(call, tokens["codex"], inherited)
+    call("execution/quota", token=tokens["grok"],
+         windows=[{"used_percent": 10, "window_minutes": 300, "resets_at": int(time.time()) + 3600}])
+
+    call("scheduling", quota_skip=False)
+    pinned = _open_task(call, app, binding, "10", {"title": "额度不跳过"})
+    pinned_lease = ipc(socket, "/v1/execution/claim", token=tokens["deepseek"], data={})["assignment"]
+    assert pinned_lease["task"] == pinned["task"]
+    pinned_fence = {key: pinned_lease[key] for key in ("id", "generation", "lease")}
+    call("execution/quota", token=tokens["deepseek"],
+         windows=[{"used_percent": 100, "window_minutes": 300, "resets_at": int(time.time()) + 3600}])
+    assert call("execution/defer", token=tokens["deepseek"], **pinned_fence, reason="provider_quota")["state"] == "pending"
+    assert ipc(socket, "/v1/execution/claim", token=tokens["grok"], data={})["assignment"] is None
+    independent = _open_task(call, app, binding, "11", {"title": "额度不阻塞"})
+    moved = ipc(socket, "/v1/execution/claim", token=tokens["grok"], data={})["assignment"]
+    assert moved["task"] == independent["task"]
+    _finish(call, tokens["grok"], moved)
+    call("execution/quota", token=tokens["deepseek"],
+         windows=[{"used_percent": 10, "window_minutes": 300, "resets_at": int(time.time()) + 3600}])
+    released = ipc(socket, "/v1/execution/claim", token=tokens["deepseek"], data={})["assignment"]
+    assert released["id"] == pinned_lease["id"]
+    assert released["recovered_from"] == "provider_quota"
+    _finish(call, tokens["deepseek"], released)
+    call("scheduling", quota_skip=True)
+
+    queued = _open_task(call, app, binding, "9", {"title": "全体不可用"})
+    for name in ("deepseek", "grok", "codex", "custom"):
+        call("execution/quota", token=tokens[name],
+             windows=[{"used_percent": 100, "window_minutes": 300, "resets_at": int(time.time()) + 3600}])
+        assert ipc(socket, "/v1/execution/claim", token=tokens[name], data={})["reason"] == "account_cooldown"
+    waiting = call("execution/activity", token=app)["executions"]
+    assert next(row for row in waiting if row["task"] == queued["task"])["state"] == "pending"
+    call("execution/quota", token=tokens["codex"],
+         windows=[{"used_percent": 5, "window_minutes": 300, "resets_at": int(time.time()) + 3600}])
+    resumed = ipc(socket, "/v1/execution/claim", token=tokens["codex"], data={})["assignment"]
+    assert resumed["task"] == queued["task"]
+    call("scheduling", max_parallel=4, parallel_enabled=True)
+    process.terminate()
+    process.wait(timeout=5)
+    start()
+    restored = call("pool")
+    assert restored["scheduling"]["max_parallel"] == 4
+    assert restored["scheduling"]["parallel_enabled"] == 1
+    assert {row["id"]: row["priority"] for row in restored["agents"]}["custom"] == 3
+    still = next(row for row in call("execution/activity", token=app)["executions"] if row["id"] == resumed["id"])
+    assert still["state"] == "leased" and still["agent"] == "codex"
+    call("execution/quota", token=tokens["deepseek"],
+         windows=[{"used_percent": 5, "window_minutes": 300, "resets_at": int(time.time()) + 3600}])
+    assert ipc(socket, "/v1/execution/claim", token=tokens["deepseek"], data={})["assignment"] is None
+    renewed = {key: resumed[key] for key in ("id", "generation", "lease")}
+    assert "expires" in call("execution/heartbeat", token=tokens["codex"], **renewed, session=None)
+
+
+@pytest.mark.parametrize("service", [True], indirect=True)
+def test_dispatch_restores_session_then_hands_work_to_the_next_agent(service):
+    import sqlite3
+
+    call, provision, _, _, socket, _ = service
+    binding = {"project": "recover", "environment": "preview"}
+    app = provision("recover", "preview", "example/recover")
+    call("source", **binding, source="issues", kind="github", location="example/recover", scope="ready")
+    call("resources", concurrency=3)
+    tokens = {}
+    for name in ("deepseek", "grok"):
+        call("resources", account=name + "-acct", concurrency=1)
+        call("resources", agent=name, vendor="codex", account=name + "-acct", model=None, effort=None, enabled=True)
+        tokens[name] = call("execution/credential", agent=name, enabled=True)["token"]
+        call("execution/grant", **binding, agent=name, enabled=True)
+        ipc(socket, "/v1/execution/claim", token=tokens[name], data={})
+    event = _open_task(call, app, binding, "1", {"title": "中断恢复"})
+    original = ipc(socket, "/v1/execution/claim", token=tokens["deepseek"], data={})["assignment"]
+    fence = {key: original[key] for key in ("id", "generation", "lease")}
+    session = "44444444-4444-4444-4444-444444444444"
+    call("execution/heartbeat", token=tokens["deepseek"], **fence, session=session)
+    call("scheduling", reassign_on_recovery_failure=False)
+    with sqlite3.connect(socket.parent / "state/state.sqlite3") as db:
+        db.execute("UPDATE executions SET expires=1 WHERE id=?", (original["id"],))
+        db.execute("UPDATE executor_presence SET seen=1 WHERE agent='deepseek'")
+    assert ipc(socket, "/v1/execution/claim", token=tokens["grok"], data={})["assignment"] is None
+    held = next(row for row in call("execution/activity", token=app)["executions"] if row["id"] == original["id"])
+    assert held["state"] == "pending" and held["reason"] == "executor_interrupted"
+    restored = ipc(socket, "/v1/execution/claim", token=tokens["deepseek"], data={})["assignment"]
+    assert restored["id"] == original["id"] and restored["session"] == session
+    assert restored["recovered_from"] == "executor_interrupted"
+    assert restored["continuation"]["previous_session"] == session
+    restored_fence = {key: restored[key] for key in ("id", "generation", "lease")}
+    with sqlite3.connect(socket.parent / "state/state.sqlite3") as db:
+        db.execute("UPDATE executions SET expires=1 WHERE id=?", (original["id"],))
+        db.execute("UPDATE executor_presence SET seen=1 WHERE agent='deepseek'")
+    assert ipc(socket, "/v1/execution/claim", token=tokens["grok"], data={})["assignment"] is None
+    call("scheduling", reassign_on_recovery_failure=True)
+    with sqlite3.connect(socket.parent / "state/state.sqlite3") as db:
+        db.execute("UPDATE executor_presence SET seen=1 WHERE agent='deepseek'")
+    takeover = ipc(socket, "/v1/execution/claim", token=tokens["grok"], data={})["assignment"]
+    assert takeover["id"] == original["id"] and takeover["session"] is None
+    assert takeover["recovered_from"] == "executor_interrupted"
+    assert takeover["continuation"]["from_agent"] == "deepseek"
+    assert takeover["continuation"]["branch"] == "agent/" + event["task"]
+    with pytest.raises(RequestError, match="expired"):
+        call("execution/finish", token=tokens["deepseek"], **restored_fence, outcome="completed")
+    follow = _open_task(call, app, binding, "2", {"title": "恢复后的新任务"})
+    fresh = ipc(socket, "/v1/execution/claim", token=tokens["deepseek"], data={})["assignment"]
+    assert fresh["task"] == follow["task"] and fresh["id"] != takeover["id"]
+
+
+def test_concurrent_claims_lease_a_task_once(service):
+    call, provision, _, _, socket, _ = service
+    binding = {"project": "once", "environment": "preview"}
+    app = provision("once", "preview", "example/once")
+    call("source", **binding, source="issues", kind="github", location="example/once", scope="ready")
+    call("resources", concurrency=2)
+    tokens = {}
+    for name in ("deepseek", "grok"):
+        call("resources", account=name + "-acct", concurrency=1)
+        call("resources", agent=name, vendor="codex", account=name + "-acct", model=None, effort=None, enabled=True)
+        tokens[name] = call("execution/credential", agent=name, enabled=True)["token"]
+        call("execution/grant", **binding, agent=name, enabled=True)
+        ipc(socket, "/v1/execution/claim", token=tokens[name], data={})
+    event = _open_task(call, app, binding, "1", {"title": "只领一次"})
+
+    def claim(name):
+        return ipc(socket, "/v1/execution/claim", token=tokens[name], data={})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(claim, ("deepseek", "grok")))
+    assignments = [result["assignment"] for result in results if result.get("assignment")]
+    assert len(assignments) == 1 and assignments[0]["task"] == event["task"]
+    leased = [row for row in call("execution/activity", token=app)["executions"] if row["state"] == "leased"]
+    assert len(leased) == 1 and leased[0]["id"] == assignments[0]["id"]

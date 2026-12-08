@@ -757,7 +757,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
             }}/></> :
             <Alert type="warning" showIcon message="暂无可读取的当前应用执行记录" description="宿主服务安装或隔离试运行成功，不代表本 Web 应用已获授权。未授权的其他项目和全局运行数据不会在此显示。"/>}
         </Space> : null},
-            ...(capabilities?.application_agent === true ? [{key:'project', label:'调度设置', children:activeAgentTab === 'project' ? capabilities?.application_agent === true && <AgentPool key="project" api={{
+            ...(capabilities?.application_agent === true ? [{key:'project', label:'本应用执行', children:activeAgentTab === 'project' ? capabilities?.application_agent === true && <AgentPool key="project" api={{
           project: signal => api('/api/hostops/v1/agent-pool/project', {signal}),
           act: change => api('/api/hostops/v1/agent-pool/project', {method:'POST', body:JSON.stringify(change)}, session.csrf_token),
         }} /> : null}] : []),
