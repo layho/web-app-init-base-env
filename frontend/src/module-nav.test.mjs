@@ -35,3 +35,11 @@ test('the business-module page does not accept a registration or a secret', asyn
   const shell = await readFile(new URL('./WorkspaceShell.tsx', import.meta.url), 'utf8')
   assert.match(shell, /label:collapsed\?null:"业务模块"/)
 })
+
+test('notification POST loads send the session CSRF token', async () => {
+  const source = await readFile(new URL('./NotificationCenter.tsx', import.meta.url), 'utf8')
+  assert.match(source, /await call<MessageRow\[\]>\('\/api\/notifications\/query'/)
+  assert.match(source, /await call<\{ available: boolean; deliveries: DeliveryRow\[\] \}>\('\/api\/notifications\/deliveries'/)
+  assert.doesNotMatch(source, /await api<MessageRow\[\]>\('\/api\/notifications\/query'/)
+  assert.doesNotMatch(source, /await api<\{ available: boolean; deliveries: DeliveryRow\[\] \}>\('\/api\/notifications\/deliveries'/)
+})
