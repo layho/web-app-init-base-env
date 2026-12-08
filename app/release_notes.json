@@ -1,5 +1,23 @@
 [
   {
+    "version": "0.8.7",
+    "title": "App-init 自动登记 Agent Service",
+    "summary": "新应用初始化完成后自动签发应用凭据并完成 Agent Service enrollment，基座页面可直接授权实例。",
+    "changes": [
+      "app-init 通过本机 controller 凭据自动 register/credential/enroll 新应用。",
+      "自动写入 .git/agent-service-token（0600）和 BASE_AGENT_* 应用配置。",
+      "登记后自动重启 Web 服务；应用出现在基座“应用授权”，授权按钮不再因待登记而禁用。",
+      "无法读取 controller 凭据时安全降级，不阻断应用初始化。"
+    ],
+    "acceptance_required": true,
+    "acceptance_status": "pending",
+    "validation_steps": [
+      "用 app-init 初始化新应用，确认基座显示“已登记”。",
+      "确认“授权实例”可用并授予 Agent。",
+      "确认无 controller 权限时应用仍可运行。"
+    ]
+  },
+  {
     "version": "0.8.6",
     "title": "修复宿主 Gitea Token 自动发现",
     "summary": "独立入口兼容 macOS bash 3.2 的 Token 自动发现，并在建仓/建服务前给出明确的仓库 owner 与域名冲突校验。",
