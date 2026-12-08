@@ -2,16 +2,20 @@
   {
     "version": "0.8.6",
     "title": "修复宿主 Gitea Token 自动发现",
-    "summary": "独立 app-init 入口在 macOS bash 3.2 下使用不兼容的正则区间，导致已配置的宿主 Token 未被识别。",
+    "summary": "独立入口兼容 macOS bash 3.2 的 Token 自动发现，并在建仓/建服务前给出明确的仓库 owner 与域名冲突校验。",
     "changes": [
       "bootstrap 改为长度检查 + 字符集校验，兼容 macOS bash 3.2。",
-      "已配置 ~/.config/v080-gitea/token 时不再提示输入 Token。"
+      "已配置 ~/.config/v080-gitea/token 时不再提示输入 Token。",
+      "仓库 owner 拼写错误/不存在时给出可读错误，不再抛裸 HTTP 404。",
+      "域名已映射到其他应用时在创建仓库/服务之前失败，避免半初始化。"
     ],
     "acceptance_required": true,
     "acceptance_status": "pending",
     "validation_steps": [
-      "运行 ~/bin/app-init --gitea，确认直接进入仓库/域名输入，不询问 Token。",
-      "完成一次新应用初始化并验证登录/反馈。"
+      "运行 ~/bin/app-init --gitea，确认不询问 Token。",
+      "输入不存在的 owner，确认提示 owner 不存在而非 HTTP 404。",
+      "输入已占用域名，确认在建仓前提示冲突。",
+      "用正确的新仓库/新域名完成初始化。"
     ],
     "validation_note": "Token 文件仍需当前用户所有且权限 600。"
   },
