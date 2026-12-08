@@ -84,12 +84,30 @@ HOST_ROUTES = {
     ("POST", "/v1/hosts/reconcile"): ("controller", hosts.reconcile, ()),
     ("GET", "/v1/macci/results"): ("application", macci.pending, ()),
     ("GET", "/v1/notifications"): ("application", notifications.list_messages, ()),
+    ("POST", "/v1/notifications/query"): ("application", notifications.query_messages, None),
+    ("GET", "/v1/notifications/stats"): ("application", notifications.stats_endpoint, ()),
+    ("POST", "/v1/notifications/detail"): ("application", notifications.message_detail, ("sequence",)),
     ("GET", "/v1/notifications/channels"): ("application", notify_channels.status, ()),
+    ("GET", "/v1/notifications/channels/list"): ("application", notify_channels.list_channels, ()),
     ("PUT", "/v1/notifications/channels"): ("application", notify_channels.register, ("channel", "name", "config", "enabled")),
+    ("PUT", "/v1/notifications/channels/instance"): ("application", notify_channels.register_instance_endpoint, None),
     ("POST", "/v1/notifications/channels/test"): ("application", notify_channels.test_send, ("channel",)),
+    ("POST", "/v1/notifications/channels/test-instance"): ("application", notify_channels.test_instance_endpoint, None),
+    ("POST", "/v1/notifications/channels/delete"): ("application", notify_channels.delete_channel, ("id",)),
+    ("POST", "/v1/notifications/channels/references"): ("application", notify_channels.channel_references, ("id",)),
     ("POST", "/v1/notifications/read"): ("application", notifications.mark_read, ("sequence",)),
+    ("POST", "/v1/notifications/read-all"): ("application", notifications.mark_all_read, ()),
+    ("POST", "/v1/notifications/archive"): ("application", notifications.archive_endpoint, None),
+    ("POST", "/v1/notifications/clear"): ("application", notifications.clear_endpoint, None),
     ("GET", "/v1/notifications/subscriptions"): ("application", notifications.list_subscriptions, ()),
     ("PUT", "/v1/notifications/subscriptions"): ("application", notifications.set_subscription, ("event", "enabled", "quiet_start", "quiet_end", "digest", "digest_hour")),
+    ("PUT", "/v1/notifications/subscriptions/rule"): ("application", notifications.put_subscription_rule, None),
+    ("POST", "/v1/notifications/subscriptions/delete"): ("application", notifications.delete_subscription, ("event",)),
+    ("POST", "/v1/notifications/subscriptions/reset"): ("application", notifications.reset_subscriptions, ()),
+    ("GET", "/v1/notifications/settings"): ("application", notifications.settings_endpoint, ()),
+    ("PUT", "/v1/notifications/settings"): ("application", notifications.put_settings, None),
+    ("POST", "/v1/notifications/deliveries"): ("application", notify_channels.deliveries_endpoint, None),
+    ("POST", "/v1/notifications/deliveries/retry"): ("application", notify_channels.retry_delivery, ("sequence",)),
     ("GET", "/v1/delivery/status"): ("application", macci.delivery_status, ()),
     ("POST", "/v1/delivery/accept"): ("application", macci.accept_delivery, ("merge",)),
     ("POST", "/v1/delivery/report"): ("application", macci.report_delivery, ("merge", "state")),
@@ -153,18 +171,24 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         self.run_request()
 
+    def _read_body(self):
+        if self.command not in {"POST", "PUT"}:
+            return {}
+        lengths = self.headers.get_all("Content-Length", [])
+        if (len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal()
+                or len(lengths[0]) > 6 or self.headers.get("Transfer-Encoding") is not None):
+            raise ServiceError(400, "invalid Content-Length")
+        size = int(lengths[0])
+        if size > MAX_BODY:
+            raise ServiceError(413, "request too large")
+        try:
+            return json.loads(self.rfile.read(size), parse_constant=self.invalid_constant)
+        except (ValueError, RecursionError):
+            raise ServiceError(400, "invalid JSON body") from None
+
     def run_request(self):
         try:
-            body = {}
-            if self.command in {"POST", "PUT"}:
-                lengths = self.headers.get_all("Content-Length", [])
-                if (len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal()
-                        or len(lengths[0]) > 6 or self.headers.get("Transfer-Encoding") is not None):
-                    raise ServiceError(400, "invalid Content-Length")
-                size = int(lengths[0])
-                if size > MAX_BODY:
-                    raise ServiceError(413, "request too large")
-                body = json.loads(self.rfile.read(size), parse_constant=self.invalid_constant)
+            body = self._read_body()
             authorization = self.headers.get("Authorization", "")
             token = authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else None
             result = dispatch(self.server.store, self.command, self.path, token, body,
@@ -172,8 +196,10 @@ class Handler(BaseHTTPRequestHandler):
             status = 200
         except ServiceError as error:
             status, result = error.status, {"error": str(error)}
-        except (ValueError, RecursionError):
-            status, result = 400, {"error": "invalid JSON body"}
+        except notify_channels.ChannelError as error:
+            status, result = 400, {"error": str(error)}
+        except ValueError as error:
+            status, result = 400, {"error": str(error)}
         except TimeoutError:
             status, result = 408, {"error": "request timed out"}
         except Exception as unexpected:
