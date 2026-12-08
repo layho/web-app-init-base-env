@@ -521,3 +521,39 @@ def test_collect_surfaces_gitea_actions_success_as_test_evidence(monkeypatch):
     rows = p.collect(github, repo, "preview")
     assert rows[0]["test"]["state"] == "success"
     assert rows[0]["test"]["tested_merge"] == M
+
+
+def test_collect_keeps_delivered_success_when_receipt_base_advanced(monkeypatch):
+    repo = "layho/web-app-init-base-env"
+    latest = "d" * 40
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    actions = {"context": "delivery-ci/exact-candidate", "status": "success",
+               "description": f"run=118 job=exact-candidate head={H} base={B} merge={M} tree={'e' * 40}",
+               "creator": None, "created_at": "2026-12-08T10:26:00Z"}
+    def github(method, path, data=None):
+        if path.endswith("/branches/preview"):
+            return {"commit": {"sha": latest}}
+        if path.endswith("/branches/main"):
+            return {"commit": {"sha": latest}}
+        if "/pulls?" in path:
+            return [{"number": 114, "title": "Notification centre", "state": "open",
+                     "base": {"ref": "preview", "sha": latest},
+                     "head": {"sha": H, "repo": {"full_name": repo}},
+                     "draft": False, "merged_at": None, "merge_commit_sha": None}]
+        if path.endswith("/pulls/114"):
+            return {"number": 114, "title": "Notification centre", "state": "open",
+                    "base": {"ref": "preview", "sha": latest},
+                    "head": {"sha": H, "repo": {"full_name": repo}},
+                    "draft": False, "merged_at": None, "merge_commit_sha": None,
+                    "mergeable": True, "mergeable_state": "clean",
+                    "user": {"login": "basepreview-agent"}, "body": ""}
+        if "/compare/" in path:
+            return {"total_commits": 0, "status": "behind"}
+        if path.endswith("/statuses?per_page=100"):
+            return [actions]
+        raise AssertionError(path)
+    rows = p.collect(github, repo, "preview")
+    assert rows[0]["delivered_preview"] is True
+    assert rows[0]["test"]["state"] == "success"
+    assert rows[0]["test"].get("delivery_evidence") is True
