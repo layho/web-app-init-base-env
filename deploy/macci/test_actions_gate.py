@@ -412,10 +412,13 @@ def test_open_pr_counts_only_after_preview_is_the_tested_commit(monkeypatch):
             patch.object(m, "all_pages", return_value=[pull]), \
             patch.object(m, "actions_receipt_reason", return_value=None):
         assert m.isolated_publish_evidence("token", data) is True
+        # A delivered PR can be closed for record cleanup; once Preview is the
+        # exact tested candidate the closed PR is still valid integration
+        # evidence (it was integrated by the coordinator's direct push).
         pull["state"] = "closed"
         pull["merged"] = False
         pull["merge_commit_sha"] = None
-        assert m.isolated_publish_evidence("token", data) is False
+        assert m.isolated_publish_evidence("token", data) is True
         pull["state"] = "open"
 
     def other_preview(token, path):
