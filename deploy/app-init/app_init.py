@@ -632,7 +632,7 @@ def public_request(method, url, *, data=None, headers=None):
         fields = {"Content-Type": "application/json", **(headers or {})}
         need(all("\r" not in v and "\n" not in v for v in fields.values()), "请求头格式异常")
         outgoing.write_text("".join(f"{k}: {v}\n" for k, v in fields.items()))
-        cmd = ["/usr/bin/curl", "--disable", "--silent", "--proto", "=https", "--max-time", "15",
+        cmd = ["/usr/bin/curl", "--disable", "--silent", "--proto", "=https", "--max-time", "30",
                "--noproxy", "*", "--dump-header", str(head), "--header", "@" + str(outgoing),
                "--request", method]
         if data is not None:
@@ -794,7 +794,12 @@ def verify_public(root, domain, sha, username, password, repository):
     try:
         issue = verify_feedback(root, origin, headers, repository)
     finally:
-        public_request("POST", f"{origin}/api/logout", data={}, headers=headers)
+        # Logout is best-effort; a slow first authenticated request must not
+        # turn a fully verified installation into a failed initialization.
+        try:
+            public_request("POST", f"{origin}/api/logout", data={}, headers=headers)
+        except RuntimeError:
+            pass
     print(f"PASS {origin} 登录、会话与运行 SHA {sha}；反馈验收 {issue}", flush=True)
 
 
