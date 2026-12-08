@@ -537,6 +537,15 @@ def check_dependencies(install):
 LAUNCH_DAEMONS = Path("/Library/LaunchDaemons")
 
 
+def run_sudo(args):
+    """Interactive sudo by default; headless tests may provide a password."""
+    password = os.getenv("APP_INIT_SUDO_PASSWORD", "")
+    if password:
+        return subprocess.run(["/usr/bin/sudo", "-S", "-p", "", *args],
+                              input=password + "\n", text=True, check=False)
+    return subprocess.run(["sudo", *args], check=False)
+
+
 def install_job(root, label, args, *, interval=None, keepalive=False, watch=None):
     plist = LAUNCH_DAEMONS / f"{label}.plist"
     payload = {
@@ -570,7 +579,8 @@ def install_job(root, label, args, *, interval=None, keepalive=False, watch=None
         if active.returncode == 0:
             if not write_plist:
                 return
-            subprocess.run(["sudo", "launchctl", "bootout", f"system/{label}"], check=True)
+            installed = run_sudo(["launchctl", "bootout", f"system/{label}"])
+            need(installed.returncode == 0, "无法停止旧服务")
     if write_plist:
         with TemporaryDirectory() as directory:
             temporary = Path(directory) / "job.plist"
