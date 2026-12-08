@@ -96,3 +96,5 @@ test_platform_registry.py 失败。
 
 
 - `deploy/agent_service/executors.py`：可信执行器安装器（仅 root）。`subprocess.run(["/bin/launchctl", ...])` 只对固定 label 执行 bootout/bootstrap；`os.execve` 在 drop 到 `_basecodex` 后以固定 argv 启动 Agent Service executor，不执行 shell、不接受调用方参数。该工具不进入服务运行路径。
+
+- 执行器 hardening（PR #93）：`check_and_commit` 与后置检查脚本均 pin `safe.directory=<task checkout>`；检查脚本位于固定代次目录 `/usr/local/libexec/base-agent/<digest>/check.py`（root 0555），执行器用户可读执行。Grok 执行器使用 `workspace` sandbox profile，避免 `strict` 在 `/var/run/docker.sock` 指向其它用户 home 时拒绝启动；工具白名单/禁 web-search/禁 subagents/MCP deny 保持不变。
