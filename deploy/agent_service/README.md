@@ -101,7 +101,8 @@ W04 项目级队列保持独立。不同应用可共享执行额度，普通待�
 同一宿主可以并行运行多个执行器实例，它们共用同一签名 Agent Service 代次，但各自具有独立的执行器凭据、provider home 和模型 CLI。Agent Service 的额度冷却按 **账户** 生效：当 `codex-main` 的 Codex 账户进入 `provider_quota` 冷却时，待领取的执行会由其他不在冷却中的账户（`deepseek-main` / `grok-main`）自动领取，无需额外调度器。
 
 - `deepseek-main`：使用 Codex CLI 的 Responses provider 连接 DeepSeek（`model=deepseek-v4-pro`，独立 `codex-home`）。Codex 额度探测不适用于 DeepSeek，启动参数带 `--no-quota`；DeepSeek 的 402/429/insufficient balance 错误会被归类为 `provider_quota` 并触发同一账户冷却。
-- `grok-main`：使用 `--vendor grok` 和 Grok CLI 的专用 `GROK_HOME`；Grok 的 rate_limit/quota 错误已归类为 `provider_quota`。
+- `grok-main`：使用 `--vendor grok` 和 Grok CLI 的专用 `GROK_HOME`；Grok 的 rate_limit/quota 错误已归类为 `provider_quota`。Grok 的 `strict` sandbox 在宿主上会解析 `/var/run/docker.sock` 等 runtime socket；当该路径经另一用户（如 Docker Desktop 的 `~/.docker`）解析时会拒绝启动，因此执行器改用 `workspace` profile，并继续通过 `--tools` 白名单、`--disable-web-search`、`--no-subagents` 与禁用 MCP 工具收紧能力；工作区由 Agent Service 隔离。
+- 后置检查脚本放在固定代次目录 `/usr/local/libexec/base-agent/<digest>/check.py`（root 0555），执行器用户只读执行；检查脚本与执行器提交都显式传入 `safe.directory=<task checkout>`，因此任务工作区属主为项目用户时仍能安全提交。
 - 启动器固定当前 Agent Service 代次，代次移动后会 fail-closed 停止；升级运行时后需以 root 重新执行本工具。
 
 安装（root，先按部署要求准备 root-only 凭据与 provider home）：
