@@ -226,6 +226,10 @@ def execute_job(call, job, workspace_root, binary, home, vendor, provider_home, 
                         {"role": "system", "kind": "prompt", "summary": prompt})
         turn = run_turn(binary, checkout, home, provider_home, prompt,
                         model=job["model"], effort=job["effort"], session=job["session"],
+                        # Requirements can span large UI/back-end changes. Keep one
+                        # model turn bounded but long enough that a slow provider
+                        # does not force an unnecessary cross-agent retry.
+                        timeout=3600,
                         provider_proxy=provider_proxy, cancelled=lost, on_session=renew_now, **guard_options)
         call("sessions/checkpoint", {
             **fence, "stage": "turn_started", "summary": "模型回合完成，进入提交核对",
