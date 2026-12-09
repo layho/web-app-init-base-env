@@ -1,5 +1,6 @@
 import React from 'react'
 import { Alert, Card, Descriptions, Space, Tag, Timeline, Typography } from 'antd'
+import { deliveryPhaseText, deliveryPhaseTone } from './delivery-phase'
 
 export type DeliveryStep = { key: string; label: string; state: 'complete' | 'pending' | 'failed' | 'unrecorded'; at: string | null }
 export type Delivery = {
@@ -19,6 +20,7 @@ export type Delivery = {
   evidence: { issue: number | null; pr: number | null; related_prs?: Array<{number: number; head_sha?: string | null; test_state?: string | null; merge_state?: string | null}>; head_sha: string | null; merge_sha: string | null }
   last_verified_at: string | null
   stale: boolean
+  phase_text?: string | null
 }
 const failureLabels: Record<string,string> = {'setup-failed':'环境准备失败','fetch-failed':'拉取失败','context-failed':'构建上下文失败','dependencies-failed':'依赖安装失败','pytest-failed':'后端测试失败','compile-failed':'Python 编译失败','frontend-failed':'前端构建失败','test-failed':'容器测试失败','ref-changed':'分支变更'}
 const date = (input: string | null | undefined) => input
@@ -27,21 +29,17 @@ const date = (input: string | null | undefined) => input
 
 export function FeedbackDelivery({delivery, issueBase}: {delivery?: Delivery; issueBase?: string | null}) {
   if (!delivery) return <Alert type="info" showIcon message="旧版反馈尚未生成交付进度快照，请刷新同步" />
-  const current = delivery.steps.find(step => step.key === delivery.current_stage)
   const owner = delivery.developer_agent ?? (delivery.developer_actor ? '账号: '+delivery.developer_actor : '未取得开发负责人信息')
   const pullKind = issueBase?.startsWith('https://github.com/') ? 'pull' : 'pulls'
   const root = (issueBase || '').replace(/\/issues$/, '')
   const issueHref = (number: number) => issueBase ? `${issueBase}/${number}` : undefined
   const pullHref = (number: number) => root ? `${root}/${pullKind}/${number}` : undefined
   const missingHistory = delivery.steps.filter(step => step.state === 'unrecorded').length
-  const currentState = delivery.current_stage === 'blocked' ? '当前受阻'
-    : delivery.current_stage === 'failed' ? '测试或部署失败'
-    : delivery.current_stage === 'rejected' ? '验收不通过 · 待修复'
-    : current ? '等待：' + current.label : '交付链路已完成'
+  const currentState = deliveryPhaseText(delivery)
   const submissionLabels = {verified: '提交已核验', awaiting_receipt: '等待开发提交回执', awaiting_pr_sync: '已收到提交回执 · 等待 PR 同步', head_mismatch: 'PR HEAD 已变更 · 等待最新交付回执'}
   const diagnostic = delivery.submission_diagnostic
   return <Space direction="vertical" size="middle" style={{width: '100%'}}>
-    <Card size="small" title="反馈交付进度" extra={<Tag color={delivery.current_stage === 'blocked' || delivery.current_stage === 'failed' ? 'error' : 'processing'}>{currentState}</Tag>}>
+    <Card size="small" title="反馈交付进度" extra={<Tag color={deliveryPhaseTone(delivery.current_stage)} style={{whiteSpace:'normal'}}>{currentState}</Tag>}>
       <Typography.Paragraph type="secondary" style={{marginBottom: 12}}>
         只显示有真实证据的进度。测试、合并、部署和验收分别核实，不能互相代替。
       </Typography.Paragraph>

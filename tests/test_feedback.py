@@ -247,6 +247,47 @@ def test_feedback_worker_retries_and_reuses_existing_issue(client, monkeypatch):
     assert calls == ["GET", "POST", "GET", "GET"]
 
 
+def test_closed_issue_does_not_hide_a_failed_delivery_chain(client, monkeypatch):
+    """Issue close is not acceptance, and a failed test stays on the list."""
+    from app import pr_tracking, release_acceptance
+    from app.models import UserFeedback, utcnow
+
+    sha = "a" * 40
+    with sync_feedback.SessionLocal() as db:
+        row = UserFeedback(category="suggestion", message="链路状态应反映失败测试", status="synced",
+                           github_issue_number=167, synced_at=utcnow())
+        db.add(row)
+        db.commit()
+        feedback_id = row.id
+    feedback_progress.save_cache({
+        "167": {"feedback_id": feedback_id, "checked_at": utcnow().isoformat(),
+                "overall_status": "submitted", "developer_pr": 19, "delivered_sha": sha},
+    })
+    monkeypatch.setattr(feedback_queue, "execution_evidence", lambda: {})
+    monkeypatch.setattr(pr_tracking, "enabled", lambda: True)
+    monkeypatch.setattr(pr_tracking, "snapshot", lambda: {"stale": False, "synced_at": "2026-12-09T00:00:00+00:00", "prs": [{
+        "number": 19, "head": sha, "linked_issues": [167],
+        "test": {"state": "failure", "phase": "pytest-failed", "finished_at": "2026-12-09T01:10:00+00:00"},
+        "merge_state": "open", "deployment": {"state": "not_merged"},
+    }]})
+    monkeypatch.setattr(release_acceptance, "forge_provider", lambda: "gitea")
+    monkeypatch.setattr("app.main.gitea_issue_states", lambda numbers: {
+        167: {"state": "closed", "closed_at": "2026-12-09T02:00:00+00:00"},
+    })
+    login = client.post("/api/login", headers={"Origin": "https://app.example.com"}, json={
+        "username": "admin", "password": "secure-password-for-tests-123",
+    })
+    assert login.status_code == 200
+    record = client.get("/api/v1/feedback").json()[0]
+    assert record["overall_status"] == "submitted"
+    assert record["phase_text"] == "测试失败 · 等待修复"
+    assert record["next_trigger_label"] == "等待修复后重新测试"
+    assert record["delivery"]["current_stage"] == "failed"
+    assert record["delivery"]["phase_text"] == record["phase_text"]
+    accepted = next(step for step in record["delivery"]["steps"] if step["key"] == "accepted")
+    assert accepted["state"] == "pending"
+
+
 def test_feedback_developer_reply_refresh_preserves_last_good_state(client, monkeypatch):
     from datetime import timedelta
     from urllib.error import URLError

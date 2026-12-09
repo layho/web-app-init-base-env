@@ -948,7 +948,6 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
         if x.status == "draft":
             feedback["overall_status"] = "draft"
         feedback = feedback_delivery.with_execution(feedback, activity)
-        delivery = feedback_delivery.timeline(feedback, prs)
         extra = {}
         if x.status == "draft":
             extra = {"phase_text": "草稿", "executor_label": "尚未提交",
@@ -971,13 +970,14 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
             observed = issue_states.get(x.github_issue_number) or {}
             state = (activity or {}).get("state")
             agent = (activity or {}).get("agent")
-            if observed.get("state") == "closed":
-                feedback["overall_status"] = "accepted"
-                if isinstance(observed.get("closed_at"), str):
-                    feedback["accepted_at"] = observed["closed_at"]
-                extra = {"phase_text": "已交付，Issue 已关闭",
-                         "executor_label": (f"{agent} · 执行完成" if agent else "已交付"),
-                         "next_trigger_label": "—（已结束）"}
+            if observed.get("state") == "closed" and state not in {"leased", "started", "pending", "claimed"}:
+                # A closed forge issue is not user acceptance. Do not copy
+                # closed_at into accepted_at; that made the list say 已验收.
+                if feedback.get("overall_status") in {None, "", "awaiting_claim", "pending_sync"}:
+                    feedback["overall_status"] = "issue_closed"
+                extra = {"phase_text": "Issue 已关闭 · 尚无验收证据",
+                         "executor_label": (f"{agent} · Issue 已关闭" if agent else "Issue 已关闭"),
+                         "next_trigger_label": "—（Issue 已关闭，不代表已验收）"}
             elif state in ("leased", "started"):
                 feedback["overall_status"] = "in_progress"
                 extra = {"phase_text": "Agent 正在执行",
@@ -998,37 +998,11 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
                 extra = {"phase_text": "待 Agent 领取",
                          "executor_label": "等待 Agent 领取",
                          "next_trigger_label": "Agent poller 约每 60 秒轮询"}
-        delivery = {**delivery, **extra}
-        # Accepted/closed state is observed after the first projection; rerun
-        # the evidence-only timeline so the acceptance stage is not stale.
         delivery = {**feedback_delivery.timeline(feedback, prs), **extra}
+        # Chain evidence replaces the coarse execution hint. Failures win
+        # over "waiting for the next stage", including when the issue is closed.
+        delivery.update(feedback_delivery.chain_surface(delivery))
         steps = {row["key"]: row["state"] for row in delivery.get("steps", [])}
-        if steps.get("published") == "complete" or (
-                steps.get("accepted") == "complete" and "published" not in steps):
-            delivery["next_trigger_label"] = "—（已完成）"
-        elif steps.get("accepted") == "complete":
-            delivery["next_trigger_label"] = "等待正式发布"
-        elif steps.get("deployed") == "complete":
-            delivery["next_trigger_label"] = "等待用户验收"
-        elif steps.get("merged") == "complete":
-            delivery["next_trigger_label"] = "等待部署"
-        elif steps.get("tests") == "complete":
-            delivery["next_trigger_label"] = "等待合并"
-        elif steps.get("pr") == "complete":
-            delivery["next_trigger_label"] = "等待 CI"
-        if steps.get("published") == "complete" or (
-                steps.get("accepted") == "complete" and "published" not in steps):
-            delivery["phase_text"] = "已验收并正式发布"
-        elif steps.get("accepted") == "complete":
-            delivery["phase_text"] = "已验收，等待正式发布"
-        elif steps.get("deployed") == "complete":
-            delivery["phase_text"] = "已部署，等待用户验收"
-        elif steps.get("merged") == "complete":
-            delivery["phase_text"] = "已合并，等待部署"
-        elif steps.get("tests") == "complete":
-            delivery["phase_text"] = "测试通过，等待合并"
-        elif steps.get("pr") == "complete":
-            delivery["phase_text"] = "PR 已提交，等待测试"
         # The feedback table reads the top-level summary fields, not the
         # nested delivery object. Keep them derived from the same evidence.
         if "phase_text" in delivery:
