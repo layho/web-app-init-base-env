@@ -133,3 +133,9 @@ Any other registration failure stays failed.
 `git clone` of one named ref, and the reviewed `install-upgrade-scheduler.py`.
 The installer arguments are built in a list. Preview is selected only after an
 exact-candidate receipt; a missing receipt does not start either command.
+
+`deploy/app-init/app_automation_install.py::write_plist` checks an unchanged
+application LaunchDaemon with a fixed `launchctl print system/<label>` call;
+it only skips rewriting/restarting an identical plist when that app-scoped
+service is active. A missing/inactive service follows the existing bootstrap
+recovery path. No shared service label is queried or restarted by this check.

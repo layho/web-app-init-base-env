@@ -55,6 +55,9 @@ if [[ "$gitea_mode" == 1 ]]; then
     fail "无法从 Gitea 拉取基座 $foundation，请检查 Token 权限。"
   git -C "$work" checkout --quiet --detach FETCH_HEAD
   printf '已拉取基座 %s\n' "$(git -C "$work" rev-parse HEAD)"
+  APP_FORGE_PROVIDER=gitea APP_FORGE_BASE_URL="$gitea_api" APP_FORGE_TOKEN="$gitea_token" \
+    bash "$work/deploy/app-init/app-init" --gitea --host-preflight ||
+    fail '宿主/Gitea/Runner/Agent/Tunnel 预检未通过；未创建应用仓库。请根据上方结构化结果补齐条件后重试。'
   exec env APP_FORGE_PROVIDER=gitea APP_FORGE_BASE_URL="$gitea_api" APP_FORGE_TOKEN="$gitea_token" \
     bash "$work/deploy/app-init/app-init" --gitea "$@"
 fi

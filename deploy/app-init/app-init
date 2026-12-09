@@ -21,12 +21,22 @@ find_python() {
   return 1
 }
 
+has_host_preflight=0
 for argument in "$@"; do
-  if [[ "$argument" == --host-preflight && "$#" -ne 1 ]]; then
-    echo '--host-preflight must run alone' >&2
+  [[ "$argument" == --host-preflight ]] && has_host_preflight=1
+done
+if [[ "$has_host_preflight" == 1 ]]; then
+  valid_preflight=0
+  if [[ "$#" == 1 && "$1" == --host-preflight ]]; then
+    valid_preflight=1
+  elif [[ "$#" == 2 && ( ( "$1" == --host-preflight && "$2" == --gitea ) || ( "$1" == --gitea && "$2" == --host-preflight ) ) ]]; then
+    valid_preflight=1
+  fi
+  if [[ "$valid_preflight" != 1 ]]; then
+    echo '--host-preflight must run alone (except the optional --gitea provider flag)' >&2
     exit 2
   fi
-done
+fi
 if ! python="$(find_python)"; then
   for argument in "$@"; do
     if [[ "$argument" == --install-deps && "$(uname -s)" == Darwin && "$EUID" != 0 ]]; then

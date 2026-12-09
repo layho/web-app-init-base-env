@@ -9,8 +9,8 @@
 | 独立入口 | `deploy/app-init/bootstrap.sh`，保存为 `~/bin/app-init` 使用 |
 | 内部入口 | `deploy/app-init/app-init` → `deploy/app-init/app_init.py` |
 | 应用目录 | `~/Projects/app-init/owner--repo`（旧 `~/Applications/app-init/owner--repo` 兼容） |
-| 应用元数据 | 应用目录下 `.app-init.json`（repository/domain/port/label/title/foundation） |
-| 基座来源 | 独立入口拉取 GitHub `main` 的公开基座 |
+| 应用元数据 | Main checkout 的 `.app-init.json`，含来源 SHA 与 Main/Preview 派生配置 |
+| 基座来源 | 当前 Gitea 正式基座 `main`；旧 GitHub 路径仅兼容 |
 
 CLI 参数（`app-init`）：
 
@@ -29,13 +29,13 @@ CLI 参数（`app-init`）：
 
 - 状态：**部分**。
 - 已实现：启动时打印运行基座 SHA（`git rev-parse HEAD`）；`foundation_provenance` 要求基座 checkout 干净并校验 SHA/版本格式。
-- 待接线：拉取“最新稳定初始化脚本”并校验脚本/基座制品完整性（当前只拉取公开基座 `main`）；对“已正式验收的基座 Main 版本”的集中校验沿用发布与验收机制，不在 app-init 内重复实现。
+- 待接线：入口仍按当前稳定基座 `main` 获取脚本，尚未独立校验下载脚本的制品摘要；正式验收与来源 SHA 仍依赖基座既有机制。
 
 ### 阶段二：宿主机环境预检
 
 - 状态：**部分**。
 - 已实现：`--host-preflight` 读取平台、架构、依赖命令可见性与可用磁盘并输出 JSON；`check_dependencies` 校验 node/npm 版本与 PostgreSQL 工具。
-- 待接线：Gitea 连接、Gitea Actions Runner、Cloudflare Tunnel、公共 Agent Service、公共通知服务、HostOps、代理可用性的自动预检尚未在 app-init 内一站式完成；部分能力由各子系统自身的健康接口提供。
+- Gitea API/Git 仓库读写、Cloudflare 两域名映射冲突、Main/Preview 端口和已存在 app 目录在写入前核对；Runner、Agent Service、Tunnel 健康状态由各自接口核验，不由 app-init 启动或重启共享服务。
 
 ### 阶段三：应用信息输入
 
@@ -75,38 +75,37 @@ CLI 参数（`app-init`）：
 
 ### 阶段八：Gitea 仓库及 CI 初始化
 
-- 状态：**已实现**（单环境；Runner 由宿主统一安装为全局 runner，分支保护仍由宿主策略维护）。
+- 状态：**已实现**（Runner 由宿主统一安装为全局 runner，分支保护仍由宿主策略维护）。
 - 已实现：`_forge_provider` / `_forge_api_base` 依据 `APP_FORGE_PROVIDER`、`APP_FORGE_BASE_URL` 识别 Gitea 传输；`require_github_push` 与 `configure_service_git` 已有 Gitea 分支。
-- 已实现：`--gitea` 自动创建仓库、Gitea API 权限/Issues 校验、HTTPS push、为生成应用注入 `APP_FORGE_*`、公网 HTTPS 登录/反馈同步验证。
+- 已实现：`--gitea` 自动创建仓库、校验 push 权限、Gitea Issues API、HTTPS push、为生成应用注入 `APP_FORGE_*`，并初始化 `main`/`preview` 两个分支。
 - 已实现：生成应用包含 `delivery-ci` exact-candidate 工作流、确定性合并模块与应用质量门；初始化时创建 `preview` 分支。新应用 CI 复用宿主全局 `v080-ci-container`/`v080-ci-offline` runner，不再按仓库单独注册。
-- 已实测：新应用 PR 由 Gitea Actions 生成 `delivery-ci/exact-candidate` 回执，协调器仅合并回执绑定的精确候选并推进 main，updater 完成部署。
+- 应用 PR 由 Gitea Actions 生成 `delivery-ci/exact-candidate` 精确回执；已安装的应用协调器只合并回执绑定的候选，再由对应分支 updater 部署。
 - 不属于 app-init 的宿主职责：runner 进程、容器镜像和 `/ci-exchange` 卷由宿主运维预置；app-init 不创建或升级 runner。
 
 ### 阶段九：双环境初始化
 
-- 状态：**待接线**（双环境自动开通尚未交付；当前可用的是单环境初始化）。
+- 状态：**已接入现有部署路径**（实机证据单独记录）。
 - 已实现：`dual_environment.py` 提供纯计划能力（`derive_pre_domain`、`environment_plan`、`register_plan`、`inventory_existing`、`migration_plan`、`apply_plan` 的 dry-run/journal），`port_reservation.py` 提供原子端口预留；均有专项测试。
-- 当前事实：主 `app-init` 交互流程仍按单环境（track=main）安装；Preview 环境由基座自身的 `deploy/base-preview.sh` 与 Preview 协调器承担。
-- 待接线：把双环境规划接入 app-init 实际开通（独立检出、独立数据库/账号、独立端口、独立 Web 服务、独立会话与凭据、真实迁移与隔离验证）。
+- 主流程分别检出应用仓库 `main`/`preview`，按 Main 端口与 `PORT_GAP` 推导端口对，并调用现有 `deploy()`。每个 checkout 建立独立 `.postgres` cluster、socket、`.env`、launchd label 和 updater 分支环境。
+- 幂等重跑沿用 `.app-init.json` 记录的端口/域名，保留密码和数据；`logs/app-init-progress.json` 记录阶段、结果及 SHA。
 - 管理员初始化遵循已交付的凭据 DB 化设计（`app/admin_credentials.py`，`APP_ADMIN_DB_AUTH` 开关），不重新引入废弃认证路径。
 
 ### 阶段十：宿主机服务安装
 
-- 状态：**已实现**（单环境）。
+- 状态：**已接入现有服务定义**（Main/Preview 分别注册）。
 - `install_job` 写入 `/Library/LaunchDaemons/<label>.plist` 并 `launchctl bootstrap`；`.db` 为 KeepAlive，`.web` 为 KeepAlive，`.updater` 每 300 秒，`.feedback` 每 60 秒。
 - 验证：数据库 `pg_isready`、本机 `/api/version` 运行 SHA、`manage.sh verify`、公网 SHA 与登录，而非仅依据 launchd 注册成功。
 - 服务身份为当前用户，日志在应用目录 `logs/`。
 
 ### 阶段十一：Cloudflare 域名配置
 
-- 状态：**已实现**（单环境主域名）。
+- 状态：**已接入**（Main 与 `pre-` Preview 分别映射）。
 - `map_domain` 只添加当前应用 DNS CNAME 与 Tunnel 回源规则，校验 DNS/回源冲突，不修改其他应用映射。
 - 完成条件：本机健康、DNS 解析、HTTPS 访问、Tunnel 回源、登录、会话保持、Origin 白名单与 CSRF 校验由 `verify_public` 实际走公网验证。
-- Preview 域名（`pre-` 前缀）路由随双环境开通一并接线。
 
 ### 阶段十二：公共 Agent Service 接入与自动化开发运行时
 
-- 状态：**已实现**（单环境；Agent 实例授权仍由应用所有者在基座页面确认）。
+- 状态：**按应用接入**（Agent 实例授权仍由应用所有者在基座页面确认）。
 - `discover_agent_service` 读取已授权宿主授权文件并调用 `deploy/agent_service/enrollment.discover`，返回 `registered`/`unavailable`/`not_configured` 等状态；不复用时不阻断应用。
 - 已实现：应用/Preview 环境注册、专属 Agent 凭据、Gitea 任务来源 `preview-demand` 与标签、来源轮询、每应用 project 桥、每应用精确候选协调器。
 - 已实现：`app_automation_install.py` 安装 `preview-poll.<project>`、`project.<project>`、`app-coordinator.<project>` 三套 LaunchDaemon；项目工作区、Gitea forge 凭据和 git credential helper 均按应用隔离。
@@ -115,7 +114,7 @@ CLI 参数（`app-init`）：
 
 ### 阶段十三：通知服务接入
 
-- 状态：**待接线**。
+- 状态：复用应用已有反馈/通知机制；不能访问时在报告中标明未接入，不得伪造成功。
 - 通知中心（订阅矩阵、渠道、投递状态机）已在基座实现；app-init 对新应用的自动注册与事件接入尚未接线。
 
 ## 3. 派生规则
@@ -123,7 +122,7 @@ CLI 参数（`app-init`）：
 - 应用标识：`com.appinit.<sha256(repo).hexdigest()[:12]>`。
 - 端口候选：`18000 + int(label 末 12 位十六进制) % 8000`；安装时探测空闲端口（上限 28999）。
 - Preview 端口：main 端口 + 1000（`dual_environment.PORT_GAP`）。
-- 数据库名（双环境规划）：`<label>_main` / `<label>_preview`。
+- PostgreSQL：Main/Preview 各自使用 checkout 内独立 `.postgres` cluster 与私有 socket；不共享数据库文件。
 - Preview 域名：`pre-<正式域名>`。
 
 ## 4. 安全不变量
@@ -134,8 +133,8 @@ CLI 参数（`app-init`）：
 - 不要求用户重复创建 Token；不把管理员凭据分发给普通应用或 Agent。
 - 普通候选代码不获得宿主机执行权限与宿主凭据；HostOps 与受保护维护服务沿用现有授权窗口。
 
-## 5. 当前与目标的切换边界
+## 5. 当前交付边界
 
-- 切换前（现行）：GitHub Issues/PR，测试执行由现行 MacCI 承担，旧 MacCI 执行器在切换验证前保留为回滚路径。
-- 切换后（目标，尚未上线）：Gitea Issues/PR，Gitea Actions 为唯一 CI 测试执行机制；协调器、updater、publisher 保持现有实现。
-- app-init 的 Gitea 传输与权限校验代码已就绪，但全量 Gitea 初始化与 Actions 验证需正式切换授权窗口，见 `docs/v080/24-migration-checklist.md` 与 `docs/v080/25-migration-contracts.md`。
+- 本机当前 Gitea 是代码、Actions、Runner 与 Preview 交付权威来源；GitHub 只记录需求和结果。
+- app-init 不安装/升级 Runner，不部署基座 Main，不修改 Grok 管理的公共升级调度器核心。
+- 未完成真实应用、浏览器登录、Gitea 精确回执及运行 SHA 核验的项目不得标为验收通过。

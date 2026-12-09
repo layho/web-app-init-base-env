@@ -63,12 +63,12 @@ PLAN_SCOPES = frozenset(
     }
 )
 RESERVED_SHA256 = {
-    # #231 changes only the listed GitHub transport entry points.
-    "deploy/app-init/bootstrap.sh": "ae24e7122bf6f07b2a326ba93f387efc08ac7387df76db5988b005bcd6608ca8",
+    # #231 transport entry point plus #513 read-only preflight gate.
+    "deploy/app-init/bootstrap.sh": "376adf07e3671ea4f28683b8d00843d9570d400d645c2d043ce9b3292df73847",
     # Reviewed W07/W11 host preflight, isolated adapter, and generated helper files.
     # Host service console regression tests stay in generated apps. The host resource sampler is copied because hostops imports it.
-    # Includes #512's query-module copy list and Preview's W09 path validation.
-    "deploy/app-init/app_init.py": "5311f26ca4b7118cb7a194f78ee0b59a441508fdf9630135065313cbb51b8d04",
+    # Includes #512 query paths and #513's app-scoped initialization/deployment entry point.
+    "deploy/app-init/app_init.py": "d63e3546ac65e350039e5c938bbfa9cb5c7848ca76cb4d421685598c35d7016d",
     "deploy/app-init/upgrade_plan.py": "b68ec6d46dadd6996e82e7e5dabef9496e36569466e5c69c7d92a410ca949dd5",
     "deploy/app-init/upgrade_pr.py": "8549cd04198a6a99234570154c02f0e77bf140ec6fa98d947c51ed72bb1670c5",
     "deploy/app-init/upgrade_scheduler.py": "905d42df50c94b52d33085018ce2c6fe31217af4d861e5c3ec4ab8acb1bde7e2",
