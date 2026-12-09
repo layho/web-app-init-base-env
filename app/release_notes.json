@@ -1,5 +1,16 @@
 [
   {
+    "version": "0.8.9",
+    "title": "#512 Global API performance and acceptance/version consistency",
+    "summary": "#512 Global API performance and acceptance/version consistency",
+    "changes": [
+      "#512 Global API performance and acceptance/version consistency"
+    ],
+    "acceptance_required": true,
+    "acceptance_status": "pending",
+    "validation_steps": []
+  },
+  {
     "version": "0.8.8",
     "title": "新应用自动化开发链路",
     "summary": "app-init 初始化的新应用自动获得任务来源、Agent project 桥、exact-candidate CI 回执、精确候选合并与 updater 部署链路。",
