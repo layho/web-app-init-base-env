@@ -523,8 +523,8 @@ def test_open_pr_counts_only_after_preview_is_the_tested_commit(monkeypatch):
             return commit
         if path == "/branches/delivery-base":
             return {"commit": {"sha": child}}
-        if path == "/compare/" + MERGE + "..." + child:
-            return {"total_commits": 1, "merge_base_commit": {"sha": MERGE}}
+        if path == "/compare/" + child + "..." + MERGE:
+            return {"total_commits": 0, "commits": []}
         raise AssertionError(path)
 
     with patch.object(m, "api", side_effect=later_preview), \
@@ -538,8 +538,8 @@ def test_open_pr_counts_only_after_preview_is_the_tested_commit(monkeypatch):
             return commit
         if path == "/branches/delivery-base":
             return {"commit": {"sha": "f" * 40}}
-        if path == "/compare/" + MERGE + "..." + ("f" * 40):
-            return {"total_commits": 2, "merge_base_commit": {"sha": "b" * 40}}
+        if path == "/compare/" + ("f" * 40) + "..." + MERGE:
+            return {"total_commits": 2, "commits": [{"sha": MERGE}, {"sha": "b" * 40}]}
         raise AssertionError(path)
 
     with patch.object(m, "api", side_effect=other_preview), \
@@ -552,7 +552,7 @@ def test_open_pr_counts_only_after_preview_is_the_tested_commit(monkeypatch):
             return commit
         if path == "/branches/delivery-base":
             return {"commit": {"sha": child}}
-        if path == "/compare/" + MERGE + "..." + child:
+        if path == "/compare/" + child + "..." + MERGE:
             return {"total_commits": 0}
         raise AssertionError(path)
 
@@ -642,6 +642,67 @@ def test_foundation_token_does_not_fall_back_to_github(monkeypatch, tmp_path):
         m.read_token()
     with pytest.raises(ValueError):
         m.api("token", "/pulls/1")
+
+
+def test_gitea_preview_contains_uses_compare_ancestry_shape(monkeypatch):
+    _enable(monkeypatch, preview="delivery-base")
+    paths = []
+
+    def api(token, path):
+        paths.append(path)
+        if path == "/branches/delivery-base":
+            return {"commit": {"sha": BASE}}
+        if path == f"/compare/{BASE}...{HEAD}":
+            return {"total_commits": 0, "commits": []}
+        raise AssertionError(path)
+
+    with patch.object(m, "api", side_effect=api):
+        assert m._preview_contains("token", HEAD) is True
+    assert paths == ["/branches/delivery-base", f"/compare/{BASE}...{HEAD}"]
+
+    def unrelated(token, path):
+        if path == "/branches/delivery-base":
+            return {"commit": {"sha": BASE}}
+        if path == f"/compare/{BASE}...{HEAD}":
+            return {"total_commits": 2, "commits": [{"sha": HEAD}, {"sha": "c" * 40}]}
+        raise AssertionError(path)
+
+    with patch.object(m, "api", side_effect=unrelated):
+        assert m._preview_contains("token", HEAD) is False
+
+    def incomplete(token, path):
+        if path == "/branches/delivery-base":
+            return {"commit": {"sha": BASE}}
+        if path == f"/compare/{BASE}...{HEAD}":
+            return {"total_commits": 0}
+        raise AssertionError(path)
+
+    with patch.object(m, "api", side_effect=incomplete):
+        assert m._preview_contains("token", HEAD) is False
+
+
+def test_integrated_gitea_pr_is_not_authorized_as_a_new_candidate(monkeypatch):
+    _enable(monkeypatch, preview="delivery-base")
+    repo = m.ISOLATED_REPO
+    pull = {"state": "open", "draft": False, "mergeable": True,
+            "user": {"login": m.OWNER}, "number": 14,
+            "base": {"ref": "delivery-base", "sha": BASE, "repo": {"full_name": repo}},
+            "head": {"sha": HEAD, "repo": {"full_name": repo}}}
+
+    def api(token, path):
+        if path == "/pulls/14":
+            return pull
+        if path == "/branches/delivery-base":
+            return {"commit": {"sha": BASE}}
+        if path == f"/compare/{BASE}...{HEAD}":
+            return {"total_commits": 0, "commits": []}
+        raise AssertionError(path)
+
+    with patch.object(m, "api", side_effect=api), \
+            patch.object(m, "_isolated_merge", side_effect=AssertionError("already integrated")), \
+            patch.object(m, "gate_block", return_value=None) as blocked:
+        assert m._isolated_authorization("token", 14) is None
+    blocked.assert_called_once_with(14, "head_already_in_preview")
 
 
 def test_switch_helper_names_the_foundation_binding():

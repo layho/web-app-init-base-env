@@ -656,6 +656,14 @@ def _preview_contains(token, candidate):
     if tip == candidate:
         return True
     try:
+        if gitea_transport():
+            # Gitea's compare response exposes `total_commits` and `commits`,
+            # but not GitHub's `merge_base_commit`. Ask in reverse order: when
+            # candidate is an ancestor of tip, tip...candidate has no commits.
+            compared = api(token, "/compare/" + tip + "..." + candidate)
+            commits = compared.get("commits") if isinstance(compared, dict) else None
+            total = compared.get("total_commits") if isinstance(compared, dict) else None
+            return type(total) is int and total == 0 and isinstance(commits, list) and not commits
         compared = api(token, "/compare/" + candidate + "..." + tip)
     except (OSError, ValueError):
         return False
@@ -812,6 +820,8 @@ def _isolated_authorization(token, number):
     base = branch_commit_sha(api(token, "/branches/" + preview))
     if not valid(base):
         return gate_block(number, "invalid_preview_sha")
+    if _preview_contains(token, head):
+        return gate_block(number, "head_already_in_preview")
     built = _isolated_merge(number, preview, base, head)
     if built is None:
         return gate_block(number, "candidate_parents_mismatch")
