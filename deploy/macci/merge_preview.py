@@ -726,6 +726,83 @@ def _isolated_merge(number, preview, base, head):
         return merge, tree
 
 
+def _candidate_refresh_dir():
+    """One durable claim per pull, head and Preview base. Tests can redirect it."""
+    override = os.getenv("MACCI_CANDIDATE_REFRESH_DIR", "").strip()
+    path = Path(override) if override else ROOT / "candidate-refresh"
+    if not path.is_absolute():
+        raise ValueError("unsafe candidate refresh directory")
+    return path
+
+
+def _claim_candidate_refresh(number, head, base):
+    if type(number) is not int or number <= 0 or not valid(head) or not valid(base):
+        return None
+    folder = _candidate_refresh_dir()
+    if folder.is_symlink():
+        return None
+    folder.mkdir(mode=0o700, exist_ok=True)
+    if folder.is_symlink() or not folder.is_dir():
+        return None
+    os.chmod(folder, 0o700)
+    marker = folder / f"{number}-{head}-{base}"
+    if marker.is_symlink():
+        return None
+    try:
+        fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        return None
+    os.close(fd)
+    return marker
+
+
+def _stale_receipt_run(statuses, head, base):
+    """The newest exact receipt for this head against an older Preview base."""
+    if not isinstance(statuses, list):
+        return None
+    rows = [row for row in statuses if isinstance(row, dict) and row.get("context") == ACTIONS_CONTEXT]
+    if not rows:
+        return None
+    latest = max(rows, key=lambda row: row.get("id") if type(row.get("id")) is int else -1)
+    match = _ACTIONS_DESCRIPTION.fullmatch(latest.get("description") or "")
+    if match is None:
+        return None
+    run_id, recorded_head, recorded_base = match.group(1), match.group(2), match.group(3)
+    if recorded_head != head or recorded_base == base:
+        return None
+    return run_id
+
+
+def _candidate_run_busy(token, head):
+    listing = api(token, "/actions/runs?limit=20")
+    runs = listing.get("workflow_runs") if isinstance(listing, dict) else None
+    if not isinstance(runs, list):
+        return True
+    for run in runs:
+        if not isinstance(run, dict) or run.get("head_sha") != head:
+            continue
+        # A completed run is idle. Any other status may still be retesting this head.
+        if run.get("status") != "completed":
+            return True
+    return False
+
+
+def _maybe_refresh_stale_candidate(token, number, head, base, statuses):
+    """Rerun one workflow after Preview moves. A delivered head is not rerun."""
+    try:
+        run_id = _stale_receipt_run(statuses, head, base)
+        if run_id is None or _preview_contains(token, head) or _candidate_run_busy(token, head):
+            return
+        if _claim_candidate_refresh(number, head, base) is None:
+            return
+        from runner import gitea_api
+        gitea_api(token, ISOLATED_ORIGIN + "/api/v1",
+                  "/repos/" + active_repo() + "/actions/runs/" + run_id + "/rerun", None, "POST")
+    except (OSError, ValueError, RuntimeError):
+        return
+    print(f"PR #{number}: candidate refresh requested", flush=True)
+
+
 def _isolated_authorization(token, number):
     pr = api(token, f"/pulls/{number}")
     if not _isolated_eligible(pr):
@@ -744,6 +821,8 @@ def _isolated_authorization(token, number):
     except (OSError, ValueError, RuntimeError):
         return gate_block(number, "test_status_request_failed")
     reason = actions_receipt_reason(statuses, head, base, merge, tree, token)
+    if reason == "actions_receipt_candidate_mismatch":
+        _maybe_refresh_stale_candidate(token, number, head, base, statuses)
     if reason is not None:
         return gate_block(number, reason)
     if branch_commit_sha(api(token, "/branches/" + preview)) != base:
