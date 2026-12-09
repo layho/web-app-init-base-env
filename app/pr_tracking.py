@@ -839,6 +839,10 @@ def snapshot(data=None):
             local = release_acceptance.local_decision(sha, row.get("head"))
             if local and (not saved or saved.get("decision") != local.get("decision")):
                 saved = local
+            # Preserve an acceptance projected from the accepted Main release
+            # when this older merged PR has no per-PR receipt of its own.
+            if not saved and isinstance(row.get("acceptance"), dict):
+                saved = row["acceptance"]
             row["acceptance"] = saved
         running_event = next((e for e in events if running_sha and e["sha"] == running_sha
                               and e["code"] in {"install_ok", "update_ok"}), None)
