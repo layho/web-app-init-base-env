@@ -262,3 +262,44 @@ def test_scanned_pdf_keeps_a_note_and_huge_text_stays_inside_the_prompt(monkeypa
     assert "卡片" in prompt
     assert len(prompt.encode("utf-8")) <= 32768
     assert len(json.dumps(event["payload"], ensure_ascii=False).encode("utf-8")) <= 30_000
+
+
+def test_poller_parses_documents_without_the_web_module(monkeypatch, tmp_path):
+    """The installed agent has no app.feedback_attachments. Parsing must still work."""
+    import sys
+    from pathlib import Path
+
+    from deploy.agent_service import github
+
+    monkeypatch.setattr(feedback_attachments, "DOC_ROOT", tmp_path / "docs")
+    feedback_attachments.save_documents(18, feedback_attachments.normalize_documents([
+        {"name": "架构.pdf", "content": encode(PDF)},
+        {"name": "原型.html", "content": encode(HTML)},
+    ]))
+    body = sync_feedback.issue_body(type("Entry", (), {
+        "id": 18, "category": "suggestion", "message": "按架构书实现",
+        "task_name": "55 页架构书", "version": "0.8.9",
+    })(), "base.layho.com")
+    web_visible, web_docs = feedback_attachments.split_development_documents(body)
+    agent_visible, agent_docs = github.split_development_documents(body)
+    assert agent_visible == web_visible
+    assert agent_docs == web_docs
+    assert agent_docs[0]["text"] == "Use the card layout"
+    assert "原型卡片" in agent_docs[1]["text"]
+
+    source = Path(github.__file__).read_text(encoding="utf-8")
+    assert "feedback_attachments" not in source
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setitem(sys.modules, "app.feedback_attachments", None)
+    event = event_from_issue("layho/web-app-init-base-env", {"id": "issues", "scope": "preview-demand", "kind": "gitea"}, {
+        "number": 198, "state": "open", "title": "[V0.8.9] 55 页架构书和 HTML",
+        "body": body, "labels": [{"name": "preview-demand"}], "pull_request": None,
+    })
+    assert event["payload"]["documents"] == agent_docs
+    assert "@@@" not in event["payload"]["body"]
+    plain = event_from_issue("layho/web-app-init-base-env", {"id": "issues", "scope": "preview-demand", "kind": "gitea"}, {
+        "number": 7, "state": "open", "title": "no documents", "body": "requirements only",
+        "labels": [{"name": "preview-demand"}], "pull_request": None,
+    })
+    assert "documents" not in plain["payload"]

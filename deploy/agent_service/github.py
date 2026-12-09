@@ -102,6 +102,110 @@ def issue_url(repo, number, kind=None):
     return f"https://github.com/{repo}/issues/{number}"
 
 
+# The installed agent does not ship the web document module, so the poller
+# parses the document block itself.
+_DOC_MAX_FILES = 3
+_DOC_MAX_BYTES = 4 * 1024 * 1024
+_DOC_EXCERPT_BYTES = 12_000
+_DOC_BLOCK_START = "\n@@@BASE-DEVELOPMENT-DOCUMENTS-V1\n"
+_DOC_BLOCK_END = "\n@@@END-BASE-DEVELOPMENT-DOCUMENTS-V1"
+_DOC_ID = re.compile(r"[0-9a-f]{32}\Z")
+_DOC_KEY = re.compile(r"[0-9a-f]{1,40}\Z")
+
+
+def _doc_clip_text(text, budget):
+    raw = text.encode("utf-8")
+    if len(raw) <= budget:
+        return text, False
+    clipped = raw[:max(budget, 0)]
+    while clipped and (clipped[-1] & 0xC0) == 0x80:
+        clipped = clipped[:-1]
+    if clipped and (clipped[-1] & 0xC0) == 0xC0:
+        clipped = clipped[:-1]
+    return clipped.decode("utf-8", "ignore"), True
+
+
+def _doc_bound_excerpts(items, total=_DOC_EXCERPT_BYTES):
+    if not items:
+        return
+    share = total // len(items)
+    budgets = []
+    for item in items:
+        budgets.append(min(len(item["text"].encode("utf-8")), share))
+    leftover = total - sum(budgets)
+    for index, item in enumerate(items):
+        extra = min(leftover, len(item["text"].encode("utf-8")) - budgets[index])
+        budgets[index] += max(extra, 0)
+        leftover -= max(extra, 0)
+    for item, budget in zip(items, budgets):
+        text, truncated = _doc_clip_text(item["text"], budget)
+        item["text"] = text
+        if truncated:
+            item["truncated"] = True
+
+
+def _doc_reference(item):
+    """Return the file identity, False when that identity is present but invalid, or None."""
+    present = [item.get(name) is not None for name in ("id", "key", "sha256", "version", "bytes")]
+    if not any(present):
+        return None
+    if not all(present):
+        return False
+    ident, key, digest, version, size = (item.get("id"), item.get("key"), item.get("sha256"),
+                                          item.get("version"), item.get("bytes"))
+    if (not isinstance(ident, str) or not _DOC_ID.fullmatch(ident)
+            or not isinstance(key, str) or not _DOC_KEY.fullmatch(key)
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or digest != version or type(size) is not int or not 1 <= size <= _DOC_MAX_BYTES):
+        return False
+    return {"id": ident, "key": key, "sha256": digest, "version": version, "bytes": size}
+
+
+def split_development_documents(body):
+    """Separate the document block from the requirement the agent must still see."""
+    if not isinstance(body, str):
+        return "", None
+    start = body.rfind(_DOC_BLOCK_START)
+    if start < 0:
+        return body, None
+    stop = body.find(_DOC_BLOCK_END, start + len(_DOC_BLOCK_START))
+    if stop < 0:
+        return body, None
+    raw = body[start + len(_DOC_BLOCK_START):stop]
+    if len(raw) > 80_000:
+        return body, None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return body, None
+    files = parsed.get("files") if isinstance(parsed, dict) and parsed.get("schema") == 1 else None
+    if not isinstance(files, list) or not files or len(files) > _DOC_MAX_FILES:
+        return body, None
+    records = []
+    for item in files:
+        if not isinstance(item, dict):
+            return body, None
+        name, kind, text = item.get("name"), item.get("kind"), item.get("text")
+        if (not isinstance(name, str) or not isinstance(text, str) or kind not in {"pdf", "html"}
+                or len(name) > 180 or "\n" in name or "\r" in name):
+            return body, None
+        record = {"name": name, "kind": kind, "text": text}
+        reference = _doc_reference(item)
+        if reference is False:
+            return body, None
+        if reference:
+            record.update(reference)
+        note = item.get("note")
+        if isinstance(note, str) and note and len(note) <= 300 and "\n" not in note and "\r" not in note:
+            record["note"] = note
+        if item.get("truncated") is True:
+            record["truncated"] = True
+        records.append(record)
+    _doc_bound_excerpts(records)
+    visible = body[:start] + body[stop + len(_DOC_BLOCK_END):]
+    return visible, records
+
+
 def event_from_issue(repo, source, issue):
     if not isinstance(issue, dict):
         raise RuntimeError("unexpected GitHub Issue row")
@@ -126,7 +230,6 @@ def event_from_issue(repo, source, issue):
     title, body = issue.get("title"), issue.get("body") or ""
     if not isinstance(title, str) or not isinstance(body, str):
         raise RuntimeError("unexpected GitHub Issue content")
-    from app.feedback_attachments import split_development_documents
     visible, documents = split_development_documents(body)
     payload = {
         "url": issue_url(repo, number, source.get("kind")),
