@@ -17,6 +17,15 @@ BASE = "b" * 40
 MERGE = "c" * 40
 
 
+def test_gitea_mode_does_not_start_the_legacy_runner(monkeypatch):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    with pytest.raises(m.ManualActionError, match="不启动旧 MacCI 测试执行器"):
+        m.request_test(183, HEAD, BASE)
+    with pytest.raises(m.ManualActionError, match="不使用旧 MacCI 合并判断"):
+        m.request_merge(183, HEAD, BASE)
+
+
 def write_runner(path, content):
     path.write_text(content)
     path.chmod(0o600)

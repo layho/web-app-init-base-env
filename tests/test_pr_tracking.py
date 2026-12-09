@@ -519,8 +519,18 @@ def test_collect_surfaces_gitea_actions_success_as_test_evidence(monkeypatch):
             return [actions]
         raise AssertionError(path)
     rows = p.collect(github, repo, "preview")
+    assert rows[0]["url"] == "http://127.0.0.1:3000/" + repo + "/pulls/114"
     assert rows[0]["test"]["state"] == "success"
     assert rows[0]["test"]["tested_merge"] == M
+    assert rows[0]["test"]["phase"] == "passed"
+    assert "progress" not in rows[0]["test"]
+    diagnostic = rows[0]["test"]["receipt_diagnostic"]
+    assert diagnostic["source"] == "gitea_exact_candidate"
+    assert diagnostic["matches"] is True and diagnostic["reason"] is None
+    assert rows[0]["head_status"]["state"] == "success"
+    task = development_tasks.unified_tasks([], {"prs": rows})[0]
+    assert task["test_state"] == "success"
+    assert task["delivery_status"] == "测试通过 · 待合并"
 
 
 def test_collect_keeps_delivered_success_when_receipt_base_advanced(monkeypatch):
@@ -557,3 +567,137 @@ def test_collect_keeps_delivered_success_when_receipt_base_advanced(monkeypatch)
     assert rows[0]["delivered_preview"] is True
     assert rows[0]["test"]["state"] == "success"
     assert rows[0]["test"].get("delivery_evidence") is True
+    diagnostic = rows[0]["test"]["receipt_diagnostic"]
+    assert diagnostic["source"] == "gitea_exact_candidate"
+    assert diagnostic["matches"] is False
+    assert diagnostic["reason"] == "test_receipt_candidate_mismatch"
+    assert rows[0]["test"]["previous_pass"]["reason"] == "base_changed"
+    assert rows[0]["test"]["previous_pass"]["base"] == B
+    task = development_tasks.unified_tasks([], {"prs": rows})[0]
+    assert task["published_in_main"] is True
+    assert task["delivery_status"] == "代码已正式发布 · 历史 PR 记录"
+    assert task["test_state"] == "success"
+
+
+def _actions(state, at, head=H, base=B, merge=M, ident=None):
+    row = {"context": "delivery-ci/exact-candidate", "status": state,
+           "description": f"run=339 job=exact-candidate head={head} base={base} merge={merge} tree={'e' * 40}",
+           "creator": None, "created_at": at}
+    if ident is not None:
+        row["id"] = ident
+    return row
+
+
+def test_gitea_evidence_ignores_a_macci_receipt(monkeypatch):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    macci = status("success", "2026-12-10T01:00:00Z")
+    macci["creator"] = {"login": "layho"}
+    shown = p.evidence([macci], B)
+    assert shown == {"state": "unknown"}
+    assert "phase" not in shown
+    assert p.historical_pass([macci], "d" * 40, "f" * 40, "layho") is None
+    assert p.head_status_diagnostic([macci]) == {"state": "unknown", "at": None}
+    failed = _actions("failure", "2026-12-10T02:00:00Z")
+    failure = p.evidence([failed], B)
+    assert failure["state"] == "failure" and failure["tested_merge"] == M
+    assert "phase" not in failure
+
+
+def test_gitea_numeric_status_id_beats_a_later_clock(monkeypatch):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    older_success = _actions("success", "2026-12-10T01:00:00Z", ident=9)
+    newer_failure = _actions("failure", "2026-12-10T03:00:00Z", ident=2, merge="d" * 40)
+    display = {**newer_failure, "id": 99, "context": "delivery-ci / exact-candidate (pull_request)"}
+    shown = p.evidence([newer_failure, display, older_success], B)
+    assert shown["state"] == "success" and shown["tested_merge"] == M
+    diagnostic = p.receipt_diagnostic([newer_failure, display, older_success], B, M, "layho")
+    assert diagnostic["matches"] is True and diagnostic["reason"] is None
+
+
+def test_gitea_collect_uses_the_actions_quadruple_not_merge_commit_sha(monkeypatch):
+    from app import feedback_delivery
+    repo = "layho/web-app-init-base-env"
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    macci_merge = "d" * 40
+    macci = status("success", "2026-12-10T03:00:00Z", merge=macci_merge)
+    macci["creator"] = {"login": "layho"}
+    actions = _actions("success", "2026-12-10T01:00:00Z", ident=4)
+
+    def github(method, path, data=None):
+        if path.endswith("/branches/preview") or path.endswith("/branches/main"):
+            return {"commit": {"sha": B}}
+        if "/pulls?" in path:
+            return [{"number": 183, "title": "receipt", "state": "open",
+                     "base": {"ref": "preview", "sha": B},
+                     "head": {"sha": H, "repo": {"full_name": repo}},
+                     "draft": False, "merged_at": None, "merge_commit_sha": None}]
+        if path.endswith("/pulls/183"):
+            return {"number": 183, "title": "receipt", "state": "open",
+                    "base": {"ref": "preview", "sha": B},
+                    "head": {"sha": H, "repo": {"full_name": repo}},
+                    "draft": False, "merged_at": None, "merge_commit_sha": None,
+                    "mergeable": True, "user": {"login": "layho"}, "body": "Refs #5"}
+        if "/compare/" in path:
+            return {"total_commits": 1}
+        if path.endswith("/statuses?per_page=100"):
+            return [macci, actions]
+        raise AssertionError(path)
+
+    rows = p.collect(github, repo, "preview")
+    assert rows[0]["test"]["tested_merge"] == M
+    assert rows[0]["test"]["state"] == "success"
+    assert rows[0]["test"]["receipt_diagnostic"]["matches"] is True
+    assert "progress" not in rows[0]["test"]
+    assert macci_merge not in str(rows[0]["test"])
+    view = feedback_delivery.timeline(
+        {"github_issue_number": 5, "developer_pr": 183, "delivered_sha": H,
+         "created_at": "2026-12-10T00:00:00+00:00"},
+        rows)
+    tests = next(step for step in view["steps"] if step["key"] == "tests")
+    assert tests["state"] == "complete"
+
+
+def test_gitea_collect_does_not_promote_a_macci_only_status(monkeypatch):
+    from app import feedback_delivery
+    repo = "layho/web-app-init-base-env"
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    macci = status("success", "2026-12-10T03:00:00Z")
+    macci["creator"] = {"login": "layho"}
+
+    def github(method, path, data=None):
+        if path.endswith("/branches/preview") or path.endswith("/branches/main"):
+            return {"commit": {"sha": B}}
+        if "/pulls?" in path:
+            return [{"number": 183, "state": "open", "base": {"ref": "preview", "sha": B},
+                     "head": {"sha": H, "repo": {"full_name": repo}},
+                     "draft": False, "merged_at": None, "merge_commit_sha": None}]
+        if path.endswith("/pulls/183"):
+            return {"number": 183, "title": "macci leftover", "state": "open",
+                    "base": {"ref": "preview", "sha": B},
+                    "head": {"sha": H, "repo": {"full_name": repo}},
+                    "draft": False, "merged_at": None, "merge_commit_sha": None,
+                    "mergeable": False, "user": {"login": "layho"}, "body": ""}
+        if "/compare/" in path:
+            return {"total_commits": 1}
+        if path.endswith("/statuses?per_page=100"):
+            return [macci]
+        if path.endswith("/files?per_page=100"):
+            return []
+        raise AssertionError(path)
+
+    rows = p.collect(github, repo, "preview")
+    assert rows[0]["test"]["state"] == "unknown"
+    assert "tested_merge" not in rows[0]["test"]
+    assert rows[0]["test"]["receipt_diagnostic"]["reason"] == "test_receipt_missing"
+    assert rows[0]["test"]["receipt_diagnostic"]["source"] == "gitea_exact_candidate"
+    assert rows[0]["head_status"]["state"] == "unknown"
+    assert rows[0]["conflict"]["reason"] == "目标分支存在合并冲突"
+    view = feedback_delivery.timeline(
+        {"github_issue_number": 5, "developer_pr": 183, "delivered_sha": H,
+         "created_at": "2026-12-10T00:00:00+00:00"}, rows)
+    tests = next(step for step in view["steps"] if step["key"] == "tests")
+    assert tests["state"] != "complete"

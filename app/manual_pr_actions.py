@@ -195,6 +195,8 @@ def _trusted_regular(path, max_size=None):
 
 
 def request_test(number, head, base):
+    if release_acceptance.forge_provider() == "gitea":
+        raise ManualActionError("Gitea 模式由 Actions 精确候选测试，不启动旧 MacCI 测试执行器")
     if action_scope() == (REPO, "preview"):
         target_path = preview_macci_target.CONFIG
         if os.path.lexists(target_path):
@@ -447,6 +449,8 @@ def signal_preview_merge():
 
 
 def request_merge(number, head, base):
+    if release_acceptance.forge_provider() == "gitea":
+        raise ManualActionError("Gitea 模式由 Actions 精确候选和协调器推进 Preview，不使用旧 MacCI 合并判断")
     pr, merge = current_pr(number, head, base)
     if pr.get("draft"):
         raise ManualActionError("PR 尚未解除草稿，请先完成审查并解除 Draft")

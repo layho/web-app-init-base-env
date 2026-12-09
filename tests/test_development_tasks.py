@@ -598,6 +598,22 @@ def test_unverified_receipt_success_is_not_a_passed_active_task():
     assert development_tasks.display_test_state({**pr, "merge_state": "merged"}) == "success"
     pr["test"]["receipt_diagnostic"] = {"source": "github_raw_statuses", "matches": True, "reason": None}
     assert development_tasks.unified_tasks([], {"prs": [pr]})[0]["test_state"] == "success"
+    verified = {"number": 183, "merge_state": "open", "test": {"state": "success",
+        "receipt_diagnostic": {"source": "gitea_exact_candidate", "matches": True, "reason": None}}}
+    row = development_tasks.unified_tasks([], {"prs": [verified]})[0]
+    assert row["test_state"] == "success"
+    assert row["delivery_status"] == "测试通过 · 待合并"
+    assert row["status"] == "待验收"
+    stale = {"number": 184, "merge_state": "open", "test": {"state": "success",
+        "receipt_diagnostic": {"source": "gitea_exact_candidate", "matches": False,
+                               "reason": "test_receipt_candidate_mismatch"}}}
+    row = development_tasks.unified_tasks([], {"prs": [stale]})[0]
+    assert row["test_state"] == "unknown"
+    assert row["delivery_status"] == "精确候选回执待核实"
+    foreign = {"merge_state": "open", "test": {"state": "success",
+        "receipt_diagnostic": {"source": "other", "matches": True, "reason": None}}}
+    assert development_tasks.display_test_state(foreign) == "unknown"
+    assert development_tasks.display_test_state({"merge_state": "open", "test": {"state": "success"}}) == "success"
 
 
 def test_current_failure_report_marks_waiting_repair_without_claiming_agent_received():

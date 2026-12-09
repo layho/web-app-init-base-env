@@ -285,16 +285,23 @@ def _status_time(status):
 
 
 def _latest_actions_status(statuses):
-    """Newest exact-candidate row. An older success never replaces it."""
+    """Newest exact-candidate row. A higher numeric id beats a later clock.
+
+    Rows without an id keep timestamp order, so an older success still cannot
+    hide a newer failure. Display contexts are not this context and are ignored.
+    """
     floor = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+    def rank(item):
+        ident = item.get("id")
+        return (ident if type(ident) is int else -1, _status_time(item) or floor)
+
     chosen = None
-    chosen_at = floor
     for item in statuses:
         if not isinstance(item, dict) or item.get("context") != ACTIONS_CONTEXT:
             continue
-        stamp = _status_time(item) or floor
-        if chosen is None or stamp > chosen_at:
-            chosen, chosen_at = item, stamp
+        if chosen is None or rank(item) > rank(chosen):
+            chosen = item
     return chosen
 
 
@@ -634,9 +641,17 @@ def acceptance_readiness(running_sha, version, latest_version, deployments):
     try:
         candidate = ref("preview")
     except (AcceptanceError, KeyError, TypeError, OSError):
-        return {**result, "reason": "无法确认 GitHub 最新 preview，验收已锁定，请刷新重试"}
+        forge = "Gitea" if forge_provider() == "gitea" else "GitHub"
+        return {**result, "reason": f"无法确认 {forge} 最新 preview，验收已锁定，请刷新重试"}
     if candidate != running_sha:
         return {**result, "reason": "preview 已更新，当前页面仍是旧版，请等待自动部署后刷新", "preview_sha": candidate}
+    try:
+        test_evidence(running_sha)
+    except AcceptanceError as exc:
+        text = str(exc).strip() or "当前版本的测试回执未通过"
+        return {**result, "reason": text, "preview_sha": candidate}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {**result, "reason": "无法核对当前版本的测试回执，验收已锁定，请刷新重试", "preview_sha": candidate}
     return {"ready": True, "reason": "", "preview_sha": candidate}
 
 

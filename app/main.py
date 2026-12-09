@@ -1118,23 +1118,54 @@ def acceptance_feature_list(acceptance, running_sha):
 
 
 def candidate_update_details(running_sha):
-    """Immutable merge-SHA metadata; version notes must not masquerade as PR changes."""
+    """Immutable merge-SHA metadata; version notes must not masquerade as PR changes.
+
+    Gitea delivery leaves the PR open and merge_commit_sha empty. The running
+    SHA is the Actions tested merge already recorded on a delivered row.
+    """
     if os.getenv("APP_BASE_PREVIEW") != "1" or not pr_tracking.valid_sha(running_sha):
         return {}
+    gitea = release_acceptance.forge_provider() == "gitea"
     result = {}
     data = pr_tracking.active_snapshot(pr_tracking.snapshot())
     for row in data.get("prs", []):
-        sha = row.get("merge_sha")
         number = row.get("number")
-        if row.get("merge_state") != "merged" or not pr_tracking.valid_sha(sha) or type(number) is not int or number <= 0:
+        if type(number) is not int or number <= 0:
             continue
+        if gitea:
+            tested = (row.get("test") or {}).get("tested_merge")
+            if row.get("delivered_preview") is True and pr_tracking.valid_sha(tested):
+                sha = tested
+            elif row.get("merge_state") == "merged" and pr_tracking.valid_sha(row.get("merge_sha")):
+                sha = row["merge_sha"]
+            else:
+                continue
+            url = forge_page_url(number, "pulls") or ""
+        else:
+            sha = row.get("merge_sha")
+            if row.get("merge_state") != "merged" or not pr_tracking.valid_sha(sha):
+                continue
+            url = f"https://github.com/layho/web-app-init-base-env/pull/{number}"
         result[sha] = {"number": number, "title": str(row.get("title") or "")[:300],
-                       "url": f"https://github.com/layho/web-app-init-base-env/pull/{number}",
+                       "url": url,
                        "test_state": (row.get("test") or {}).get("state"),
                        "published_in_main": row.get("published_in_main") is True,
                        "acceptance_decision": (row.get("acceptance") or {}).get("decision")}
     if release_acceptance.enabled():
         try:
+            if gitea:
+                # Do not adopt a PR merely because /commits/{sha}/pulls lists it.
+                # Fill the body only for the number already chosen by tested_merge.
+                selected = result.get(running_sha)
+                number = selected.get("number") if isinstance(selected, dict) else None
+                if type(number) is not int:
+                    return result
+                pr = release_acceptance.api(f"/pulls/{number}")
+                if isinstance(pr, dict) and pr.get("number") == number:
+                    result[running_sha] = {**selected,
+                        "title": str(pr.get("title") or selected.get("title") or "")[:300],
+                        "body": str(pr.get("body") or "")[:4000]}
+                return result
             # The association endpoint may also list unrelated containing PRs.
             # Require the exact merged commit and the repository's Preview base.
             rows = release_acceptance.api(f"/commits/{running_sha}/pulls?per_page=100")

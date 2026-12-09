@@ -86,7 +86,8 @@ def forge_pull_url(repo, number):
         root = base[:-len("/api/v1")]
     else:
         root = base
-    return root.rstrip("/") + "/" + repo + "/pull/" + str(number)
+    slug = "/pulls/" if release_acceptance.forge_provider() == "gitea" else "/pull/"
+    return root.rstrip("/") + "/" + repo + slug + str(number)
 
 
 def instant(value):
@@ -138,8 +139,26 @@ def _actions_rows(statuses):
         if state not in {"pending", "success", "failure", "error"} or stamp is None:
             continue
         rows.append((stamp, item, release_acceptance.actions_binding(item), state))
-    rows.sort(key=lambda row: row[0], reverse=True)
+
+    def rank(row):
+        ident = row[1].get("id")
+        return (ident if type(ident) is int else -1, row[0])
+
+    rows.sort(key=rank, reverse=True)
     return rows
+
+
+def _actions_candidate(statuses, head):
+    """Newest exact-candidate merge for this head. Never a MacCI description."""
+    if not valid_sha(head):
+        return None
+    for _stamp, _item, binding, _state in _actions_rows(statuses):
+        if binding is None:
+            continue
+        desc_head, _base, desc_merge, _tree = binding
+        if desc_head == head and valid_sha(desc_merge):
+            return desc_merge
+    return None
 
 
 def _actions_evidence(statuses, base):
@@ -150,11 +169,15 @@ def _actions_evidence(statuses, base):
     _stamp, item, binding, state = rows[0]
     if binding is None or binding[1] != base:
         return {"state": "unknown"}
-    phase = "passed" if state == "success" else "pending" if state == "pending" else "test-failed"
     shown = "failure" if state == "error" else state
-    return {"state": shown, "started_at": None, "finished_at": item.get("created_at"),
-            "duration_seconds": None, "phase": phase,
-            "tested_merge": binding[2] if valid_sha(binding[2]) else None}
+    result = {"state": shown, "started_at": None, "finished_at": item.get("created_at"),
+              "duration_seconds": None,
+              "tested_merge": binding[2] if valid_sha(binding[2]) else None}
+    if state == "success":
+        result["phase"] = "passed"
+    elif state == "pending":
+        result["phase"] = "pending"
+    return result
 
 
 def _actions_diagnostic(statuses, base, candidate, owner):
@@ -186,9 +209,8 @@ def _actions_diagnostic(statuses, base, candidate, owner):
 def evidence(statuses, base):
     from app import release_acceptance
     if release_acceptance.forge_provider() == "gitea":
-        acted = _actions_evidence(statuses, base)
-        if acted is not None:
-            return acted
+        # Missing Actions evidence stays unknown. Do not parse a MacCI context.
+        return _actions_evidence(statuses, base) or {"state": "unknown"}
     matching = []
     for item in statuses:
         if item.get("context") != CONTEXT:
@@ -279,8 +301,36 @@ def receipt_diagnostic(statuses, base, candidate, owner):
     return {**result, "reason": None, "matches": True}
 
 
+def _actions_historical(statuses, base, candidate, owner):
+    """Older Actions successes only. A MacCI description is not a past pass."""
+    if not valid_sha(base):
+        return None
+    previous = []
+    for stamp, item, binding, state in _actions_rows(statuses):
+        if state != "success" or binding is None:
+            continue
+        creator = item.get("creator")
+        login = None
+        if isinstance(creator, dict):
+            login = creator.get("login") or creator.get("username") or creator.get("user_name")
+        if isinstance(login, str) and login and login != owner:
+            continue
+        _head, old_base, old_merge, _tree = binding
+        if not valid_sha(old_base) or not valid_sha(old_merge):
+            continue
+        if old_base == base and (not valid_sha(candidate) or old_merge == candidate):
+            continue
+        previous.append((stamp, {"base": old_base, "merge": old_merge,
+                                  "finished_at": item.get("created_at"),
+                                  "reason": "base_changed" if old_base != base else "candidate_changed"}))
+    return max(previous, key=lambda pair: pair[0])[1] if previous else None
+
+
 def historical_pass(statuses, base, candidate, owner):
     """Return trusted past success for this HEAD, never current merge authority."""
+    from app import release_acceptance
+    if release_acceptance.forge_provider() == "gitea":
+        return _actions_historical(statuses, base, candidate, owner)
     if not valid_sha(base):
         return None
     previous = []
@@ -306,12 +356,20 @@ def historical_pass(statuses, base, candidate, owner):
 
 
 def head_status_diagnostic(statuses):
-    """Describe latest GitHub MacCI signal separately from exact-base evidence.
+    """Describe the latest test signal separately from exact-base evidence.
 
-    A failure for this HEAD is worth displaying even if its base/merge
-    description is malformed or stale. It must NOT authorize a merge or be
-    treated as an exact verified test result.
+    Gitea uses the newest Actions row. GitHub keeps the MacCI context.
+    A failure is worth displaying even when its binding is stale. It must
+    NOT authorize a merge or be treated as an exact verified test result.
     """
+    from app import release_acceptance
+    if release_acceptance.forge_provider() == "gitea":
+        rows = _actions_rows(statuses)
+        if not rows:
+            return {"state": "unknown", "at": None}
+        _stamp, item, _binding, state = rows[0]
+        shown = "failure" if state == "error" else state
+        return {"state": shown, "at": item.get("created_at")}
     rows = [(instant(item.get("created_at")), item) for item in statuses
             if isinstance(item, dict) and item.get("context") == CONTEXT
             and item.get("state") in {"pending", "success", "failure", "error"}
@@ -675,67 +733,70 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
         statuses = github("GET", prefix + "/commits/" + head + "/statuses?per_page=100")
         if not isinstance(statuses, list):
             raise ValueError("Invalid statuses")
-        # A base-only match may display a terminal result from a different merge
-        # candidate. Pending entries initially use merge=unknown; preserve them,
-        # but require exact merge identity for every terminal result.
         owner = repo.split("/")[0]
-        candidate = merge if merged else pr.get("merge_commit_sha")
-        if not valid_sha(candidate):
-            # For an open PR the newest owner-created terminal status records
-            # the latest tested merge candidate for this exact head.
-            for item in sorted(statuses, key=lambda row: row.get("created_at") or "", reverse=True):
-                match = STATUS.fullmatch(item.get("description") or "")
-                if (item.get("context") == CONTEXT and match and valid_sha(match[2])
-                        and (item.get("creator") or {}).get("login") == owner):
-                    candidate = match[2]
-                    break
-        exact_statuses = []
-        for item in statuses:
-            match = STATUS.fullmatch(item.get("description") or "")
-            if item.get("context") != CONTEXT or not match:
-                continue
-            if (item.get("creator") or {}).get("login") != owner:
-                continue
-            if item.get("state") == "pending":
-                if match[2] == "unknown" or not valid_sha(candidate) or match[2] == candidate:
-                    exact_statuses.append(item)
-            elif not valid_sha(candidate) or match[2] == candidate:
-                exact_statuses.append(item)
-        if not exact_statuses and not valid_sha(candidate):
-            # Statuses without a creator predate the ownership binding. Keep the
-            # historical signal compatible; receipt_diagnostic flags the anomaly.
-            exact_statuses = [item for item in statuses
-                              if item.get("context") == CONTEXT
-                              and STATUS.fullmatch(item.get("description") or "")]
-        # Gitea Actions writes its delivery-ci/exact-candidate receipt with a
-        # structured description, not the legacy macmini/isolated-tests-v1
-        # context. Pass all statuses to the forge-aware evidence projector so
-        # a real Actions success is not hidden behind "waiting for receipt".
         from app import release_acceptance
-        test_statuses = statuses if release_acceptance.forge_provider() == "gitea" else exact_statuses
+        gitea = release_acceptance.forge_provider() == "gitea"
+        if gitea:
+            # Deterministic merge is the Actions quadruple. merge_commit_sha
+            # stays empty, and a MacCI description is not a candidate.
+            candidate = _actions_candidate(statuses, head)
+            test_statuses = statuses
+        else:
+            # A base-only match may display a terminal result from a different
+            # merge candidate. Pending entries initially use merge=unknown;
+            # preserve them, but require exact merge identity for every terminal
+            # result. This scan is GitHub history only.
+            candidate = merge if merged else pr.get("merge_commit_sha")
+            if not valid_sha(candidate):
+                for item in sorted(statuses, key=lambda row: row.get("created_at") or "", reverse=True):
+                    match = STATUS.fullmatch(item.get("description") or "")
+                    if (item.get("context") == CONTEXT and match and valid_sha(match[2])
+                            and (item.get("creator") or {}).get("login") == owner):
+                        candidate = match[2]
+                        break
+            exact_statuses = []
+            for item in statuses:
+                match = STATUS.fullmatch(item.get("description") or "")
+                if item.get("context") != CONTEXT or not match:
+                    continue
+                if (item.get("creator") or {}).get("login") != owner:
+                    continue
+                if item.get("state") == "pending":
+                    if match[2] == "unknown" or not valid_sha(candidate) or match[2] == candidate:
+                        exact_statuses.append(item)
+                elif not valid_sha(candidate) or match[2] == candidate:
+                    exact_statuses.append(item)
+            if not exact_statuses and not valid_sha(candidate):
+                # Statuses without a creator predate the ownership binding. Keep the
+                # historical signal compatible; receipt_diagnostic flags the anomaly.
+                exact_statuses = [item for item in statuses
+                                  if item.get("context") == CONTEXT
+                                  and STATUS.fullmatch(item.get("description") or "")]
+            test_statuses = exact_statuses
         test = evidence(test_statuses, base) if valid_sha(base) else {"state": "unknown"}
-        if delivered and test.get("state") == "unknown":
+        if gitea and delivered and test.get("state") == "unknown":
             # Preview advanced after the exact candidate was accepted. The
-            # receipt's recorded base is now an ancestor of the live branch,
-            # so its exact-binding check reports unknown. A delivered direct
-            # push cannot exist without a successful exact-candidate receipt
-            # for this HEAD; keep that success as delivery evidence instead of
-            # showing "waiting for test receipt" forever.
-            from app import release_acceptance as _acceptance
-            success_rows = [row for row in _actions_rows(test_statuses) if row[3] == "success" and row[2] is not None]
+            # receipt base is now an ancestor. Keep the Actions success as
+            # delivery evidence. A MacCI status cannot supply that success.
+            success_rows = [row for row in _actions_rows(test_statuses)
+                            if row[3] == "success" and row[2] is not None and row[2][0] == head]
             if success_rows:
-                stamp, item, binding, _state = success_rows[0]
+                _stamp, item, binding, _state = success_rows[0]
                 test = {"state": "success", "started_at": None,
                         "finished_at": item.get("created_at"), "duration_seconds": None,
                         "phase": "passed",
                         "tested_merge": binding[2] if valid_sha(binding[2]) else None,
                         "delivery_evidence": True}
         if pr.get("state") == "open":
-            test["progress"] = advisory_progress(statuses,base,pr.get("merge_commit_sha"),test,owner)
-            test["receipt_diagnostic"] = receipt_diagnostic(statuses, base, pr.get("merge_commit_sha"), owner)
-            test["previous_pass"] = historical_pass(statuses, base, pr.get("merge_commit_sha"), owner)
+            if gitea:
+                test["receipt_diagnostic"] = receipt_diagnostic(statuses, base, candidate, owner)
+                test["previous_pass"] = historical_pass(statuses, base, candidate, owner)
+            else:
+                test["progress"] = advisory_progress(statuses, base, pr.get("merge_commit_sha"), test, owner)
+                test["receipt_diagnostic"] = receipt_diagnostic(statuses, base, pr.get("merge_commit_sha"), owner)
+                test["previous_pass"] = historical_pass(statuses, base, pr.get("merge_commit_sha"), owner)
         log = log_summary(number, head, base, test, repo)
-        if test.get("state") in {"failure","error"} and test.get("tested_merge"):
+        if not gitea and test.get("state") in {"failure", "error"} and test.get("tested_merge"):
             comments = github("GET", prefix + "/issues/" + str(number) + "/comments?per_page=100")
             if isinstance(comments,list):
                 test["failure_report"] = failure_report(comments,repo,number,head,base,test)
@@ -754,7 +815,7 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
                      "conflict": {"blocked": blocked, "base_sha": latest_sha,
                                   "candidate_files": candidates,
                                   "file_scope": "PR 修改文件（非已确认的逐文件冲突）",
-                                  "reason": "GitHub 确认 PR 与目标分支存在合并冲突" if blocked else None},
+                                  "reason": (("目标分支存在合并冲突" if gitea else "GitHub 确认 PR 与目标分支存在合并冲突") if blocked else None)},
                      "mergeability": pr.get("mergeable_state") if isinstance(pr.get("mergeable_state"), str) else "unknown",
                      "merged_at": pr.get("merged_at"), "merge_sha": merge if valid_sha(merge) else None})
     return rows

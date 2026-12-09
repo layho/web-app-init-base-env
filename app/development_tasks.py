@@ -101,10 +101,11 @@ def display_test_state(pr: dict) -> str:
         # bound to the previous Preview base, which is still delivery truth.
         return "success"
     diagnostic = test.get("receipt_diagnostic")
+    verified = (isinstance(diagnostic, dict)
+                and diagnostic.get("source") in {"github_raw_statuses", "gitea_exact_candidate"}
+                and diagnostic.get("matches") is True and diagnostic.get("reason") is None)
     if (pr.get("merge_state") in {"open", "draft"} and state == "success"
-            and isinstance(diagnostic, dict)
-            and not (diagnostic.get("source") == "github_raw_statuses"
-                     and diagnostic.get("matches") is True and diagnostic.get("reason") is None)):
+            and isinstance(diagnostic, dict) and not verified):
         return "unknown"
     return state
 
@@ -151,6 +152,9 @@ def pr_stage(pr: dict) -> tuple[str, str]:
         return "测试进行中", "开发中"
     if test.get("state") == "success":
         if display_test_state(pr) != "success":
+            diagnostic = test.get("receipt_diagnostic")
+            if isinstance(diagnostic, dict) and diagnostic.get("source") == "gitea_exact_candidate":
+                return "精确候选回执待核实", "开发中"
             return "MacCI 回执待核实", "开发中"
         return "测试通过 · 待合并", "待验收"
     return "等待测试状态回执", "开发中"
