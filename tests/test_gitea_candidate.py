@@ -111,9 +111,12 @@ def _checkout(project, task):
                     "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
                     "commit", "--allow-empty", "-m", "base"], check=True)
     git(checkout, "update-ref", "refs/agent/baseline", "HEAD")
+    # An empty commit is not a development result. The publish path needs a real file.
+    (checkout / "work.txt").write_text("work\n")
+    git(checkout, "add", "--", "work.txt")
     subprocess.run(["/usr/bin/git", "-C", str(checkout), "-c", "user.name=Test",
                     "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
-                    "commit", "--allow-empty", "-m", "head"], check=True)
+                    "commit", "-m", "head"], check=True)
     return git(checkout, "rev-parse", "HEAD")
 
 
@@ -216,9 +219,11 @@ def test_gitea_receipt_waits_until_preview_absorbs_the_merge(tmp_path, monkeypat
                     "commit", "--allow-empty", "-m", "base"], check=True)
     forge.base = git(checkout, "rev-parse", "HEAD")
     git(checkout, "update-ref", "refs/agent/baseline", forge.base)
+    (checkout / "work.txt").write_text("work\n")
+    git(checkout, "add", "--", "work.txt")
     subprocess.run(["/usr/bin/git", "-C", str(checkout), "-c", "user.name=Test",
                     "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
-                    "commit", "--allow-empty", "-m", "head"], check=True)
+                    "commit", "-m", "head"], check=True)
     forge.head = git(checkout, "rev-parse", "HEAD")
     assert project.publish({"task": "task172", "checked_head": forge.head}) is None
     assert project.integrated is None
@@ -318,9 +323,11 @@ def test_current_base_failure_is_reassigned_and_an_unknown_exit_is_not(tmp_path,
                     "commit", "--allow-empty", "-m", "base"], check=True)
     forge.base = git(checkout, "rev-parse", "HEAD")
     git(checkout, "update-ref", "refs/agent/baseline", forge.base)
+    (checkout / "work.txt").write_text("work\n")
+    git(checkout, "add", "--", "work.txt")
     subprocess.run(["/usr/bin/git", "-C", str(checkout), "-c", "user.name=Test",
                     "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
-                    "commit", "--allow-empty", "-m", "head"], check=True)
+                    "commit", "-m", "head"], check=True)
     forge.head = git(checkout, "rev-parse", "HEAD")
     assert project.publish({"task": "task348", "checked_head": forge.head, "id": 7}) is None
     endpoint, payload = project.calls[-1]

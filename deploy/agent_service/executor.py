@@ -29,8 +29,8 @@ from .sessions import (
 from .github import read_token
 from .grok import invoke as invoke_grok
 from .project import (
-    ProjectError, ancestor, integration_ref, task_branch,
-    task_document_directory, verify_task_documents,
+    ProjectError, ancestor, diff_has_effective_path, effective_change_args,
+    integration_ref, task_branch, task_document_directory, verify_task_documents,
 )
 from .store import TOKEN, identifier
 
@@ -451,12 +451,29 @@ def _work_status(git):
     return git("status", "--porcelain", "--", ":!" + _VERIFY_DIR)
 
 
+def _unstage_non_result(git):
+    """Take guard copies and the no-change marker back out of the index.
+
+    `git add --all` with an exclude pathspec does not drop a path that an
+    older turn already staged. Leaving it staged would commit it with the
+    next real change.
+    """
+    for path in (_VERIFY_DIR, _NO_CHANGE_NAME):
+        if git("diff", "--cached", "--name-only", "--", path):
+            git("reset", "-q", "--", path)
+        if git("diff", "--cached", "--name-only", "--", path):
+            raise TurnError("non-result path remained staged", category="no_evidence")
+
+
 def check_and_commit(checkout, task, command, home, cancelled, guard_fd=None):
     """Commit only a real change, then run the evidence command.
 
-    Every development task uses refs/agent/baseline. A missing baseline or a
-    missing evidence command cannot complete. A legal no-change raises NoChange
-    and is not committed. Quality Guard files under .verify are left unstaged.
+    Every development task uses refs/agent/baseline. Completion compares the
+    trees, not only the two SHAs: a commit whose only paths are Quality Guard
+    copies or the no-change marker is not a development result. A missing
+    baseline or a missing evidence command cannot complete. A legal no-change
+    raises NoChange and is not committed. Those paths are removed from the
+    index before the executor commits. Published history is not rewritten.
     """
     env = {"PATH": ENV_PATH, "HOME": str(home), "GIT_TERMINAL_PROMPT": "0"}
     inherited = (guard_fd,) if guard_fd is not None else ()
@@ -478,22 +495,28 @@ def check_and_commit(checkout, task, command, home, cancelled, guard_fd=None):
         raise TurnError("development baseline is missing", category="no_evidence")
     head = git("rev-parse", "HEAD")
     status = _work_status(git)
-    legal = _no_change_reason(checkout) if head == baseline and _porcelain_is_only_marker(status) else None
+    # SHA inequality is not a result. Only a path outside the guard copies and
+    # the no-change marker counts, including commits already on this branch.
+    effective = diff_has_effective_path(git(*effective_change_args(baseline, head)))
+    legal = _no_change_reason(checkout) if not effective and _porcelain_is_only_marker(status) else None
     if legal is not None:
         if not command:
             raise TurnError("development evidence command is missing", category="no_evidence")
         subprocess.run(command, check=True, timeout=600, cwd=checkout, env=env, pass_fds=inherited)
         if (not cancelled.is_set() and git("rev-parse", "HEAD") == head
+                and not diff_has_effective_path(git(*effective_change_args(baseline, head)))
                 and _porcelain_is_only_marker(_work_status(git))):
             raise NoChange(legal)
     _discard_marker(checkout)
+    _unstage_non_result(git)
     git("add", "--all", "--", ":!" + _NO_CHANGE_NAME, ":!" + _VERIFY_DIR)
+    _unstage_non_result(git)
     git("diff", "--cached", "--check")
     if _work_status(git) or (checkout / ".git/MERGE_HEAD").is_file():
         git("-c", "user.name=Agent Service", "-c", "user.email=agent@localhost",
             "-c", "commit.gpgsign=false", "commit", "-m", "Implement development task " + task)
     head = git("rev-parse", "HEAD")
-    if head == baseline:
+    if not diff_has_effective_path(git(*effective_change_args(baseline, head))):
         raise TurnError("development produced no commit", category="no_commit")
     if not command:
         raise TurnError("development evidence command is missing", category="no_evidence")

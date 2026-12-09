@@ -382,8 +382,29 @@ def pin_baseline(checkout):
     return base
 
 
+def effective_change_args(baseline, head):
+    """Diff args for a development result between two commits.
+
+    Quality Guard copies and the legal no-change marker are not that result,
+    including when an older commit already recorded them. Callers pass commits
+    they already resolved; this does not rewrite published history.
+    """
+    return (
+        "diff", "--name-only", baseline, head, "--",
+        ".", ":!.verify", ":!AGENT_NO_CHANGE.json",
+    )
+
+
+def diff_has_effective_path(text):
+    return any(line.strip() for line in (text or "").splitlines())
+
+
 def development_is_unproven(checkout, task):
-    """True when this worktree has no commit past a trusted baseline."""
+    """True when this worktree has no development result past a trusted baseline.
+
+    A commit that only records Quality Guard copies or the no-change marker
+    is not that result. The commits themselves stay in the branch.
+    """
     try:
         if (not checkout.is_dir() or checkout.is_symlink() or checkout.resolve() != checkout
                 or git(checkout, "branch", "--show-current") != task_branch(task)):
@@ -391,8 +412,11 @@ def development_is_unproven(checkout, task):
         baseline = pin_baseline(checkout)
         if not valid_sha(baseline):
             return True
-        return git(checkout, "rev-parse", "HEAD") == baseline
-    except (OSError, subprocess.CalledProcessError, ServiceError):
+        head = git(checkout, "rev-parse", "HEAD")
+        if not valid_sha(head) or head == baseline:
+            return True
+        return not diff_has_effective_path(git(checkout, *effective_change_args(baseline, head)))
+    except (OSError, subprocess.CalledProcessError, ServiceError, ProjectError):
         return True
 
 
