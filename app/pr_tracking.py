@@ -830,26 +830,40 @@ def snapshot(data=None):
             # whether the current Main/Preview already contains its head.
             row["delivered_preview"] = bool(row.get("delivered_preview") is True)
             row["published_in_main"] = bool(row.get("published_in_main") is True)
+            if (current == (REPO, "preview") and valid_sha(row.get("head"))
+                    and valid_sha(main_sha)):
+                try:
+                    if release_acceptance.contains(row["head"], main_sha):
+                        row["published_in_main"] = True
+                except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
+                    pass
         event = next((e for e in events if sha and e["sha"] == sha and e["code"] in {"install_ok", "update_ok", "rollback", "install_failed"}), None)
-        if current == (REPO, "preview") and row.get("merge_state") == "merged" and valid_sha(sha):
+        if (current == (REPO, "preview")
+                and (row.get("merge_state") == "merged" or row.get("published_in_main") is True)
+                and (valid_sha(sha) or valid_sha(row.get("head")))):
             row["release_acceptance_enabled"] = True
-            saved = evidence.get(sha, {})
+            saved = evidence.get(sha, {}) if valid_sha(sha) else {}
             if saved.get("decision") == "accepted" and saved.get("test_head") != row.get("head"):
                 saved = {}
             local = release_acceptance.local_decision(sha, row.get("head"))
             if local and (not saved or saved.get("decision") != local.get("decision")):
                 saved = local
-            # Preserve an acceptance projected from the accepted Main release
-            # when this older merged PR has no per-PR receipt of its own.
+            # An accepted Main release covers direct-delivered PRs whose head is
+            # already contained in Main, even if they remain open and have no
+            # per-PR merge receipt.
+            if not saved and isinstance(acceptance_receipt, dict)                     and acceptance_receipt.get("decision") == "accepted"                     and row.get("published_in_main") is True                     and isinstance(acceptance_receipt.get("at"), str):
+                saved = {"decision": "accepted", "at": acceptance_receipt["at"],
+                         "issue": acceptance_receipt.get("issue"), "candidate_sha": main_sha}
             if not saved and isinstance(row.get("acceptance"), dict):
                 saved = row["acceptance"]
             row["acceptance"] = saved
         running_event = next((e for e in events if running_sha and e["sha"] == running_sha
                               and e["code"] in {"install_ok", "update_ok"}), None)
         deployed_by_running = False
-        if row["merge_state"] == "merged" and valid_sha(sha) and running_sha and running_event:
+        deployment_ref = sha if valid_sha(sha) else row.get("head")
+        if (row["merge_state"] == "merged" or row.get("published_in_main") is True)                 and valid_sha(deployment_ref) and running_sha and running_event:
             try:
-                deployed_by_running = release_acceptance.contains(sha, running_sha)
+                deployed_by_running = release_acceptance.contains(deployment_ref, running_sha)
             except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
                 deployed_by_running = False
         row["deployment"] = {"state": "not_merged" if row["merge_state"] != "merged" else
