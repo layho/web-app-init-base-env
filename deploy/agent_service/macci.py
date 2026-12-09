@@ -228,6 +228,15 @@ def submit_checked_candidate(db, principal, job, data):
         (*scope, row["task"], result["candidate"]),
     )
     db.execute("UPDATE execution_checks SET delivered=1 WHERE execution=?", (job,))
+    # A failed integration/retry attempt is not the task's delivery state once
+    # an exact candidate has been delivered. Keep the execution history, but
+    # stop projecting that intermediate failure as the latest task failure.
+    db.execute(
+        """UPDATE executions SET state='stopped', reason='superseded_by_delivery'
+           WHERE project=? AND environment=? AND task=? AND id<>?
+             AND state='failed' AND trigger LIKE 'integration-%'""",
+        (principal.project, principal.environment, row["task"], job),
+    )
     return result
 
 
