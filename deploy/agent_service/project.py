@@ -19,7 +19,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from .client import RequestError, ServiceUnavailable, request
 from .macci import SHA
-from .store import identifier, repository
+from .store import ServiceError, identifier, repository
 from .github import publish_runtime_status, read_token, status_documents
 
 
@@ -234,6 +234,29 @@ def git_credential_args(project, environment):
             or "agent-forge-token" in text or "gitea-git-credential" in text):
         raise ProjectError("project git credential is unsafe")
     return ("-c", "credential.helper=", "-c", "credential.helper=!" + path.as_posix())
+
+
+def clone_base_from_reflog(text):
+    """Oldest branch tip. The bridge creates the task branch at cloned Preview."""
+    if not isinstance(text, str):
+        return None
+    lines = [line for line in text.splitlines() if SHA.fullmatch(line)]
+    return lines[-1] if lines else None
+
+
+_TASK_BRANCH = re.compile(r"agent/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\Z")
+
+
+def commit_matches_clone_base(checkout, branch, head):
+    """True when this commit is still the Preview commit the branch was created from."""
+    if not valid_sha(head) or not isinstance(branch, str) or _TASK_BRANCH.fullmatch(branch) is None:
+        return False
+    try:
+        current = git(checkout, "rev-parse", "HEAD")
+        text = git(checkout, "reflog", "show", "--format=%H", "refs/heads/" + branch)
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return current == head and clone_base_from_reflog(text) == head
 
 
 def git(path, *args):
@@ -849,6 +872,38 @@ class Project:
             git(checkout, "fetch", "--no-tags", "--", staging, ref + ":" + ref)
         self.call("execution/integrate", {"id": job["id"], "base": base})
 
+    def _reopen_empty_documents(self):
+        """Requeue a completed document task whose branch never moved past Preview."""
+        payload = self.call("execution/activity")
+        rows = payload.get("executions") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            return
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            if (item.get("state") != "completed" or item.get("delivered")
+                    or item.get("documents") is not True):
+                continue
+            execution = item.get("id")
+            if type(execution) is not int:
+                continue
+            try:
+                task = identifier(item.get("task"))
+            except ServiceError:
+                continue
+            checkout = self.root / task
+            try:
+                if not checkout.is_dir() or checkout.resolve() != checkout:
+                    continue
+                head = git(checkout, "rev-parse", "HEAD")
+            except (OSError, subprocess.CalledProcessError):
+                continue
+            recorded = item.get("checked_head")
+            if isinstance(recorded, str) and recorded != head:
+                continue
+            if commit_matches_clone_base(checkout, task_branch(task), head):
+                self.call("execution/reopen-uncommitted", {"id": execution})
+
     def publish(self, job):
         task = identifier(job["task"])
         branch = task_branch(task)
@@ -856,6 +911,11 @@ class Project:
         head = job["checked_head"]
         if not valid_sha(head) or checkout.resolve() != checkout:
             raise ProjectError("missing exact local check")
+        if job.get("documents") is True and commit_matches_clone_base(checkout, branch, head):
+            # Checking the cloned Preview commit does not deliver the documents.
+            reopened = self.call("execution/reopen-uncommitted", {"id": job["id"]})
+            if isinstance(reopened, dict) and reopened.get("state") in {"pending", "failed"}:
+                return None
         pr = self.forge.find(branch)
         if pr is None:
             # An owner PR already carries this checked commit. Bind that PR
@@ -928,6 +988,7 @@ class Project:
             self.consume_sources()
             if admit_only:
                 return None
+            self._reopen_empty_documents()
             jobs = self.call("execution/checked")["jobs"]
             if not jobs:
                 return None
@@ -1036,10 +1097,30 @@ def _public_feedback(item):
     }
 
 
+def _public_stages(item):
+    timeline = item.get("timeline") if isinstance(item, dict) else None
+    if not isinstance(timeline, list):
+        return []
+    stages = []
+    for event in timeline:
+        stage = event.get("stage") if isinstance(event, dict) else None
+        if isinstance(stage, str) and re.fullmatch(r"[a-z0-9_]{1,40}", stage):
+            stages.append(stage)
+        if len(stages) == 40:
+            break
+    return stages
+
+
 def _public_execution(item):
     if not isinstance(item, dict):
         return None
     execution = item.get("id")
+    head = item.get("checked_head")
+    delivered = item.get("delivered")
+    if delivered in (0, 1):
+        delivered = bool(delivered)
+    elif type(delivered) is not bool:
+        delivered = None
     return {
         "id": execution if type(execution) is int else None,
         "task": _clip(item.get("task"), 80),
@@ -1047,6 +1128,10 @@ def _public_execution(item):
         "reason": _clip(item.get("reason"), 120),
         "hold_reason": _clip(item.get("hold_reason"), 80),
         "title": _clip(item.get("title"), 160),
+        "checked_head": head if valid_sha(head) else None,
+        "delivered": delivered,
+        "documents": item.get("documents") is True,
+        "timeline": _public_stages(item),
     }
 
 
