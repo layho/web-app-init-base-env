@@ -19,7 +19,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -564,8 +564,19 @@ def request(method, url, *, token=None, data=None, headers=None):
 
 
 def cloudflare(config, method, path, data=None):
-    payload, _ = request(method, "https://api.cloudflare.com/client/v4" + path,
-                         token=config["api_token"], data=data)
+    url = "https://api.cloudflare.com/client/v4" + path
+    attempts = 3 if method.upper() == "GET" else 1
+    for attempt in range(attempts):
+        try:
+            payload, _ = request(method, url, token=config["api_token"], data=data)
+            break
+        except URLError as error:
+            if attempt + 1 == attempts:
+                reason = type(error.reason).__name__
+                raise RuntimeError(
+                    f"Cloudflare {method.upper()} transport failed after {attempts} attempt(s) ({reason})"
+                ) from None
+            time.sleep(0.5 * (2 ** attempt))
     need(payload["success"], f"Cloudflare 请求失败：{method} {path}")
     return payload["result"]
 
