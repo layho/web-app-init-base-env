@@ -15,6 +15,13 @@ NEW_PASSWORD = "another-long-password"
 HASH = hash_password(PASSWORD)
 
 
+def test_db_auth_switch_defaults_off_and_accepts_one(monkeypatch):
+    monkeypatch.delenv("APP_ADMIN_DB_AUTH", raising=False)
+    assert ac.db_auth_enabled() is False
+    monkeypatch.setenv("APP_ADMIN_DB_AUTH", "1")
+    assert ac.db_auth_enabled() is True
+
+
 @pytest.fixture
 def db(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'cred.db'}", connect_args={"check_same_thread": False})

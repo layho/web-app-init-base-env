@@ -12,17 +12,26 @@ from __future__ import annotations
 import os
 import re
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from .auth import check_password, hash_password
-from .models import AdminUser
+from .models import AdminSession, AdminUser
 
 PBKDF2 = re.compile(r"\Apbkdf2_sha256\$\d{6}\$[0-9a-f]{16,128}\$[0-9a-f]{16,256}\Z")
 SLOT = 1
 MIN_PASSWORD = 12
 MAX_PASSWORD = 256
+
+
+def db_auth_enabled() -> bool:
+    """Return whether database-only administrator authentication is active.
+
+    The switch defaults to off until the one-time credential migration is
+    authorized and verified; while off, the legacy file/environment path keeps
+    working unchanged."""
+    return os.getenv("APP_ADMIN_DB_AUTH", "").strip() == "1"
 
 
 class CredentialError(RuntimeError):
@@ -134,7 +143,8 @@ def authenticate(db: Session, username: str, password: str) -> bool:
     return bool(user_ok and password_ok)
 
 
-def change_password(db: Session, current_password: str, new_password: str) -> dict:
+def change_password(db: Session, current_password: str, new_password: str,
+                    *, revoke_sessions: bool = False) -> dict:
     """Verify the current password and rotate the hash in one transaction."""
     if not isinstance(new_password, str) or not MIN_PASSWORD <= len(new_password) <= MAX_PASSWORD:
         raise CredentialError("new password length is invalid")
@@ -147,8 +157,10 @@ def change_password(db: Session, current_password: str, new_password: str) -> di
     try:
         with db.begin_nested():
             row.password_hash = encoded
+            if revoke_sessions:
+                db.execute(delete(AdminSession), execution_options={"synchronize_session": False})
         db.commit()
     except SQLAlchemyError:
         db.rollback()
         raise CredentialError("password rotation failed") from None
-    return {"rotated": True, "username": row.username}
+    return {"rotated": True, "username": row.username, "sessions_revoked": revoke_sessions}
