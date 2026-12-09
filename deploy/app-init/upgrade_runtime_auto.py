@@ -18,11 +18,13 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHand
 import upgrade_pr as upgrade
 import upgrade_scheduler as scheduler
 
-OFFICIAL = "git@github.com:layho/web-app-init-base-env.git"
-API = "https://api.github.com/repos/layho/web-app-init-base-env/issues"
+OFFICIAL = upgrade.SOURCE_URL
+_UPGRADE_BASE = upgrade.forge_settings()[1]
+API = _UPGRADE_BASE + "/repos/layho/web-app-init-base-env/issues"
 OPT_IN = scheduler.ROOT / "runtime-auto-update.enabled"
 INSTALLED = scheduler.ROOT / "runtime-installed-sha"
 PANEL = "layho/macmini-office-app-panel"
+_CHECK_REPO = "layho/xz-ti-hunter" if upgrade.is_gitea() else PANEL
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 
 
@@ -50,7 +52,7 @@ def candidate_accepted(sha):
     for page in range(1, 11):
         req = Request(
             API + f"?state=closed&per_page=100&page={page}",
-            headers={"Authorization": "Bearer " + token,
+            headers={"Authorization": ("token " if upgrade.is_gitea() else "Bearer ") + token,
                      "Accept": "application/vnd.github+json",
                      "User-Agent": "foundation-runtime-updater"},
         )
@@ -106,9 +108,9 @@ def run_once():
     # trusted installer. No remote code is executed before acceptance review.
     with TemporaryDirectory(prefix="foundation-runtime-") as folder:
         root = Path(folder) / "source"
-        subprocess.run(["git", *upgrade.github_git_config(), "clone", "--quiet", "--single-branch",
+        subprocess.run(["git", *upgrade.git_network_config(), "clone", "--quiet", "--single-branch",
                         "--branch", "main", OFFICIAL, str(root)],
-                       env=upgrade.github_git_env(), check=True, timeout=120)
+                       env=upgrade.git_network_env(), check=True, timeout=120)
         observed = upgrade.line(root, "rev-parse", "HEAD")
         if observed != remote or upgrade.line(root, "status", "--porcelain", "--untracked-files=normal"):
             raise ValueError("Foundation main advanced during runtime check")
@@ -118,7 +120,7 @@ def run_once():
         if not installer.is_file() or installer.is_symlink():
             raise ValueError("Reviewed installer unavailable")
         subprocess.run([sys.executable, "-B", str(installer),
-                        "--sha", remote, "--check-repo", PANEL,
+                        "--sha", remote, "--check-repo", _CHECK_REPO,
                         "--apply", "--upgrade"],
                        check=True, timeout=300, env={
                            **os.environ, "GIT_TERMINAL_PROMPT": "0",
