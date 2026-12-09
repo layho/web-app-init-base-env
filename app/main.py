@@ -981,6 +981,8 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
             extra["phase_text"] = delivery["phase_text"]
         if "next_trigger_label" in delivery:
             extra["next_trigger_label"] = delivery["next_trigger_label"]
+        if x.status != "draft" and steps.get("accepted") == "complete":
+            feedback["overall_status"] = "accepted"
         if extra.get("issue_url", "") is None:
             issue_url = None
         else:
