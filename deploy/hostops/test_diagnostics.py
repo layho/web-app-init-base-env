@@ -7,7 +7,8 @@ import diagnostics as d
 class DiagnosticTests(unittest.TestCase):
     def test_operations_deny_unknown_and_parameters(self):
         for operation, params in (("shell", {}), ("host.health", {"path": "/"}),
-                                  ("service.inventory", []), (None, {})):
+                                  ("service.inventory", []), ("runtime.status", {"path": "/"}),
+                                  (None, {})):
             with self.assertRaises(ValueError):
                 d.execute(operation, params)
 
@@ -36,6 +37,7 @@ class DiagnosticTests(unittest.TestCase):
         self.assertIsNone(result["health"]["disk"])
         self.assertEqual(result["transport"], "local_only")
         self.assertIn("agent.snapshot", result["capabilities"])
+        self.assertIn("runtime.status", result["capabilities"])
         self.assertTrue(all(x["state"] == "unsupported" for x in result["services"]))
 
     def test_malformed_status_is_ignored(self):
@@ -50,6 +52,48 @@ class DiagnosticTests(unittest.TestCase):
             self.assertTrue(all(x["state"] == "unknown" for x in d.services()))
         with patch.object(d.platform, "system", return_value="Linux"):
             self.assertTrue(all(x["state"] == "unsupported" for x in d.services()))
+
+    def test_runtime_status_is_group_readable_and_drops_document_text(self):
+        import json
+        import os
+        import tempfile
+        from pathlib import Path
+
+        digest = "ab" * 32
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            os.chmod(root, 0o750)
+            (root / "poll.json").write_text(json.dumps({
+                "schema": 1, "kind": "poll", "text": "SECRET-PAGE-TEXT",
+                "issues": [{"documents": [{"sha256": digest, "text": "SECRET-PAGE-TEXT"}]}],
+            }), encoding="ascii")
+            os.chmod(root / "poll.json", 0o640)
+            with patch.dict(os.environ, {"APP_RUNTIME_STATUS_DIR": raw}):
+                result = d.execute("runtime.status", {})["result"]
+            rendered = json.dumps(result)
+            self.assertTrue(result["available"])
+            self.assertNotIn("SECRET-PAGE-TEXT", rendered)
+            self.assertEqual(result["poll"]["issues"][0]["documents"][0]["sha256"], digest)
+            secret = root / "secret.json"
+            secret.write_text('{"schema":1,"token":"SECRET-TOKEN"}', encoding="ascii")
+            (root / "project.json").symlink_to(secret)
+            with patch.dict(os.environ, {"APP_RUNTIME_STATUS_DIR": raw}):
+                followed = d.execute("runtime.status", {})["result"]
+            self.assertIsNone(followed["project"])
+            self.assertNotIn("SECRET-TOKEN", json.dumps(followed))
+            os.chmod(root / "poll.json", 0o644)
+            with patch.dict(os.environ, {"APP_RUNTIME_STATUS_DIR": raw}):
+                self.assertIsNone(d.execute("runtime.status", {})["result"]["poll"])
+            os.chmod(root, 0o777)
+            with patch.dict(os.environ, {"APP_RUNTIME_STATUS_DIR": raw}):
+                self.assertFalse(d.execute("runtime.status", {})["result"]["available"])
+            link = root.parent / (root.name + "-link")
+            link.symlink_to(root, target_is_directory=True)
+            try:
+                with patch.dict(os.environ, {"APP_RUNTIME_STATUS_DIR": str(link)}):
+                    self.assertFalse(d.execute("runtime.status", {})["result"]["available"])
+            finally:
+                link.unlink()
 
 
 if __name__ == "__main__":
