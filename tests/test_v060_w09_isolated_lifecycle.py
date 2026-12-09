@@ -67,11 +67,11 @@ RESERVED_SHA256 = {
     "deploy/app-init/bootstrap.sh": "376adf07e3671ea4f28683b8d00843d9570d400d645c2d043ce9b3292df73847",
     # Reviewed W07/W11 host preflight, isolated adapter, and generated helper files.
     # Host service console regression tests stay in generated apps. The host resource sampler is copied because hostops imports it.
-    # Includes #512 query paths and #513's app-scoped initialization/deployment entry point.
-    "deploy/app-init/app_init.py": "0d271125906090878156f0e81e3e993a7e3a82273840f081aaa7f7b14fefbee0",
+    # Includes #512 query paths, #513 app-scoped initialization, and the copied issue poll.
+    "deploy/app-init/app_init.py": "38db44dcc567f9daef65b683ac3167dd5de5a92c15862251af18b253da6df5e1",
     "deploy/app-init/upgrade_plan.py": "b68ec6d46dadd6996e82e7e5dabef9496e36569466e5c69c7d92a410ca949dd5",
     "deploy/app-init/upgrade_pr.py": "8549cd04198a6a99234570154c02f0e77bf140ec6fa98d947c51ed72bb1670c5",
-    "deploy/app-init/upgrade_scheduler.py": "905d42df50c94b52d33085018ce2c6fe31217af4d861e5c3ec4ab8acb1bde7e2",
+    "deploy/app-init/upgrade_scheduler.py": "4586070c48319754818d86b1f26f41dbb467d61af5cc720ca78001d0c753ed4c",
     "deploy/app-init/upgrade_auto_merge.py": "e10f26d1edd9372d9cf09a5df2fe247bda2c5676d515b09e4b568d3e79a80ad4",
     "deploy/app-init/upgrade_runtime_auto.py": "c216b1e6509c3b137f7f55e5b62fd008dda1b08838ae8c8c8565aef0860ec2f7",
     # Reviewed W09-A protected maintenance service entry point.
@@ -110,6 +110,7 @@ INIT_NAMES = [
     "trusted_entry.py",
     "upgrade_auto_merge.py",
     "upgrade_auto_merge_gitea.py",
+    "upgrade_failure.py",
     "upgrade_plan.py",
     "upgrade_pr.py",
     "upgrade_runtime_auto.py",

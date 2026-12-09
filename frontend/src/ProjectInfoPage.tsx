@@ -41,7 +41,7 @@ type FoundationVersion = {
   error?: string | null
   status: 'unregistered' | 'unknown' | 'current' | 'different'
   auto_upgrade_enabled: boolean
-  scheduler?: { registered: boolean; mode: 'create' | 'observe' | 'unregistered'; state: string; checked_at: string | null; stale: boolean; pr_url: string | null; target_sha: string | null; app_sha: string | null; review_count: number | null; blocked_files?: { path: string; action: 'conflict' | 'review' }[]; reason?: string | null; next_action?: string | null; last_success_at?: string | null; pending_target_sha?: string | null } | null
+  scheduler?: { registered: boolean; mode: 'create' | 'observe' | 'unregistered'; state: string; checked_at: string | null; stale: boolean; pr_url: string | null; target_sha: string | null; app_sha: string | null; review_count: number | null; blocked_files?: { path: string; action: 'conflict' | 'review' }[]; reason?: string | null; next_action?: string | null; last_success_at?: string | null; pending_target_sha?: string | null; repair_owner?: 'foundation' | 'application' | 'unknown' | null; repair_issue?: number | null; failure_module?: string | null; repair_exit?: string | null } | null
 }
 
 export type ProjectInfo = {
@@ -88,6 +88,7 @@ const schedulerLabels: Record<string, string> = {
   upgrade_waiting_verification: '等待精确候选测试或安全校验，禁止合并',
   upgrade_review_required: '升级异常，需自动修复任务审查',
   upgrade_replaced: '过期候选已关闭，下一轮生成最新目标',
+  upgrade_repair_linked: '精确候选失败已关联一个修复任务',
   upgrade_admitted: '升级候选已进入正式测试，等待精确候选回执',
   waiting_adoption: '观察模式，待兼容迁移', blocked: '升级受阻，需审查冲突',
   closed_pr: '关联 PR 已关闭', no_main: '应用 main 不可访问', error: '本轮调度检查失败',
@@ -96,6 +97,7 @@ const schedulerLabels: Record<string, string> = {
 const schedulerActions: Record<string, string> = {
   plan_latest_on_next_tick: '下一轮规划最新正式版本',
   wait_for_exact_candidate: '等待本候选的精确测试回执',
+  wait_for_repair: '等待这一个修复任务；任务关闭后停止自动处理并等待审查',
   review: '停止自动处理，等待审查',
   retry: '下一轮重试',
   none: '无需进一步自动动作',
@@ -138,6 +140,10 @@ export function FoundationVersionPanel({ info, loading, onRefresh, repositoryUrl
         { key: 'scheduler-state', label: '调度器最近结果', children: schedulerLabels[info.scheduler.state] || '未知状态' },
         { key: 'scheduler-reason', label: '具体原因', children: info.scheduler.reason || '未记录' },
         { key: 'scheduler-next', label: '下一步', children: info.scheduler.next_action ? (schedulerActions[info.scheduler.next_action] || info.scheduler.next_action) : '未记录' },
+        { key: 'scheduler-owner', label: '修复责任', children: info.scheduler.repair_owner === 'foundation' ? '基座仓库' : info.scheduler.repair_owner === 'application' ? '当前应用' : info.scheduler.repair_owner === 'unknown' ? '尚未判定' : '未记录' },
+        { key: 'scheduler-issue', label: '修复任务', children: info.scheduler.repair_issue ? String(info.scheduler.repair_issue) : '未关联' },
+        { key: 'scheduler-module', label: '失败模块', children: info.scheduler.failure_module || '未记录' },
+        { key: 'scheduler-exit', label: '精确候选退出码', children: info.scheduler.repair_exit || '未记录' },
         { key: 'scheduler-success', label: '最近成功升级', children: info.scheduler.last_success_at ? new Date(info.scheduler.last_success_at).toLocaleString() : '尚未成功' },
         { key: 'scheduler-pending', label: '当前处理候选', children: info.scheduler.pending_target_sha ? <Typography.Text copyable>{info.scheduler.pending_target_sha}</Typography.Text> : '无单独候选' },
         { key: 'blocked-files', label: '升级冲突文件',
