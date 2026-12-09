@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, Request, build_opener, HTTPRedirectHandler, ProxyHandler
 
 from .github_budget import BudgetDeferred, TrustStoreUnavailable, describe_transport_failure, json_read, trusted_https_context
+from . import api_performance
 
 REPO = "layho/web-app-init-base-env"
 OWNER = REPO.split("/", 1)[0]
@@ -31,6 +32,8 @@ ACTIONS_DESCRIPTION = re.compile(
     r"head=([0-9a-f]{40}) base=([0-9a-f]{40}) "
     r"merge=([0-9a-f]{40}) tree=([0-9a-f]{40})\Z")
 RECEIPTS = Path(__file__).resolve().parents[1] / "logs" / "release-acceptance"
+ANCESTRY_CACHE = Path(__file__).resolve().parents[1] / "logs" / "release-acceptance" / "ancestry-cache.json"
+ANCESTRY_CACHE_LIMIT = 4096
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 
 
@@ -183,7 +186,7 @@ def github_http_error(exc):
     return prefix + "：GitHub 请求失败"
 
 
-def github(path, data=None, *, consumer="delivery"):
+def _github_request(path, data=None, *, consumer="delivery"):
     token = github_token()
     if not token:
         raise AcceptanceError("GH-TOKEN-MISSING：运行服务未配置 GitHub Token")
@@ -208,6 +211,7 @@ def github(path, data=None, *, consumer="delivery"):
             raise AcceptanceError(describe_transport_failure(exc)) from None
     for attempt in range(len(delays) + 1):
         try:
+            api_performance.increment("forge_requests")
             if loopback:
                 # The GitHub route rejects this host and would send the token
                 # through the Clash listener. Loopback stays on the machine.
@@ -240,6 +244,14 @@ def github(path, data=None, *, consumer="delivery"):
             if delays:
                 reason += "；已尝试 " + str(attempt + 1) + " 次"
             raise AcceptanceError(reason) from None
+
+
+def github(path, data=None, *, consumer="delivery"):
+    started = time.perf_counter()
+    try:
+        return _github_request(path, data, consumer=consumer)
+    finally:
+        api_performance.record("forge_ms", (time.perf_counter() - started) * 1000)
 
 def api(path, data=None, *, consumer="delivery"):
     return github(f"/repos/{REPO}{path}", data, consumer=consumer)
@@ -497,27 +509,91 @@ def _associated_pull(sha, consumer):
     return None
 
 
+def _ancestry_key(ancestor, descendant):
+    identity = (forge_provider(), forge_base(), REPO, ancestor, descendant)
+    return "|".join(identity)
+
+
+def _ancestry_cache_read(key):
+    try:
+        data = json.loads(ANCESTRY_CACHE.read_text(encoding="utf-8"))
+        entries = data.get("entries")
+        if data.get("schema") != 1 or not isinstance(entries, dict):
+            return None
+        value = entries.get(key)
+        return value if type(value) is bool else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _ancestry_cache_write(key, value):
+    if type(value) is not bool:
+        return
+    ANCESTRY_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = ANCESTRY_CACHE.with_suffix(".lock")
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            data = json.loads(ANCESTRY_CACHE.read_text(encoding="utf-8"))
+            entries = data.get("entries") if data.get("schema") == 1 else {}
+            if not isinstance(entries, dict):
+                entries = {}
+        except (OSError, ValueError, TypeError):
+            entries = {}
+        entries[key] = value
+        if len(entries) > ANCESTRY_CACHE_LIMIT:
+            entries = dict(list(entries.items())[-ANCESTRY_CACHE_LIMIT:])
+        payload = json.dumps({"schema": 1, "entries": entries}, separators=(",", ":"))
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=ANCESTRY_CACHE.parent,
+                                prefix=ANCESTRY_CACHE.name + ".", suffix=".tmp", delete=False) as temp:
+            try:
+                temp.write(payload)
+                temp.flush()
+                os.fsync(temp.fileno())
+                os.replace(temp.name, ANCESTRY_CACHE)
+            finally:
+                if os.path.exists(temp.name):
+                    os.unlink(temp.name)
+
+
 def contains(ancestor, descendant):
     if ancestor == descendant:
         return True
+    if not valid_sha(ancestor) or not valid_sha(descendant):
+        raise AcceptanceError("GH-ANCESTRY：无法确认提交祖先关系")
+    key = _ancestry_key(ancestor, descendant)
+    cached = _ancestry_cache_read(key)
+    if cached is not None:
+        return cached
     if forge_provider() == "gitea":
         # Gitea compare has no merge-base status. Exit 1 is the only negative
         # answer; a missing object or a timeout must not look like "not published".
-        if not valid_sha(ancestor) or not valid_sha(descendant):
-            raise AcceptanceError("GH-ANCESTRY：无法确认提交祖先关系")
+        started = time.perf_counter()
+        api_performance.increment("git_subprocesses")
         try:
             result = subprocess.run(
                 ["git", "-C", str(Path(__file__).resolve().parents[1]), "merge-base", "--is-ancestor",
                  ancestor, descendant], capture_output=True, timeout=15)
         except (OSError, subprocess.SubprocessError):
             raise AcceptanceError("GH-ANCESTRY：无法确认提交祖先关系") from None
+        finally:
+            api_performance.record("git_ms", (time.perf_counter() - started) * 1000)
         if result.returncode == 1:
+            _ancestry_cache_write(key, False)
             return False
         if result.returncode != 0:
             raise AcceptanceError("GH-ANCESTRY：无法确认提交祖先关系")
+        _ancestry_cache_write(key, True)
         return True
     comparison = api(f"/compare/{ancestor}...{descendant}")
-    return comparison.get("status") in {"ahead", "identical"}
+    state = comparison.get("status")
+    if state in {"ahead", "identical"}:
+        _ancestry_cache_write(key, True)
+        return True
+    if state in {"behind", "diverged"}:
+        _ancestry_cache_write(key, False)
+        return False
+    raise AcceptanceError("GH-ANCESTRY：无法确认提交祖先关系")
 
 
 SUPERSEDED_MARKER = "[BASE_SUPERSEDED] "

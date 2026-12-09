@@ -4,14 +4,14 @@
 
 ## 版本与功能
 
-已发布基线仍以 GitHub `main` / `preview` 和 [版本计划](docs/RELEASE_PLAN.md) 为准。V0.4.0 与 V0.5.0 的发布记录留在版本计划里。本文描述仓库里已经能运行和阅读的能力。
+已发布基线、代码交付和实际运行 SHA 以 Gitea `main` / `preview` 与 Mac mini 为准；GitHub 用于需求登记及交接。发布计划记录版本范围，本文描述仓库里已经能运行和阅读的能力。
 
 V0.8.0 开发进行中（macOS 优先，Linux 宿主延期；CI 以 Gitea Actions 为唯一测试执行机制，旧 MacCI 执行器仅作切换前回滚保障）。当前交付状态、已验证与待授权验证项见 [支持矩阵](docs/v080/17-support-matrix.md) 与 [发布计划](docs/RELEASE_PLAN.md)。需要宿主授权的真实验收步骤见 [授权窗口手册](docs/v080/18-authorized-window-runbook.md)。MacCI 回执、实机能力和公网运行 SHA 缺环境时记为未验证，不用本机测试代替。
 
 | 能力 | 使用方式 |
 |---|---|
 | 应用初始化 | app-init 创建独立应用、数据库、端口、域名、登录及后台服务 |
-| 开发任务 | 站内反馈同步 GitHub Issues；任务看板追踪 PR、测试及交付 |
+| 开发任务 | 站内反馈同步 Gitea Issues；任务看板追踪 PR、测试及交付 |
 | 手动干预 | 任务看板立即测试、请求安全合并、冲突修复及 Draft 操作；实际结果以回执为准 |
 | 版本发布 | 基座 preview/main 双通道、精确候选测试、审查、冻结及发布 |
 | 运维 | 运行诊断、版本记录、更新检查、手动部署、失败回退 |
@@ -24,6 +24,7 @@ V0.8.0 开发进行中（macOS 优先，Linux 宿主延期；CI 以 Gitea Action
 - Core：登录、会话、反馈、开发交付、运维和公共 UI。
 - APP Modules：应用自有代码与路由，通过显式 SDK 注册；升级时保护自有目录。
 - 交付机制：Gitea Actions 执行精确候选测试并回写可信状态；协调器（preview 合并）、updater（Preview 部署）、publisher（Main 发布）与回执保持现有实现；旧 MacCI 执行器在切换验证前保留为回滚路径。
+- API 性能：普通任务、更新、部署状态与版本读取使用本地身份绑定快照；Forge/Git 投影由现有后台同步 worker 计算。同步失败时保留旧数据并标记过期，验收写操作仍执行实时精确核验。诊断与恢复见 [API 同步与性能诊断](docs/API_PERFORMANCE.md)。
 - PostgreSQL：每个应用独立实例；模块可显式使用独立数据库角色。模块仍是同进程可信代码，不是沙箱。
 - Cloudflare Tunnel：为本机回源提供 HTTPS 入口。
 - 当前安装与服务管理支持 macOS；Linux app-init 属于后续版本，未交付。
@@ -126,6 +127,7 @@ W07 目前仅有隔离状态机证据，Preview 实机验收仍需宿主适配�
 - [协作规范](docs/AGENT_COLLABORATION.md)
 - [版本开发规范](docs/VERSION_DEVELOPMENT.md)
 - [版本计划](docs/RELEASE_PLAN.md)
+- [API 同步与性能诊断](docs/API_PERFORMANCE.md)
 - [V0.6.0 契约](docs/v060/README.md)
 - [集成队列](docs/v050-integration-queue.md)
 - [后端模块 SDK](docs/BACKEND_MODULE_SDK.md)

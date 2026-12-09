@@ -12,11 +12,19 @@ MAIN = "e" * 40
 TREE = "f" * 40
 
 
+def _release_projection(main):
+    releases = json.loads(main.RELEASE_NOTES.read_text(encoding="utf-8"))
+    deployments = main.operations.recent_operations(main.operations.OPERATIONS_LOG, deployments_only=True)
+    return main.build_release_notes_projection(
+        RUNNING, releases, deployments, main.pr_tracking.read_snapshot())
+
+
 @pytest.fixture
 def github(monkeypatch, tmp_path):
     from app import pr_tracking
     monkeypatch.setattr(pr_tracking, "CACHE", tmp_path / "pr-tracking.json")
     monkeypatch.setattr(acceptance, "RECEIPTS", tmp_path / "receipts")
+    monkeypatch.setattr(acceptance, "ANCESTRY_CACHE", tmp_path / "ancestry-cache.json")
     monkeypatch.setenv("APP_BASE_PREVIEW", "1")
     monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://base.layho.com")
     monkeypatch.setenv("APP_GITHUB_FEEDBACK_TOKEN", "test-only")
@@ -154,7 +162,7 @@ def test_release_page_reports_new_preview_after_previous_sha_was_published(githu
     monkeypatch.setattr(main.operations, "recent_operations", lambda *a, **kw: [
         {"code": "update_ok", "sha": RUNNING}])
     monkeypatch.setattr(main, "deployment_block_reason", lambda sha: "")
-    gate = main.release_notes(Response())["acceptance"]
+    gate = _release_projection(main)["acceptance"]
     assert gate["state"] == "published"
     assert gate["preview_sha"] == HEAD
     assert not gate["ready"]
@@ -171,7 +179,7 @@ def test_active_deployment_overrides_previous_success(github, monkeypatch, tmp_p
     log.write_text(f"2026-11-22T13:16:03Z\tupdate_ok\t{RUNNING}\n")
     monkeypatch.setattr(main.operations, "OPERATIONS_LOG", log)
     (tmp_path / ".webapp-deploy.lock").mkdir()
-    gate = main.release_notes(Response())["acceptance"]
+    gate = _release_projection(main)["acceptance"]
     assert not gate["ready"]
     assert "部署请求尚未完成" in gate["reason"]
     monkeypatch.setattr(main.auth, "authorize_session", lambda *args: None)
@@ -345,11 +353,11 @@ def test_candidate_update_details_never_reuses_unrelated_pr(monkeypatch):
     from app import main, pr_tracking, release_acceptance
     sha, previous = "a"*40, "b"*40
     monkeypatch.setenv("APP_BASE_PREVIEW","1")
-    monkeypatch.setattr(pr_tracking,"snapshot",lambda: {})
-    monkeypatch.setattr(pr_tracking,"active_snapshot",lambda data: {"prs":[
+    monkeypatch.setattr(pr_tracking,"read_snapshot",lambda: {"prs":[
         {"number":259,"merge_state":"merged","merge_sha":sha,"title":"actual candidate","test":{"state":"success"}},
         {"number":258,"merge_state":"merged","merge_sha":previous,"title":"old candidate"},
     ]})
+    monkeypatch.setattr(pr_tracking,"snapshot",lambda data=None: data or {})
     monkeypatch.setattr(release_acceptance,"enabled",lambda: True)
     def api(path):
         assert path == f"/commits/{sha}/pulls?per_page=100"
@@ -373,13 +381,13 @@ def test_gitea_update_record_uses_tested_merge_of_an_open_delivery(monkeypatch):
     monkeypatch.setenv("APP_BASE_PREVIEW", "1")
     monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
     monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
-    monkeypatch.setattr(pr_tracking, "snapshot", lambda: {})
-    monkeypatch.setattr(pr_tracking, "active_snapshot", lambda data: {"prs": [
+    monkeypatch.setattr(pr_tracking, "read_snapshot", lambda: {"prs": [
         {"number": 183, "merge_state": "open", "merge_sha": None, "delivered_preview": True,
          "title": "receipt judgment", "test": {"state": "success", "tested_merge": sha}},
         {"number": 170, "merge_state": "open", "delivered_preview": False,
          "title": "not this running sha", "test": {"state": "success", "tested_merge": other}},
     ]})
+    monkeypatch.setattr(pr_tracking, "snapshot", lambda data=None: data or {})
     monkeypatch.setattr(release_acceptance, "enabled", lambda: True)
     calls = []
 
@@ -431,10 +439,12 @@ def test_missing_candidate_metadata_does_not_block_acceptance_page(github, monke
     monkeypatch.setattr(main.operations, "recent_operations", lambda *a, **kw: [
         {"code": "update_ok", "sha": RUNNING}])
     monkeypatch.setattr(main, "deployment_block_reason", lambda sha: "")
-    result = main.release_notes(Response())
+    result = _release_projection(main)
     assert result["candidate_updates"] == {}
     assert result["acceptance"]["state"] == "not_requested"
-    assert result["acceptance"]["ready"] is True
+    # Missing publication proof keeps acceptance disabled even when optional
+    # candidate-description metadata is unavailable.
+    assert result["acceptance"]["ready"] is False
     assert result["acceptance"]["preview_sha"] == RUNNING
 
 
@@ -610,7 +620,7 @@ def test_release_notes_projects_existing_feature_aggregation(github, monkeypatch
     monkeypatch.setattr(main.operations, "recent_operations", lambda *args, **kwargs: [
         {"code": "update_ok", "sha": RUNNING}])
     monkeypatch.setattr(main, "deployment_block_reason", lambda sha: "")
-    gate = main.release_notes(Response())["acceptance"]
+    gate = _release_projection(main)["acceptance"]
     assert gate["ready"] is True
     assert gate["features_unavailable"] is False
     assert gate["features"] == [
@@ -623,7 +633,7 @@ def test_release_notes_projects_existing_feature_aggregation(github, monkeypatch
     assert all(consumer == "core" for path, consumer in calls if path.endswith("/pulls?per_page=1"))
 
 
-def test_release_notes_feature_failure_does_not_block_acceptance(github, monkeypatch):
+def test_release_notes_feature_failure_disables_acceptance(github, monkeypatch):
     from fastapi import Response
     from app import main
 
@@ -638,8 +648,8 @@ def test_release_notes_feature_failure_does_not_block_acceptance(github, monkeyp
     monkeypatch.setattr(main.operations, "recent_operations", lambda *args, **kwargs: [
         {"code": "update_ok", "sha": RUNNING}])
     monkeypatch.setattr(main, "deployment_block_reason", lambda sha: "")
-    gate = main.release_notes(Response())["acceptance"]
-    assert gate["ready"] is True
+    gate = _release_projection(main)["acceptance"]
+    assert gate["ready"] is False
     assert gate["features"] == []
     assert gate["features_unavailable"] is True
 
@@ -662,7 +672,7 @@ def test_release_notes_skips_compare_when_running_matches_main(github, monkeypat
     monkeypatch.setattr(main.operations, "recent_operations", lambda *args, **kwargs: [
         {"code": "update_ok", "sha": RUNNING}])
     monkeypatch.setattr(main, "deployment_block_reason", lambda sha: "")
-    gate = main.release_notes(Response())["acceptance"]
+    gate = _release_projection(main)["acceptance"]
     assert gate["features"] == []
     assert gate["features_unavailable"] is False
     assert compares == []
@@ -963,8 +973,9 @@ def test_acceptance_page_keeps_only_safe_feature_and_issue_urls(monkeypatch):
     assert acceptance.status_state(None) is None
 
 
-def test_gitea_ancestry_uses_the_local_history(monkeypatch):
+def test_gitea_ancestry_uses_the_local_history(monkeypatch, tmp_path):
     import subprocess
+    monkeypatch.setattr(acceptance, "ANCESTRY_CACHE", tmp_path / "ancestry-cache.json")
     monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
     monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
     calls = {}
@@ -977,12 +988,14 @@ def test_gitea_ancestry_uses_the_local_history(monkeypatch):
     assert acceptance.contains("a" * 40, "b" * 40) is True
     assert "merge-base" in calls["args"]
     assert "--is-ancestor" in calls["args"]
+    acceptance.ANCESTRY_CACHE.unlink()
 
     def not_ancestor(args, **kwargs):
         return subprocess.CompletedProcess(args=args, returncode=1)
 
     monkeypatch.setattr(acceptance.subprocess, "run", not_ancestor)
     assert acceptance.contains("a" * 40, "b" * 40) is False
+    acceptance.ANCESTRY_CACHE.unlink()
 
     def missing(args, **kwargs):
         return subprocess.CompletedProcess(args=args, returncode=128)

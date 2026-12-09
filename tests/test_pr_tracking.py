@@ -431,7 +431,7 @@ def test_failure_detail_log_is_exact_and_filtered(tmp_path, monkeypatch):
     ts = datetime(2026,11,22,3,15,19,tzinfo=timezone.utc).timestamp()
     os.utime(log,(ts,ts))
     test = p.evidence([status("failure","2026-11-22T03:15:20Z",phase="pytest-failed"),
-                       status("pending","2026-11-22T03:14:50Z",phase="pending",merge="unknown")],B)
+                       status("pending","2026-11-22T03:14:50Z",phase="pending")],B)
     result = p.failure_log(19,H,B,test,p.REPO)
     assert "AssertionError" in result["lines"]
     assert "1 == 2" in result["lines"]
@@ -444,6 +444,7 @@ def test_failure_detail_log_is_exact_and_filtered(tmp_path, monkeypatch):
 
 
 def test_exact_outbox_retry_uses_existing_sender_not_test_runner(tmp_path, monkeypatch):
+    from app import release_acceptance
     import json
     import platform
     import subprocess
@@ -451,12 +452,16 @@ def test_exact_outbox_retry_uses_existing_sender_not_test_runner(tmp_path, monke
     import pytest
     monkeypatch.setattr(p,"LOG_ROOT",tmp_path)
     monkeypatch.setattr(p,"target",lambda:(p.REPO,"preview"))
-    monkeypatch.setattr(p,"snapshot",lambda:{})
+    monkeypatch.setattr(release_acceptance,"forge_provider",lambda:"github")
+    monkeypatch.setattr(p,"read_snapshot",lambda:{"stale":False,"prs":[]})
+    monkeypatch.setattr(p,"snapshot",lambda data=None:data or {})
+    monkeypatch.setattr(p,"project_snapshot",lambda data=None:data or {})
     test = p.evidence([status("failure","2026-11-22T03:15:20Z",phase="pytest-failed"),
-                       status("pending","2026-11-22T03:14:50Z",phase="pending",merge="unknown")],B)
-    row={"number":19,"head":H,"base":B,"merge_state":"open","test":test}
+                       status("pending","2026-11-22T03:14:50Z",phase="pending")],B)
+    row={"number":19,"head":H,"base":B,"merge_state":"open",
+         "test":{**test,"tested_base":B}}
     cache={"stale":False,"prs":[row]}
-    monkeypatch.setattr(p,"active_snapshot",lambda data:cache)
+    monkeypatch.setattr(p,"merge_active_snapshot",lambda data:cache)
     assert p.failure_delivery_detail(19,H,B)["delivery"]=="missing"
     with pytest.raises(ValueError):
         p.retry_failure_delivery(19,H,B)
@@ -483,7 +488,7 @@ def test_exact_outbox_retry_uses_existing_sender_not_test_runner(tmp_path, monke
     with pytest.raises(ValueError):
         p.retry_failure_delivery(19,H,B)
     cache["stale"]=False
-    test["failure_report"]={"run_id":run,"failures":[]}
+    row["test"]["failure_report"]={"run_id":run,"failures":[]}
     assert p.retry_failure_delivery(19,H,B)=={"state":"delivered"}
     assert path.is_file()
 

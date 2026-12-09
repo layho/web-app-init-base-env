@@ -1,7 +1,9 @@
 """Core API for the empty App workbench."""
 import json
 import os
+import tempfile
 import time
+from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from pathlib import Path
 import subprocess
@@ -11,12 +13,12 @@ from .agent_service_client import RequestError, ServiceUnavailable
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import select, update
+from sqlalchemy import event, select, update
 from sqlalchemy.orm import Session
 
-from . import admin_settings, auth, development_tasks, feedback_progress, feedback_delivery, foundation_version, operations, pr_tracking, pr_conflict_controls, manual_pr_actions, release_acceptance, pr_draft_controls
-from .github_budget import core_retry_at
-from .db import get_db
+from . import admin_settings, auth, api_query_snapshot, development_tasks, feedback_progress, feedback_delivery, foundation_version, operations, pr_tracking, pr_conflict_controls, manual_pr_actions, release_acceptance, pr_draft_controls
+from .db import engine, get_db
+from . import api_performance
 from . import feedback_attachments, feedback_queue, feedback_tasks
 from .models import UserFeedback
 from .request_limits import RequestBodyLimits
@@ -57,8 +59,45 @@ async def app_lifespan(_app):
 
 
 RELEASE_NOTES = Path(__file__).with_name("release_notes.json")
+VERSION_METADATA_CACHE = Path(__file__).resolve().parents[1] / "logs" / "deployed-version-metadata.json"
 app = FastAPI(title="Web App Foundation", version=json.loads(RELEASE_NOTES.read_text(encoding="utf-8"))[0]["version"], docs_url="/docs" if os.getenv("APP_ENABLE_DOCS") == "true" else None, openapi_url="/openapi.json" if os.getenv("APP_ENABLE_DOCS") == "true" else None, lifespan=app_lifespan)
 app.add_middleware(RequestBodyLimits)
+
+
+@app.middleware("http")
+async def api_performance_metrics(request: Request, call_next):
+    if not request.url.path.startswith("/api/"):
+        return await call_next(request)
+    supplied = request.headers.get("x-request-id", "")
+    request_id = supplied if len(supplied) <= 80 and supplied.isascii() and supplied.isprintable() else None
+    metrics = api_performance.begin(request_id)
+    token = api_performance.bind(metrics)
+    response = None
+    try:
+        response = await call_next(request)
+        return response
+    finally:
+        status = response.status_code if response is not None else 500
+        total = api_performance.finish(metrics, route=request.url.path, status=status)
+        api_performance.reset(token)
+        if response is not None:
+            response.headers["X-Request-ID"] = metrics["request_id"]
+            response.headers["Server-Timing"] = f"app;dur={total:.3f}"
+            if metrics.get("generation"):
+                response.headers["X-Snapshot-Generation"] = metrics["generation"]
+
+
+@event.listens_for(engine, "before_cursor_execute")
+def _api_db_query_started(_conn, _cursor, _statement, _parameters, context, _executemany):
+    if api_performance._current.get() is not None:
+        context._api_perf_started = time.perf_counter()
+
+
+@event.listens_for(engine, "after_cursor_execute")
+def _api_db_query_finished(_conn, _cursor, _statement, _parameters, context, _executemany):
+    started = getattr(context, "_api_perf_started", None)
+    if started is not None:
+        api_performance.record("db_ms", (time.perf_counter() - started) * 1000)
 
 
 @app.middleware("http")
@@ -75,7 +114,11 @@ async def security_headers(request: Request, call_next):
 
 
 def authorize(request: Request, db: Session = Depends(get_db)):
-    return auth.authorize_request(request, db)
+    started = time.perf_counter()
+    try:
+        return auth.authorize_request(request, db)
+    finally:
+        api_performance.record("auth_ms", (time.perf_counter() - started) * 1000)
 
 class LoginIn(BaseModel):
     username: str = Field(min_length=1, max_length=128)
@@ -448,17 +491,21 @@ def notifications_query(body: NotificationQuery, response: Response):
 
 @app.get("/api/notifications/stats", dependencies=[Depends(authorize)])
 def notifications_stats(response: Response):
-    from . import agent_pool
     response.headers["Cache-Control"] = "no-store"
-    if not agent_pool.scope_available("application"):
-        return {"today": 0, "delivered": 0, "abnormal": 0, "unread": 0, "available": False}
-    try:
-        return {**agent_pool.call("application", "notifications/stats"), "available": True}
-    except HTTPException:
-        raise
-    except (RequestError, ServiceUnavailable) as error:
+    snapshot = current_api_query_snapshot()
+    if snapshot is None:
         return {"today": 0, "delivered": 0, "abnormal": 0, "unread": 0,
-                "available": False, "reason": type(error).__name__}
+                "available": False, "stale": True, "snapshot_state": "initializing"}
+    stored = snapshot.get("notification_stats")
+    if not isinstance(stored, dict):
+        stored = {"today": 0, "delivered": 0, "abnormal": 0, "unread": 0,
+                  "available": False, "stale": True,
+                  "sanitized_error": "NotificationStatsProjectionMissing"}
+    stats = dict(stored)
+    stats.update(snapshot_state="ready", generation=snapshot.get("generation"))
+    if snapshot.get("stale"):
+        stats.update(available=False, stale=True, sanitized_error="BackgroundSyncFailed")
+    return stats
 
 
 @app.post("/api/notifications/detail", dependencies=[Depends(authorize)])
@@ -895,15 +942,16 @@ def get_development_document(scope: str, key: str, document_id: str):
     media = "application/pdf" if meta["kind"] == "pdf" else "text/plain; charset=utf-8"
     return Response(data, media_type=media, headers=headers)
 
-def gitea_issue_states(numbers):
+def gitea_issue_states(numbers, *, include_status=False):
     """Fetch current forge states for real (non-legacy) feedback issues.
 
     Legacy GitHub-era numbers must never be resolved through the Gitea forge:
     the same number can belong to an unrelated Gitea issue.
     """
     result = {}
+    failed = False
     if not release_acceptance.enabled():
-        return result
+        return {"states": result, "stale": True, "sanitized_error": "ForgeUnavailable"} if include_status else result
     for number in list(dict.fromkeys(numbers))[:100]:
         if type(number) is not int or number <= 0:
             continue
@@ -911,11 +959,14 @@ def gitea_issue_states(numbers):
             row = release_acceptance.github(
                 f"/repos/{release_acceptance.REPO}/issues/{number}", consumer="delivery")
         except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
+            failed = True
             continue
         if isinstance(row, dict) and row.get("number") == number:
             result[number] = {"state": row.get("state"),
                              "closed_at": row.get("closed_at")}
-    return result
+    return ({"states": result, "stale": failed,
+             "sanitized_error": "ForgeIssueStatusUnavailable" if failed else None}
+            if include_status else result)
 
 
 @app.get("/api/v1/feedback", dependencies=[Depends(authorize)])
@@ -930,10 +981,17 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
         gitea_feedback = release_acceptance.forge_provider() == "gitea"
     except (OSError, ValueError, TypeError):
         gitea_feedback = False
-    issue_states = gitea_issue_states([
-        x.github_issue_number for x in rows
-        if isinstance(x.github_issue_number, int)
-        and not feedback_progress.feedback_details(progress, x.id, x.github_issue_number).get("legacy")])
+    snapshot = current_api_query_snapshot()
+    from scripts.sync_development_tasks import refresh_status
+    task_sync = refresh_status()
+    feedback_status = snapshot.get("feedback_issue_states", {}) if snapshot else {}
+    issue_states = feedback_status.get("states", {}) if isinstance(feedback_status, dict) else {}
+    feedback_states_stale = (snapshot is None or snapshot.get("stale", True)
+                             or not isinstance(feedback_status, dict)
+                             or feedback_status.get("stale", True)
+                             or task_sync.get("state") in {"failed", "interrupted"})
+    if isinstance(issue_states, dict):
+        issue_states = {int(key): value for key, value in issue_states.items() if str(key).isdigit()}
     result = []
     for x in rows:
         detail = feedback_progress.feedback_details(progress, x.id, x.github_issue_number)
@@ -966,6 +1024,11 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
                      "phase_text": "已迁移的历史记录，不参与当前 Gitea 执行",
                      "executor_label": "历史记录，不再调度",
                      "next_trigger_label": "—（历史记录）"}
+        elif gitea_feedback and feedback_states_stale:
+            extra = {"issue_state_stale": True,
+                     "phase_text": "Issue 同步异常 · 保留上次交付状态",
+                     "executor_label": "状态暂不可用",
+                     "next_trigger_label": "等待后台同步恢复"}
         else:
             observed = issue_states.get(x.github_issue_number) or {}
             state = (activity or {}).get("state")
@@ -999,6 +1062,9 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
                          "executor_label": "等待 Agent 领取",
                          "next_trigger_label": "Agent poller 约每 60 秒轮询"}
         delivery = {**feedback_delivery.timeline(feedback, prs), **extra}
+        if extra.get("issue_state_stale"):
+            feedback["issue_state_stale"] = True
+            feedback["sync_error"] = feedback_status.get("sanitized_error") or "IssueStateStale"
         # Chain evidence replaces the coarse execution hint. Failures win
         # over "waiting for the next stage", including when the issue is closed.
         delivery.update(feedback_delivery.chain_surface(delivery))
@@ -1117,7 +1183,7 @@ def acceptance_feature_list(acceptance, running_sha):
         release_acceptance.features(main, running_sha, consumer="core"))
 
 
-def candidate_update_details(running_sha):
+def candidate_update_details(running_sha, tracking_data=None):
     """Immutable merge-SHA metadata; version notes must not masquerade as PR changes.
 
     Gitea delivery leaves the PR open and merge_commit_sha empty. The running
@@ -1127,7 +1193,8 @@ def candidate_update_details(running_sha):
         return {}
     gitea = release_acceptance.forge_provider() == "gitea"
     result = {}
-    data = pr_tracking.active_snapshot(pr_tracking.snapshot())
+    data = (tracking_data if tracking_data is not None else
+            pr_tracking.snapshot(pr_tracking.merge_active_snapshot(pr_tracking.read_snapshot())))
     for row in data.get("prs", []):
         number = row.get("number")
         if type(number) is not int or number <= 0:
@@ -1195,36 +1262,78 @@ def deployed_version_metadata(shas):
     import re
     root = Path(__file__).resolve().parents[1]
     result = {}
+    target = pr_tracking.target()
+    try:
+        identity = json.dumps([release_acceptance.forge_provider(), release_acceptance.forge_base(),
+                              target[0] if target else None], separators=(",", ":"))
+    except release_acceptance.AcceptanceError:
+        identity = "invalid"
+    try:
+        saved = json.loads(VERSION_METADATA_CACHE.read_text(encoding="utf-8"))
+        entries = saved.get("entries", {}) if saved.get("schema") == 1 else {}
+        if not isinstance(entries, dict):
+            entries = {}
+    except (OSError, ValueError, TypeError):
+        entries = {}
+    changed = False
+
+    def run_git(args):
+        started = time.perf_counter()
+        api_performance.increment("git_subprocesses")
+        try:
+            return subprocess.run(args, capture_output=True, text=True, timeout=2, check=True)
+        finally:
+            api_performance.record("git_ms", (time.perf_counter() - started) * 1000)
+
     for sha in dict.fromkeys(shas):
         if not pr_tracking.valid_sha(sha):
             continue
+        key = identity + "|" + sha
+        cached = entries.get(key)
+        if isinstance(cached, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+-]{0,39}", cached):
+            result[sha] = cached
+            api_performance.increment("cache_hits")
+            continue
         try:
-            entry = subprocess.run(
-                ["git", "-C", str(root), "cat-file", "-s", f"{sha}:app/release_notes.json"],
-                capture_output=True, text=True, timeout=2, check=True)
+            entry = run_git(["git", "-C", str(root), "cat-file", "-s", f"{sha}:app/release_notes.json"])
             if not 0 < int(entry.stdout.strip()) <= 1048576:
                 continue
-            raw = subprocess.run(
-                ["git", "-C", str(root), "show", f"{sha}:app/release_notes.json"],
-                capture_output=True, text=True, timeout=2, check=True)
+            raw = run_git(["git", "-C", str(root), "show", f"{sha}:app/release_notes.json"])
             notes = json.loads(raw.stdout)
             version = notes[0]["version"]
             if isinstance(version, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+-]{0,39}", version):
                 result[sha] = version
+                entries[key] = version
+                changed = True
         except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError):
             continue
+    if changed:
+        VERSION_METADATA_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        if len(entries) > 4096:
+            entries = dict(list(entries.items())[-4096:])
+        fd, name = tempfile.mkstemp(prefix=VERSION_METADATA_CACHE.name + ".",
+                                    suffix=".tmp", dir=VERSION_METADATA_CACHE.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump({"schema": 1, "entries": entries}, stream, separators=(",", ":"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(name, VERSION_METADATA_CACHE)
+        finally:
+            try:
+                os.unlink(name)
+            except FileNotFoundError:
+                pass
     return result
 
 
-@app.get("/api/release-notes", dependencies=[Depends(authorize)])
-def release_notes(response: Response):
-    response.headers["Cache-Control"] = "no-store"
-    notes_file = Path(__file__).with_name("release_notes.json")
-    releases = json.loads(notes_file.read_text(encoding="utf-8"))
-    running_sha = os.getenv("APP_RUNNING_SHA", "unknown")
-    deployments = operations.recent_operations(operations.OPERATIONS_LOG, deployments_only=True)
+def current_api_query_snapshot():
+    return api_query_snapshot.read_current()
+
+
+def build_release_notes_projection(running_sha, releases, deployments, tracking_data):
+    """Expensive release projection, called only by the background sync worker."""
     acceptance = release_acceptance.state(running_sha)
-    # Fail closed if the browser has an outdated preview or GitHub cannot be reached.
     readiness = release_acceptance.acceptance_readiness(
         running_sha, app.version, releases[0]["version"], deployments
     ) if acceptance.get("enabled") else {
@@ -1234,25 +1343,54 @@ def release_notes(response: Response):
         block_reason = deployment_block_reason(running_sha)
         if block_reason:
             readiness.update(ready=False, reason=block_reason)
-    updates = candidate_update_details(running_sha)
+    updates = candidate_update_details(running_sha, tracking_data)
     versions = deployed_version_metadata([running_sha, acceptance.get("main_sha"),
                                           readiness.get("preview_sha"),
                                           *(row["sha"] for row in deployments)])
-    acceptance_body = {**acceptance, **readiness, **acceptance_feature_list(acceptance, running_sha),
-                       "ready": readiness["ready"] and acceptance.get("state") == "not_requested" and "is_published" in acceptance}
+    features = acceptance_feature_list(acceptance, running_sha)
+    acceptance_body = {**acceptance, **readiness, **features,
+                       "ready": readiness["ready"] and acceptance.get("state") == "not_requested"
+                               and "is_published" in acceptance
+                               and acceptance.get("state") != "unknown"
+                               and features.get("features_unavailable") is not True}
     issue_url = forge_page_url(acceptance.get("issue"), "issues")
     if issue_url:
         acceptance_body["issue_url"] = issue_url
-    return {
-        "version": app.version,
-        "running_sha": running_sha,
-        "versions_by_sha": versions,
-        "releases": releases,
-        "deployments": deployments,
-        "candidate_mode": os.getenv("APP_BASE_PREVIEW") == "1",
-        "candidate_updates": updates,
-        "acceptance": acceptance_body,
-    }
+    return {"version": app.version, "running_sha": running_sha,
+            "versions_by_sha": versions, "releases": releases,
+            "deployments": deployments,
+            "candidate_mode": os.getenv("APP_BASE_PREVIEW") == "1",
+            "candidate_updates": updates, "acceptance": acceptance_body}
+
+
+@app.get("/api/release-notes", dependencies=[Depends(authorize)])
+def release_notes(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    snapshot = current_api_query_snapshot()
+    if snapshot is None:
+        releases = json.loads(RELEASE_NOTES.read_text(encoding="utf-8"))
+        return {"version": app.version, "running_sha": os.getenv("APP_RUNNING_SHA", "unknown"),
+                "versions_by_sha": {}, "releases": releases, "deployments": [],
+                "candidate_mode": os.getenv("APP_BASE_PREVIEW") == "1", "candidate_updates": {},
+                "acceptance": {"enabled": False, "state": "unknown", "ready": False,
+                               "stale": True, "reason": "发布状态快照正在初始化"},
+                "snapshot_state": "initializing", "stale": True}
+    from scripts.sync_development_tasks import refresh_status, active_refresh_status
+    refresh = refresh_status()
+    active_refresh = active_refresh_status()
+    failed = refresh.get("state") in {"failed", "interrupted"} or active_refresh.get("state") == "failed"
+    result = dict(snapshot.get("release_notes") or {})
+    stale = snapshot.get("stale", True) or snapshot.get("sync_state") != "success" or failed
+    acceptance = dict(result.get("acceptance") or {})
+    if stale:
+        acceptance.update(ready=False, stale=True,
+                          reason=("后台同步失败；已保留上次验收状态" if failed else None)
+                                  or "发布状态快照已过期；已保留上次结果，等待后台同步")
+    result.update(snapshot_state="ready", stale=stale,
+                  sync_state="failed" if failed else snapshot.get("sync_state"),
+                  sanitized_error=("BackgroundSyncFailed" if failed else snapshot.get("sanitized_error")),
+                  generation=snapshot.get("generation"), acceptance=acceptance)
+    return result
 
 
 class ReleaseAcceptanceIn(BaseModel):
@@ -1310,66 +1448,73 @@ def project_info(response: Response, refresh: bool = False):
     response.headers["Cache-Control"] = "no-store"
     info_file = Path(__file__).with_name("project_info.json")
     data = json.loads(info_file.read_text(encoding="utf-8"))
-    data["foundation_version"] = foundation_version.snapshot(force=refresh)
+    snapshot = current_api_query_snapshot()
+    version_state = snapshot.get("foundation_version") if snapshot else None
+    data["foundation_version"] = version_state or {"latest": None, "stale": True,
+                                                   "state": "initializing"}
+    data["snapshot_state"] = "ready" if snapshot else "initializing"
+    data["snapshot_stale"] = snapshot is None or snapshot.get("stale", True)
+    if snapshot is not None:
+        from scripts.sync_development_tasks import refresh_status
+        data["refresh_status"] = refresh_status()
     repository_url = forge_repository_url()
     if repository_url:
         data["repository_url"] = repository_url
     return data
 
 
+@app.post("/api/v1/project-info/refresh", status_code=202, dependencies=[Depends(authorize)])
+def request_project_info_refresh(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    from scripts.sync_development_tasks import enqueue_refresh
+    state = enqueue_refresh(full=False)
+    if state.get("state") == "failed" and state.get("phase") == "rate_limit":
+        raise HTTPException(429, "Gitea API 处于限流冷却期；已有版本信息仍可查看")
+    return {"accepted": state.get("state") in {"queued", "running"},
+            "state": state.get("state", "unknown"), "task_id": state.get("task_id")}
+
+
 @app.get("/api/v1/development-tasks", dependencies=[Depends(authorize)])
 def list_development_tasks(response: Response, refresh: bool = False):
     response.headers["Cache-Control"] = "no-store"
     from scripts.sync_development_tasks import refresh_status, active_refresh_status
-    result = development_tasks.snapshot()
-    retry = core_retry_at()
-    if retry is not None:
-        result["github_retry_at"] = retry
-    if pr_tracking.enabled():
-        result["refresh_status"] = refresh_status()
-        result["active_refresh_status"] = active_refresh_status()
-        result["pr_tracking"] = pr_tracking.snapshot()
-        # A completed combined snapshot is authoritative for Issue/PR
-        # association. Deployment state is still calculated from live local
-        # operation evidence by pr_tracking.snapshot.
+    snapshot = current_api_query_snapshot()
+    refresh_state = refresh_status()
+    active_state = active_refresh_status()
+    failed = refresh_state.get("state") in {"failed", "interrupted"} or active_state.get("state") == "failed"
+    if snapshot is None:
+        return {"tasks": [], "synced_at": None, "stale": True, "unified": True,
+                "snapshot_state": "initializing", "sync_state": refresh_state.get("state", "unknown"),
+                "refresh_status": refresh_state, "active_refresh_status": active_state,
+                "issue_poll": {"state": "initializing"},
+                "pr_tracking": {"prs": [], "stale": True,
+                                "manual_actions_available": manual_pr_actions.configured()}}
+    tracking = dict(snapshot.get("pr_tracking") or {"prs": [], "stale": True})
+    tracking["manual_actions_available"] = manual_pr_actions.configured()
+    stale = snapshot.get("stale", True) or tracking.get("stale", True) or failed
+    if failed:
+        tracking["stale"] = True
+    result = {"tasks": snapshot.get("tasks", []), "synced_at": snapshot.get("synced_at"),
+              "stale": stale, "unified": True, "snapshot_state": "ready",
+              "generation": snapshot.get("generation"),
+              "sync_state": "failed" if failed else snapshot.get("sync_state", "unknown"),
+              "sanitized_error": "BackgroundSyncFailed" if failed else snapshot.get("sanitized_error"),
+              "refresh_status": refresh_state, "active_refresh_status": active_state,
+              "issue_poll": snapshot.get("issue_poll", {}), "pr_tracking": tracking}
+    retry_at = refresh_state.get("retry_at")
+    if isinstance(retry_at, str):
         try:
-            combined = json.loads((development_tasks.CACHE_PATH.parent / "task-sync-combined.json").read_text())
-            target = pr_tracking.target()
-            if (target and combined["issues"]["repository"] == target[0]
-                    and (combined["tracking"]["repository"], combined["tracking"]["branch"]) == target):
-                from datetime import datetime, timezone
-                stamp = pr_tracking.instant(combined["issues"]["synced_at"])
-                if (stamp and combined["tracking"]["synced_at"] == combined["issues"]["synced_at"]
-                        and isinstance(combined["issues"]["tasks"], list)
-                        and isinstance(combined["tracking"]["prs"], list)):
-                    result["tasks"] = combined["issues"]["tasks"]
-                    result["synced_at"] = combined["issues"]["synced_at"]
-                    result["pr_tracking"] = pr_tracking.snapshot(combined["tracking"])
-                    result["stale"] = ((datetime.now(timezone.utc) - stamp).total_seconds() > 600
-                                       or result["refresh_status"].get("state") in {"failed", "interrupted"})
-        except (OSError, ValueError, TypeError, KeyError):
+            parsed_retry = datetime.fromisoformat(retry_at)
+            if parsed_retry.tzinfo is not None and parsed_retry.timestamp() > time.time():
+                result["github_retry_at"] = int(parsed_retry.timestamp())
+        except (ValueError, OverflowError):
             pass
-        result["pr_tracking"] = pr_tracking.active_snapshot(result["pr_tracking"])
-        if result["active_refresh_status"].get("state") == "failed":
-            result["pr_tracking"]["stale"] = True
-        # Draft authority differs by repository, but the shared manual
-        # MacCI toolbar is available to explicitly allowlisted app workers.
-        result["pr_tracking"]["manual_actions_available"] = manual_pr_actions.configured()
-        result["tasks"] = development_tasks.unified_tasks(
-            result.get("tasks", []), result["pr_tracking"],
-            feedback_queue.execution_evidence())
-        result["issue_poll"] = development_tasks.issue_poll_status()
-        result["unified"] = True
-        result["stale"] = result["stale"] or result["pr_tracking"].get("stale", True) or result["active_refresh_status"].get("state") == "failed"
     return result
 
 
 @app.post("/api/v1/development-tasks/active-refresh", status_code=202)
 def request_active_refresh(request: Request, db: Session = Depends(get_db)):
     auth.authorize_session(request, db)
-    retry = core_retry_at()
-    if retry is not None:
-        raise HTTPException(429, {"retry_at": retry, "reason": "github_budget"})
     if not pr_tracking.enabled():
         raise HTTPException(503, "No verified repository")
     from scripts.sync_development_tasks import enqueue_active_refresh
@@ -1381,9 +1526,6 @@ def request_active_refresh(request: Request, db: Session = Depends(get_db)):
 @app.post("/api/v1/development-tasks/refresh", status_code=202)
 def request_task_refresh(request: Request, db: Session = Depends(get_db), full: bool = False):
     auth.authorize_session(request, db)
-    retry = core_retry_at()
-    if retry is not None:
-        raise HTTPException(429, {"retry_at": retry, "reason": "github_budget"})
     if not pr_tracking.enabled():
         raise HTTPException(503, "No verified repository")
     from scripts.sync_development_tasks import enqueue_refresh
@@ -1492,21 +1634,33 @@ def system_logs(request: Request, response: Response, db: Session = Depends(get_
 @app.get("/api/v1/deploy/status", dependencies=[Depends(authorize)])
 def deployment_status(response: Response):
     response.headers["Cache-Control"] = "no-store"
-    from . import preview_macci_target
-
-    status = operations.deploy_status(os.getenv("APP_RUNNING_SHA", "unknown"))
-    if status["state"] in {"update_held", "update_restart_failed",
-                           "update_dependencies_failed", "update_test_build_failed"}:
-        status["rollback_observer"] = preview_macci_target.rollback_observer_status()
-        if os.getenv("APP_BASE_PREVIEW") == "1":
-            status["automatic_deployment_replacement"] = "disabled"
+    snapshot = current_api_query_snapshot()
+    if snapshot is None:
+        return {"state": "initializing", "stale": True,
+                "snapshot_state": "initializing", "reason": "部署状态快照正在初始化"}
+    status = dict(snapshot.get("deploy_status") or {"state": "unavailable"})
+    status.update(stale=snapshot.get("stale", True), generation=snapshot.get("generation"),
+                  snapshot_state="ready", sanitized_error=snapshot.get("sanitized_error"))
+    if status["stale"]:
+        status["reason"] = "部署状态同步异常；已保留上次结果" if snapshot.get("sanitized_error") == "BackgroundSyncFailed" else "部署状态快照已过期；等待后台同步"
     return status
 
 
 @app.get("/api/v1/deploy/check", dependencies=[Depends(authorize)])
 def check_deploy_update(response: Response):
     response.headers["Cache-Control"] = "no-store"
-    return operations.check_available_update(os.getenv("APP_RUNNING_SHA", "unknown"))
+    snapshot = current_api_query_snapshot()
+    if snapshot is None:
+        return {"state": "unavailable", "stale": True,
+                "reason": "更新状态快照正在初始化", "snapshot_state": "initializing"}
+    result = dict(snapshot.get("deploy_check") or {"state": "unavailable"})
+    result.update(stale=snapshot.get("stale", True),
+                  generation=snapshot.get("generation"),
+                  sanitized_error=snapshot.get("sanitized_error"))
+    if snapshot.get("stale"):
+        result["state"] = "unavailable"
+        result["reason"] = "更新状态快照已过期；等待后台同步"
+    return result
 
 
 @app.post("/api/v1/deploy/update", status_code=202)
@@ -1526,11 +1680,24 @@ def trigger_update(request: Request, response: Response, db: Session = Depends(g
 @app.get("/api/version")
 def version(response: Response):
     response.headers["Cache-Control"] = "no-store"
-    return {
-        "version": app.version,
-        "running_sha": os.getenv("APP_RUNNING_SHA", "unknown"),
-        "manual_update_available": operations.updater_target() is not None,
-    }
+    snapshot = current_api_query_snapshot()
+    runtime = snapshot.get("runtime_version") if snapshot else None
+    valid_runtime = (isinstance(runtime, dict)
+                     and isinstance(runtime.get("version"), str)
+                     and isinstance(runtime.get("running_sha"), str)
+                     and type(runtime.get("manual_update_available")) is bool)
+    if not valid_runtime:
+        runtime = {"version": app.version, "running_sha": "unknown",
+                   "manual_update_available": False}
+    result = dict(runtime)
+    result.update(snapshot_state="ready" if snapshot else "initializing",
+                  stale=snapshot is None or snapshot.get("stale", True) or not valid_runtime,
+                  generation=snapshot.get("generation") if snapshot else None)
+    if result["stale"]:
+        result["manual_update_available"] = False
+        result["sanitized_error"] = ((snapshot.get("sanitized_error") if snapshot else None)
+                                     or ("RuntimeVersionProjectionMissing" if snapshot and not valid_runtime else None))
+    return result
 
 
 from .hostops import router as hostops_router
