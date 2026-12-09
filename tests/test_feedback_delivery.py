@@ -279,3 +279,39 @@ def test_direct_delivery_pr_completes_timeline_without_execution_receipt():
     assert states["accepted"] == "complete"
     assert row["current_stage"] == "complete"
     assert [step["label"] for step in row["steps"]] [1] == "同步 Gitea"
+    assert delivery.chain_surface(row)["phase_text"] == "已验收并正式发布"
+
+
+def test_chain_surface_keeps_failure_and_rejection_visible():
+    failed = delivery.timeline(BASE, [{"number": 19, "head": SHA, "test": {
+        "state": "failure", "finished_at": "2026-11-23T01:10:00+00:00"},
+        "merge_state": "open", "deployment": {"state": "not_merged"}}])
+    assert failed["current_stage"] == "failed"
+    assert delivery.chain_surface(failed) == {
+        "phase_text": "测试失败 · 等待修复",
+        "next_trigger_label": "等待修复后重新测试",
+    }
+    deployed = delivery.timeline(BASE, [{"number": 19, "head": SHA, "test": {
+        "state": "success", "finished_at": "2026-11-23T01:10:00+00:00"},
+        "merge_state": "merged", "merged_at": "2026-11-23T01:12:00+00:00", "merge_sha": "b" * 40,
+        "deployment": {"state": "failed", "at": "2026-11-23T01:14:00+00:00"}}])
+    assert delivery.chain_surface(deployed)["phase_text"] == "部署失败"
+    rejected = delivery.timeline(BASE, [{"number": 19, "head": SHA, "test": {
+        "state": "success", "finished_at": "2026-11-23T01:10:00+00:00"},
+        "merge_state": "merged", "merged_at": "2026-11-23T01:12:00+00:00",
+        "deployment": {"state": "running", "at": "2026-11-23T01:14:00+00:00"},
+        "acceptance": {"decision": "rejected", "at": "2026-11-23T01:15:00+00:00"}}])
+    assert delivery.chain_surface(rejected)["phase_text"] == "验收不通过 · 待修复"
+    waiting = delivery.timeline(BASE, [{"number": 19, "head": SHA, "test": {"state": "pending"},
+        "merge_state": "open", "deployment": {"state": "not_merged"}}])
+    assert delivery.chain_surface(waiting)["phase_text"] == "PR 已提交，等待测试"
+    assert delivery.chain_surface(delivery.timeline(BASE)) == {}
+    blocked = delivery.timeline({**BASE, "overall_status": "blocked"})
+    assert delivery.chain_surface(blocked)["phase_text"] == "需处理阻塞"
+    # A closed issue flag is not acceptance evidence.
+    closed = delivery.timeline({**BASE, "issue_state": "closed"}, [{"number": 19, "head": SHA,
+        "test": {"state": "success", "finished_at": "2026-11-23T01:10:00+00:00"},
+        "merge_state": "merged", "merged_at": "2026-11-23T01:12:00+00:00",
+        "deployment": {"state": "running", "at": "2026-11-23T01:14:00+00:00"}}])
+    assert closed["steps"][8]["state"] == "pending"
+    assert delivery.chain_surface(closed)["phase_text"] == "已部署，等待用户验收"

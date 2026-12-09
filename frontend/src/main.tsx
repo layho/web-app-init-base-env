@@ -22,6 +22,7 @@ import { credentialEntry, qualityEvidence } from './assembly-view.mjs'
 import { WorkspaceShell } from './WorkspaceShell'
 import { LoginPage } from './LoginPage'
 import { FeedbackDelivery } from './FeedbackDelivery'
+import { deliveryPhaseText } from './delivery-phase'
 import { ScreenshotPicker } from './ScreenshotPicker'
 import { DocumentPicker } from './DocumentPicker'
 import type { DevelopmentDocumentInput } from './DocumentPicker'
@@ -78,6 +79,8 @@ const feedbackStatus: Record<string, { label: string; color: string }> = {
   accepted: { label: '已验收', color: 'success' },
   legacy_migration_record: { label: '历史记录', color: 'default' },
   blocked: { label: '受阻', color: 'error' },
+  rejected: { label: '验收不通过', color: 'error' },
+  issue_closed: { label: 'Issue 已关闭', color: 'default' },
 }
 function nextTaskVersion(version?: string | null) {
   const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version ?? '')
@@ -89,7 +92,8 @@ function plainMarkdownSnippet(value: string) {
 }
 
 function FeedbackStatus({ row }: { row: Feedback }) {
-  const state = row.legacy ? 'legacy_migration_record' : row.delivery?.release_acceptance?.decision === 'accepted' ? 'accepted' : row.delivery?.release_acceptance?.decision === 'rejected' ? 'blocked' : row.overall_status ?? (row.status === 'synced' ? 'awaiting_claim' : 'pending_sync')
+  const decision = row.delivery?.release_acceptance?.decision
+  const state = row.legacy ? 'legacy_migration_record' : decision === 'accepted' ? 'accepted' : decision === 'rejected' || row.delivery?.current_stage === 'rejected' ? 'rejected' : row.overall_status ?? (row.status === 'synced' ? 'awaiting_claim' : 'pending_sync')
   const info = feedbackStatus[state] ?? { label: '状态未记录', color: 'default' }
   return <Space size={4} wrap><Tag color={info.color}>{info.label}</Tag>{row.progress_stale && <Tag>待刷新</Tag>}</Space>
 }
@@ -846,10 +850,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
                   <Typography.Text style={{whiteSpace:'normal'}}>{plainMarkdownSnippet(message).slice(0,120)}</Typography.Text> },
                 { title: '当前交付阶段', key: 'phase', width: 190, render: (_, row) =>
                   <Space direction="vertical" size={0}><FeedbackStatus row={row} /><Typography.Text type="secondary" style={{fontSize:12}}>{
-                    row.phase_text ?? (
-                    row.delivery?.current_stage === 'blocked' ? '需处理阻塞' :
-                    row.delivery?.current_stage === 'failed' ? '测试/部署失败' :
-                    row.delivery?.steps.find(step => step.key === row.delivery?.current_stage)?.label ?? '等待交付证据')
+                    deliveryPhaseText({phase_text: row.phase_text, current_stage: row.delivery?.current_stage, steps: row.delivery?.steps})
                   }</Typography.Text></Space> },
                 { title: '执行情况', key: 'executor', width: 220, render: (_, row) =>
                   <Space direction="vertical" size={0}>

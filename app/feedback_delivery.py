@@ -211,3 +211,47 @@ def timeline(feedback, prs=None):
         "stale": bool(feedback.get("progress_stale")),
         "managed_execution": managed,
     }
+
+
+def chain_surface(delivery):
+    """List labels for one timeline. Failure and rejection outrank waiting text.
+
+    A completed earlier step must not hide a failed test, a failed deploy, or
+    a rejected acceptance. Closing the forge issue is not an input here.
+    """
+    if not isinstance(delivery, dict):
+        return {}
+    steps = {}
+    for item in delivery.get("steps") or []:
+        if isinstance(item, dict) and isinstance(item.get("key"), str):
+            steps[item["key"]] = item.get("state")
+    stage = delivery.get("current_stage")
+    phase = trigger = None
+    if stage == "blocked":
+        phase, trigger = "需处理阻塞", "等待阻塞解除后再继续"
+    elif stage == "rejected" or steps.get("accepted") == "failed":
+        phase, trigger = "验收不通过 · 待修复", "等待修复后重新验收"
+    elif steps.get("deployed") == "failed":
+        phase, trigger = "部署失败", "等待部署恢复"
+    elif steps.get("tests") == "failed":
+        phase, trigger = "测试失败 · 等待修复", "等待修复后重新测试"
+    elif stage == "failed":
+        phase, trigger = "测试或部署失败", "等待失败处理"
+    elif steps.get("published") == "complete" or (
+            steps.get("accepted") == "complete" and "published" not in steps):
+        phase, trigger = "已验收并正式发布", "—（已完成）"
+    elif steps.get("accepted") == "complete":
+        phase, trigger = "已验收，等待正式发布", "等待正式发布"
+    elif steps.get("deployed") == "complete":
+        phase, trigger = "已部署，等待用户验收", "等待用户验收"
+    elif steps.get("merged") == "complete":
+        phase, trigger = "已合并，等待部署", "等待部署"
+    elif steps.get("tests") == "complete":
+        phase, trigger = "测试通过，等待合并", "等待合并"
+    elif steps.get("pr") == "complete":
+        phase, trigger = "PR 已提交，等待测试", "等待 CI"
+    elif stage == "complete":
+        phase, trigger = "交付链路已完成", "—（已完成）"
+    if phase is None:
+        return {}
+    return {"phase_text": phase, "next_trigger_label": trigger}
