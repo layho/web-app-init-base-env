@@ -155,6 +155,48 @@ def task_branch(task):
     return "agent/" + identifier(task)
 
 
+_CREDENTIAL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}-git-credential\Z")
+
+
+def git_credential_args(project, environment):
+    """Git credential for this registered application only.
+
+    The helper comes from the process environment, must be named for this
+    project, and must read that project's forge token. The shared admin helper
+    is refused.
+    """
+    if environment != "preview" or not isinstance(project, str):
+        raise ProjectError("project git credential is not configured")
+    expected = project + "-git-credential"
+    token_name = project + "-forge.token"
+    raw = os.environ.get("BASE_PROJECT_GIT_CREDENTIAL_HELPER") or ""
+    path = Path(raw)
+    if (not _CREDENTIAL_NAME.fullmatch(expected) or not path.is_absolute()
+            or path.name != expected or path.parent.name != "apps"
+            or path.is_symlink() or path.parent.is_symlink()
+            or not re.fullmatch(r"/[A-Za-z0-9._/-]{1,240}", path.as_posix())):
+        raise ProjectError("project git credential is not configured")
+    try:
+        info = path.lstat()
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        raise ProjectError("project git credential is unavailable") from error
+    try:
+        if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077
+                or not info.st_mode & stat.S_IXUSR or info.st_uid != os.geteuid()):
+            raise ProjectError("project git credential is unsafe")
+        blob = os.read(fd, 4097)
+    finally:
+        os.close(fd)
+    if len(blob) > 4096:
+        raise ProjectError("project git credential is unsafe")
+    text = blob.decode("utf-8", "replace")
+    if (token_name not in text or text.count(token_name) != 1
+            or "agent-forge-token" in text or "gitea-git-credential" in text):
+        raise ProjectError("project git credential is unsafe")
+    return ("-c", "credential.helper=", "-c", "credential.helper=!" + path.as_posix())
+
+
 def git(path, *args):
     from app.github_budget import github_environment, github_proxy_url
 
@@ -603,6 +645,9 @@ class Project:
     def call(self, endpoint, data=None):
         return request(self.socket, "/v1/" + endpoint, token=self.token, data=data)
 
+    def credential_args(self):
+        return git_credential_args(self.identity["project"], self.identity["environment"])
+
     @contextmanager
     def tick_lock(self):
         fd = os.open(self.root / ".consume.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -620,7 +665,7 @@ class Project:
             return checkout
         with TemporaryDirectory(dir=self.root, prefix=".clone-") as staging:
             target = Path(staging) / "checkout"
-            git(staging, "-c", "credential.helper=", "-c", "credential.helper=!/Users/_basepreview/.config/basepreview/gitea-git-credential", "clone", "--single-branch",
+            git(staging, *self.credential_args(), "clone", "--single-branch",
                 "--branch", "preview", "--", self.forge.remote, str(target))
             git(target, "switch", "-c", task_branch(task))
             # The executor gets a local branch. Only the project bridge pushes.
@@ -650,7 +695,7 @@ class Project:
         ref = integration_ref(base)
         with TemporaryDirectory(prefix="agent-base-") as staging:
             git(staging, "init", "--bare")
-            git(staging, "-c", "credential.helper=", "-c", "credential.helper=!/Users/_basepreview/.config/basepreview/gitea-git-credential", "fetch", "--no-tags", "--",
+            git(staging, *self.credential_args(), "fetch", "--no-tags", "--",
                 self.forge.remote, "refs/heads/preview:" + ref)
             if git(staging, "rev-parse", ref) != base:
                 return
@@ -679,13 +724,13 @@ class Project:
             with TemporaryDirectory(prefix="agent-push-") as root:
                 git(root, "init", "--bare")
                 ref = f"refs/heads/{branch}"
-                remote = git(root, "-c", "credential.helper=", "-c", "credential.helper=!/Users/_basepreview/.config/basepreview/gitea-git-credential", "ls-remote",
+                remote = git(root, *self.credential_args(), "ls-remote",
                              "--heads", "--", self.forge.remote, ref).split()
                 if remote != [head, ref]:
                     git(root, "fetch", "--no-tags", "--", str(checkout), ref)
                     if git(root, "rev-parse", "FETCH_HEAD") != head:
                         raise ProjectError("task HEAD changed after local checks")
-                    git(root, "-c", "credential.helper=", "-c", "credential.helper=!/Users/_basepreview/.config/basepreview/gitea-git-credential", "push", "--",
+                    git(root, *self.credential_args(), "push", "--",
                         self.forge.remote, f"{head}:{ref}")
             display_title = job.get("title") if isinstance(job.get("title"), str) and job["title"].strip() else "Development task " + task
             pr = self.forge.create(branch, display_title[:240]) if pr is None else self.forge.pull(pr["number"])
