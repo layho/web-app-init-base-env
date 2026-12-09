@@ -171,8 +171,10 @@ class Coordinator:
             else:
                 preview_conflict = True
         title = pr.get("title") if isinstance(pr.get("title"), str) else ""
+        # The installed app keeps its original merge helper. The note decision
+        # is on the lane that this refresh already copies.
         try:
-            version_due = bool(self.merge.version_due(folder, head, title))
+            version_due = bool(self.lane.version_due(self._run(folder), head, title))
         except (OSError, ValueError):
             version_due = False
         # This process cannot see the acceptance button. Main publication stays
@@ -280,7 +282,7 @@ class Coordinator:
         ref = pr["head"]["ref"]
         if action == "record_version":
             title = pr.get("title") if isinstance(pr.get("title"), str) else ""
-            new = self.merge.record_release(folder, head, title)
+            new = self.lane.record_release(self._run(folder), head, title)
             if not self.lane.sha(new) or new == head:
                 print("deferred " + str(number) + ": version unchanged", flush=True)
                 return
@@ -294,7 +296,7 @@ class Coordinator:
                 print("deferred " + str(number) + ": baseline moved", flush=True)
                 return
             receipt = self._receipt(head) or {}
-            if receipt.get("head") != head or self.merge.version_due(folder, head, title):
+            if receipt.get("head") != head or self.lane.version_due(self._run(folder), head, title):
                 print("deferred " + str(number) + ": receipt moved", flush=True)
                 return
             # Record the merge that already exists. Do not create another commit.
