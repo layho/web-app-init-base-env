@@ -669,6 +669,28 @@ def test_purge_dispatches_only_exact_registered_private_agent_paths(monkeypatch)
         app_init._remove_app_credential(helper, root, True)
 
 
+def test_purge_uses_privileged_cleanup_for_coordinator_directory_entry(monkeypatch):
+    root = Path("/Users/layho/Projects/app-init/owner--sample")
+    runtime = Path("/private/var/db/base-agent-app-automation/sample")
+    resource = {"identity": {"path": str(runtime), "role": "agent-runtime"}}
+    calls = []
+
+    def remove(path, account, kind, *, apply=True):
+        calls.append((path, account, kind, apply))
+        return "removed"
+
+    monkeypatch.setattr(app_init, "_remove_protected_agent_resource", remove)
+    assert app_init._remove_app_path(resource, root, False) == "preserved"
+    assert app_init._remove_app_path(resource, root, True, apply=False) == "removed"
+    assert app_init._remove_app_path(resource, root, True) == "removed"
+    for invalid in (runtime.parent, runtime.with_name("other")):
+        resource["identity"]["path"] = str(invalid)
+        with pytest.raises(RuntimeError, match="白名单"):
+            app_init._remove_app_path(resource, root, True)
+    assert calls == [(runtime, "layho", "directory", False),
+                     (runtime, "layho", "directory", True)]
+
+
 def test_private_cleanup_refuses_symlink_ancestors_and_is_idempotent(tmp_path):
     import pwd
     import subprocess
