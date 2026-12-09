@@ -157,6 +157,8 @@ class Coordinator:
         receipt = self._receipt(head) or {}
         contains_main = self._ancestor(folder, main, head)
         contains_preview = self._ancestor(folder, preview, head)
+        preview_contains_head = self._ancestor(folder, head, preview)
+        main_contains_head = self._ancestor(folder, head, main)
         computed = ""
         preview_conflict = False
         main_can_fast_forward = False
@@ -173,6 +175,8 @@ class Coordinator:
             "base_ref": base_ref, "upgrade": upgrade,
             "ever_tested": bool(receipt),
             "contains_main": contains_main, "contains_preview": contains_preview,
+            "preview_contains_head": preview_contains_head,
+            "main_contains_head": main_contains_head,
             "receipt_head": receipt.get("head") or "",
             "receipt_base": receipt.get("base") or "",
             "receipt_merge": receipt.get("merge") or "",

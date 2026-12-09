@@ -37,6 +37,10 @@ def queue_action(facts):
     preview, main, head = facts.get("preview"), facts.get("main"), facts.get("head")
     if not sha(preview) or not sha(main) or not sha(head):
         raise ValueError("sha")
+    # The head is already on both published branches. Rebuilding it would open
+    # the same request again after this queue moved Preview and Main.
+    if facts.get("preview_contains_head") and facts.get("main_contains_head"):
+        return "done"
     if facts.get("upgrade") and facts.get("base_ref") != "preview":
         return "retarget_preview"
     if facts.get("base_ref") != "preview":

@@ -40,6 +40,9 @@ def facts(**over):
 def test_queue_keeps_one_decision_for_both_policies():
     assert delivery_lane.queue_action(facts()) == "publish_preview"
     assert delivery_lane.queue_action(facts(contains_main=False)) == "recover_merge"
+    assert delivery_lane.queue_action(facts(
+        contains_main=False, receipt_base=MAIN,
+        preview_contains_head=True, main_contains_head=True)) == "done"
     assert delivery_lane.queue_action(facts(receipt_base=MAIN)) == "recover_merge"
     assert delivery_lane.queue_action(facts(main_can_fast_forward=False)) == "recover_merge"
     assert delivery_lane.queue_action(facts(ever_tested=False)) == "wait_test"
@@ -303,6 +306,11 @@ def test_publish_moves_preview_and_main_together(tmp_path, monkeypatch):
     pushed = [args for args in commands if "push" in args]
     assert pushed and "--atomic" in pushed[-1]
     assert all("--force" not in args and "--force-with-lease" not in args for args in commands)
+    published_head = git(origin, "rev-parse", "refs/heads/agent/business").stdout.strip()
+    coordinator(tmp_path, origin, forge).tick()
+    assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == built
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == built
+    assert git(origin, "rev-parse", "refs/heads/agent/business").stdout.strip() == published_head
 
 
 def test_unfetchable_head_does_not_block_the_other_request(tmp_path, monkeypatch):
