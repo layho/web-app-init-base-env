@@ -39,6 +39,9 @@ def with_execution(feedback, execution):
     if type(execution.get("pr")) is int and valid_sha(execution.get("head")) and valid_sha(execution.get("merge")):
         result.update(developer_pr=execution["pr"], delivered_sha=execution["head"],
                       managed_merge=execution["merge"])
+    from app.agent_branch_link import task_id
+    if task_id(execution.get("task")):
+        result["agent_task"] = execution["task"]
     result["managed_execution"] = {"id": execution.get("execution"), "state": execution.get("state")}
     return result
 
@@ -50,9 +53,12 @@ def timeline(feedback, prs=None):
     # only when they explicitly reference this Issue; no title-based guessing.
     issue = feedback.get("github_issue_number")
     primary_number = feedback.get("developer_pr")
+    from app.agent_branch_link import task_branch
+    branch = task_branch(feedback.get("agent_task"))
     related = [row for row in prs if isinstance(row, dict) and (
         (type(row.get("number")) is int and row["number"] == primary_number)
-        or (type(issue) is int and issue in (row.get("linked_issues") or [])))]
+        or (type(issue) is int and issue in (row.get("linked_issues") or []))
+        or (branch is not None and row.get("head_branch") == branch))]
     related = sorted({row["number"]: row for row in related
                       if type(row.get("number")) is int and row["number"] > 0}.values(),
                      key=lambda row: row["number"])
@@ -215,21 +221,53 @@ def timeline(feedback, prs=None):
                           feedback.get("delivered_sha") if has_receipt else None),
         "observed_head": primary.get("head") if primary else None,
         "executor": actor,
-        "evidence": {"issue": feedback.get("github_issue_number"),
-                     "pr": linked.get("number") if linked else None,
-                     "related_prs": [{"number": row["number"], "head_sha": row.get("head"),
-                                      "test_state": (row.get("test") or {}).get("state"),
-                                      "merge_state": row.get("merge_state")}
-                                     for row in related],
-                     "head_sha": linked.get("head") if linked else None,
-                     "merge_sha": linked.get("merge_sha") if linked else None},
+        "evidence": _evidence(feedback, linked, related),
         "last_verified_at": feedback.get("progress_synced_at"),
         "stale": bool(feedback.get("progress_stale")),
         "managed_execution": managed,
     }
 
 
-def chain_surface(delivery):
+def _evidence(feedback, linked, related):
+    evidence = {"issue": feedback.get("github_issue_number"),
+                "pr": linked.get("number") if linked else None,
+                "related_prs": [{"number": row["number"], "head_sha": row.get("head"),
+                                 "test_state": (row.get("test") or {}).get("state"),
+                                 "merge_state": row.get("merge_state")}
+                                for row in related],
+                "head_sha": linked.get("head") if linked else None,
+                "merge_sha": linked.get("merge_sha") if linked else None}
+    run = (linked.get("test") or {}).get("actions_run") if isinstance(linked, dict) else None
+    if type(run) is int and not isinstance(run, bool) and 0 < run <= 1_000_000_000:
+        evidence["actions_run"] = run
+    return evidence
+
+
+def present_single_runtime(delivery, runtime):
+    """Drop the acceptance wait on a single runtime once deploy evidence exists.
+
+    A rejected acceptance stays visible. Dual-runtime timelines are unchanged.
+    """
+    if runtime != "single" or not isinstance(delivery, dict):
+        return delivery
+    raw = delivery.get("steps") or []
+    deployed = next((step for step in raw if isinstance(step, dict) and step.get("key") == "deployed"), None)
+    deployed_ok = isinstance(deployed, dict) and deployed.get("state") == "complete"
+    steps = []
+    for step in raw:
+        # A failed or unfinished chain still shows that closing the issue is
+        # not acceptance. Hide the wait only after deploy evidence exists.
+        if (deployed_ok and isinstance(step, dict) and step.get("key") == "accepted"
+                and step.get("state") != "failed"):
+            continue
+        steps.append(step)
+    result = {**delivery, "steps": steps}
+    if result.get("current_stage") in {"accepted", "published"} and deployed_ok:
+        result["current_stage"] = "complete"
+    return result
+
+
+def chain_surface(delivery, runtime=""):
     """List labels for one timeline. Failure and rejection outrank waiting text.
 
     A completed earlier step must not hide a failed test, a failed deploy, or
@@ -259,7 +297,10 @@ def chain_surface(delivery):
     elif steps.get("accepted") == "complete":
         phase, trigger = "已验收，等待正式发布", "等待正式发布"
     elif steps.get("deployed") == "complete":
-        phase, trigger = "已部署，等待用户验收", "等待用户验收"
+        if runtime == "single":
+            phase, trigger = "已正式部署", "—（已完成）"
+        else:
+            phase, trigger = "已部署，等待用户验收", "等待用户验收"
     elif steps.get("merged") == "complete":
         phase, trigger = "已合并，等待部署", "等待部署"
     elif steps.get("tests") == "complete":

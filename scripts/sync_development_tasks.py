@@ -877,12 +877,15 @@ def _run_refresh(force=False, immediate=False):
             # Expensive publication/deployment/release evidence is derived only
             # in this worker. The API snapshot is the single generation read by
             # ordinary task and release-note GETs.
-            from app import foundation_version, main, operations
+            from app import agent_branch_link, foundation_version, main, operations
             with api_performance.measure("aggregation_ms"):
                 projected_tracking = pr_tracking.project_snapshot(pr_data, running_sha=running_sha)
+                execution_rows = agent_branch_link.annotate_from_activity(
+                    execution_rows, projected_tracking.get("prs") or [])
                 annotate_receipt_heads(projected_tracking.get("prs") or [], execution_rows)
                 tasks = development_tasks.unified_tasks(
-                    issues["tasks"], projected_tracking, execution_rows)
+                    issues["tasks"], projected_tracking, execution_rows,
+                    runtime=pr_tracking.runtime_mode())
             releases = json.loads(main.RELEASE_NOTES.read_text(encoding="utf-8"))
             state["phase"] = "deployment"
             write_status(state)

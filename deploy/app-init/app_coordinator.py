@@ -45,6 +45,7 @@ _FOUNDATION = "layho/web-app-init-base-env"
 # app/operations.py stays too: generated apps rewrite its updater label.
 PAGE_MODULES = (
     "app/application_root.py",
+    "app/agent_branch_link.py",
     "app/pr_tracking.py",
     "app/feedback_delivery.py",
     "app/feedback_queue.py",
@@ -61,6 +62,7 @@ import sys
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "foundation-page-overlay"))
 _FILES = {
     "app.application_root": "app/application_root.py",
+    "app.agent_branch_link": "app/agent_branch_link.py",
     "app.pr_tracking": "app/pr_tracking.py",
     "app.feedback_delivery": "app/feedback_delivery.py",
     "app.feedback_queue": "app/feedback_queue.py",

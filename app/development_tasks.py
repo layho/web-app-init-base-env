@@ -314,15 +314,16 @@ def issue_poll_status():
     return schedule(kind, max(stamps) if stamps else None)
 
 
-def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | None = None) -> list[dict]:
+def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | None = None, *, runtime: str = "") -> list[dict]:
     """Issue is primary; each PR belongs to an explicit Issue or its own record.
 
     ``executions`` maps external feedback/Issue numbers to Agent execution
     evidence so an Issue row shows who claimed it and what stage it reached
     before any PR exists.
 
-    Only explicit PR body closing/referencing phrases or a dedicated Issue
-    '关联 PR' section form links. Do not infer connections from numeric ID or title.
+    Links come from an explicit PR body phrase, an Issue '关联 PR' section,
+    or the execution's ``agent/<task>`` branch. Do not infer a link from a
+    title or from a bare number.
     """
     prs = [p for p in (tracking.get("prs", []) if isinstance(tracking, dict) else [])
            if isinstance(p, dict) and type(p.get("number")) is int and p["number"] > 0]
@@ -362,8 +363,12 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | No
         referenced = set(task.get("linked_prs") or [])
         # The Agent candidate receipt binds the tested PR to this task even
         # when the forge Issue/PR does not carry a textual back-reference.
-        if isinstance(activity, dict) and type(activity.get("pr")) is int:
+        if isinstance(activity, dict) and type(activity.get("pr")) is int and not isinstance(activity.get("pr"), bool):
             referenced.add(activity["pr"])
+        if isinstance(activity, dict):
+            for pull_number in activity.get("agent_pulls") or []:
+                if type(pull_number) is int and not isinstance(pull_number, bool) and 0 < pull_number <= 1000000:
+                    referenced.add(pull_number)
         referenced |= {p["number"] for p in prs_by_issue.get(number, ())}
         linked = [by_number[n] for n in sorted(referenced) if n in by_number]
         attached.update(p["number"] for p in linked)
@@ -395,9 +400,14 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | No
         elif not linked:
             stage = task.get("status", "未记录开发状态")
         elif active and all(p.get("published_in_main") for p in active):
-            stage = ("已完成 · 已正式发布"
-                     if all((p.get("acceptance") or {}).get("decision") == "accepted" for p in active)
-                     else "关联代码已正式发布 · 需求待结项")
+            if runtime == "single":
+                stage = ("当前版本运行中"
+                         if all((p.get("deployment") or {}).get("state") == "running" for p in active)
+                         else "已完成 · 已正式发布")
+            else:
+                stage = ("已完成 · 已正式发布"
+                         if all((p.get("acceptance") or {}).get("decision") == "accepted" for p in active)
+                         else "关联代码已正式发布 · 需求待结项")
         elif (active and all(p.get("delivered_preview") for p in active)
               and not all(p.get("merge_state") == "merged" for p in active)):
             stage = "代码开发与合并中" if runtime_mode() == "single" else "已交付 · 预览已包含"
