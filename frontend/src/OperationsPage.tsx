@@ -265,6 +265,7 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
   const [confirm, setConfirm] = useState<{sha: string; version: string} | null>(null)
   const [acceptError, setAcceptError] = useState<string | null>(null)
   const [acceptSuccess, setAcceptSuccess] = useState<string | null>(null)
+  const [acceptedSha, setAcceptedSha] = useState<string | null>(null)
   const [rejecting,setRejecting]=useState(false)
   const [rejectTarget,setRejectTarget]=useState<{sha:string;version:string}|null>(null)
   const [reason,setReason]=useState('')
@@ -294,11 +295,12 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
         setAcceptError(`验收未确认提交：服务端状态为“${result.state}”，请刷新并核对当前候选。`)
         return
       }
+      setAcceptedSha(confirm.sha)
       setAcceptSuccess(result.state === 'published'
-        ? '验收记录已提交；该 SHA 已在 Main，页面已请求刷新发布状态。'
+        ? `验收记录已提交；v${confirm.version} 已在 Main，页面已请求刷新发布状态。验收不会递增候选版本号。`
         : result.projection_refresh?.state === 'queued' || result.projection_refresh?.state === 'running'
-          ? `验收已提交${result.issue ? `（任务 #${result.issue}）` : ''}；发布状态正在主动刷新。`
-          : `验收已提交${result.issue ? `（任务 #${result.issue}）` : ''}；状态刷新未能启动，请使用“刷新”重新读取。`)
+          ? `验收已提交${result.issue ? `（任务 #${result.issue}）` : ''}；发布状态正在主动刷新。当前候选版本为 v${confirm.version}。`
+          : `验收已提交${result.issue ? `（任务 #${result.issue}）` : ''}；状态刷新未能启动，请使用“刷新”重新读取。当前候选版本为 v${confirm.version}。`)
       setConfirm(null)
     } catch (error) {
       setAcceptError(error instanceof Error ? error.message : '验收提交失败，请重试')
@@ -309,9 +311,10 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
   function acceptanceAction() {
     if (!acceptance?.enabled) return null
     if (acceptance.state === 'rejected') return <Tag color="error">验收不通过 · 待修复</Tag>
-    if (acceptance.state === 'published') return <Tag color="success">验收通过 · 已发布 main</Tag>
-    if (acceptance.state === 'queued') return <Tag color="processing">验收已提交 · 等待发布 main</Tag>
+    if (acceptance.state === 'published') return <Button size="small" disabled>验收通过 · 已发布 main</Button>
     if (acceptance.state === 'blocked') return <Tag color="error">发布受阻，请查看验收任务</Tag>
+    if (acceptedSha === data?.running_sha) return <Button size="small" disabled>验收已提交</Button>
+    if (acceptance.state === 'queued') return <Button size="small" disabled>验收已提交</Button>
     if (acceptance.state === 'unknown') return <Tag color="warning">发布状态待刷新</Tag>
     if (!canAccept) return <Button size="small" disabled title={acceptance.reason || '候选未就绪'}>验收通过</Button>
     return <Button size="small" type="primary" onClick={requestAcceptance} disabled={accepting || loading} aria-haspopup="dialog" title="打开验收确认；需在确认窗口再次提交">验收通过</Button>
@@ -324,7 +327,7 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
   const selected = selectedRow?.note
   const visibleReleases = rows.filter(row=>(releaseFilter==='all'||row.state===releaseFilter)&&[row.version,row.title,row.sha,row.state,row.note?.summary,row.update?.number,row.update?.body,...(row.note?.changes??[])].some(value=>String(value??'').toLowerCase().includes(releaseQuery.trim().toLowerCase())))
   const stateLabels:Record<string,string>={current:'当前运行',candidate:'待部署候选',published:'正式版本',deployed:'历史部署',failed:'部署失败',history:'历史版本'}
-  const statusTag=(row:ReleaseListRow)=>row.current&&acceptance?.enabled?<Tag color={acceptance.state==='rejected'||acceptance.state==='blocked'?'error':acceptance.state==='published'?'success':'warning'}>{acceptance.state==='published'?'验收通过 · 已发布 main':acceptance.state==='queued'?'验收已提交':acceptance.state==='rejected'?'验收不通过':acceptance.state==='blocked'?'发布受阻':acceptance.is_published?'已发布 · 待补验收':canAccept?'待验收':'待核验'}</Tag>:row.update?.acceptance_decision==='accepted'?<Tag color="success">验收通过</Tag>:row.update?.acceptance_decision==='rejected'?<Tag color="error">验收不通过</Tag>:<Tag>{row.state==='published'?'已发布 · 验收未核实':row.note?'历史说明 · 非验收记录':'未取得验收记录'}</Tag>
+  const statusTag=(row:ReleaseListRow)=>row.current&&acceptance?.enabled?<Tag color={acceptance.state==='rejected'||acceptance.state==='blocked'?'error':acceptance.state==='published'?'success':'warning'}>{acceptance.state==='published'?'验收通过 · 已发布 main':acceptance.state==='queued'||acceptedSha===data?.running_sha?'验收已提交':acceptance.state==='rejected'?'验收不通过':acceptance.state==='blocked'?'发布受阻':acceptance.is_published?'已发布 · 待补验收':canAccept?'待验收':'待核验'}</Tag>:row.update?.acceptance_decision==='accepted'?<Tag color="success">验收通过</Tag>:row.update?.acceptance_decision==='rejected'?<Tag color="error">验收不通过</Tag>:<Tag>{row.state==='published'?'已发布 · 验收未核实':row.note?'历史说明 · 非验收记录':'未取得验收记录'}</Tag>
   return <Flex vertical gap={10}>
     <Flex align="center" justify="space-between"><Typography.Title level={3} style={{margin:0}}>更新记录</Typography.Title><Button onClick={onRefresh} loading={loading}>刷新</Button></Flex>
     {data?.stale && <Alert type="warning" showIcon message="发布与部署投影同步异常，以下保留最近有效数据；验收已禁用。" description={data.sync_status?.sanitized_error ? `原因：${data.sync_status.sanitized_error}` : undefined} />}
