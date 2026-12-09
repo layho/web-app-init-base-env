@@ -168,7 +168,15 @@ def save_cache(cache, path=None):
 
 def current_entry(cache, feedback_id, issue_number):
     entry = cache.get(str(issue_number))
-    return entry if isinstance(entry, dict) and entry.get("feedback_id") == feedback_id else {}
+    if not isinstance(entry, dict):
+        return {}
+    # A confirmed missing Issue number is a property of the forge/number pair,
+    # not of one feedback row. Reuse its legacy classification for duplicate
+    # historical rows instead of letting their IDs invalidate the cache.
+    if (entry.get("feedback_id") == feedback_id or entry.get("legacy") is True
+            or entry.get("overall_status") == "legacy_migration_record"):
+        return entry
+    return {}
 
 
 def feedback_details(cache, feedback_id, issue_number, now=None):
