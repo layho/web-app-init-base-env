@@ -25,6 +25,74 @@ Panel create mode requires merged, valid provenance and a valid dedicated GitHub
 
 After successful installation or re-verification, `app-init` registers the app in an already installed scheduler using `--mode create --if-absent`. Existing manual registrations (including `observe`) are never overwritten. When the scheduler is missing or registration fails, deployment remains independent and prints a warning. An installed scheduler and active launchd job must be verified separately. Creating a draft PR does not bypass testing, review or release gates.
 
+## Generation-bound app lifecycle interface
+
+New app-init integrations use the separate `lifecycle` command group; they do
+not use the legacy repository-only `register` command. The scheduler owns the
+generation high-water mark and lifecycle journal in its private runtime
+directory. Its registration is for the app's **main** environment because the
+upgrade scheduler reads and updates the app repository's `main`; Preview is
+handled by the application's existing delivery pipeline. Agent Service task
+admission and execution are fenced independently by that service.
+
+The caller persists a UUID `registration-request-id` before registering and
+reuses it after an interrupted or lost response. The scheduler returns the
+same service-issued `registration_generation` for a replay. The full identity
+is required for all operations:
+
+```sh
+S="$HOME/.local/share/macmini-foundation-upgrades/runtime/upgrade_scheduler.py"
+PY="$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$HOME/Library/LaunchAgents/com.layho.foundation-upgrades.plist")"
+IDENTITY=(--app-id APP_ID --provider gitea --forge-instance http://127.0.0.1:3000/api/v1 --repo OWNER/APP --environment main)
+"$PY" "$S" lifecycle register "${IDENTITY[@]}" --registration-request-id REQUEST_UUID --mode create
+"$PY" "$S" lifecycle status "${IDENTITY[@]}" --registration-generation GENERATION
+"$PY" "$S" lifecycle quiesce "${IDENTITY[@]}" --registration-generation GENERATION --operation-id QUIESCE_UUID
+"$PY" "$S" lifecycle drain "${IDENTITY[@]}" --registration-generation GENERATION --operation-id DRAIN_UUID
+"$PY" "$S" lifecycle unregister "${IDENTITY[@]}" --registration-generation GENERATION --operation-id UNREGISTER_UUID
+"$PY" "$S" lifecycle restore "${IDENTITY[@]}" --registration-generation GENERATION --operation-id RESTORE_UUID
+```
+
+`app-id` is lowercase SHA-256 of
+`app-init-lifecycle-v1\n<provider>\n<canonical API base>\n<lowercase owner/repository>`.
+Canonicalization lowercases scheme and IDNA hostname, removes default HTTP/HTTPS
+ports, collapses repeated path separators and removes trailing slash; it
+preserves path case and non-default port and rejects userinfo, query, fragment,
+percent-encoded path and `..` path segments. Environment is bound in the
+identity but excluded from the app-id digest.
+
+The JSON result includes exact identity, registration generation, request and
+operation IDs, state, scheduler action/candidate counts and dynamic grant
+state. `quiesce` persists the fence before checking activity. A busy action
+returns `draining` and `busy` while keeping the fence; polling `drain` reports
+`drained` only after the per-app mutation lock is free. `unregister` requires
+drained state, revokes only that identity+generation's dynamic auto-merge
+grant, and retains a tombstone. Retrying the same operation is idempotent;
+restoring is allowed only before terminal removal and only for the same
+generation. A new registration after removal receives a strictly higher
+service-issued generation. Historical static allowlist entries are protected.
+Each lifecycle action has its own caller-persisted UUID. Retry an action with
+that same UUID; never reuse one action's UUID for another action. Completed
+operation IDs are journaled for replay. Restore records the teardown IDs as
+cancelled, preventing an old quiesce retry from fencing the restored app; the
+next teardown uses the new per-action UUIDs already persisted by app-init.
+
+All lifecycle commands emit one JSON result. Exit code `0` includes `code=ok`,
+`busy`, or `already_applied`; a `busy` quiesce/drain result is a durable
+`draining` state and must be polled with the same operation ID. A transient
+`registry_busy` error exits `3` and can be retried with the same registration
+request ID. Exit `2` means invalid identity or payload, `3` also means a
+conflict/stale generation/operation mismatch or cross-action UUID reuse, `4` means
+the required quiesce or drain state has not been reached, and `5` means the
+private journal or authorization write failed. Error results use `null` for
+activity counts that could not be safely observed. A null pending-candidate
+count means the persisted status file was unsafe or unreadable; it must not be
+interpreted as zero.
+
+These commands do not report or drain Agent tasks. App-init must also complete
+the independently owned Agent Service quiesce/drain contract before stopping
+services or deleting application resources. Never edit scheduler registry or
+auto-merge authorization files directly.
+
 
 ## Panel trusted automatic upgrade (opt-in pilot)
 

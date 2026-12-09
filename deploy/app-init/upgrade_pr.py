@@ -5,6 +5,9 @@ No writes to the installed application, launchd, or business database.
 """
 import argparse
 import ast
+from contextlib import contextmanager
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +15,7 @@ import re
 import subprocess
 import stat
 import shlex
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
 from urllib.error import HTTPError, URLError
 import sys
@@ -40,6 +43,29 @@ def is_gitea():
 def forge_web_root():
     _, base = forge_settings()
     return base[:-len("/api/v1")] if base.endswith("/api/v1") else base
+
+
+def canonical_forge_instance(value):
+    """Canonical API base used by generation-bound application identities."""
+    if not isinstance(value, str) or len(value) > 300:
+        raise ValueError("Invalid forge instance")
+    try:
+        parts = urlsplit(value)
+        if (not isinstance(value, str) or parts.scheme.lower() not in {"http", "https"}
+                or not parts.hostname or parts.username is not None or parts.password is not None
+                or parts.query or parts.fragment or "%" in parts.path or ".." in parts.path.split("/")):
+            raise ValueError
+        scheme = parts.scheme.lower()
+        host = parts.hostname.encode("idna").decode("ascii").lower()
+        if ":" in host:
+            host = "[" + host + "]"
+        port = parts.port
+        if port is not None and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+            host += ":" + str(port)
+        path = re.sub(r"/{2,}", "/", parts.path or "").rstrip("/")
+        return urlunsplit((scheme, host, path, "", ""))
+    except (AttributeError, UnicodeError, ValueError):
+        raise ValueError("Invalid forge instance") from None
 
 
 def source_url():
@@ -716,7 +742,78 @@ def _write_private_json(path, data):
             name.unlink(missing_ok=True)
 
 
-def persisted_auto_merge_repos(forge):
+@contextmanager
+def _auto_merge_authorization_lock(path):
+    """Serialize legacy and generation-bound edits to the same grant file."""
+    lock_path = Path(path).with_suffix(Path(path).suffix + ".lock")
+    lock_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "r+") as stream:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077):
+            raise ValueError("Unsafe auto-merge authorization lock")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+
+
+def _read_auto_merge_authorization(path):
+    current = {"schema": 1, "forges": {"github": [], "gitea": []}}
+    if not (path.exists() or path.is_symlink()):
+        return current
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077 or info.st_size > 65536):
+        raise ValueError("Unsafe auto-merge authorization file")
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        raise ValueError("Auto-merge authorization is unreadable") from None
+    if not (isinstance(loaded, dict) and loaded.get("schema") in {1, 2}
+            and isinstance(loaded.get("forges"), dict)):
+        raise ValueError("Auto-merge authorization is invalid")
+    current = loaded
+    forges = current.get("forges")
+    for name in ("github", "gitea"):
+        rows = forges.get(name, [])
+        if not isinstance(rows, list) or len(rows) > 200:
+            raise ValueError("Auto-merge authorization is invalid")
+        if any(not isinstance(item, str) or not REPO.fullmatch(item)
+               or item.lower() == FOUNDATION.lower() for item in rows):
+            raise ValueError("Auto-merge authorization is invalid")
+    if current["schema"] == 2:
+        apps = current.get("applications")
+        if not isinstance(apps, list) or len(apps) > 1000:
+            raise ValueError("Auto-merge lifecycle authorization is invalid")
+        seen = set()
+        for row in apps:
+            if not isinstance(row, dict):
+                raise ValueError("Auto-merge lifecycle authorization is invalid")
+            identity, generation = row.get("identity"), row.get("registration_generation")
+            if (not isinstance(identity, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(identity.get("app_id", "")))
+                    or identity.get("provider") not in {"github", "gitea"}
+                    or not isinstance(identity.get("forge_instance"), str)
+                    or not isinstance(identity.get("repository"), str)
+                    or not REPO.fullmatch(identity["repository"])
+                    or identity.get("environment") != "main"
+                    or type(generation) is not int or generation < 1
+                    or row.get("state") not in {"active", "revoked"}):
+                raise ValueError("Auto-merge lifecycle authorization is invalid")
+            if (identity["repository"] != identity["repository"].lower()
+                    or identity["environment"] != "main"
+                    or canonical_forge_instance(identity["forge_instance"]) != identity["forge_instance"]
+                    or identity["app_id"] != hashlib.sha256(
+                        f"app-init-lifecycle-v1\n{identity['provider']}\n{identity['forge_instance']}\n{identity['repository']}".encode()
+                    ).hexdigest()):
+                raise ValueError("Auto-merge lifecycle authorization identity is invalid")
+            key = (identity["app_id"], identity["environment"], generation)
+            if key in seen:
+                raise ValueError("Duplicate auto-merge lifecycle authorization")
+            seen.add(key)
+    return current
+
+
+def persisted_auto_merge_repos(forge, forge_instance=None):
     """Repos granted by app-init. A missing or unsafe file adds nothing.
 
     Historical seeds stay in the merge modules, so this file cannot revoke an
@@ -726,25 +823,23 @@ def persisted_auto_merge_repos(forge):
         return frozenset()
     path = auto_merge_authorization_path()
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return frozenset()
-    with os.fdopen(fd, "r", encoding="utf-8") as handle:
-        info = os.fstat(handle.fileno())
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_mode & 0o077 or info.st_size > 65536):
-            return frozenset()
-        try:
-            data = json.load(handle)
-        except (ValueError, UnicodeError):
-            return frozenset()
-    if not isinstance(data, dict) or data.get("schema") != 1 or not isinstance(data.get("forges"), dict):
+        data = _read_auto_merge_authorization(path)
+    except (OSError, ValueError):
         return frozenset()
     rows = data["forges"].get(forge, [])
-    if not isinstance(rows, list) or len(rows) > 200:
-        return frozenset()
-    return frozenset(item for item in rows
-                     if isinstance(item, str) and REPO.fullmatch(item) and item.lower() != FOUNDATION.lower())
+    granted = {item for item in rows if isinstance(item, str)}
+    if data.get("schema") == 2:
+        try:
+            wanted_instance = canonical_forge_instance(
+                forge_instance if forge_instance is not None else forge_settings()[1])
+        except ValueError:
+            return frozenset()
+        granted.update(row["identity"]["repository"] for row in data["applications"]
+                       if row["identity"]["provider"] == forge
+                       and row["identity"]["forge_instance"] == wanted_instance
+                       and row["state"] == "active")
+    return frozenset(item for item in granted
+                     if REPO.fullmatch(item) and item.lower() != FOUNDATION.lower())
 
 
 def grant_auto_merge(repo, forge=None):
@@ -755,40 +850,65 @@ def grant_auto_merge(repo, forge=None):
             or repo.lower() == FOUNDATION.lower()):
         raise ValueError("Invalid auto-merge authorization")
     path = auto_merge_authorization_path()
-    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    current = {"schema": 1, "forges": {"github": [], "gitea": []}}
-    if path.exists() or path.is_symlink():
-        info = path.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_mode & 0o077 or info.st_size > 65536):
-            raise ValueError("Unsafe auto-merge authorization file")
-        try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeError):
-            raise ValueError("Auto-merge authorization is unreadable") from None
-        if not (isinstance(loaded, dict) and loaded.get("schema") == 1 and isinstance(loaded.get("forges"), dict)):
-            raise ValueError("Auto-merge authorization is invalid")
-        current = loaded
-    forges = current.setdefault("forges", {})
-    for name in ("github", "gitea"):
-        rows = forges.get(name, [])
-        if not isinstance(rows, list) or len(rows) > 200:
-            raise ValueError("Auto-merge authorization is invalid")
-        cleaned = []
-        for item in rows:
-            if (not isinstance(item, str) or not REPO.fullmatch(item)
-                    or item.lower() == FOUNDATION.lower()):
-                raise ValueError("Auto-merge authorization is invalid")
-            cleaned.append(item)
-        forges[name] = cleaned
-    if repo not in forges[forge]:
-        forges[forge].append(repo)
-        forges[forge].sort()
-    if len(forges[forge]) > 200:
-        raise ValueError("Auto-merge authorization is too large")
-    current["schema"] = 1
-    _write_private_json(path, current)
+    with _auto_merge_authorization_lock(path):
+        current = _read_auto_merge_authorization(path)
+        forges = current["forges"]
+        if repo not in forges[forge]:
+            forges[forge].append(repo)
+            forges[forge].sort()
+        if len(forges[forge]) > 200:
+            raise ValueError("Auto-merge authorization is too large")
+        _write_private_json(path, current)
     return repo
+
+
+def set_lifecycle_auto_merge(identity, generation, state):
+    """Set one generation-bound app grant without touching legacy seeds or rows."""
+    if (not isinstance(identity, dict) or identity.get("provider") not in {"github", "gitea"}
+            or not isinstance(identity.get("app_id"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", identity["app_id"])
+            or not isinstance(identity.get("forge_instance"), str)
+            or not isinstance(identity.get("repository"), str)
+            or not REPO.fullmatch(identity["repository"])
+            or identity["repository"].lower() == FOUNDATION.lower()
+            or identity.get("environment") not in {"main", "preview"}
+            or type(generation) is not int or generation < 1 or state not in {"active", "revoked"}):
+        raise ValueError("Invalid lifecycle auto-merge authorization")
+    if (identity["repository"] != identity["repository"].lower()
+            or identity.get("environment") != "main"
+            or canonical_forge_instance(identity["forge_instance"]) != identity["forge_instance"]
+            or identity["app_id"] != hashlib.sha256(
+                f"app-init-lifecycle-v1\n{identity['provider']}\n{identity['forge_instance']}\n{identity['repository']}".encode()
+            ).hexdigest()):
+        raise ValueError("Lifecycle auto-merge identity mismatch")
+    path = auto_merge_authorization_path()
+    with _auto_merge_authorization_lock(path):
+        current = _read_auto_merge_authorization(path)
+        current["schema"] = 2
+        apps = current.setdefault("applications", [])
+        match = None
+        for row in apps:
+            same_identity = (row["identity"]["app_id"] == identity["app_id"]
+                             and row["identity"]["environment"] == identity["environment"])
+            if same_identity and row["registration_generation"] == generation:
+                if row["identity"] != identity:
+                    raise ValueError("Lifecycle authorization identity mismatch")
+                match = row
+            elif same_identity and row["registration_generation"] > generation:
+                raise ValueError("Lifecycle authorization generation is stale")
+            elif same_identity and row["registration_generation"] < generation and state == "active":
+                row["state"] = "revoked"
+        if match is None:
+            if state == "revoked":
+                return "already_revoked"
+            if len(apps) >= 1000:
+                raise ValueError("Auto-merge lifecycle authorization is too large")
+            match = {"identity": identity, "registration_generation": generation, "state": state}
+            apps.append(match)
+        else:
+            match["state"] = state
+        _write_private_json(path, current)
+    return state
 
 
 _foundation_total = None
