@@ -122,6 +122,7 @@ def test_version_and_deploy_gets_are_snapshot_only(tmp_path, monkeypatch):
     from app import main, release_acceptance
 
     folder = _publish(tmp_path, monkeypatch)
+    monkeypatch.setenv("APP_RUNNING_SHA", "2" * 40)
     monkeypatch.setattr(release_acceptance, "api", lambda *_a, **_k: (_ for _ in ()).throw(
         AssertionError("GET attempted Forge API")))
     monkeypatch.setattr(main.subprocess, "run", lambda *_a, **_k: (_ for _ in ()).throw(
@@ -136,6 +137,20 @@ def test_version_and_deploy_gets_are_snapshot_only(tmp_path, monkeypatch):
     assert info["foundation_version"]["latest"]["version"] == "0.8.9"
     assert version["version"] == "0.8.9"
     assert folder.joinpath("api-query-snapshot.json").exists()
+
+
+def test_version_reports_process_sha_when_fresh_snapshot_has_previous_deployment(tmp_path, monkeypatch):
+    from app import main
+
+    _publish(tmp_path, monkeypatch)
+    current_sha = "f" * 40
+    monkeypatch.setenv("APP_RUNNING_SHA", current_sha)
+
+    result = main.version(Response())
+
+    assert result["running_sha"] == current_sha
+    assert result["manual_update_available"] is True
+    assert result["stale"] is False
 
 
 def test_capabilities_and_notification_stats_gets_do_not_probe_agent_services(tmp_path, monkeypatch):

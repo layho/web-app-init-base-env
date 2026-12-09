@@ -1686,10 +1686,18 @@ def version(response: Response):
                      and isinstance(runtime.get("version"), str)
                      and isinstance(runtime.get("running_sha"), str)
                      and type(runtime.get("manual_update_available")) is bool)
-    if not valid_runtime:
-        runtime = {"version": app.version, "running_sha": "unknown",
-                   "manual_update_available": False}
-    result = dict(runtime)
+    # The process environment is the source of truth for the code currently
+    # serving this request. A matching but pre-deploy snapshot can remain fresh
+    # for several minutes and must not make the updater mistake the old SHA for
+    # the candidate it just started.
+    running_sha = os.getenv("APP_RUNNING_SHA", "unknown")
+    if not pr_tracking.valid_sha(running_sha):
+        running_sha = "unknown"
+    result = {
+        "version": runtime["version"] if valid_runtime else app.version,
+        "running_sha": running_sha,
+        "manual_update_available": (runtime["manual_update_available"] if valid_runtime else False),
+    }
     result.update(snapshot_state="ready" if snapshot else "initializing",
                   stale=snapshot is None or snapshot.get("stale", True) or not valid_runtime,
                   generation=snapshot.get("generation") if snapshot else None)
