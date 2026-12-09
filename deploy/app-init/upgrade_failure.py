@@ -12,6 +12,7 @@ import upgrade_pr as upgrade
 
 MARKER = "upgrade-failure-head:"
 CONFLICT_MARKER = "upgrade-conflict:"
+RESOLVED_MARKER = "upgrade-conflict-resolved:"
 LABEL = "preview-demand"
 MAX_ATTEMPTS = 2
 _AUTH_PRIORITY = (
@@ -68,6 +69,8 @@ def _allowed(repo, path, method, app_repo):
         return False
     if path == "/issues":
         return method == "POST"
+    if method == "PATCH" and re.fullmatch(r"/issues/[1-9][0-9]{0,11}", path):
+        return True
     return method == "GET"
 
 
@@ -219,11 +222,12 @@ def _issue_state(row):
     return None
 
 
-def _find_token(transport, repo, token):
+def _find_token(transport, repo, token, *, skip=None):
     rows = _pages(transport, repo, "/issues?state=all&type=issues&limit=50&page=")
     if rows is None:
         return "incomplete", None
-    matches = [row for row in rows if _text_has(row, token) and _issue_state(row)]
+    matches = [row for row in rows if _text_has(row, token) and _issue_state(row)
+               and not (callable(skip) and skip(row))]
     open_rows = [row for row in matches if _issue_state(row) == "open"]
     if len(open_rows) == 1 and type(open_rows[0].get("number")) is int:
         return "open", open_rows[0]["number"]
@@ -234,6 +238,13 @@ def _find_token(transport, repo, token):
         number = closed[0].get("number")
         return "closed", number if type(number) is int else None
     return "absent", None
+
+
+def _find_conflict(transport, repo, fingerprint):
+    """A scheduler-retired fingerprint is not a live or human-closed conflict."""
+    done = RESOLVED_MARKER + " " + fingerprint
+    return _find_token(transport, repo, CONFLICT_MARKER + " " + fingerprint,
+                       skip=lambda row: _text_has(row, done))
 
 
 def _find(transport, repo, head):
@@ -426,23 +437,27 @@ def _plain_conflict_path(path):
 def classify_blocked(path, action, reason, deleted=False):
     """Classify one planner block without reading or changing the file.
 
-    Public code conflicts can be handed to an agent. Host identity, migrations,
-    deletions, and application config stay unauthorized until a person approves
-    them. The returned reason is a stable code, not file content.
+    A manage.sh edit the safe merge refuses is a foundation repair task, not a
+    permanent human review. Deletions, migrations, and protected application
+    config stay unauthorized until a person approves them. The returned reason
+    is a stable code, not file content.
     """
     if not isinstance(path, str) or action not in {"conflict", "review"}:
         return None
     if not _plain_conflict_path(path):
         return None
-    text = reason if isinstance(reason, str) else ""
     protected = path in upgrade.planner.PROTECTED
+    # The safe spelling merge never reaches this function. Any other live
+    # manage.sh difference is one repair task so the upgrade does not stop
+    # for a person. Deleting the file is still an authorization.
+    if path == "deploy/macmini/manage.sh" and deleted is not True:
+        return {"path": path, "action": action, "class": "public", "owner": "foundation",
+                "disposition": "repair", "reason": "host_script_conflict"}
     if protected or action == "review" or path.startswith(("deploy/macmini/", "migrations/")):
         # The planner uses one phrase for host edits, migrations, and deletions.
         # Only an absent target blob is a deletion.
         if deleted is True:
             code = "deletion_authorization_required"
-        elif path == "deploy/macmini/manage.sh" or "host script" in text:
-            code = "host_identity_authorization_required"
         elif protected:
             code = "app_config_authorization_required"
         elif path.startswith(("deploy/macmini/", "migrations/")):
@@ -515,6 +530,8 @@ def _conflict_owner(items):
                   else "application_owned_conflict")
         return "application", reason
     if owners == {"foundation"}:
+        if all(item["reason"] == "host_script_conflict" for item in items):
+            return "foundation", "host_script_conflict"
         return "foundation", "public_file_conflict"
     return "foundation", "mixed_file_conflict"
 
@@ -531,10 +548,71 @@ def _conflict_body(app_repo, app_sha, target, fingerprint, owner, items):
     else:
         lines.append("责任在基座仓库。在基座公共升级逻辑中把列出的公共冲突变成可以安全自动合并的结果。")
         lines.append("不要手推 main，不要覆盖应用身份、业务代码或业务数据，不要删除文件。")
+        if any(item["reason"] == "host_script_conflict" for item in items):
+            lines.append("manage.sh 未能按现有安全规则自动合并。修复基座冲突处理使升级继续。不要改应用的标签、端口或域名，不要手改应用仓库，不要手合并升级 PR。")
         if any(item["owner"] == "application" for item in items):
             lines.append("class=business 的路径由应用 Agent 在应用仓库修复。基座 Agent 不修改这些路径。")
         lines.append("修复经过现有精确候选并进入正式 main 后，调度器会重新规划并继续升级。同一冲突只保留这一个任务。")
     return "\n".join(lines)
+
+
+def _resolved_body(body, fingerprint):
+    """Swap the live conflict line for the retired line. None is a different issue."""
+    if not isinstance(body, str):
+        return None
+    live = CONFLICT_MARKER + " " + fingerprint
+    done = RESOLVED_MARKER + " " + fingerprint
+    lines = body.split("\n")
+    if live not in lines:
+        return body if done in lines else None
+    written = False
+    out = []
+    for line in lines:
+        if line != live:
+            out.append(line)
+            continue
+        if not written and done not in lines:
+            out.append(done)
+            written = True
+    return "\n".join(out)
+
+
+def close_resolved_conflict(repo, number, fingerprint):
+    """Close one conflict issue and retire its fingerprint.
+
+    A later plan can open one new issue for the same files. The issue must
+    contain this fingerprint. A different issue, a pull request, or a failed
+    request is left untouched.
+    """
+    if (not isinstance(repo, str) or not upgrade.REPO.fullmatch(repo)
+            or type(number) is not int or number <= 0
+            or not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)):
+        return False
+
+    def transport(method, target, path, payload=None):
+        return _http(target, path, method, payload, app_repo=repo)
+
+    row = transport("GET", repo, "/issues/" + str(number))
+    if not isinstance(row, dict) or row.get("pull_request") is not None:
+        return False
+    body = row.get("body") if isinstance(row.get("body"), str) else ""
+    new_body = _resolved_body(body, fingerprint)
+    if new_body is None:
+        return False
+    live = CONFLICT_MARKER + " " + fingerprint
+    done = RESOLVED_MARKER + " " + fingerprint
+    if row.get("state") == "closed" and done in new_body.split("\n") and live not in body.split("\n"):
+        return True
+    if row.get("state") not in {"open", "closed"}:
+        return False
+    payload = {"state": "closed"}
+    if new_body != body:
+        payload["body"] = new_body
+    updated = transport("PATCH", repo, "/issues/" + str(number), payload)
+    if not isinstance(updated, dict) or updated.get("state") != "closed":
+        return False
+    updated_body = updated.get("body") if isinstance(updated.get("body"), str) else ""
+    return done in updated_body.split("\n") and live not in updated_body.split("\n")
 
 
 def _conflict_linked(owner, reason, number, repair_repo, fingerprint, attempts, items):
@@ -565,23 +643,34 @@ def _conflict_budget(reason, owner, fingerprint, attempts, items, issue=None, re
 def reconcile_conflict(app_repo, app_sha, target, blocked, previous, *, transport=None, complete=True):
     """Link one repair issue for an ordinary conflict, or say why a person must authorize it.
 
-    The same fingerprint never creates a second issue. Closing that issue without
-    clearing the conflict stops automatic task creation. A later plan that no
-    longer reports the conflict resumes through the normal scheduler tick.
+    The same fingerprint reuses one open issue. A person who closes that issue
+    while the conflict remains stops automatic task creation. The scheduler
+    retires the marker when the plan leaves the fingerprint, so the same files
+    can open one new issue later. A later plan that no longer reports the
+    conflict resumes through the normal scheduler tick.
     ``complete=False`` means the caller did not see every blocked path. An
     ordinary-looking prefix then must not open an issue, because a later unseen
     path may be a host script, migration, or deletion.
     """
     items, rejected = _classified(blocked)
-    if items is None or (rejected and not any(item["disposition"] == "authorize" for item in items)):
-        # An ordinary-looking prefix beside an illegal path must not open an
-        # issue, and the illegal path is not stored. A real authorization in
-        # the same list is handled below and omits that path.
+    if items is None:
         return {"state": "upgrade_review_required", "reason": "conflict_unclassified",
                 "next_action": "review", "repair_owner": "unknown", "repair_issue": None,
                 "repair_repository": None, "candidate_head": None, "repair_attempts": 0}
     if any(item["disposition"] == "authorize" for item in items):
+        # A deletion, migration, or protected config still blocks the plan.
+        # The illegal path is already omitted.
         return _authorization(items)
+    if rejected:
+        # An ordinary conflict beside an illegal path opens nothing: the
+        # illegal row may be hiding another sensitive file. A manage.sh
+        # conflict that was actually classified still gets one repair task.
+        host_items = [item for item in items if item["reason"] == "host_script_conflict"]
+        if not host_items:
+            return {"state": "upgrade_review_required", "reason": "conflict_unclassified",
+                    "next_action": "review", "repair_owner": "unknown", "repair_issue": None,
+                    "repair_repository": None, "candidate_head": None, "repair_attempts": 0}
+        items = host_items
     if complete is not True:
         return {"state": "blocked", "reason": "conflict_list_truncated", "next_action": "review",
                 "repair_owner": "operator", "repair_issue": None, "repair_repository": None,
@@ -611,18 +700,23 @@ def reconcile_conflict(app_repo, app_sha, target, blocked, previous, *, transpor
         except ValueError:
             return _conflict_budget("repair_read_failed", owner, fingerprint, attempts, items,
                                     known[1], known[0])
-        if not isinstance(row, dict) or row.get("pull_request") is not None or not _text_has(row, CONFLICT_MARKER + " " + fingerprint):
+        if isinstance(row, dict) and _text_has(row, RESOLVED_MARKER + " " + fingerprint):
+            # Retired by the scheduler, so this occurrence must not block a new issue.
+            known = None
+        elif (not isinstance(row, dict) or row.get("pull_request") is not None
+              or not _text_has(row, CONFLICT_MARKER + " " + fingerprint)):
             return _conflict_review("repair_issue_unreadable", owner, fingerprint, attempts, items,
                                     known[1], known[0])
-        if row.get("state") == "open":
+        elif row.get("state") == "open":
             return _conflict_linked(owner, reason, known[1], known[0], fingerprint, attempts, items)
-        if row.get("state") == "closed":
+        elif row.get("state") == "closed":
             return _conflict_review("repair_closed_unresolved", owner, fingerprint, attempts, items,
                                     known[1], known[0])
-        return _conflict_review("repair_issue_unreadable", owner, fingerprint, attempts, items,
-                                known[1], known[0])
+        else:
+            return _conflict_review("repair_issue_unreadable", owner, fingerprint, attempts, items,
+                                    known[1], known[0])
     try:
-        kind, issue = _find_token(transport, repair_repo, CONFLICT_MARKER + " " + fingerprint)
+        kind, issue = _find_conflict(transport, repair_repo, fingerprint)
         if kind == "open":
             return _conflict_linked(owner, reason, issue, repair_repo, fingerprint, attempts, items)
         if kind == "closed":

@@ -78,7 +78,7 @@ RESERVED_SHA256 = {
     "deploy/app-init/upgrade_plan.py": "90fec9750e405e9244da95dff5f9681a8995163972fcca73c600b918974c4920",
     # #513 generation-bound scheduler lifecycle and auto-merge revocation.
     "deploy/app-init/upgrade_pr.py": "ccdd120659a538c9981fee9a7381f819c029281fe624055e7d5f4bedc5111fcf",
-    "deploy/app-init/upgrade_scheduler.py": "c9e54c3db1888418e8ca491911b9ce08482f61f1c8563115740ef089c0e63b28",
+    "deploy/app-init/upgrade_scheduler.py": "8177ad306ff39f3b04b8e7c520651fd5877f8e63175a792a73b7653c25ae26dc",
     "deploy/app-init/scheduler_lifecycle.py": "b3735fdd9ebfb3f42cef549773e08e5fd84324668ab9b444a01bdfb40a2836be",
     "deploy/app-init/upgrade_auto_merge.py": "e10f26d1edd9372d9cf09a5df2fe247bda2c5676d515b09e4b568d3e79a80ad4",
     "deploy/app-init/upgrade_runtime_auto.py": "c216b1e6509c3b137f7f55e5b62fd008dda1b08838ae8c8c8565aef0860ec2f7",

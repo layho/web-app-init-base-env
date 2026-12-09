@@ -104,7 +104,8 @@ const schedulerActions: Record<string, string> = {
 }
 const schedulerMode: Record<string, string> = { create: '自动创建升级 PR', observe: '仅观察（不会创建 PR）', unregistered: '未登记' }
 const schedulerReasons: Record<string, string> = {
-  host_identity_authorization_required: '宿主实例身份或 manage.sh 不能安全自动合并，需要人工授权，不会覆盖文件',
+  host_identity_authorization_required: '宿主实例身份不能安全自动合并，需要人工授权，不会覆盖文件',
+  host_script_conflict: 'manage.sh 未能按现有安全规则自动合并，不会覆盖应用身份',
   host_change_authorization_required: '宿主脚本或迁移需要人工授权，不会自动改写',
   deletion_authorization_required: '删除文件需要人工授权，不会自动删除',
   app_config_authorization_required: '应用专属配置需要人工授权，不会自动改写',

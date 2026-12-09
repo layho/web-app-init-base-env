@@ -1,6 +1,8 @@
 """Terminal exact-candidate failures produce one repair issue and then stop."""
 from pathlib import Path
+import json
 import sys
+from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[1] / "deploy/app-init"
 sys.path.insert(0, str(SOURCE))
@@ -363,17 +365,21 @@ class ConflictTransport:
         raise AssertionError(path)
 
 
-def test_host_identity_conflict_requires_authorization_and_creates_no_issue():
+def test_unsafe_manage_script_opens_one_repair_task_and_a_repeat_links_it():
     transport = ConflictTransport()
     blocked = [{"path": "deploy/macmini/manage.sh", "action": "review",
                 "reason": "host script requires review: unsafe merge or changed instance settings"}]
     result = failure.reconcile_conflict(APP, BASE, TARGET, blocked, {}, transport=transport)
-    assert result["state"] == "blocked"
-    assert result["reason"] == "host_identity_authorization_required"
-    assert result["repair_owner"] == "operator"
-    assert result["next_action"] == "review"
-    assert result["repair_issue"] is None
-    assert transport.posts == 0
+    assert result["state"] == "upgrade_repair_linked"
+    assert result["reason"] == "host_script_conflict"
+    assert result["repair_owner"] == "foundation"
+    assert result["repair_repository"] == "layho/web-app-init-base-env"
+    assert result["repair_issue"] == 70
+    assert result["next_action"] == "wait_for_repair"
+    assert "不要改应用的标签、端口或域名" in transport.issues[0]["body"]
+    again = failure.reconcile_conflict(APP, BASE, TARGET, blocked, result, transport=transport)
+    assert again["repair_issue"] == 70
+    assert transport.posts == 1
 
 
 def test_public_conflict_creates_one_foundation_issue_and_a_repeat_links_it():
@@ -445,8 +451,12 @@ def test_illegal_path_does_not_hide_a_stronger_authorization():
         {"path": "deploy/macmini/manage.sh", "action": "review",
          "reason": "host script requires review: unsafe merge or changed instance settings"},
     ], {}, transport=transport)
-    assert identity["reason"] == "host_identity_authorization_required"
+    assert identity["state"] == "upgrade_repair_linked"
+    assert identity["reason"] == "host_script_conflict"
+    assert identity["repair_issue"] == 70
     assert [item["path"] for item in identity["file_reasons"]] == ["deploy/macmini/manage.sh"]
+    assert "upgrade-conflict:" not in json.dumps(
+        {key: value for key, value in identity.items() if key != "candidate_head"})
     migration = failure.reconcile_conflict(APP, BASE, TARGET, [
         {"path": forged, "action": "conflict", "reason": "overlap"},
         {"path": "migrations/001.sql", "action": "review", "reason": phrase},
@@ -454,7 +464,7 @@ def test_illegal_path_does_not_hide_a_stronger_authorization():
     assert migration["reason"] == "host_change_authorization_required"
     assert [item["path"] for item in migration["file_reasons"]] == ["migrations/001.sql"]
     assert migration["repair_issue"] is None
-    assert transport.posts == 0
+    assert transport.posts == 1
 
 
 def test_conflict_marker_must_be_its_own_line():
@@ -500,6 +510,58 @@ def test_closed_conflict_issue_is_not_recreated():
     assert fingerprint_body is None
 
 
+def _retired(body, fingerprint):
+    lines = body.split("\n")
+    return ("upgrade-conflict-resolved: " + fingerprint in lines
+            and "upgrade-conflict: " + fingerprint not in lines)
+
+
+def test_scheduler_resolved_conflict_opens_one_new_issue():
+    transport = ConflictTransport()
+    blocked = [{"path": "app/main.py", "action": "conflict", "reason": "overlapping or non-text edits"}]
+    created = failure.reconcile_conflict(APP, BASE, TARGET, blocked, {}, transport=transport)
+    fingerprint = created["candidate_head"]
+    row = transport.issues[0]
+    row["state"] = "closed"
+    row["body"] = row["body"].replace(
+        "upgrade-conflict: " + fingerprint, "upgrade-conflict-resolved: " + fingerprint, 1)
+    fresh = failure.reconcile_conflict(APP, BASE, TARGET, blocked, {}, transport=transport)
+    assert fresh["state"] == "upgrade_repair_linked"
+    assert fresh["reason"] != "repair_closed_unresolved"
+    assert transport.posts == 2
+    again = failure.reconcile_conflict(APP, BASE, TARGET, blocked, created, transport=transport)
+    assert again["state"] == "upgrade_repair_linked"
+    assert again["reason"] != "repair_closed_unresolved"
+    assert transport.posts == 2
+
+
+def test_close_resolved_conflict_retires_the_marker():
+    fingerprint = "ab" * 32
+    store = {"number": 70, "state": "open", "pull_request": None,
+             "body": "upgrade-conflict: " + fingerprint + "\nowner: foundation\n"}
+    calls = {"patch": 0}
+
+    def http(repo, path, method="GET", payload=None, text=False, app_repo=None):
+        if method == "GET" and path == "/issues/70":
+            return dict(store)
+        if method == "PATCH" and path == "/issues/70":
+            calls["patch"] += 1
+            store["state"] = payload["state"]
+            store["body"] = payload["body"]
+            return dict(store)
+        raise AssertionError((method, path))
+
+    with patch.object(failure, "_http", side_effect=http):
+        assert failure.close_resolved_conflict("layho/web-app-init-base-env", 70, fingerprint) is True
+        assert failure.close_resolved_conflict("layho/web-app-init-base-env", 70, fingerprint) is True
+        assert calls["patch"] == 1
+        assert _retired(store["body"], fingerprint)
+        assert failure.close_resolved_conflict("layho/web-app-init-base-env", 70, "c" * 64) is False
+        store["pull_request"] = {"merged": False}
+        assert failure.close_resolved_conflict("layho/web-app-init-base-env", 70, fingerprint) is False
+    assert failure.close_resolved_conflict("not a repo", 70, fingerprint) is False
+
+
 def test_application_verifier_conflict_is_opened_on_the_application():
     transport = ConflictTransport()
     blocked = [{"path": "app/verify.py", "action": "conflict", "reason": "overlapping add or local removal"}]
@@ -542,7 +604,10 @@ def test_host_and_migration_review_is_not_a_deletion():
         {"path": "deploy/macmini/manage.sh", "action": "review",
          "reason": "host script requires review: unsafe merge or changed instance settings"},
         {"path": "migrations/001.sql", "action": "review", "reason": phrase}], {}, transport=transport)
-    assert both["reason"] == "host_identity_authorization_required"
+    assert both["reason"] == "host_change_authorization_required"
+    assert both["repair_issue"] is None
+    assert [item["path"] for item in both["file_reasons"]] == [
+        "deploy/macmini/manage.sh", "migrations/001.sql"]
     removed_script = failure.reconcile_conflict(APP, BASE, TARGET, [
         {"path": "deploy/macmini/manage.sh", "action": "review", "deleted": True,
          "reason": "host script requires review: unsafe merge or changed instance settings"}],
