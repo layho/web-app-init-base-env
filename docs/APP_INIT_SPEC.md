@@ -20,6 +20,7 @@ CLI 参数（`app-init`）：
 - `--host-preflight`：只读宿主机平台/依赖/磁盘预检，退出码 0 通过、2 缺项。
 - `--plan [--repo --domain --title]`：只读生成初始化计划与冲突检测（阶段五）。
 - `--uninstall --repo OWNER/REPO`：只读输出应用资源卸载计划；执行需提交匹配计划 SHA 和精确仓库确认。`--purge-data` 还需输入 `DELETE OWNER/REPO`；远程仓库始终保留。
+- `--restore-lifecycle --repo OWNER/REPO --confirm-repository OWNER/REPO`：仅在卸载中断且公共注册尚未注销时，通过 Agent Service 与调度器接口恢复已隔离的自动化。
 - `--control-adapter status|plan|record`：隔离生命周期适配器。
 
 应用安装/恢复/卸载使用同一 `.host-resources/applications/<owner--repo>.json` 持久资源清单和原子状态 journal。服务及外部资源只有在清单身份、实际 plist/API 内容和所有权核验匹配时才可清理；普通卸载保留应用数据和凭据。公共服务及本机 Cloudflare 凭据属于共享资源，永不由应用卸载删除。Generation-bound scheduler/Agent Service 接口已进入 #513 候选（Gitea PR #238/#237）；在这些接口进入实际 Preview runtime 前，当前已安装公共服务仍不能完成代次绑定注销，app-init 不得回退到旧接口，必须在停服或删除前失败关闭。先 dry-run，不能手改调度器 registry 或授权文件。
@@ -30,9 +31,9 @@ CLI 参数（`app-init`）：
 
 | 资源 | 注册/创建入口 | 查询及身份核验 | 注销/排空/恢复 | 当前缺口 |
 |---|---|---|---|---|
-| 基座升级调度 | 候选 `enroll_foundation_scheduler` → `upgrade_scheduler.py lifecycle register/status/quiesce/drain/unregister/restore` | 完整 app_id/provider/canonical Forge/repository/Main 环境身份；服务分配 generation；按 registration UUID 查询恢复 | 每个阶段持久 operation UUID；quiesce fence、排空在途动作、unregister 后撤销精确代次授权；restore 仅用于 tombstone 前恢复 | PR #238 Actions #602 通过；尚未部署 Preview，当前实际 runtime 不提供此契约 |
+| 基座升级调度 | 候选 `enroll_foundation_scheduler` → `upgrade_scheduler.py lifecycle register/status/quiesce/drain/unregister/restore` | 完整 app_id/provider/canonical Forge/repository/Main 环境身份；服务分配 generation；按 registration UUID 查询恢复 | 每个阶段持久 operation UUID；同阶段重试复用 ID；restore 确认后归档旧轮次并为下一轮分配新 ID；quiesce fence、排空在途动作、unregister 后撤销精确代次授权 | PR #238 SHA `7ac51a1f8d4f1976c0054fce6a9019451ffa1b73` 的 Actions #614 通过；PR 仍 Draft、未部署 Preview，当前实际 runtime 不提供此契约 |
 | 自动合并授权 | scheduler lifecycle `register --mode create` 建立代次授权 | 绑定 scheduler registration identity + generation | scheduler lifecycle unregister 原子撤销并返回 `authorization.auto_merge=revoked` | 不直接读写授权文件；功能随 PR #238 候选，未部署前实机注销未验收 |
-| Agent 应用 | 候选 `/v1/application/lifecycle/register|credential|status|quiesce|drain|unregister|restore` 与 `/v1/enroll` | controller 注册；专属应用凭据核对 identity + generation；失响应按 registration UUID 查询 | quiesce 阻断来源摄取和领取、保留已停止任务历史；drain 等待 lease/candidate；unregister 删除专属授权并 tombstone；restore 仅 tombstone 前恢复 | PR #237 Actions #605 通过；尚未部署 Preview，当前实际 runtime 仍是旧接口 |
+| Agent 应用 | 候选 `/v1/application/lifecycle/register|credential|status|quiesce|drain|unregister|restore` 与 `/v1/enroll` | controller 注册；专属应用凭据核对 identity + generation；失响应按 registration UUID 查询 | quiesce 阻断来源摄取和领取、保留已停止任务历史；drain 等待 lease/candidate；unregister 删除专属授权并 tombstone；restore 仅 tombstone 前恢复 | PR #237 SHA `6b048b28d2eff8f79023c2a02ee607200696ad1d` 的 Actions #610 通过；PR 仍 Draft、未部署 Preview，当前实际 runtime 仍是旧接口 |
 | Agent 任务来源 | 候选 generation-bound `/v1/application/lifecycle/source` | identity + generation + 稳定 operation UUID；拒绝旧代次和重复 UUID 负载变更 | quiesce 禁止新增写入；unregister 由 Agent Service 原子注销 source/cursor/binding；恢复仅通过 lifecycle restore | 不调用旧 `/v1/source`/`source/control` 作为代次生命周期回退；以 PR #237 Preview 部署为实机验收前提 |
 | 应用自动化服务 | `app_automation_install.py` 安装 poll/project/coordinator LaunchDaemon | `launchctl print` 加核验 plist 的 label、程序路径、repository、project、environment | 停止与删除精确 label/plist；恢复从同一已核验 plist/bootstrap；任务排空后才停止可能持有执行工作的协调器 | 没有与 Agent 源登记联合的 quiesce 状态；由 app-init journal 编排 |
 | Gitea 需求标签 | `register_app_source` 创建 `preview-demand` | 精确 repository/name 查询并比较颜色与 description | 仅删除由本应用清单确认创建且内容未改变的标签；已有外部标签保留 | Gitea 标签本身无应用代次；共享或外部标签不能被删除 |

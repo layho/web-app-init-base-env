@@ -22,6 +22,7 @@ DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z")
 RESOURCE_KINDS = {"launchd", "port", "cloudflare_dns", "cloudflare_ingress",
                   "agent_application", "agent_source", "scheduler_registration",
                   "path", "credential", "forge_label"}
+LIFECYCLE_OPERATIONS = {"quiesce", "drain", "unregister", "restore"}
 
 
 class ResourceError(RuntimeError):
@@ -336,9 +337,40 @@ def load_manifest(root, *, expected_repository=None):
                 or entry.get("registration_generation") is not None
                 and (type(entry["registration_generation"]) is not int or entry["registration_generation"] < 1)
                 or entry.get("state") not in {"planned", "registering", "active", "quiescing", "draining",
-                                               "drained", "unregistering", "removed", "failed"}
-                or not isinstance(entry.get("operation_ids", {}), dict)):
+                                               "drained", "unregistering", "unregister_failed", "removed", "failed"}
+                or not isinstance(entry.get("operation_ids", {}), dict)
+                or set(entry.get("operation_ids", {})) - (LIFECYCLE_OPERATIONS | {"credential", "source"})):
             raise ResourceError("application lifecycle journal identity is invalid")
+        flat_operation_ids = entry.get("operation_ids", {})
+        if (any(not _is_uuid(value) for value in flat_operation_ids.values())
+                or len(set(flat_operation_ids.values())) != len(flat_operation_ids)):
+            raise ResourceError("application lifecycle operation id is invalid")
+        operation_sets = entry.get("operation_sets", [])
+        active_set_id = entry.get("active_operation_set")
+        if not isinstance(operation_sets, list) or len(operation_sets) > 64:
+            raise ResourceError("application lifecycle operation history is invalid")
+        seen_set_ids = set()
+        seen_operation_ids = set()
+        active_matches = 0
+        for operation_set in operation_sets:
+            if (not isinstance(operation_set, dict) or not _is_uuid(operation_set.get("id"))
+                    or operation_set["id"] in seen_set_ids
+                    or operation_set.get("state") not in {"in_progress", "restored", "removed"}
+                    or not isinstance(operation_set.get("operation_ids"), dict)
+                    or set(operation_set["operation_ids"]) - LIFECYCLE_OPERATIONS):
+                raise ResourceError("application lifecycle operation history is invalid")
+            seen_set_ids.add(operation_set["id"])
+            if operation_set["id"] == active_set_id:
+                active_matches += 1
+                if operation_set["state"] != "in_progress":
+                    raise ResourceError("active lifecycle operation set is not in progress")
+            for action_id in operation_set["operation_ids"].values():
+                if not _is_uuid(action_id) or action_id in seen_operation_ids:
+                    raise ResourceError("application lifecycle operation id is invalid or reused")
+                seen_operation_ids.add(action_id)
+        if (active_set_id is not None and (not _is_uuid(active_set_id) or active_matches != 1)
+                or active_set_id is None and active_matches):
+            raise ResourceError("active lifecycle operation set is invalid")
     cf = identity.get("cloudflare")
     if not isinstance(cf, dict) or set(cf) != {"account_id", "zone_id", "tunnel_id"}:
         raise ResourceError("Cloudflare resource identity is invalid")
@@ -455,7 +487,8 @@ def lifecycle_registration(root, service, identity):
             current = None
     if current is None:
         current = {"identity": identity, "registration_request_id": str(uuid.uuid4()),
-                   "registration_generation": None, "state": "planned", "operation_ids": {}}
+                   "registration_generation": None, "state": "planned", "operation_ids": {},
+                   "operation_sets": [], "active_operation_set": None}
         lifecycle[service] = current
     _atomic_json(manifest_path(root), data)
     return dict(current)
@@ -467,13 +500,13 @@ def record_lifecycle(root, service, *, state=None, registration_generation=None,
     if service not in {"scheduler/main", "agent/preview"}:
         raise ResourceError("invalid application lifecycle service")
     if state is not None and state not in {"planned", "registering", "active", "quiescing", "draining",
-                                          "drained", "unregistering", "removed", "failed"}:
+                                          "drained", "unregistering", "unregister_failed", "removed", "failed"}:
         raise ResourceError("invalid public lifecycle state")
     if registration_generation is not None and (type(registration_generation) is not int
                                                  or registration_generation < 1):
         raise ResourceError("invalid public lifecycle generation")
     if operation is not None and (not isinstance(operation, str)
-                                  or not re.fullmatch(r"[a-z_]{3,32}", operation)):
+                                  or operation not in LIFECYCLE_OPERATIONS | {"credential", "source"}):
         raise ResourceError("invalid public lifecycle operation")
     if operation_id is not None and not _is_uuid(operation_id):
         raise ResourceError("invalid public lifecycle operation id")
@@ -488,14 +521,69 @@ def record_lifecycle(root, service, *, state=None, registration_generation=None,
         entry["registration_generation"] = registration_generation
     if operation is not None:
         operations = entry.setdefault("operation_ids", {})
-        if operation_id is None:
-            operation_id = str(uuid.uuid4())
-        previous = operations.get(operation)
-        if previous is not None and previous != operation_id:
-            raise ResourceError("public lifecycle operation id changed")
-        operations[operation] = operation_id
+        if operation in LIFECYCLE_OPERATIONS:
+            if operation == "restore" and entry.get("state") not in {
+                    "quiescing", "draining", "drained", "unregister_failed", "unregistering"}:
+                raise ResourceError("public lifecycle restore requires a fenced registration")
+            operation_sets = entry.setdefault("operation_sets", [])
+            active_set_id = entry.get("active_operation_set")
+            active_set = next((item for item in operation_sets if item.get("id") == active_set_id), None)
+            if active_set is None:
+                if entry.get("state") == "removed":
+                    raise ResourceError("removed registration cannot start another lifecycle operation set")
+                previous_set = operation_sets[-1] if operation_sets else None
+                if previous_set and previous_set.get("state") == "in_progress":
+                    # Recover an interrupted local journal update without rotating IDs.
+                    active_set = previous_set
+                    entry["active_operation_set"] = active_set["id"]
+                else:
+                    if previous_set and previous_set.get("state") == "removed":
+                        raise ResourceError("removed registration cannot start another lifecycle operation set")
+                    if len(operation_sets) >= 64:
+                        raise ResourceError("public lifecycle operation history is full")
+                    # Upgrade the pre-operation-set journal without changing IDs
+                    # already sent to a public service during an interrupted run.
+                    legacy_operations = ({name: value for name, value in operations.items()
+                                          if name in LIFECYCLE_OPERATIONS}
+                                         if not operation_sets else {})
+                    if previous_set and previous_set.get("state") == "restored":
+                        for name in LIFECYCLE_OPERATIONS:
+                            operations.pop(name, None)
+                    active_set = {"id": str(uuid.uuid4()), "state": "in_progress",
+                                  "operation_ids": legacy_operations}
+                    operation_sets.append(active_set)
+                    entry["active_operation_set"] = active_set["id"]
+            set_operations = active_set.setdefault("operation_ids", {})
+            if operation_id is None:
+                operation_id = set_operations.get(operation) or operations.get(operation) or str(uuid.uuid4())
+            previous = set_operations.get(operation)
+            if previous is not None and previous != operation_id:
+                raise ResourceError("public lifecycle operation id changed")
+            prior_ids = {value for item in operation_sets if item is not active_set
+                         for value in item.get("operation_ids", {}).values()}
+            other_ids = {value for name, value in operations.items() if name not in LIFECYCLE_OPERATIONS}
+            if ((operation_id in set_operations.values() and previous != operation_id)
+                    or operation_id in prior_ids or operation_id in other_ids):
+                raise ResourceError("public lifecycle operation id cannot be reused across actions")
+            set_operations[operation] = operation_id
+            operations[operation] = operation_id
+        else:
+            if operation_id is None:
+                operation_id = operations.get(operation) or str(uuid.uuid4())
+            previous = operations.get(operation)
+            if previous is not None and previous != operation_id:
+                raise ResourceError("public lifecycle operation id changed")
+            operations[operation] = operation_id
     if state is not None:
         entry["state"] = state
+        operation_set = next((item for item in entry.get("operation_sets", [])
+                              if item.get("id") == entry.get("active_operation_set")), None)
+        if operation_set is not None and state == "active" and "restore" in operation_set["operation_ids"]:
+            operation_set["state"] = "restored"
+            entry["active_operation_set"] = None
+        elif operation_set is not None and state == "removed":
+            operation_set["state"] = "removed"
+            entry["active_operation_set"] = None
     _atomic_json(manifest_path(root), data)
     return dict(entry)
 

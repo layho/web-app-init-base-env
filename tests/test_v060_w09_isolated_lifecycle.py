@@ -70,10 +70,11 @@ RESERVED_SHA256 = {
     # Includes #512 query paths, #513 app-scoped initialization/password-file recovery, and the copied issue poll.
     # #227 makes generated project-info tests compatible with existing application guides.
     # 2026-12-13: Preview app port is bound through the manager prepare and LaunchDaemon environment.
-    # 2026-12-13: recover public lifecycle enrollment/uninstall state, including absent credentials.
-    "deploy/app-init/app_init.py": "4c824d56a260ce1c76f19faef1c3d2574842829766640ebf10c73fd5fdb822b6",
-    # 2026-12-13: persist public lifecycle registrations and per-action idempotency keys.
-    "deploy/app-init/application_resources.py": "227178ecb398bf6dadebed2102b5a8b0d7694b21cc0b064044dea461cad84245",
+    # 2026-12-13: recover lifecycle registrations, retry failed revocations, rotate IDs,
+    # honor confirmed tombstones, and serialize restore with init/uninstall per app.
+    "deploy/app-init/app_init.py": "28bcf067064183cf01c8d5df796774d685fa13b674b3372fdd281becfa187cf6",
+    # 2026-12-13: persist generation-scoped lifecycle operation sets and restore history.
+    "deploy/app-init/application_resources.py": "35d128129dec1557d4e71fb4630614a0a56bb2616b2ea422f58d74bd6bdc04a5",
     "deploy/app-init/upgrade_plan.py": "90fec9750e405e9244da95dff5f9681a8995163972fcca73c600b918974c4920",
     "deploy/app-init/upgrade_pr.py": "adbf364c5b00f37dcf86305d018ed2b12bc8979e59694155e58a9c52061e01b2",
     "deploy/app-init/upgrade_scheduler.py": "53a0e75b207d81cfb74dd63b09182a63363355a4a0140a2af6cf2f1eeb91bef8",
