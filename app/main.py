@@ -1460,6 +1460,8 @@ def accept_release(req: ReleaseAcceptanceIn, request: Request, response: Respons
     deployed = bool(deployments and deployments[0]["sha"] == req.sha and deployments[0]["code"] in {"install_ok", "update_ok"})
     try:
         result = release_acceptance.submit(req.sha, req.version, deployed)
+        if result.get("state") not in {"queued", "published"}:
+            return result
         try:
             from scripts.sync_development_tasks import enqueue_refresh
             refresh = enqueue_refresh(full=False)

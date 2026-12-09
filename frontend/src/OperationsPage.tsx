@@ -16,7 +16,7 @@ export type ReleaseHistory = {
   stale?: boolean
   sync_status?: {state:string;stale:boolean;last_attempt_at?:string|null;last_success_at?:string|null;sanitized_error?:string|null}
 }
-export type AcceptanceSubmission = { state: 'queued' | 'published'; issue?: number | null; projection_refresh?: { state: string } }
+export type AcceptanceSubmission = { state: 'unavailable' | 'not_requested' | 'queued' | 'published' | 'blocked' | 'unknown' | 'rejected'; issue?: number | null; projection_refresh?: { state: string } }
 type QueueJob = { id:string; state:string; head:string|null; base:string|null; created:number|null; expires:number|null }
 type QueueEvent = { seq:number; job:string; event:string; at:number|null }
 type QueueDiagnostics = { state:string; version:string|null; jobs:QueueJob[]; events:QueueEvent[]; truncated:boolean }
@@ -290,6 +290,10 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
     setAcceptError(null)
     try {
       const result = await onAccept(confirm.sha, confirm.version)
+      if (result.state !== 'queued' && result.state !== 'published') {
+        setAcceptError(`验收未确认提交：服务端状态为“${result.state}”，请刷新并核对当前候选。`)
+        return
+      }
       setAcceptSuccess(result.state === 'published'
         ? '验收记录已提交；该 SHA 已在 Main，页面已请求刷新发布状态。'
         : result.projection_refresh?.state === 'queued' || result.projection_refresh?.state === 'running'
