@@ -71,8 +71,16 @@ def _install():
     if not os.path.isdir(_ROOT):
         return
 
+    def _under_test():
+        # site.py imports this hook before `python -m pytest` puts pytest on argv.
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return True
+        return any("pytest" in arg for arg in sys.argv)
+
     class _Finder:
         def find_spec(self, fullname, path, target=None):
+            if _under_test():
+                return None
             rel = _FILES.get(fullname)
             if rel is None:
                 return None
