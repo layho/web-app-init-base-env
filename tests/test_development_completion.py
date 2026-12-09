@@ -24,6 +24,7 @@ from deploy.agent_service.executor import (
     execute_job,
     flush_terminal_acknowledgements,
     install_provider_git,
+    integration_context,
     run_once,
     session_spool,
     task_prompt,
@@ -362,6 +363,53 @@ def test_old_terminal_file_cannot_check_a_newer_lease(tmp_path):
     row = db.execute("SELECT generation, state FROM executions WHERE id=?", (job,)).fetchone()
     assert (row["generation"], row["state"]) == (2, "leased")
     assert db.execute("SELECT 1 FROM execution_checks WHERE execution=?", (job,)).fetchone() is None
+
+
+def test_integration_git_pins_the_project_owned_checkout(tmp_path, monkeypatch):
+    """The executor integrates a checkout it does not own.
+
+    Commit already pins safe.directory. The integration merge and the ancestry
+    check must use the same pin, or Git rejects the worktree before the model
+    starts and the bridge queues that failure again.
+    """
+    from deploy.agent_service.project import integration_ref
+
+    checkout = tmp_path / "work"
+    checkout.mkdir()
+
+    def g(*args):
+        subprocess.run(["/usr/bin/git", "-C", str(checkout), *args], check=True, capture_output=True, text=True)
+
+    g("init", "-b", "agent/task")
+    for key, value in (("user.name", "Fixture"), ("user.email", "fixture@localhost"), ("commit.gpgsign", "false")):
+        g("config", key, value)
+    (checkout / "note.txt").write_text("task\n")
+    g("add", "note.txt")
+    g("commit", "-m", "task")
+    head = subprocess.check_output(["/usr/bin/git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip()
+    g("switch", "-c", "preview")
+    (checkout / "other.txt").write_text("preview\n")
+    g("add", "other.txt")
+    g("commit", "-m", "preview")
+    base = subprocess.check_output(["/usr/bin/git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip()
+    g("update-ref", integration_ref(base), base)
+    g("switch", "agent/task")
+    recorded = []
+    real_run = subprocess.run
+
+    def record(args, **kwargs):
+        if isinstance(args, (list, tuple)) and args and str(args[0]).endswith("git"):
+            recorded.append(list(args))
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr("deploy.agent_service.executor.subprocess.run", record)
+    monkeypatch.setattr("deploy.agent_service.project.subprocess.run", record)
+    observed = integration_context(
+        checkout, {"base": base, "head": head}, [sys.executable, "-c", "pass"], tmp_path, None)
+    pin = "safe.directory=" + str(checkout)
+    assert observed["conflicts"] == []
+    assert recorded
+    assert all(pin in command for command in recorded)
 
 
 def test_provider_git_wrapper_reads_history_and_refuses_metadata_writes(tmp_path):

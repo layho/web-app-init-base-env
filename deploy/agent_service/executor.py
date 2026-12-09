@@ -295,7 +295,9 @@ def integration_context(checkout, repair, command, home, guard_fd):
     options = {"cwd": checkout, "env": env, "timeout": 120, "pass_fds": (guard_fd,) if guard_fd else ()}
 
     def git(*args, check=True):
-        return subprocess.run(["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+        # The project user owns the checkout. The executor is a different
+        # account, so Git must be told this exact directory is safe.
+        return subprocess.run(["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "safe.directory=" + str(checkout), *args],
                               capture_output=True, text=True, check=check, **options)
 
     base, checked_head = repair["base"], repair["head"]
@@ -351,7 +353,8 @@ for arg in "$@"; do
 done
 case "$verb" in
   status|diff|log|show|rev-parse|ls-files|blame|grep|version)
-    exec /usr/bin/git -c core.hooksPath=/dev/null --no-optional-locks "$@"
+    checkout=$(pwd -P) || exit 1
+    exec /usr/bin/git -c core.hooksPath=/dev/null -c "safe.directory=$checkout" --no-optional-locks "$@"
     ;;
 esac
 echo "git metadata is read-only; the executor commits" >&2
