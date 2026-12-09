@@ -350,8 +350,13 @@ def legacy_check(app, app_sha, old_generated, repository, params):
 
 
 def create_commit(app, app_sha, decisions, meta, target):
-    if any(d.action not in ("add", "replace", "merge") or d.result is None for d in decisions):
-        raise ValueError("Unresolved plan; refusing to create commit")
+    for d in decisions:
+        if d.action == "keep":
+            if d.result is not None:
+                raise ValueError("Unresolved plan; refusing to create commit")
+            continue
+        if d.action not in ("add", "replace", "merge") or d.result is None:
+            raise ValueError("Unresolved plan; refusing to create commit")
     for d in decisions:
         if planner.app_owned(d.path) and not (d.path in planner.MODULE_SEEDS and d.action == "add" and d.local is None and not git(app, "ls-tree", app_sha, "--", d.path)):
             raise ValueError("Refusing to overwrite application-owned module: " + d.path)
@@ -359,7 +364,7 @@ def create_commit(app, app_sha, decisions, meta, target):
     with TemporaryDirectory(prefix="base-upgrade-index-") as tmp:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
         git(app, "read-tree", app_sha, env=env)
-        files = {d.path: d.result for d in decisions}
+        files = {d.path: d.result for d in decisions if d.action != "keep"}
         updated = dict(meta, foundation=target)
         files[".app-init.json"] = (json.dumps(updated, ensure_ascii=False, indent=2) + "\n").encode()
         for path, content in files.items():
@@ -537,12 +542,15 @@ def reuse_or_publish(app, repository, app_url, app_sha, target, commit, report):
         git(app, "push", app_url, commit + ":" + full_ref)
     body = ("Foundation upgrade from verified official main. Draft only; requires app review and regression.\n\n"
             + json.dumps(report, ensure_ascii=False, indent=2))
+    # Gitea encodes draft state in the WIP title and uses /pulls/ URLs.
+    title = "chore: upgrade foundation v" + target["version"]
+    if is_gitea():
+        title = "WIP: " + title
     result = github("/repos/" + repository + "/pulls", payload={
-        "title": "chore: upgrade foundation v" + target["version"],
-        "head": branch, "base": "main", "draft": True, "body": body,
+        "title": title, "head": branch, "base": "main", "draft": True, "body": body,
     })
     url = result["html_url"]
-    expected = forge_web_root() + "/" + repository + "/pull/"
+    expected = forge_web_root() + "/" + repository + ("/pulls/" if is_gitea() else "/pull/")
     if not (isinstance(url, str) and url.startswith(expected)
             and re.fullmatch(r"[1-9]\d*", url[len(expected):])):
         raise ValueError("Invalid created PR URL")
