@@ -1459,7 +1459,19 @@ def accept_release(req: ReleaseAcceptanceIn, request: Request, response: Respons
         raise HTTPException(409, block_reason)
     deployed = bool(deployments and deployments[0]["sha"] == req.sha and deployments[0]["code"] in {"install_ok", "update_ok"})
     try:
-        return release_acceptance.submit(req.sha, req.version, deployed)
+        result = release_acceptance.submit(req.sha, req.version, deployed)
+        try:
+            from scripts.sync_development_tasks import enqueue_refresh
+            refresh = enqueue_refresh(full=False)
+            result = {**result, "projection_refresh": {
+                "state": refresh.get("state", "unknown"),
+                "task_id": refresh.get("task_id"),
+            }}
+        except Exception as exc:
+            result = {**result, "projection_refresh": {
+                "state": "failed", "reason": type(exc).__name__,
+            }}
+        return result
     except (release_acceptance.AcceptanceError, KeyError, TypeError, OSError) as exc:
         message = str(exc) if isinstance(exc, release_acceptance.AcceptanceError) else "验收请求失败，请检查本机发布日志"
         raise HTTPException(409, message) from None

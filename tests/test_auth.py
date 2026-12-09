@@ -337,6 +337,9 @@ def test_release_acceptance_requires_admin_session_csrf_origin_and_current_versi
         calls.append((candidate, version, deployed))
         return {"enabled": True, "state": "queued", "issue": 91}
     monkeypatch.setattr(release_acceptance, "submit", submit)
+    refresh_calls = []
+    monkeypatch.setattr("scripts.sync_development_tasks.enqueue_refresh",
+                        lambda *, full: refresh_calls.append(full) or {"state": "queued", "task_id": "refresh-1"})
     login = client.post("/api/login", json={"username": "admin", "password": "A-very-strong-passphrase-123"}, headers=origin)
     assert login.status_code == 200
     assert client.post(path, json=payload, headers=origin).status_code == 403
@@ -347,6 +350,8 @@ def test_release_acceptance_requires_admin_session_csrf_origin_and_current_versi
     assert not calls
     response = client.post(path, json=payload, headers=headers)
     assert response.status_code == 200
+    assert response.json()["projection_refresh"] == {"state": "queued", "task_id": "refresh-1"}
+    assert refresh_calls == [False]
     assert response.json()["state"] == "queued"
     assert calls == [(sha, app.version, True)]
 
