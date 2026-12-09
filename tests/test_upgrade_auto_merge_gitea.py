@@ -689,6 +689,41 @@ class GiteaRecoveryTests(unittest.TestCase):
         with patch.object(upgrade, "foundation_api", side_effect=ValueError("hidden")):
             self.assertFalse(upgrade.preview_tip_authorized(LATEST))
 
+    def test_unbuilt_publish_status_keeps_a_real_result(self):
+        parent = "1" * 40
+        tip = {"sha": LATEST, "commit": {"tree": {"sha": TREE}}, "parents": [{"sha": parent}]}
+        same = {"sha": parent, "commit": {"tree": {"sha": TREE}}, "parents": []}
+        other = {"sha": parent, "commit": {"tree": {"sha": "2" * 40}}, "parents": []}
+        noise = {"id": 8, "context": upgrade._EXACT_CONTEXT, "status": "failure",
+                 "description": "run=504 job=exact-candidate head=%s base=%s merge=none tree=none" % (LATEST, APP)}
+        real_failure = {"id": 3, "context": upgrade._EXACT_CONTEXT, "status": "failure",
+                        "description": "run=9 job=exact-candidate head=%s base=%s merge=%s tree=%s" % (LATEST, APP, HEAD, TREE)}
+        parent_ok = {"id": 9, "context": upgrade._EXACT_CONTEXT, "status": "success",
+                     "description": "head=%s base=%s merge=%s tree=%s" % (parent, APP, HEAD, TREE)}
+        own_success = {"id": 4, "context": upgrade._EXACT_CONTEXT, "status": "success",
+                       "description": "head=%s base=%s merge=%s tree=%s" % (LATEST, APP, HEAD, TREE)}
+
+        def pages(path, tip_rows):
+            bare = path.split("?", 1)[0]
+            if "page=" in path and not path.endswith("page=1"):
+                return []
+            if bare.endswith("/commits/" + parent + "/statuses"):
+                return [parent_ok]
+            if bare.endswith("/commits/" + LATEST + "/statuses"):
+                return tip_rows
+            raise AssertionError(path)
+
+        def check(tip_rows, commit):
+            with patch.object(upgrade, "foundation_api", side_effect=lambda path: pages(path, tip_rows)), \
+                 patch.object(upgrade, "foundation_commit", side_effect=lambda sha: tip if sha == LATEST else commit):
+                return upgrade.exact_candidate_state(LATEST), upgrade.preview_tip_authorized(LATEST)
+
+        self.assertEqual(check([noise], same), ("absent", True))
+        self.assertEqual(check([noise], other), ("absent", False))
+        self.assertEqual(check([noise, real_failure], same), ("other", False))
+        self.assertEqual(check([own_success, noise], other), ("success", True))
+        self.assertFalse(upgrade.exact_candidate_receipt("not-a-sha"))
+
 
 if __name__ == "__main__":
     unittest.main()

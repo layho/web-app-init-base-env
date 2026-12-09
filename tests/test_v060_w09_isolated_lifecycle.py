@@ -70,7 +70,7 @@ RESERVED_SHA256 = {
     # Includes #512's query-module copy list and Preview's W09 path validation.
     "deploy/app-init/app_init.py": "5311f26ca4b7118cb7a194f78ee0b59a441508fdf9630135065313cbb51b8d04",
     "deploy/app-init/upgrade_plan.py": "b68ec6d46dadd6996e82e7e5dabef9496e36569466e5c69c7d92a410ca949dd5",
-    "deploy/app-init/upgrade_pr.py": "bbb6fe48f11288a92a4d9104362e3256021f710647073657dfc0ae3b9bee7b11",
+    "deploy/app-init/upgrade_pr.py": "8549cd04198a6a99234570154c02f0e77bf140ec6fa98d947c51ed72bb1670c5",
     "deploy/app-init/upgrade_scheduler.py": "905d42df50c94b52d33085018ce2c6fe31217af4d861e5c3ec4ab8acb1bde7e2",
     "deploy/app-init/upgrade_auto_merge.py": "e10f26d1edd9372d9cf09a5df2fe247bda2c5676d515b09e4b568d3e79a80ad4",
     "deploy/app-init/upgrade_runtime_auto.py": "c216b1e6509c3b137f7f55e5b62fd008dda1b08838ae8c8c8565aef0860ec2f7",
