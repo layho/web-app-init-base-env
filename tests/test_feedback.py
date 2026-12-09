@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
-from app import feedback_progress
+from app import feedback_progress, feedback_queue
 from app.db import Base, get_db
 from app.main import app
 from app.auth import hash_password
@@ -26,6 +26,9 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setenv("APP_PUBLIC_ORIGIN","https://app.example.com")
     monkeypatch.setenv("APP_COOKIE_SECURE","true")
     monkeypatch.delenv("APP_API_TOKEN",raising=False)
+    # A generated-app TestClient resolves its own signed repository; tests that
+    # exercise the default unconfigured path must start detached from it.
+    monkeypatch.setattr(feedback_queue.pr_tracking, "target", lambda: None)
     with TestClient(app,base_url="https://app.example.com") as c:
         yield c
     app.dependency_overrides.clear()
