@@ -59,6 +59,9 @@ class SchedulerTests(unittest.TestCase):
         self.p = patch.object(s, "ROOT", self.root)
         self.p.start()
         self.addCleanup(self.p.stop)
+        self.lane = patch.object(s.delivery_lane, "LOCK_ROOT", self.root / "delivery-locks")
+        self.lane.start()
+        self.addCleanup(self.lane.stop)
         s.private_root()
 
     def test_registry_and_scope(self):
@@ -712,11 +715,25 @@ class SchedulerTests(unittest.TestCase):
         with patch.object(s.upgrade,"remote_ref",return_value=A), \
              patch.object(s,"open_upgrades",return_value=[row]), \
              patch.object(s.auto_merge,"official_foundation_target",return_value=True), \
-             patch.object(s.auto_merge,"promote",return_value=True) as promote:
+             patch.object(s.auto_merge,"promote",return_value="queued") as promote:
             result = s.tick_app(panel,{"mode":"create"},B)
-            self.assertTrue(result["merged_now"])
-            self.assertEqual(result["state"], "upgrade_merged")
+            self.assertFalse(result.get("merged_now"))
+            self.assertEqual(result["state"], "upgrade_queued")
+            self.assertEqual(result["next_action"], "wait_for_delivery")
             promote.assert_called_once_with(panel,row,A,B)
+
+    def test_panel_published_decision_records_the_merge(self):
+        panel = "layho/macmini-office-app-panel"
+        row = {"number": 17, "url": "https://github.com/" + panel + "/pull/17",
+               "headRefName": "base-upgrade/" + B}
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[row]), \
+             patch.object(s.auto_merge, "official_foundation_target", return_value=True), \
+             patch.object(s.auto_merge, "promote", return_value="published"):
+            result = s.tick_app(panel, {"mode": "create"}, B)
+        self.assertEqual(result["state"], "upgrade_merged")
+        self.assertTrue(result.get("merged_now"))
+        self.assertEqual(result["reason"], "delivery_published")
 
     def test_panel_stale_ancestor_pr_finishes_then_next_tick_plans_latest(self):
         panel = "layho/macmini-office-app-panel"
@@ -727,12 +744,13 @@ class SchedulerTests(unittest.TestCase):
         with patch.object(s.upgrade, "remote_ref", return_value=A), \
              patch.object(s, "open_upgrades", side_effect=[[row], []]), \
              patch.object(s.auto_merge, "official_foundation_target", return_value=True), \
-             patch.object(s.auto_merge, "promote", return_value=True) as promote, \
+             patch.object(s.auto_merge, "promote", return_value="queued") as promote, \
              patch.object(s.upgrade, "coordinate", return_value={
                  "state": "draft_created", "url": "https://github.com/" + panel + "/pull/19"}) as create:
             first = s.tick_app(panel, {"mode": "create"}, latest_target)
-            self.assertEqual(first["state"], "upgrade_merged")
-            self.assertEqual(first["promoted_target_sha"], previous_target)
+            self.assertEqual(first["state"], "upgrade_queued")
+            self.assertEqual(first["pending_target_sha"], previous_target)
+            self.assertFalse(first.get("merged_now"))
             promote.assert_called_once_with(panel, row, A, previous_target)
             second = s.tick_app(panel, {"mode": "create"}, latest_target)
             self.assertEqual(second["state"], "draft_created")
@@ -840,18 +858,17 @@ class SchedulerTests(unittest.TestCase):
              patch.object(s.upgrade, "remote_ref", return_value=A), \
              patch.object(s, "open_upgrades", side_effect=[[row], []]), \
              patch.object(s.gitea_merge, "official_foundation_target", return_value=True), \
-             patch.object(s.gitea_merge, "promote", return_value=True) as promote, \
+             patch.object(s.gitea_merge, "promote", return_value="queued") as promote, \
              patch.object(s.upgrade, "coordinate", return_value={
                  "state": "draft_created", "url": "http://127.0.0.1:3000/" + repo + "/pulls/26"}) as create:
             first = s.tick_app(repo, {"mode": "create"}, B)
-            self.assertEqual(first["state"], "upgrade_merged")
-            self.assertEqual(first["promoted_target_sha"], old)
-            self.assertEqual(first["next_action"], "plan_latest_on_next_tick")
-            self.assertTrue(first["last_success_at"])
+            self.assertEqual(first["state"], "upgrade_queued")
+            self.assertEqual(first["pending_target_sha"], old)
+            self.assertEqual(first["next_action"], "wait_for_delivery")
+            self.assertFalse(first.get("merged_now"))
             promote.assert_called_once_with(repo, row, A, old)
             second = s.tick_app(repo, {"mode": "create"}, B)
             self.assertEqual(second["state"], "draft_created")
-            self.assertEqual(second["last_success_at"], first["last_success_at"])
             create.assert_called_once()
 
     def test_gitea_failed_older_candidate_is_replaced_not_merged(self):
@@ -1148,10 +1165,11 @@ def test_failure_receipt_records_stage_without_secrets(monkeypatch, capsys):
     assert "ghp_secret_value" not in err
 
 
-def test_stale_draft_with_invalid_report_is_replaced(monkeypatch):
+def test_stale_draft_with_invalid_report_is_replaced(monkeypatch, tmp_path):
     import json
     import upgrade_scheduler as sched
     released = {}
+    monkeypatch.setattr(sched.delivery_lane, "LOCK_ROOT", tmp_path / "locks")
     monkeypatch.setattr(sched, "lock", lambda name: __import__("contextlib").nullcontext())
     monkeypatch.setattr(sched, "registry", lambda: {"apps": {"layho/macmini-office-app-panel": {"mode": "create", "legacy_base": None}}})
     monkeypatch.setattr(sched.upgrade, "remote_ref", lambda *a, **k: ("b" * 40))

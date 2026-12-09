@@ -80,9 +80,9 @@ RESERVED_SHA256 = {
     "deploy/app-init/upgrade_plan.py": "c162ffa9e286d45f4c710741642af0afe1300a0ea0d08f759d032404d1a15b65",
     # #513 generation-bound scheduler lifecycle and auto-merge revocation.
     "deploy/app-init/upgrade_pr.py": "ccdd120659a538c9981fee9a7381f819c029281fe624055e7d5f4bedc5111fcf",
-    "deploy/app-init/upgrade_scheduler.py": "8177ad306ff39f3b04b8e7c520651fd5877f8e63175a792a73b7653c25ae26dc",
+    "deploy/app-init/upgrade_scheduler.py": "25ee66847a1d2eb4e41a43c9fc8a72374bdcf80c18b895fd36f7cd19dd3e3327",
     "deploy/app-init/scheduler_lifecycle.py": "b3735fdd9ebfb3f42cef549773e08e5fd84324668ab9b444a01bdfb40a2836be",
-    "deploy/app-init/upgrade_auto_merge.py": "e10f26d1edd9372d9cf09a5df2fe247bda2c5676d515b09e4b568d3e79a80ad4",
+    "deploy/app-init/upgrade_auto_merge.py": "01b08f0bcbb49e8a167bc18ba1789213e2d34a3a08a075c7d61db7ebf6e259bc",
     "deploy/app-init/upgrade_runtime_auto.py": "8d0a4685bcd2416dc93c719d8af6169d5f063de486069f82bf81f29158238911",
     # Reviewed W09-A protected maintenance service entry point.
     # 2026-12-10: the three delivery labels are com.layho.delivery.*.
@@ -109,6 +109,7 @@ INIT_NAMES = [
     "bootstrap.sh",
     "control_lifecycle_adapter.py",
     "credentials.py",
+    "delivery_lane.py",
     "dual_environment.py",
     "install-upgrade-scheduler.py",
     "install-upgrade-scheduler.sh",

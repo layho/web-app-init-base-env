@@ -168,11 +168,12 @@ def test_each_lifecycle_phase_has_its_own_idempotency_key(env):
             "quiesce", "drain", "unregister"}
 
 
-def test_mutating_scheduler_path_is_fenced_after_quiesce(env):
+def test_mutating_scheduler_path_is_fenced_after_quiesce(env, tmp_path, monkeypatch):
     ident = identity()
     created = register(env, ident)
     operation = str(uuid.uuid4())
     lifecycle.quiesce(env, ident, created["registration_generation"], operation)
+    monkeypatch.setattr(scheduler.delivery_lane, "LOCK_ROOT", tmp_path / "locks")
     with patch.object(scheduler.upgrade, "remote_ref", return_value="a" * 40), \
             patch.object(scheduler, "open_upgrades", return_value=[]), \
             patch.object(scheduler.upgrade, "coordinate") as create:

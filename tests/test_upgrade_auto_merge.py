@@ -109,10 +109,13 @@ class PromotionTests(unittest.TestCase):
         with patch.object(m, "api", side_effect=monitored), \
              patch.object(m.upgrade, "remote_ref", return_value=TARGET), \
              patch.object(m, "graphql_ready", side_effect=lambda node: pr.update(draft=False) or True):
-            self.assertTrue(m.promote(REPO, {"number": 9}, BASE, TARGET))
-        merges = [x for x in calls if x[0].endswith("/merge")]
+            self.assertEqual(m.promote(REPO, {"number": 9}, BASE, TARGET), "published")
+        merges = [item for item in calls if item[0].endswith("/merge")]
         self.assertEqual(len(merges), 1)
-        self.assertEqual(merges[0][1]["payload"]["sha"], HEAD)
+        self.assertEqual(merges[0][1]["method"], "PUT")
+        self.assertEqual(merges[0][1]["payload"], {"merge_method": "merge", "sha": HEAD})
+        self.assertNotIn("force", merges[0][1]["payload"])
+        self.assertEqual(m.last_reason, "merged")
 
     def test_official_target_current_or_verified_ancestor(self):
         with patch.object(m.upgrade, "remote_ref", return_value=TARGET):

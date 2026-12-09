@@ -237,6 +237,9 @@ def install(args):
     coordinator = auto / "coordinator.py"
     coordinator.write_bytes((Path(__file__).with_name("app_coordinator.py")).read_bytes())
     os.chmod(coordinator, 0o700); os.chown(coordinator, LAYHO.pw_uid, LAYHO.pw_gid)
+    lane = auto / "delivery_lane.py"
+    lane.write_bytes((Path(__file__).with_name("delivery_lane.py")).read_bytes())
+    os.chmod(lane, 0o600); os.chown(lane, LAYHO.pw_uid, LAYHO.pw_gid)
     merge_source = runtime / "deploy/macci/merge_refresh.py"
     if not merge_source.is_file():
         merge_source = Path(args.source_root) / "deploy/macci/merge_refresh.py"

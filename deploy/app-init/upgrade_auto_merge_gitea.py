@@ -328,6 +328,23 @@ def promote(repo, row, app_sha, target_sha):
     pr = api(repo, "/pulls/" + str(number))
     head_obj, base_obj = pr.get("head") or {}, pr.get("base") or {}
     head = head_obj.get("sha")
+    # The application queue retargets an upgrade onto Preview and then publishes
+    # both branches. Later ticks must leave that request queued instead of
+    # opening a review because its base is no longer Main.
+    title = pr.get("title") if isinstance(pr.get("title"), str) else ""
+    if (pr.get("state") == "open" and pr.get("merged") is not True and pr.get("draft") is False
+            and re.match(r"(?i)^wip\s*[:：]", title) is None
+            and base_obj.get("ref") == "preview"
+            and base_obj.get("repo", {}).get("full_name") == repo
+            and head_obj.get("repo", {}).get("full_name") == repo
+            and head_obj.get("ref") == "base-upgrade/" + target_sha
+            and isinstance(head, str) and upgrade.SHA.fullmatch(head)):
+        # A terminal failure must leave this queue. Staying queued would keep
+        # the open request in front of every later upgrade and never open a repair.
+        if _status_decision(repo, head) == "terminal":
+            return deny("exact_candidate_not_success")
+        deny("queued")
+        return "queued"
     if (pr.get("state") != "open" or pr.get("merged") is True
             or base_obj.get("ref") != "main" or base_obj.get("sha") != app_sha
             or base_obj.get("repo", {}).get("full_name") != repo
@@ -372,33 +389,13 @@ def promote(repo, row, app_sha, target_sha):
         return deny("merge_not_ready")
     if pr.get("head", {}).get("sha") != head or pr.get("base", {}).get("sha") != app_sha:
         return deny("ready_ref_changed")
-    # Re-read immediately before the write; the receipt and head must still bind.
+    # Re-read immediately before queueing; the receipt and head must still bind.
     fresh = api(repo, "/pulls/" + str(number))
-    if (not isinstance(fresh, dict)
+    if (not isinstance(fresh, dict) or fresh.get("state") != "open" or fresh.get("merged") is True
             or fresh.get("head", {}).get("sha") != head or fresh.get("base", {}).get("sha") != app_sha
             or fresh.get("mergeable") is not True):
         return deny("preflight_changed")
-    merged = api(repo, "/pulls/" + str(number) + "/merge", method="POST",
-                 payload={"Do": "merge", "head_commit_id": head, "delete_branch_after_merge": False})
-    if _merge_landed(repo, number, head, merged):
-        deny("merged")
-        return True
-    return deny("merge_not_completed")
-
-
-def _merge_landed(repo, number, head, merged):
-    """Accept an explicit merged flag, or confirm Gitea's empty 200 once.
-
-    api() turns a successful empty body into {}. Read the pull one time and do
-    not POST merge again. A later base SHA is the merge commit, so only the
-    authorized head is checked.
-    """
-    if isinstance(merged, dict) and merged.get("merged") is True:
-        return True
-    if merged != {}:
-        return False
-    confirmed = api(repo, "/pulls/" + str(number))
-    if not isinstance(confirmed, dict):
-        return False
-    return (confirmed.get("merged") is True and confirmed.get("state") == "closed"
-            and (confirmed.get("head") or {}).get("sha") == head)
+    # Validated upgrades enter the application delivery queue. The queue
+    # fast-forwards Preview, then Main. This function must not merge Main.
+    deny("queued")
+    return "queued"

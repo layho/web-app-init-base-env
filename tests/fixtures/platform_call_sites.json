@@ -109,6 +109,7 @@
     "subprocess.run([\"launchctl\", \"kickstart\", \"-k\", \"system/\" + label], check=True)"
   ],
   "deploy/app-init/app_coordinator.py": [
+    "os.execv(sys.executable, [sys.executable, *sys.argv])",
     "return subprocess.run([\"git\", *args], cwd=cwd, text=True, capture_output=True,"
   ],
   "deploy/app-init/app_init.py": [
@@ -164,6 +165,7 @@
     "subprocess.run(command, check=True, timeout=300, env={"
   ],
   "deploy/app-init/upgrade_scheduler.py": [
+    "completed = subprocess.run(",
     "update_result = subprocess.run([sys.executable, \"-B\", str(updater)],"
   ],
   "deploy/hostops/diagnostics.py": [
