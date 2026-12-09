@@ -200,6 +200,17 @@ def test_readable_agent_policy_still_rejects_a_different_runtime(tmp_path, monke
     assert repair
 
 
+def test_missing_agent_runtime_link_still_fails_with_a_pinned_policy(tmp_path, monkeypatch):
+    monkeypatch.setattr(verify, "_runtime_present", lambda: True)
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"trusted_digests": {"agent-runtime": "a" * 64}}))
+
+    state, detail, repair = verify._runtime_agent_digest(policy, tmp_path / "current")
+
+    assert state == "fail" and "does not match" in detail
+    assert repair
+
+
 def _write_release_tree(root):
     import app.verify as verify
     for name in verify._RELEASE_FILES:

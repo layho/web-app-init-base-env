@@ -199,7 +199,7 @@ def _runtime_agent_digest(policy_path=None, runtime_link=None):
     # switches the symlink after the coordinator merge. The root policy is a
     # separate pin and lags that switch. A directory whose bytes do not hash
     # to its name still fails.
-    if observed and _installed_artifact(current) == observed:
+    if observed is not None and _installed_artifact(current) == observed:
         return "skip", "maintenance policy has not been synchronized with the installed generation", ""
     return "fail", "installed agent runtime does not match the pinned digest", "authorize the intended generation"
 
