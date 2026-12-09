@@ -2657,6 +2657,50 @@ def _uninstall_lifecycle_gate(manifest):
     return True
 
 
+# The operator cannot traverse these service-account directories. Validate
+# ownership in the same privileged process that performs the removal.
+_REMOVE_AGENT_RESOURCE = """
+import os, pwd, shutil, stat, sys
+from pathlib import PurePosixPath
+
+path, account, kind = sys.argv[1:]
+uid = pwd.getpwnam(account).pw_uid
+parts = PurePosixPath(path).parts
+fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+try:
+    for component in parts[1:-1]:
+        child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        os.close(fd)
+        fd = child
+    name = parts[-1]
+    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+except FileNotFoundError:
+    sys.exit(0)
+if info.st_uid != uid:
+    sys.exit("resource owner differs from application registration")
+if kind == "directory" and stat.S_ISDIR(info.st_mode):
+    if not shutil.rmtree.avoids_symlink_attacks:
+        sys.exit("descriptor-based cleanup unavailable")
+    os.fchdir(fd)
+    shutil.rmtree(name)
+elif kind in {"file", "credential"} and stat.S_ISREG(info.st_mode):
+    if kind == "credential" and info.st_mode & 0o077:
+        sys.exit("unsafe credential permissions")
+    os.unlink(name, dir_fd=fd)
+else:
+    sys.exit("unexpected application resource type")
+"""
+
+
+def _remove_protected_agent_resource(path, account, kind):
+    result = run_sudo(
+        ["/usr/bin/python3", "-I", "-c", _REMOVE_AGENT_RESOURCE, str(path), account, kind],
+        capture=True, timeout=300,
+    )
+    need(result.returncode == 0, f"无法清除应用专属资源 {path}：{result.stderr.strip()[-240:]}")
+    return "removed"
+
+
 def _remove_app_path(resource, root, purge_data):
     path = Path(resource["identity"].get("path", ""))
     if not purge_data:
@@ -2668,18 +2712,21 @@ def _remove_app_path(resource, root, purge_data):
                (Path(root) / "logs").resolve(), (preview_checkout_directory(Path(root)) / ".postgres").resolve(),
                (preview_checkout_directory(Path(root)) / ".env").resolve(),
                (preview_checkout_directory(Path(root)) / "logs").resolve()}
-    if role in {"agent-workspace", "agent-runtime"}:
-        expected_base = Path("/private/var/db/base-agent-workspaces" if role == "agent-workspace"
-                             else "/private/var/db/base-agent-app-automation")
-        allowed.add((expected_base / project).resolve())
+    preview_home = Path("/Users/_basepreview")
+    if role == "agent-workspace":
+        if path != Path("/private/var/db/base-agent-workspaces") / project:
+            raise RuntimeError("彻底卸载路径不在应用白名单内")
+        return _remove_protected_agent_resource(path, "_basepreview", "directory")
+    if role == "agent-runtime":
+        allowed.add(Path("/private/var/db/base-agent-app-automation") / project)
     elif role == "agent-log":
-        allowed.update(Path(path).resolve() for path in (
-            f"/Users/_basepreview/.local/share/base-agent/poll-logs/{project}.out.log",
-            f"/Users/_basepreview/.local/share/base-agent/poll-logs/{project}.err.log",
-            f"/Users/_basepreview/.local/share/base-agent/{project}-project.out.log",
-            f"/Users/_basepreview/.local/share/base-agent/{project}-project.err.log",
-            f"/Users/layho/Library/Logs/{project}-coordinator.log",
-            f"/Users/layho/Library/Logs/{project}-coordinator.err.log"))
+        agent_logs = preview_home / ".local/share/base-agent"
+        private_logs = {agent_logs / "poll-logs" / f"{project}.{stream}.log" for stream in ("out", "err")}
+        private_logs.update(agent_logs / f"{project}-project.{stream}.log" for stream in ("out", "err"))
+        if path in private_logs:
+            return _remove_protected_agent_resource(path, "_basepreview", "file")
+        allowed.update(Path("/Users/layho/Library/Logs") / f"{project}-{name}"
+                       for name in ("coordinator.log", "coordinator.err.log"))
     if path.resolve(strict=False) not in allowed:
         raise RuntimeError("彻底卸载路径不在应用白名单内")
     if not path.exists() and not path.is_symlink():
@@ -2690,12 +2737,8 @@ def _remove_app_path(resource, root, purge_data):
         raise RuntimeError("拒绝删除符号链接或应用目录外路径")
     info = path.lstat()
     expected_uid = os.getuid()
-    if role == "agent-workspace":
-        expected_uid = pwd.getpwnam("_basepreview").pw_uid
-    elif role == "agent-runtime" or (role == "agent-log" and str(path).startswith("/Users/layho/")):
+    if role in {"agent-runtime", "agent-log"}:
         expected_uid = pwd.getpwnam("layho").pw_uid
-    elif role == "agent-log":
-        expected_uid = pwd.getpwnam("_basepreview").pw_uid
     if info.st_uid != expected_uid:
         raise RuntimeError("资源所有者与应用登记不一致，拒绝彻底卸载")
     expected_directory = (role in {"checkout", "agent-workspace", "agent-runtime"}
@@ -2721,9 +2764,12 @@ def _remove_app_credential(resource, root, purge_data):
                 preview_checkout_directory(root) / ".git/agent-service-token",
                 Path(f"/Users/_basepreview/.config/basepreview/apps/{project}.token"),
                 Path(f"/Users/_basepreview/.config/basepreview/apps/{project}-forge.token"),
+                Path(f"/Users/_basepreview/.config/basepreview/apps/{project}-git-credential"),
                 Path(f"/private/var/db/base-agent-app-automation/{project}/gitea.token")}
     if path not in expected:
         raise RuntimeError("彻底卸载凭据路径不在应用白名单内")
+    if path.parent == Path("/Users/_basepreview/.config/basepreview/apps"):
+        return _remove_protected_agent_resource(path, "_basepreview", "credential")
     if not path.exists() and not path.is_symlink():
         return "removed"
     if path.is_symlink() or any(parent.is_symlink() for parent in path.absolute().parents) \

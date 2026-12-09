@@ -643,6 +643,55 @@ def test_agent_uninstall_requires_exact_registered_repository_identity():
                 lambda *_a, **_k: wrong, Path("/unused"), manifest, identity, "app-scoped-token")
 
 
+def test_purge_dispatches_only_exact_registered_private_agent_paths(monkeypatch):
+    root = Path("/Users/layho/Projects/app-init/owner--sample")
+    calls = []
+
+    def remove(path, account, kind):
+        calls.append((str(path), account, kind))
+        return "removed"
+
+    monkeypatch.setattr(app_init, "_remove_protected_agent_resource", remove)
+    workspace = {"identity": {"path": "/private/var/db/base-agent-workspaces/sample",
+                              "role": "agent-workspace"}}
+    helper = {"identity": {"path": "/Users/_basepreview/.config/basepreview/apps/sample-git-credential"}}
+    assert app_init._remove_app_path(workspace, root, False) == "preserved"
+    assert app_init._remove_app_credential(helper, root, False) == "preserved"
+    assert calls == []
+    assert app_init._remove_app_path(workspace, root, True) == "removed"
+    assert app_init._remove_app_credential(helper, root, True) == "removed"
+    assert [call[1:] for call in calls] == [("_basepreview", "directory"), ("_basepreview", "credential")]
+    workspace["identity"]["path"] += "-other"
+    helper["identity"]["path"] += "-other"
+    with pytest.raises(RuntimeError, match="白名单"):
+        app_init._remove_app_path(workspace, root, True)
+    with pytest.raises(RuntimeError, match="白名单"):
+        app_init._remove_app_credential(helper, root, True)
+
+
+def test_private_cleanup_refuses_symlink_ancestors_and_is_idempotent(tmp_path):
+    import pwd
+    import subprocess
+
+    root = tmp_path.resolve()
+    owned = root / "owned"
+    owned.mkdir()
+    item = owned / "secret"
+    item.write_text("keep")
+    item.chmod(0o600)
+    alias = root / "alias"
+    alias.symlink_to(owned)
+    user = pwd.getpwuid(os.getuid()).pw_name
+    command = [sys.executable, "-I", "-c", app_init._REMOVE_AGENT_RESOURCE]
+    assert subprocess.run([*command, str(alias / "secret"), user, "credential"],
+                          capture_output=True).returncode != 0
+    assert item.read_text() == "keep"
+    for _ in range(2):
+        assert subprocess.run([*command, str(item), user, "credential"],
+                              capture_output=True).returncode == 0
+    assert not item.exists()
+
+
 def test_purge_refuses_credential_reached_through_symlink_parent(tmp_path):
     actual = tmp_path / "actual"
     checkout = actual / "owner--sample-preview"
