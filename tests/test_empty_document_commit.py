@@ -32,6 +32,7 @@ def _seed(checkout, task):
     _git(checkout, "add", "a.txt")
     _git(checkout, "commit", "-m", "preview tip")
     _git(checkout, "switch", "-c", "agent/" + task)
+    _git(checkout, "update-ref", "refs/agent/baseline", "HEAD")
     return _git(checkout, "rev-parse", "HEAD")
 
 
@@ -102,13 +103,12 @@ def test_document_task_without_a_commit_is_not_checked(tmp_path):
     command = [sys.executable, "-c",
                f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')"]
     with pytest.raises(TurnError, match="produced no commit") as caught:
-        check_and_commit(checkout, "task1", command, tmp_path, Event(), delivered_documents=True)
+        check_and_commit(checkout, "task1", command, tmp_path, Event())
     assert caught.value.category == "no_commit"
     assert not marker.exists()
     (checkout / "b.txt").write_text("work\n")
     head = check_and_commit(
-        checkout, "task1", [sys.executable, "-c", "raise SystemExit(0)"], tmp_path, Event(),
-        delivered_documents=True)
+        checkout, "task1", [sys.executable, "-c", "raise SystemExit(0)"], tmp_path, Event())
     assert head == _git(checkout, "rev-parse", "HEAD")
     assert "Implement development task task1" in _git(checkout, "log", "-1", "--format=%s")
 
@@ -173,7 +173,7 @@ def test_reopen_returns_the_empty_document_execution_and_then_fails_closed():
     assert execution.reopen_uncommitted(db, principal, job) == {"state": "unchanged"}
 
 
-def test_reopen_leaves_a_real_candidate_and_a_task_without_documents():
+def test_reopen_leaves_a_real_candidate_and_requeues_a_task_without_documents():
     db = _database()
     job = _completed(db)
     principal = Principal("base", "preview")
@@ -188,7 +188,7 @@ def test_reopen_leaves_a_real_candidate_and_a_task_without_documents():
 
     bare = _database()
     other = _completed(bare, document=json.dumps({"payload": {"title": "note"}}))
-    assert execution.reopen_uncommitted(bare, principal, other) == {"state": "unchanged"}
+    assert execution.reopen_uncommitted(bare, principal, other) == {"state": "pending"}
     activity = execution.activity(db, principal)
     encoded = json.dumps(activity)
     assert "SECRET-PAGE-TEXT" not in encoded

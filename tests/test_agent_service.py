@@ -485,6 +485,7 @@ def test_isolated_fetch_uses_scoped_child_credentials_without_argv_or_traces(tmp
 def test_execution_routes_current_macci_failure_to_original_session(service, tmp_path):
     from deploy.agent_service.codex import Turn
     from deploy.agent_service.executor import run_once
+    from deploy.agent_service.project import git, task_branch
 
     call, provision, _, _, socket, _ = service
     app = provision("a", "preview", "example/a")
@@ -504,7 +505,12 @@ def test_execution_routes_current_macci_failure_to_original_session(service, tmp
     with pytest.raises(RequestError, match="outside this application"):
         call("execution/request", token=other, sequence=origin["sequence"])
     task_dir = tmp_path / "a" / "preview" / origin["task"]
-    (task_dir / ".git").mkdir(parents=True)
+    task_dir.mkdir(parents=True)
+    git(task_dir, "init", "-b", task_branch(origin["task"]))
+    subprocess.run(["/usr/bin/git", "-C", str(task_dir), "-c", "user.name=Test",
+                    "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
+                    "commit", "--allow-empty", "-m", "seed"], check=True)
+    subprocess.run(["/usr/bin/git", "-C", str(task_dir), "update-ref", "refs/agent/baseline", "HEAD"], check=True)
     session = "11111111-1111-1111-1111-111111111111"
     observed = []
 
@@ -513,11 +519,14 @@ def test_execution_routes_current_macci_failure_to_original_session(service, tmp
         assert "Add feature" in prompt
         assert ipc(socket, "/v1/execution/claim", token=second, data={})["assignment"] is None
         options["on_session"](session)
+        (worktree / "feature.txt").write_text("added\n")
         observed.append((prompt, options["session"]))
         return Turn(session, "changed", {})
 
     kwargs = dict(workspace_root=tmp_path, binary=tmp_path, home=tmp_path,
-                  codex_home=tmp_path, run_turn=worker_turn)
+                  codex_home=tmp_path, run_turn=worker_turn,
+                  check_command=[sys.executable, "-c",
+                                 "from pathlib import Path; assert Path('feature.txt').read_text() == 'added\\n'"])
     result = run_once(socket, worker, **kwargs)
     assert result["outcome"] == "completed"
     job = call("execution/request", token=app, sequence=origin["sequence"])
@@ -569,6 +578,7 @@ def test_checked_worker_scopes_mac_ci_handoff_to_actual_committed_head(service, 
     subprocess.run(["/usr/bin/git", "-C", str(checkout), "-c", "user.name=Test",
                     "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
                     "commit", "--allow-empty", "-m", "seed"], check=True)
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "update-ref", "refs/agent/baseline", "HEAD"], check=True)
     session = "11111111-1111-1111-1111-111111111111"
 
     def make_change(_binary, worktree, *_args, **options):
@@ -620,6 +630,7 @@ def test_actions_exact_candidate_failure_reassigns_the_checked_head(service, tmp
     subprocess.run(["/usr/bin/git", "-C", str(checkout), "-c", "user.name=Test",
                     "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
                     "commit", "--allow-empty", "-m", "seed"], check=True)
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "update-ref", "refs/agent/baseline", "HEAD"], check=True)
     session = "22222222-2222-2222-2222-222222222222"
 
     def make_change(_binary, worktree, *_args, **options):
@@ -1306,6 +1317,7 @@ def test_publish_adopts_existing_pr_without_opening_another(tmp_path):
                     "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
                     "commit", "--allow-empty", "-m", "base"], check=True)
     forge.base = git(checkout, "rev-parse", "HEAD")
+    git(checkout, "update-ref", "refs/agent/baseline", forge.base)
     subprocess.run(["/usr/bin/git", "-C", str(checkout), "-c", "user.name=Test",
                     "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
                     "commit", "--allow-empty", "-m", "head"], check=True)
