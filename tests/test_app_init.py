@@ -411,6 +411,11 @@ def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch)
     assert meta["environments"]["main"]["port"] == 18123
     assert meta["environments"]["preview"]["port"] == 19123
     assert meta["environments"]["preview"]["domain"] == "pre-demo.example.com"
+    manager = (repo / "deploy/macmini/manage.sh").read_text(encoding="utf-8")
+    assert 'EXPECTED_ORIGIN="https://demo.example.com"' in manager
+    assert 'if test "$TRACK_BRANCH" = preview && test "${APP_BASE_PREVIEW:-0}" != 1; then' in manager
+    assert 'expected_origin="https://pre-demo.example.com"' in manager
+    assert 'test "$APP_PUBLIC_ORIGIN" = "$expected_origin"' in manager
     assert (repo / "app/foundation_version.py").is_file()
     # Regression: Panel rebuild failed at pytest collection when these modules
     # were absent even though app/main.py imported them.
