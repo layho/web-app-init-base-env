@@ -979,7 +979,7 @@ def local_submission(sha):
         return None
     if stamp.tzinfo is None:
         return None
-    return {"state": "published" if issue is None else "queued",
+    return {"decision": "accepted", "state": "published" if issue is None else "queued",
             "issue": issue, "accepted_at": stamp.astimezone(timezone.utc).isoformat(),
             "authorization_recorded": True}
 

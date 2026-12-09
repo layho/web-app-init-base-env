@@ -12,7 +12,7 @@ export type ReleaseHistory = {
   running_sha: string
   releases: ReleaseNote[]
   deployments: Operation[]
-  acceptance?: { enabled: boolean; state: 'unavailable' | 'not_requested' | 'queued' | 'published' | 'blocked' | 'unknown' | 'rejected'; attachments?: {id:string;url:string}[]; issue?: number | null; issue_url?: string | null; ready?: boolean; reason?: string; preview_sha?: string; main_sha?: string; is_published?: boolean; features?: {pr?: unknown; title?: unknown; source?: unknown; url?: unknown}[]; features_unavailable?: boolean; baseline_carried?: boolean }
+  acceptance?: { enabled: boolean; state: 'unavailable' | 'not_requested' | 'queued' | 'published' | 'blocked' | 'unknown' | 'rejected'; decision?: 'accepted' | 'rejected'; authorization_recorded?: boolean; attachments?: {id:string;url:string}[]; issue?: number | null; issue_url?: string | null; ready?: boolean; reason?: string; preview_sha?: string; main_sha?: string; is_published?: boolean; features?: {pr?: unknown; title?: unknown; source?: unknown; url?: unknown}[]; features_unavailable?: boolean; baseline_carried?: boolean }
   stale?: boolean
   sync_status?: {state:string;stale:boolean;last_attempt_at?:string|null;last_success_at?:string|null;sanitized_error?:string|null}
 }
@@ -148,6 +148,7 @@ function OperationTable({ records, loading, onDetails }: { records: Operation[];
 type RefreshProps = { loading: boolean; onRefresh: () => void }
 
 function acceptanceTag(release: ReleaseNote) {
+  if (release.acceptance_status === 'accepted') return <Tag color="success">验收已通过</Tag>
   if (release.acceptance_required) return <Tag color="warning">需要验收</Tag>
   if (release.acceptance_status === 'observed') return <Tag color="success">已有使用反馈</Tag>
   return <Tag>{release.acceptance_required === false ? '常规更新' : '验收状态未记录'}</Tag>
@@ -331,7 +332,7 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
   const selected = selectedRow?.note
   const visibleReleases = rows.filter(row=>(releaseFilter==='all'||row.state===releaseFilter)&&[row.version,row.title,row.sha,row.state,row.note?.summary,row.update?.number,row.update?.body,...(row.note?.changes??[])].some(value=>String(value??'').toLowerCase().includes(releaseQuery.trim().toLowerCase())))
   const stateLabels:Record<string,string>={current:'当前运行',candidate:'待部署候选',published:'正式版本',deployed:'历史部署',failed:'部署失败',history:'历史版本'}
-  const statusTag=(row:ReleaseListRow)=>row.current&&acceptance?.enabled?<Tag color={acceptance.state==='rejected'||acceptance.state==='blocked'?'error':acceptance.state==='published'?'success':'warning'}>{acceptance.state==='published'?'验收通过 · 已发布 main':acceptance.state==='queued'||acceptedSha===data?.running_sha?'验收已提交':acceptance.state==='rejected'?'验收不通过':acceptance.state==='blocked'?'发布受阻':acceptance.is_published?'已发布 · 待补验收':canAccept?'待验收':'待核验'}</Tag>:row.update?.acceptance_decision==='accepted'?<Tag color="success">验收通过</Tag>:row.update?.acceptance_decision==='rejected'?<Tag color="error">验收不通过</Tag>:<Tag>{row.state==='published'?'已发布 · 验收未核实':row.note?'历史说明 · 非验收记录':'未取得验收记录'}</Tag>
+  const statusTag=(row:ReleaseListRow)=>row.current&&acceptance?.enabled?<Tag color={acceptance.state==='rejected'||acceptance.state==='blocked'?'error':acceptance.state==='published'||acceptance.decision==='accepted'?'success':'warning'}>{acceptance.state==='published'?'验收通过 · 已发布 main':acceptance.decision==='accepted'&&acceptance.state==='blocked'?'验收已通过 · 发布受阻':acceptance.decision==='accepted'?'验收已通过 · 发布处理中':acceptance.state==='queued'||acceptedSha===data?.running_sha?'验收已提交':acceptance.state==='rejected'?'验收不通过':acceptance.state==='blocked'?'发布受阻':acceptance.is_published?'已发布 · 待补验收':canAccept?'待验收':'待核验'}</Tag>:row.update?.acceptance_decision==='accepted'?<Tag color="success">验收通过</Tag>:row.update?.acceptance_decision==='rejected'?<Tag color="error">验收不通过</Tag>:<Tag>{row.state==='published'?'已发布 · 验收未核实':row.note?'历史说明 · 非验收记录':'未取得验收记录'}</Tag>
   return <Flex vertical gap={10}>
     <Flex align="center" justify="space-between"><Typography.Title level={3} style={{margin:0}}>更新记录</Typography.Title><Button onClick={onRefresh} loading={loading}>刷新</Button></Flex>
     {data?.stale && <Alert type="warning" showIcon message="发布与部署投影同步异常，以下保留最近有效数据；验收已禁用。" description={data.sync_status?.sanitized_error ? `原因：${data.sync_status.sanitized_error}` : undefined} />}

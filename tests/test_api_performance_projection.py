@@ -124,9 +124,11 @@ def test_release_get_uses_durable_acceptance_receipt_when_projection_missed_it(t
     second = main.release_notes(Response())
     for result in (first, second):
         assert result["acceptance"]["state"] == "queued"
+        assert result["acceptance"]["decision"] == "accepted"
         assert result["acceptance"]["issue"] == 91
         assert result["acceptance"]["authorization_recorded"] is True
         assert result["acceptance"]["ready"] is False
+        assert result["releases"][0]["acceptance_status"] == "accepted"
 
 
 def test_release_get_does_not_carry_acceptance_across_runtime_sha_change(tmp_path, monkeypatch):
@@ -185,12 +187,14 @@ def test_old_snapshot_cannot_replace_durable_acceptance_with_blocked_state(monke
         "state": "blocked", "issue": 93, "enabled": True, "ready": False,
     }, running, running, "2026-12-11T11:59:00+00:00")
     assert old["state"] == "queued"
+    assert old["decision"] == "accepted"
     assert old["authorization_recorded"] is True
 
     fresh = main.reconcile_local_acceptance({
         "state": "blocked", "issue": 93, "enabled": True, "ready": False,
     }, running, running, "2026-12-11T12:01:00+00:00")
     assert fresh["state"] == "blocked"
+    assert fresh["decision"] == "accepted"
 
 
 def test_identity_mismatch_returns_explicit_initialization_and_no_authority(tmp_path, monkeypatch):
