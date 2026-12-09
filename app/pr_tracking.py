@@ -54,11 +54,21 @@ def target():
             return None
         branch = os.getenv("TRACK_BRANCH", "main")
         if branch == "preview":
-            preview = obj.get("environments", {}).get("preview", {})
-            domain = "pre-" + domain
-            if (not isinstance(preview, dict) or preview.get("domain") != domain
-                    or preview.get("public_origin") != "https://" + domain):
+            # A recorded preview block must match the derived hostname. An
+            # installation from before that block existed uses the same
+            # derivation and still has to present that public origin.
+            if domain.startswith(("pre-", "pre.")):
                 return None
+            derived = "pre-" + domain
+            recorded = obj.get("environments")
+            if recorded is None:
+                domain = derived
+            else:
+                preview = recorded.get("preview", {}) if isinstance(recorded, dict) else None
+                if (not isinstance(preview, dict) or preview.get("domain") != derived
+                        or preview.get("public_origin") != "https://" + derived):
+                    return None
+                domain = derived
         elif branch != "main":
             return None
         return (repo, branch) if os.getenv("APP_PUBLIC_ORIGIN") == "https://" + domain else None

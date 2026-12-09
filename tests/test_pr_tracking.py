@@ -53,6 +53,30 @@ def test_app_init_metadata_enables_generic_tracking(tmp_path, monkeypatch):
     assert not p.enabled()
 
 
+def test_legacy_preview_without_environment_record_uses_derived_host(tmp_path, monkeypatch):
+    import json
+    repo = "layho/macmini-office-app-panel"
+    path = tmp_path / ".app-init.json"
+    path.write_text(json.dumps({"repository": repo, "domain": "panel.layho.com"}))
+    monkeypatch.setattr(p, "METADATA", path)
+    monkeypatch.delenv("APP_BASE_PREVIEW", raising=False)
+    monkeypatch.setenv("TRACK_BRANCH", "preview")
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://pre-panel.layho.com")
+    assert p.target() == (repo, "preview")
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://panel.layho.com")
+    assert p.target() is None
+    path.write_text(json.dumps({
+        "repository": repo, "domain": "panel.layho.com",
+        "environments": {"preview": {
+            "domain": "pre-panel.layho.com",
+            "public_origin": "https://elsewhere.example"}}}))
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://pre-panel.layho.com")
+    assert p.target() is None
+    path.write_text(json.dumps({"repository": repo, "domain": "pre-panel.layho.com"}))
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://pre-pre-panel.layho.com")
+    assert p.target() is None
+
+
 def test_base_preview_uses_preview_and_invalid_metadata_is_rejected(tmp_path, monkeypatch):
     import json
     path = tmp_path / ".app-init.json"
