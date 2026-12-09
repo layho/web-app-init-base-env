@@ -725,6 +725,74 @@ def test_w04_per_project_slot_blocks_competing_candidates_and_allows_replay(serv
     assert "candidate" in call("execution/delivered", token=app, id=second[0]["id"], candidate=second[1])
 
 
+def test_success_receipt_releases_slot_for_the_next_check(service):
+    call, provision, _, _, socket, _ = service
+    app = provision("queue", "preview", "example/queue")
+    other = provision("other", "preview", "example/queue")
+    binding = dict(project="queue", environment="preview")
+    call("source", **binding, source="issues", kind="github", location="example/queue", scope="ready")
+    call("resources", account="shared", concurrency=1)
+    call("resources", agent="codex", vendor="codex", account="shared", model=None, effort=None, enabled=True)
+    worker = call("execution/credential", agent="codex", enabled=True)["token"]
+    call("execution/grant", **binding, agent="codex", enabled=True)
+    checked = []
+    for number in (1, 2):
+        event = call("events", token=app, source="issues", external_id=str(number),
+                     event_id=f"event-{number}", payload={})
+        call("execution/request", token=app, sequence=event["sequence"])
+        job = ipc(socket, "/v1/execution/claim", token=worker, data={})["assignment"]
+        fence = {key: job[key] for key in ("id", "generation", "lease")}
+        candidate = dict(pr=number, head=str(number) * 40, base="b" * 40,
+                         merge=("c" if number == 1 else "d") * 40, tree="e" * 40)
+        call("execution/checked", token=worker, head=candidate["head"], **fence)
+        checked.append((job, candidate))
+    first, second = checked
+    call("execution/delivered", token=app, id=first[0]["id"], candidate=first[1])
+    waiting = call("execution/checked", token=app)
+    assert waiting["jobs"] == []
+    assert waiting["slot"]["merge"] == first[1]["merge"]
+    with pytest.raises(RequestError, match="does not match a current candidate"):
+        call("execution/actions-receipt", token=app, **{**first[1], "tree": "f" * 40, "run_id": "322"})
+    with pytest.raises(RequestError, match="does not match a current candidate"):
+        call("execution/actions-receipt", token=other, **{**first[1], "run_id": "322"})
+    recorded = call("execution/actions-receipt", token=app, **{**first[1], "run_id": "322"})
+    assert call("execution/actions-receipt", token=app, **{**first[1], "run_id": "322"}) == recorded
+    released = call("execution/checked", token=app)
+    assert "slot" not in released
+    assert released["jobs"][0]["id"] == second[0]["id"]
+    assert call("macci/published", token=app, merge=first[1]["merge"]) == {"released": False}
+
+
+def test_superseded_slot_candidate_releases_the_queue(service):
+    call, provision, _, _, socket, _ = service
+    app = provision("queue", "preview", "example/queue")
+    binding = dict(project="queue", environment="preview")
+    call("source", **binding, source="issues", kind="github", location="example/queue", scope="ready")
+    call("resources", account="shared", concurrency=1)
+    call("resources", agent="codex", vendor="codex", account="shared", model=None, effort=None, enabled=True)
+    worker = call("execution/credential", agent="codex", enabled=True)["token"]
+    call("execution/grant", **binding, agent="codex", enabled=True)
+    checked = []
+    for number in (1, 2):
+        event = call("events", token=app, source="issues", external_id=str(number),
+                     event_id=f"event-{number}", payload={})
+        call("execution/request", token=app, sequence=event["sequence"])
+        job = ipc(socket, "/v1/execution/claim", token=worker, data={})["assignment"]
+        fence = {key: job[key] for key in ("id", "generation", "lease")}
+        candidate = dict(pr=number, head=str(number) * 40, base="b" * 40,
+                         merge=("c" if number == 1 else "d") * 40, tree="e" * 40)
+        call("execution/checked", token=worker, head=candidate["head"], **fence)
+        checked.append((job, candidate))
+    first, second = checked
+    call("execution/delivered", token=app, id=first[0]["id"], candidate=first[1])
+    assert call("execution/checked", token=app)["jobs"] == []
+    call("macci/candidate", repository="example/queue", **binding, task=first[0]["task"],
+         pr=9, head="f" * 40, base="b" * 40, merge="a" * 40, tree="d" * 40)
+    released = call("execution/checked", token=app)
+    assert "slot" not in released
+    assert released["jobs"][0]["id"] == second[0]["id"]
+
+
 def test_w04_worker_shares_capacity_fairly_across_project_backlogs(service):
     call, provision, _, _, socket, _ = service
     call("resources", account="shared", concurrency=1)
