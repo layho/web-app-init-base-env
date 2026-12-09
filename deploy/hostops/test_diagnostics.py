@@ -74,8 +74,24 @@ class DiagnosticTests(unittest.TestCase):
             self.assertTrue(result["available"])
             self.assertNotIn("SECRET-PAGE-TEXT", rendered)
             self.assertEqual(result["poll"]["issues"][0]["documents"][0]["sha256"], digest)
+            (root / "project.json").write_text(json.dumps({
+                "schema": 1, "kind": "project",
+                "repositories": {"layho/web-app-init-base-env": {"handoff": [{
+                    "external_id": "198", "reason": "credential_unconfigured",
+                    "documents": [{"sha256": digest, "text": "SECRET-PAGE-TEXT"}],
+                }]}},
+            }), encoding="ascii")
+            os.chmod(root / "project.json", 0o640)
+            with patch.dict(os.environ, {"APP_RUNTIME_STATUS_DIR": raw}):
+                nested = d.execute("runtime.status", {})["result"]
+            nested_text = json.dumps(nested)
+            self.assertNotIn("SECRET-PAGE-TEXT", nested_text)
+            handoff = nested["project"]["repositories"]["layho/web-app-init-base-env"]["handoff"][0]
+            self.assertEqual(handoff["documents"][0]["sha256"], digest)
+            self.assertEqual(handoff["reason"], "credential_unconfigured")
             secret = root / "secret.json"
             secret.write_text('{"schema":1,"token":"SECRET-TOKEN"}', encoding="ascii")
+            (root / "project.json").unlink()
             (root / "project.json").symlink_to(secret)
             with patch.dict(os.environ, {"APP_RUNTIME_STATUS_DIR": raw}):
                 followed = d.execute("runtime.status", {})["result"]

@@ -800,6 +800,10 @@ class Project:
             payload = event.get("payload") if isinstance(event, dict) else None
             documents = payload.get("documents") if isinstance(payload, dict) else None
             record = _handoff_record(event, documents)
+            project_name = _bridge_project(self)
+            if project_name:
+                record["project"] = project_name
+            repo = _bridge_repository(self)
             try:
                 checkout = self.prepare(event["task"])
                 if _document_refs(documents):
@@ -818,10 +822,17 @@ class Project:
                 record["reason"] = _handoff_code(error)
                 record["acked"] = False
                 handoffs.append(record)
-                _remember_handoff(handoffs)
+                _remember_handoff(handoffs, repo)
+                raise
+            except subprocess.CalledProcessError:
+                record["handoff"] = "failed"
+                record["reason"] = "operation_failed"
+                record["acked"] = False
+                handoffs.append(record)
+                _remember_handoff(handoffs, repo)
                 raise
             handoffs.append(record)
-            _remember_handoff(handoffs)
+            _remember_handoff(handoffs, repo)
             processed += 1
         return processed
 
@@ -937,23 +948,52 @@ class Project:
             return None
 
 
+# Full messages only. A substring such as "not configured" also appears in
+# credential and forge failures, and those are not a missing document root.
+_HANDOFF_CODES = {
+    "development document root is not configured": "root_unavailable",
+    "development document root is unavailable": "root_unavailable",
+    "project git credential is not configured": "credential_unconfigured",
+    "project git credential is unavailable": "credential_unavailable",
+    "project git credential is unsafe": "credential_unsafe",
+    "forge token is not configured": "forge_unconfigured",
+    "development document reference is invalid": "invalid_reference",
+    "development document size does not match": "size_mismatch",
+    "development document is missing": "missing",
+    "development document checksum does not match": "checksum_mismatch",
+    "task document version changed": "version_changed",
+    "development documents were not delivered": "not_delivered",
+    "task document directory is unsafe": "unsafe_path",
+    "task document path is unsafe": "unsafe_path",
+    "project workspace path contains a symlink": "unsafe_path",
+    "task workspace path contains a symlink": "unsafe_path",
+    "existing workspace belongs to another branch": "workspace_conflict",
+    "project token does not match the configured Preview": "identity_mismatch",
+}
+
+
 def _handoff_code(error):
     text = str(error)
-    if "not configured" in text or "root is unavailable" in text:
-        return "root_unavailable"
-    if "checksum" in text:
-        return "checksum_mismatch"
-    if "version changed" in text:
-        return "version_changed"
-    if "missing" in text:
-        return "missing"
-    if "invalid" in text:
-        return "invalid_reference"
-    if "unsafe" in text:
-        return "unsafe_path"
-    if "not delivered" in text:
-        return "not_delivered"
+    coded = _HANDOFF_CODES.get(text)
+    if coded:
+        return coded
+    prefix = "forge rejected request: "
+    suffix = text[len(prefix):] if text.startswith(prefix) else ""
+    if suffix.isdigit() and len(suffix) == 3:
+        return "forge_rejected"
     return "blocked"
+
+
+def _bridge_repository(bridge):
+    return getattr(bridge, "repo", None)
+
+
+def _bridge_project(bridge):
+    identity = getattr(bridge, "identity", None)
+    name = identity.get("project") if isinstance(identity, dict) else None
+    if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\Z", name):
+        return name
+    return None
 
 
 def _clip(value, limit):
@@ -974,9 +1014,9 @@ def _handoff_record(event, documents):
     }
 
 
-def _remember_handoff(items):
+def _remember_handoff(items, repository):
     try:
-        publish_runtime_status("project", {"handoff": list(items[-20:])})
+        publish_runtime_status("project", {"handoff": list(items[-20:])}, repository=repository)
     except Exception:
         return
 
@@ -1023,7 +1063,8 @@ def publish_project_activity(project):
             if item is not None]
     executions = [item for item in (_public_execution(row) for row in (activity.get("executions") or [])[:40])
                   if item is not None]
-    publish_runtime_status("project", {"feedback": rows, "executions": executions})
+    publish_runtime_status("project", {"feedback": rows, "executions": executions},
+                           repository=getattr(project, "repo", None))
 
 
 def watch_problem(error):
@@ -1058,7 +1099,7 @@ def watch_problem(error):
     return "project_blocked", None
 
 
-def watch_project(cycle, diagnostics, *, sleep=time.sleep):
+def watch_project(cycle, diagnostics, *, sleep=time.sleep, repository=None):
     previous = None
     failures = 0
     problem = last_written = None
@@ -1106,7 +1147,7 @@ def watch_project(cycle, diagnostics, *, sleep=time.sleep):
             watch["attempts"] = record["attempts"]
         if type(record.get("retry_at")) is int:
             watch["retry_at"] = record["retry_at"]
-        publish_runtime_status("project", {"watch": watch})
+        publish_runtime_status("project", {"watch": watch}, repository=repository)
         sleep(delay)
 
 def main():
@@ -1168,7 +1209,7 @@ def main():
 
     if args.watch:
         key = hashlib.sha256(repo.encode()).hexdigest()
-        watch_project(cycle, args.workspaces / f".watch-{key}.json")
+        watch_project(cycle, args.workspaces / f".watch-{key}.json", repository=repo)
     else:
         print(json.dumps(cycle()), flush=True)
 

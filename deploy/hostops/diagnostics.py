@@ -103,7 +103,8 @@ def _status_root():
 
 
 def _redact_status(value, depth=0):
-    if depth > 6:
+    # Match the writer: repository, handoff, documents, then the sha256 field.
+    if depth > 8:
         return None
     if isinstance(value, dict):
         cleaned = {}
