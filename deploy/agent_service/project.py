@@ -30,6 +30,62 @@ def valid_sha(value):
     return isinstance(value, str) and SHA.fullmatch(value) is not None
 
 
+_ACTIONS_RECEIPT = re.compile(
+    r"run=([1-9][0-9]{0,11}) job=exact-candidate "
+    r"head=([0-9a-f]{40}) base=([0-9a-f]{40}) merge=([0-9a-f]{40}) tree=([0-9a-f]{40})\Z")
+
+
+def commit_parents(commit):
+    parents = commit.get("parents") if isinstance(commit, dict) else None
+    if not isinstance(parents, list):
+        return None
+    shas = []
+    for parent in parents:
+        sha = parent.get("sha") if isinstance(parent, dict) else None
+        if not valid_sha(sha):
+            return None
+        shas.append(sha)
+    return shas
+
+
+def commit_tree(commit):
+    """GitHub puts tree on the commit. Gitea nests it under commit."""
+    if not isinstance(commit, dict):
+        return None
+    nodes = [commit]
+    inner = commit.get("commit")
+    if isinstance(inner, dict):
+        nodes.append(inner)
+    for node in nodes:
+        tree = node.get("tree")
+        if isinstance(tree, dict) and valid_sha(tree.get("sha")):
+            return tree["sha"]
+        if valid_sha(tree):
+            return tree
+    return None
+
+
+def actions_receipt(statuses, head):
+    """Newest exact-candidate receipt for this head, or None when it is not final."""
+    if not isinstance(statuses, list) or not valid_sha(head):
+        return None
+    rows = [row for row in statuses
+            if isinstance(row, dict) and row.get("context") == "delivery-ci/exact-candidate"]
+    if not rows:
+        return None
+    latest = max(rows, key=lambda row: row.get("id") if type(row.get("id")) is int else -1)
+    state = latest.get("status") or latest.get("state")
+    if state not in {"success", "failure"}:
+        return None
+    match = _ACTIONS_RECEIPT.fullmatch(latest.get("description") or "")
+    if match is None:
+        return None
+    run, got_head, base, merge, tree = match.groups()
+    if got_head != head or not all(map(valid_sha, (base, merge, tree))):
+        return None
+    return {"state": state, "run": run, "head": head, "base": base, "merge": merge, "tree": tree}
+
+
 VERIFY_FILES = ("app/verify.py", "app/verify_rules_snapshot.json")
 
 
@@ -348,14 +404,56 @@ class Forge:
 
     def candidate(self, pr):
         base = self.preview_head()
-        head, merge = pr["head"]["sha"], pr.get("merge_commit_sha")
-        if not all(map(valid_sha, (head, base, merge))):
+        head = (pr.get("head") or {}).get("sha")
+        merge = pr.get("merge_commit_sha")
+        if not valid_sha(head) or not valid_sha(base) or type(pr.get("number")) is not int:
             return None
-        commit = self.api(f"repos/{self.repo}/git/commits/{merge}")
-        tree = commit.get("tree", {}).get("sha")
-        if [parent["sha"] for parent in commit.get("parents", [])] != [base, head] or not valid_sha(tree):
+        if valid_sha(merge):
+            commit = self.api(f"repos/{self.repo}/git/commits/{merge}")
+            tree = commit_tree(commit)
+            if commit_parents(commit) != [base, head] or not valid_sha(tree):
+                return None
+            return {"pr": pr["number"], "head": head, "base": base, "merge": merge, "tree": tree}
+        if self.forge_provider != "gitea":
             return None
-        return dict(pr=pr["number"], head=head, base=base, merge=merge, tree=tree)
+        try:
+            statuses = self.api(f"repos/{self.repo}/commits/{head}/statuses")
+        except ProjectError:
+            return None
+        receipt = actions_receipt(statuses, head)
+        if receipt is None or receipt["state"] != "success" or receipt["base"] != base:
+            return None
+        return {"pr": pr["number"], "head": head, "base": base,
+                "merge": receipt["merge"], "tree": receipt["tree"]}
+
+    def preview_outcome(self, pr, head):
+        """Classify a Preview tip that is not an ancestor of the checked head.
+
+        ``delivered`` means this tip is the tested merge of the head.
+        ``own`` means the tip merges this head but the receipt is not a success,
+        so the caller must wait instead of integrating it again.
+        ``foreign`` means Preview moved for another reason.
+        """
+        if self.forge_provider != "gitea" or not valid_sha(head) or type(pr.get("number")) is not int:
+            return "foreign", None
+        preview = self.preview_head()
+        if not valid_sha(preview):
+            return "foreign", None
+        try:
+            commit = self.api(f"repos/{self.repo}/git/commits/{preview}")
+            statuses = self.api(f"repos/{self.repo}/commits/{head}/statuses")
+        except ProjectError:
+            return "foreign", None
+        parents = commit_parents(commit)
+        tree = commit_tree(commit)
+        if parents is None or len(parents) != 2 or parents[1] != head or not valid_sha(tree):
+            return "foreign", None
+        receipt = actions_receipt(statuses, head)
+        if (receipt is None or receipt["state"] != "success" or receipt["base"] != parents[0]
+                or receipt["merge"] != preview or receipt["tree"] != tree):
+            return "own", None
+        return "delivered", {"pr": pr["number"], "head": head, "base": parents[0],
+                             "merge": preview, "tree": tree}
 
 
 class Project:
@@ -465,6 +563,11 @@ class Project:
         if not valid_sha(base):
             raise ProjectError("current Preview SHA is invalid")
         if not ancestor(checkout, base, head):
+            kind, delivered = self.forge.preview_outcome(pr, head)
+            if kind == "delivered":
+                return delivered
+            if kind == "own":
+                return None
             self.queue_integration(checkout, job, base)
             return None
         if not adopted:
@@ -473,7 +576,14 @@ class Project:
             verify_ready(checkout, head, base, self.identity["project"], self.identity["environment"])
             pr = self.forge.ready(pr, branch, head)
         candidate = self.forge.candidate(pr)
-        if candidate is not None and candidate["base"] != base:
+        if candidate is None or candidate["base"] != base:
+            return None
+        # Gitea leaves merge_commit_sha empty. The receipt already names the
+        # deterministic merge, but Preview has not absorbed it. Recording the
+        # check as delivered here would skip a later baseline refresh.
+        # preview_outcome records the same quadruple once that merge is Preview.
+        provider = getattr(self.forge, "forge_provider", "")
+        if provider == "gitea" and not valid_sha(pr.get("merge_commit_sha")):
             return None
         return candidate
 
