@@ -1038,12 +1038,46 @@ class Project:
                 git(checkout, "fetch", "--no-tags", "--", staging, ref + ":" + ref)
         self.call("execution/integrate", {"id": job["id"], "base": base})
 
-    def _refresh_unmerged_drafts(self):
-        """Queue one integration when a real commit is still on a draft PR.
+    def _queue_successor_outside_preview(self, execution_id, task, checked, pr_sha, preview):
+        """Integrate a later commit that missed the current Preview.
 
-        The check is already delivered, so the normal queue will not see it.
-        Preview containing the commit, a ready PR, or a current candidate stays
-        unchanged. The local commit is not deleted.
+        The recorded check stays the ancestor. A ready pull request is left
+        alone while its head is still that check. Once the branch has moved
+        and this Preview is not inside the new head, the old receipt cannot
+        match, so the current Preview is queued. The local commit stays.
+        """
+        checkout = self.root / task
+        if not valid_sha(pr_sha):
+            return
+        try:
+            if not ancestor(checkout, checked, pr_sha):
+                return
+            contained = self.forge.commit_in_preview(preview, pr_sha)
+        except (OSError, subprocess.CalledProcessError, ProjectError):
+            return
+        if contained is not False:
+            return
+        try:
+            if ancestor(checkout, preview, pr_sha):
+                return
+        except (OSError, subprocess.CalledProcessError):
+            return
+        try:
+            self.queue_integration(checkout, {"id": execution_id}, preview)
+        except RequestError as error:
+            if error.status != 409:
+                raise
+        except (OSError, subprocess.CalledProcessError, ProjectError):
+            return
+
+    def _refresh_unmerged_drafts(self):
+        """Queue integration for a delivered commit Preview has not absorbed.
+
+        A draft whose checked commit is still the pull request head is refreshed
+        as before. A ready pull request whose head is that same commit stays
+        with CI. A later commit that still contains the check is integrated
+        when the current Preview is outside that commit. The local commit is
+        not deleted.
         """
         payload = self.call("execution/activity")
         rows = payload.get("executions") if isinstance(payload, dict) else None
@@ -1101,7 +1135,9 @@ class Project:
             if len(matches) != 1:
                 continue
             pr = matches[0]
-            if (pr.get("head") or {}).get("sha") != head:
+            pr_sha = (pr.get("head") or {}).get("sha")
+            if pr_sha != head:
+                self._queue_successor_outside_preview(execution_id, task, head, pr_sha, preview)
                 continue
             title = pr.get("title") if isinstance(pr.get("title"), str) else ""
             if pr.get("draft") is not True and re.match(r"(?i)^(?:draft|wip)\b", title.strip()) is None:
