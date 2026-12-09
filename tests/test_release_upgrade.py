@@ -2,6 +2,8 @@
 
 import hashlib
 import plistlib
+import subprocess
+import tempfile
 from pathlib import Path
 
 from deploy.agent_service.executors import CHECK_SOURCE
@@ -53,6 +55,35 @@ def test_only_a_clean_coordinator_commit_can_upgrade():
         except UpgradeRefused:
             continue
         raise AssertionError("ineligible checkout was accepted")
+
+
+def test_untracked_verify_evidence_is_not_a_tracked_change():
+    from deploy.agent_service.release_upgrade import _identity
+
+    with tempfile.TemporaryDirectory() as folder:
+        repo = Path(folder) / "repo"
+        repo.mkdir()
+
+        def git(*args):
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
+
+        git("init", "-b", "preview")
+        (repo / "keep.txt").write_text("ok\n", encoding="utf-8")
+        git("add", "keep.txt")
+        git("-c", "user.email=t@example.com", "-c", "user.name=MacCI", "commit", "-m", "base")
+        evidence = repo / ".verify"
+        evidence.mkdir()
+        (evidence / "evidence-abc.json").write_text("{}\n", encoding="utf-8")
+        clean, committer = _identity(repo)
+        assert clean is True
+        assert committer == "MacCI"
+        (repo / "keep.txt").write_text("changed\n", encoding="utf-8")
+        try:
+            _identity(repo)
+        except UpgradeRefused as error:
+            assert "tracked change" in str(error)
+        else:
+            raise AssertionError("tracked edit was accepted")
 
 
 def test_preview_identity_rejects_a_release_digest():
