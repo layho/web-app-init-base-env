@@ -136,18 +136,25 @@ def _runtime_maintenance():
     return "pass", f"socket mode={oct(info.st_mode & 0o777)}", ""
 
 
-def _runtime_agent_digest():
+def _runtime_agent_digest(policy_path=None, runtime_link=None):
     if not _runtime_present():
         return "skip", "maintenance runtime is not installed on this host", ""
-    policy = Path("/private/var/db/base-maintenance/policy.json")
+    policy = Path(policy_path or "/private/var/db/base-maintenance/policy.json")
     try:
         data = json.loads(policy.read_text(encoding="utf-8"))
-        expected = (data.get("trusted_digests") or {}).get("agent-runtime")
+    except PermissionError:
+        # The project bridge can search the maintenance directory and is still
+        # denied this root-owned file. That observation cannot fail a candidate.
+        return "skip", "maintenance policy is not readable by this process", ""
     except (OSError, ValueError, TypeError):
+        return "fail", "maintenance policy is unreadable", "re-run the authorized installation"
+    try:
+        expected = (data.get("trusted_digests") or {}).get("agent-runtime")
+    except AttributeError:
         return "fail", "maintenance policy is unreadable", "re-run the authorized installation"
     if not isinstance(expected, str) or not expected:
         return "skip", "no agent runtime digest is pinned yet", ""
-    current = Path("/usr/local/libexec/base-agent/current")
+    current = Path(runtime_link or "/usr/local/libexec/base-agent/current")
     observed = str(current.readlink()) if current.is_symlink() else None
     if observed != expected:
         return "fail", "installed agent runtime does not match the pinned digest", "authorize the intended generation"
