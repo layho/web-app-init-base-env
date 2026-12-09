@@ -919,6 +919,7 @@ def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch)
     assert meta["environments"]["main"]["port"] == 18123
     assert meta["environments"]["preview"]["port"] == 19123
     assert meta["environments"]["preview"]["domain"] == "pre-demo.example.com"
+    assert meta["runtime_mode"] == "single"
     manager = (repo / "deploy/macmini/manage.sh").read_text(encoding="utf-8")
     assert 'EXPECTED_ORIGIN="https://demo.example.com"' in manager
     assert 'test "${TRACK_BRANCH:-main}" = preview && test "${APP_BASE_PREVIEW:-0}" != 1' in manager
@@ -1479,6 +1480,26 @@ def test_environment_deployment_reuses_only_live_matching_main_checkpoint(monkey
     progress = json.loads((root / "logs/app-init-progress.json").read_text())
     assert progress["stages"]["main_deployment"]["detail"] == sha
     assert progress["stages"]["preview_deployment"]["state"] == "complete"
+
+
+def test_single_runtime_deploy_does_not_prepare_preview(monkeypatch, tmp_path):
+    root = tmp_path / "app"
+    calls = []
+    monkeypatch.setattr(app_init, "deploy", lambda path, _meta, *args, **kwargs:
+                        calls.append((path, kwargs["track"])))
+    monkeypatch.setattr(app_init, "prepare_preview_checkout",
+                        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("preview")))
+    monkeypatch.setattr(app_init, "git", lambda *_args, **_kwargs: "a" * 40)
+    meta = {"repository": "owner/app", "domain": "app.example.com", "port": 19001,
+            "label": "com.appinit.abc", "runtime_mode": "single"}
+    got_root, got_meta = app_init.deploy_application_environments(
+        root, meta, "unchanged-password", "admin", "forge-token", {}, "http://gitea/app.git")
+    assert got_root == root
+    assert got_meta["environment"] == "main"
+    assert calls == [(root, "main")]
+    progress = json.loads((root / "logs/app-init-progress.json").read_text())
+    assert progress["stages"]["main_deployment"]["state"] == "complete"
+    assert "preview_deployment" not in progress["stages"]
 
 
 def test_launchd_preview_branch_is_explicit_without_changing_main_defaults(tmp_path, monkeypatch):
