@@ -87,7 +87,10 @@ class RuntimeAutoUpdateTests(unittest.TestCase):
             invokes.append(args)
             if args[0] == "git" and "clone" in args:
                 self.assertIn("http.version=HTTP/1.1", args)
-                self.assertIn("ProxyCommand=", kwargs["env"]["GIT_SSH_COMMAND"])
+                if kwargs["env"].get("APP_FORGE_PROVIDER") == "gitea":
+                    self.assertIn("Authorization: token ", kwargs["env"].get("GIT_CONFIG_VALUE_0", ""))
+                else:
+                    self.assertIn("ProxyCommand=", kwargs["env"]["GIT_SSH_COMMAND"])
                 # The temp checkout belongs only to the verified test.
                 root = Path(args[-1])
                 (root / "deploy/app-init").mkdir(parents=True)
