@@ -22,7 +22,7 @@ API 响应提供 `X-Request-ID`、`Server-Timing` 和（有快照时）`X-Snapsh
 
 Forge 超时、拒绝或 Git 对象缺失时，GET 继续快速返回最后一次成功数据并标记过期；验收保持不可用。检查后台同步状态和本机 Gitea / Git 可达性，恢复后由现有同步任务补齐。不要删除快照、同步游标或缓存来伪造成功；如需回滚应用，沿用现有 Preview 更新器和发布回滚流程，并核对真实运行 SHA。
 
-祖先关系缓存只保存已确定的 true/false，键含 Forge、仓库和完整 SHA；不确定结果不会缓存为 false。版本元数据只缓存成功解析并通过大小校验的完整 SHA。更换 Forge 实例或仓库会切换缓存身份。
+祖先关系缓存只保存已确定的 true/false，键含 Forge、仓库和完整 SHA；不确定结果不会缓存为 false。Gitea Compare 不返回 `status` 时，以正向与反向 `total_commits` 共同判定，单向计数或响应异常都保持 unknown。版本元数据只缓存成功解析并通过大小校验的完整 SHA。更换 Forge 实例或仓库会切换缓存身份。
 
 ## 验收数据
 

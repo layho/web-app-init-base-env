@@ -556,6 +556,33 @@ def _ancestry_cache_write(key, value):
                     os.unlink(temp.name)
 
 
+def _gitea_compare_contains(ancestor, descendant):
+    """Resolve Gitea's directional compare response, which omits status.
+
+    A single `total_commits` count cannot distinguish a forward relation from
+    divergence. Compare both directions: no commits in descendant...ancestor
+    proves the requested ancestor is contained (including identical SHAs).
+    Malformed or unavailable responses remain unknown.
+    """
+    forward = api(f"/compare/{ancestor}...{descendant}")
+    status = forward.get("status") if isinstance(forward, dict) else None
+    if status in {"ahead", "identical"}:
+        return True
+    if status in {"behind", "diverged"}:
+        return False
+    if not isinstance(forward, dict) or type(forward.get("total_commits")) is not int or forward["total_commits"] < 0:
+        return None
+    reverse = api(f"/compare/{descendant}...{ancestor}")
+    reverse_status = reverse.get("status") if isinstance(reverse, dict) else None
+    if reverse_status in {"ahead", "diverged"}:
+        return False
+    if reverse_status in {"behind", "identical"}:
+        return True
+    if not isinstance(reverse, dict) or type(reverse.get("total_commits")) is not int or reverse["total_commits"] < 0:
+        return None
+    return reverse["total_commits"] == 0
+
+
 def contains(ancestor, descendant):
     if ancestor == descendant:
         return True
@@ -587,16 +614,10 @@ def contains(ancestor, descendant):
         # The local checkout may not contain old Preview/Main objects. Ask the
         # configured Gitea instance for the same exact relation; only a valid
         # determinate response is cacheable.
-        comparison = api(f"/compare/{ancestor}...{descendant}")
-        state = comparison.get("status") if isinstance(comparison, dict) else None
-        # Gitea's compare response intentionally omits merge_base_commit; the
-        # status is the authoritative relation for the requested base...head.
-        if state in {"ahead", "identical"}:
-            _ancestry_cache_write(key, True)
-            return True
-        if state in {"behind", "diverged"}:
-            _ancestry_cache_write(key, False)
-            return False
+        relation = _gitea_compare_contains(ancestor, descendant)
+        if relation is not None:
+            _ancestry_cache_write(key, relation)
+            return relation
         raise AcceptanceError("GH-ANCESTRY：无法确认提交祖先关系")
     comparison = api(f"/compare/{ancestor}...{descendant}")
     state = comparison.get("status")
