@@ -276,6 +276,52 @@ class Coordinator:
             return
         print("repair " + str(number) + ": issue " + str(created["number"]), flush=True)
 
+    def _strategy_rejected(self, error):
+        if not isinstance(error, urllib.error.HTTPError) or error.code not in (400, 405):
+            return False
+        try:
+            raw = error.read()
+        except OSError:
+            return False
+        text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else ""
+        return "strategy: manually-merged" in text and "not allowed" in text
+
+    def _enable_recorded_merge(self):
+        """Turn on recorded merges for a repository that still rejects the style.
+
+        Gitea 1.25 ignores allow_manual_merge unless has_pull_requests is in
+        the same body. Autodetect is left unchanged: enabling it can close a
+        pull request that has no exact-candidate receipt.
+        """
+        try:
+            updated = self.api("PATCH", "", {
+                "allow_manual_merge": True,
+                "has_pull_requests": True,
+            })
+        except urllib.error.HTTPError:
+            return False
+        return (isinstance(updated, dict) and updated.get("allow_manual_merge") is True
+                and updated.get("has_pull_requests") is True
+                and updated.get("autodetect_manual_merge") is not True)
+
+    def _record_existing_merge(self, number, preview, head):
+        payload = {
+            "do": "manually-merged",
+            "merge_commit_id": preview,
+            "head_commit_id": head,
+            "delete_branch_after_merge": False,
+        }
+        path = "/pulls/" + str(number) + "/merge"
+        try:
+            return self.api("POST", path, payload)
+        except urllib.error.HTTPError as error:
+            if not self._strategy_rejected(error):
+                raise
+            if not self._enable_recorded_merge():
+                print("deferred " + str(number) + ": manual merge disabled", flush=True)
+                return None
+            return self.api("POST", path, payload)
+
     def _execute(self, action, pr, preview, main, folder):
         number = pr.get("number")
         head = pr["head"]["sha"]
@@ -300,12 +346,7 @@ class Coordinator:
                 print("deferred " + str(number) + ": receipt moved", flush=True)
                 return
             # Record the merge that already exists. Do not create another commit.
-            merged = self.api("POST", "/pulls/" + str(number) + "/merge", {
-                "do": "manually-merged",
-                "merge_commit_id": preview,
-                "head_commit_id": head,
-                "delete_branch_after_merge": False,
-            })
+            merged = self._record_existing_merge(number, preview, head)
             closed = isinstance(merged, dict) and (merged.get("merged") is True or merged.get("state") == "closed")
             print(("reconciled " if closed else "deferred ") + str(number), flush=True)
             return
