@@ -1268,6 +1268,306 @@ def test_pth_hook_installs_the_finder(tmp_path):
             os.environ["PYTEST_CURRENT_TEST"] = previous
 
 
+_PREVIOUS_DELIVERY = b"""
+def with_execution(feedback, execution):
+    return feedback
+
+def timeline(feedback, prs=None):
+    return {"steps": [{"key": "deployed", "state": "complete"},
+                      {"key": "accepted", "state": "pending"}],
+            "current_stage": "published"}
+
+def chain_surface(delivery):
+    return {"phase_text": "old-overlay", "next_trigger_label": "wait"}
+"""
+
+_PREVIOUS_TASKS = b"""
+def unified_tasks(issue_tasks, tracking, executions=None):
+    return []
+"""
+
+
+def _module_name(rel):
+    return rel.removesuffix(".py").replace("/", ".")
+
+
+def _package_attr(name):
+    parent_name, _, child = name.rpartition(".")
+    if not parent_name or parent_name not in sys.modules:
+        return None, None
+    return sys.modules[parent_name], child
+
+
+def _use_overlay(tmp_path, sources):
+    """Install the real .pth hook and yield the overlay directory.
+
+    Pytest hides the hook. The caller imports after entering this context,
+    with PYTEST_CURRENT_TEST unset and argv shaped like the web process.
+    ``from app import pr_tracking`` returns the package attribute, so restoring
+    only ``sys.modules`` would leave later tests bound to this overlay.
+    """
+    import site
+    checkout, site_dir, _ignored = _overlay_tree(tmp_path)
+    overlay = checkout / ".venv" / "foundation-page-overlay"
+    assert app_coordinator.write_page_overlay(
+        checkout, sources, overlay_dir=overlay,
+        sitecustomize=site_dir / "sitecustomize.py") == "updated"
+    before = list(sys.meta_path)
+    previous = os.environ.get("PYTEST_CURRENT_TEST")
+    argv = list(sys.argv)
+    names = [_module_name(rel) for rel in app_coordinator.PAGE_MODULES]
+    names.append("foundation_page_overlay")
+    saved = {name: sys.modules.pop(name, None) for name in names}
+    attrs = {}
+    for name in names:
+        parent, child = _package_attr(name)
+        if parent is not None and hasattr(parent, child):
+            attrs[name] = getattr(parent, child)
+            delattr(parent, child)
+    sys.path.insert(0, str(site_dir))
+    try:
+        os.environ.pop("PYTEST_CURRENT_TEST", None)
+        sys.argv = ["uvicorn", "app.main:app"]
+        # A finder already installed by this interpreter would answer after the
+        # temporary overlay file is removed. Only the hook under test is active.
+        sys.meta_path[:] = [item for item in before if type(item).__name__ != "_Finder"]
+        site.addpackage(str(site_dir), "foundation-page-overlay.pth", set())
+        yield overlay
+    finally:
+        sys.argv[:] = argv
+        sys.meta_path[:] = before
+        if str(site_dir) in sys.path:
+            sys.path.remove(str(site_dir))
+        for name, module in saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+            parent, child = _package_attr(name)
+            if parent is None:
+                continue
+            if name in attrs:
+                setattr(parent, child, attrs[name])
+            elif hasattr(parent, child):
+                delattr(parent, child)
+        if previous is None:
+            os.environ.pop("PYTEST_CURRENT_TEST", None)
+        else:
+            os.environ["PYTEST_CURRENT_TEST"] = previous
+
+
+def _overlay_file(overlay, module):
+    origin = Path(module.__file__).resolve()
+    assert overlay.resolve() in origin.parents, origin
+    return origin
+
+
+def test_new_checkout_serves_feedback_on_the_previous_overlay(tmp_path):
+    """A current checkout must keep serving when the overlay is one generation behind."""
+    import importlib
+    from app.page_contract import feedback_overlay_smoke
+    sources = {rel: b"# previous overlay\n" for rel in app_coordinator.PAGE_MODULES}
+    sources["app/feedback_delivery.py"] = _PREVIOUS_DELIVERY
+    sources["app/development_tasks.py"] = _PREVIOUS_TASKS
+    sources["app/agent_branch_link.py"] = b"def task_id(value):\n    return None\n"
+    for overlay in _use_overlay(tmp_path, sources):
+        delivery = importlib.import_module("app.feedback_delivery")
+        tasks = importlib.import_module("app.development_tasks")
+        _overlay_file(overlay, delivery)
+        _overlay_file(overlay, tasks)
+        with pytest.raises(AttributeError):
+            delivery.present_single_runtime({}, "single")
+        with pytest.raises(TypeError):
+            delivery.chain_surface({}, runtime="single")
+        with pytest.raises(TypeError):
+            tasks.unified_tasks([], {"prs": []}, {}, runtime="single")
+        shown = feedback_overlay_smoke("single")
+        assert shown["phase_text"] == "old-overlay"
+        assert shown["steps"][0]["key"] == "deployed"
+
+
+def test_previous_checkout_serves_feedback_on_the_current_overlay(tmp_path):
+    """A previous checkout calls the overlay without the runtime keyword."""
+    import importlib
+    repo = Path(__file__).resolve().parents[1]
+    sources = {rel: (repo / rel).read_bytes() for rel in app_coordinator.PAGE_MODULES}
+    for overlay in _use_overlay(tmp_path, sources):
+        delivery = importlib.import_module("app.feedback_delivery")
+        tasks = importlib.import_module("app.development_tasks")
+        link = importlib.import_module("app.agent_branch_link")
+        _overlay_file(overlay, delivery)
+        _overlay_file(overlay, tasks)
+        _overlay_file(overlay, link)
+        surface = delivery.chain_surface({
+            "steps": [{"key": "deployed", "state": "complete"},
+                      {"key": "accepted", "state": "pending"}],
+            "current_stage": "published"})
+        assert surface["phase_text"] == "已部署，等待用户验收"
+        assert tasks.unified_tasks([], {"prs": []}, {}) == []
+        linked = delivery.with_execution(
+            {"github_issue_number": 1}, {"execution": 1, "task": "probe"})
+        assert linked["agent_task"] == "probe"
+        timed = delivery.timeline(linked, [])
+        assert isinstance(timed.get("steps"), list)
+        from app.page_contract import feedback_overlay_smoke
+        assert feedback_overlay_smoke("")["steps"]
+
+
+def test_overlay_import_uses_the_overlay_when_the_checkout_lacks_the_module(tmp_path):
+    import importlib
+    import app
+    repo = Path(__file__).resolve().parents[1]
+    sources = {rel: (repo / rel).read_bytes() for rel in app_coordinator.PAGE_MODULES}
+    for overlay in _use_overlay(tmp_path, sources):
+        empty = tmp_path / "old-checkout" / "app"
+        empty.mkdir(parents=True)
+        (empty / "__init__.py").write_text("", encoding="utf-8")
+        saved_path = list(app.__path__)
+        try:
+            app.__path__ = [str(empty)]
+            sys.modules.pop("app.agent_branch_link", None)
+            loaded = importlib.import_module("app.agent_branch_link")
+            assert _overlay_file(overlay, loaded)
+            (overlay / "app" / "agent_branch_link.py").unlink()
+            sys.modules.pop("app.agent_branch_link", None)
+            with pytest.raises(ImportError):
+                importlib.import_module("app.agent_branch_link")
+        finally:
+            app.__path__ = saved_path
+
+
+def _copied_python(repo):
+    import ast
+    tree = ast.parse((repo / "deploy/app-init/app_init.py").read_text(encoding="utf-8"))
+    function = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "copy_foundation")
+    literals = []
+    packages = []
+    for node in function.body:
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.List):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "paths":
+                    literals = [elt.value for elt in node.value.elts
+                                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)]
+        if isinstance(node, ast.For) and isinstance(node.iter, ast.Tuple):
+            values = [elt.value for elt in node.iter.elts
+                      if isinstance(elt, ast.Constant) and isinstance(elt.value, str)]
+            if values and all(value.startswith("app/control_") for value in values):
+                packages = values
+    assert "app/page_contract.py" in literals
+    assert "app/agent_branch_link.py" in literals
+    copied = {name for name in literals if name.endswith(".py")}
+    for package in packages:
+        copied.update(path.relative_to(repo).as_posix()
+                      for path in (repo / package).rglob("*.py") if path.is_file())
+    return copied
+
+
+def _local_imports(repo, relative):
+    import ast
+    path = repo / relative
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=relative)
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found.extend(("absolute", alias.name, None) for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            if node.module in {"app", "scripts", "app_modules"}:
+                found.extend(("absolute", node.module + "." + alias.name, None) for alias in node.names)
+            else:
+                found.append(("absolute", node.module, None))
+        elif isinstance(node, ast.ImportFrom) and node.level:
+            base = path.parent
+            for _ in range(node.level - 1):
+                base = base.parent
+            if node.module:
+                found.append(("relative", None, base.joinpath(*node.module.split("."))))
+            else:
+                for alias in node.names:
+                    found.append(("relative", None, base / alias.name))
+    return found
+
+
+def test_generated_and_overlay_imports_resolve():
+    """Every page-module import is present in the overlay map and the generated copy."""
+    repo = Path(__file__).resolve().parents[1]
+    copied = _copied_python(repo)
+    checked = {"app.", "app_modules.", "scripts.", "deploy.macci.", "deploy.macmini."}
+    missing = []
+    for relative in sorted(copied):
+        for kind, name, target in _local_imports(repo, relative):
+            if kind == "absolute":
+                if not name.startswith(tuple(checked)):
+                    continue
+                module = repo.joinpath(*name.split("."))
+                if not (module.with_suffix(".py").is_file() or (module / "__init__.py").is_file()):
+                    missing.append(f"{relative} -> {name}")
+                    continue
+                resolved = (module.with_suffix(".py") if module.with_suffix(".py").is_file()
+                            else module / "__init__.py")
+            else:
+                resolved = target.with_suffix(".py") if target.with_suffix(".py").is_file() else target / "__init__.py"
+                if not resolved.is_file():
+                    missing.append(f"{relative} -> {target.relative_to(repo)}")
+                    continue
+            included = resolved.relative_to(repo).as_posix()
+            if included not in copied:
+                missing.append(f"{relative} -> {included}")
+    assert missing == []
+    page = set(app_coordinator.PAGE_MODULES)
+    for rel in page:
+        name = _module_name(rel)
+        assert f'"{name}"' in app_coordinator._SITECUSTOMIZE
+        for kind, imported, target in _local_imports(repo, rel):
+            if kind == "relative":
+                resolved = target.with_suffix(".py") if target.with_suffix(".py").is_file() else target / "__init__.py"
+            else:
+                if not imported.startswith("app.") and not imported.startswith("scripts."):
+                    continue
+                module = repo.joinpath(*imported.split("."))
+                resolved = module.with_suffix(".py") if module.with_suffix(".py").is_file() else module / "__init__.py"
+            assert resolved.is_file(), f"{rel} -> {resolved}"
+            included = resolved.relative_to(repo).as_posix()
+            if included in page:
+                assert f'"{_module_name(included)}"' in app_coordinator._SITECUSTOMIZE
+    assert "app/page_contract.py" not in app_coordinator.PAGE_MODULES
+    assert "app/main.py" not in app_coordinator.PAGE_MODULES
+
+
+def test_deploy_health_sees_the_feedback_contract_not_only_401():
+    """The status-code probe never enters the feedback route."""
+    repo = Path(__file__).resolve().parents[1]
+    script = (repo / "deploy/macmini/manage.sh").read_text(encoding="utf-8")
+    health_once = script.split("health_once() {", 1)[1].split("\nhealth() {", 1)[0]
+    assert "/api/v1/feedback" in health_once
+    assert '= "401"' in health_once
+    assert "page_contract" not in health_once
+    source = (repo / "app/main.py").read_text(encoding="utf-8")
+    route = source.split("def list_feedback", 1)[1].split("\ndef ", 1)[0]
+    assert "page_contract.apply_feedback_surface" in route
+    assert "Depends(authorize)" in source.split("def list_feedback", 1)[0][-400:]
+    created_database = "DATABASE_URL" not in os.environ
+    os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
+    try:
+        from app import main
+        assert main.health() == {"status": "ok"}
+        original = main.page_contract.feedback_overlay_smoke
+
+        def broken(runtime=""):
+            raise AttributeError("present_single_runtime")
+
+        main.page_contract.feedback_overlay_smoke = broken
+        try:
+            response = main.health()
+        finally:
+            main.page_contract.feedback_overlay_smoke = original
+        assert response.status_code == 503
+        assert response.body == b'{"status":"unavailable"}'
+    finally:
+        if created_database:
+            os.environ.pop("DATABASE_URL", None)
+
+
 def test_application_root_stays_inside_the_checkout(tmp_path):
     from app.application_root import root
     checkout = tmp_path / "checkout"

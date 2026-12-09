@@ -18,7 +18,7 @@ from sqlalchemy import event, select, update
 from sqlalchemy.orm import Session
 from starlette.middleware.gzip import GZipMiddleware
 
-from . import admin_settings, auth, api_query_snapshot, development_tasks, feedback_progress, feedback_delivery, foundation_version, operations, pr_tracking, pr_conflict_controls, manual_pr_actions, release_acceptance, pr_draft_controls
+from . import admin_settings, auth, api_query_snapshot, development_tasks, feedback_progress, feedback_delivery, foundation_version, operations, page_contract, pr_tracking, pr_conflict_controls, manual_pr_actions, release_acceptance, pr_draft_controls
 from .db import engine, get_db
 from . import api_performance
 from . import feedback_attachments, feedback_queue, feedback_tasks
@@ -798,7 +798,15 @@ def update_password(req: ChangePasswordIn, request: Request, response: Response,
 
 @app.get("/api/health")
 def health():
+    # Authorization answers 401 before the feedback route body. This probe is
+    # what the deploy health check can see without a session or a second service.
+    try:
+        page_contract.feedback_overlay_smoke(pr_tracking.runtime_mode())
+    except Exception:
+        return Response(content='{"status":"unavailable"}', media_type="application/json",
+                        status_code=503)
     return {"status": "ok"}
+
 
 class DevelopmentDocumentIn(BaseModel):
     name: str = Field(min_length=1, max_length=180)
@@ -1120,14 +1128,13 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
                 extra = {"phase_text": "待 Agent 领取",
                          "executor_label": "等待 Agent 领取",
                          "next_trigger_label": "Agent poller 约每 60 秒轮询"}
-        delivery = feedback_delivery.present_single_runtime(
-            {**feedback_delivery.timeline(feedback, prs), **extra}, runtime)
+        delivery = page_contract.apply_feedback_surface(
+            feedback_delivery, {**feedback_delivery.timeline(feedback, prs), **extra}, runtime)
         if extra.get("issue_state_stale"):
             feedback["issue_state_stale"] = True
             feedback["sync_error"] = feedback_status.get("sanitized_error") or "IssueStateStale"
         # Chain evidence replaces the coarse execution hint. Failures win
         # over "waiting for the next stage", including when the issue is closed.
-        delivery.update(feedback_delivery.chain_surface(delivery, runtime=runtime))
         steps = {row["key"]: row["state"] for row in delivery.get("steps", [])}
         # The feedback table reads the top-level summary fields, not the
         # nested delivery object. Keep them derived from the same evidence.
