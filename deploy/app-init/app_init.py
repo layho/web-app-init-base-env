@@ -78,7 +78,7 @@ def record_init_progress(root, stage, state, detail=None):
                      ensure_ascii=False), flush=True)
 
 
-def git(path, *args, github_login=False):
+def git(path, *args, github_login=False, forge_token=None):
     command = ["git", "-C", path]
     env = None
     if args[0] in {"clone", "fetch", "ls-remote", "push"}:
@@ -87,6 +87,8 @@ def git(path, *args, github_login=False):
             # not apply to a LAN/Loopback forge. The one-shot credential helper
             # keeps the token out of the remote URL and repository config.
             env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+            if forge_token:
+                env["APP_FORGE_TOKEN"] = forge_token
             if env.get("APP_FORGE_TOKEN"):
                 command += [
                     "-c", "credential.helper=",
@@ -1308,13 +1310,27 @@ def preview_checkout_directory(root):
     return root.with_name(root.name + "-preview")
 
 
-def prepare_preview_checkout(root, remote, *, github_login=False):
+def prepare_preview_checkout(root, remote, *, github_login=False, token=None):
     """Create or validate the isolated checkout tracking this app's Preview ref."""
     preview_root = preview_checkout_directory(root)
     if preview_root.exists():
         need(not preview_root.is_symlink() and preview_root.is_dir(), "Preview 目录不是安全的普通目录")
         need(git(preview_root, "remote", "get-url", "origin") == remote, "Preview 仓库地址不匹配")
         need(git(preview_root, "branch", "--show-current") == "preview", "Preview 工作区分支不是 preview")
+        need(not git(preview_root, "status", "--porcelain", "--untracked-files=no"),
+             "Preview 工作区含有未提交的跟踪文件；保留现状并检查后重试")
+        # A prior initialization may have stopped after creating this checkout.
+        # Reconcile only by fast-forward so recovery never discards local work.
+        git(preview_root, "fetch", "--no-tags", "origin",
+            "refs/heads/preview:refs/remotes/origin/preview",
+            github_login=github_login, forge_token=token)
+        try:
+            git(preview_root, "merge-base", "--is-ancestor", "HEAD", "origin/preview")
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(
+                "本地 Preview 分支不是远端 preview 的祖先；拒绝覆盖并保留工作区供核查") from exc
+        if git(preview_root, "rev-parse", "HEAD") != git(preview_root, "rev-parse", "origin/preview"):
+            git(preview_root, "merge", "--ff-only", "origin/preview")
     else:
         refs = git(root, "ls-remote", "origin", "refs/heads/preview")
         need(bool(refs), "应用仓库缺少 preview 分支；保留现状并检查仓库后重试")
@@ -1370,7 +1386,7 @@ def deploy_application_environments(root, meta, password, username, token, confi
         record_init_progress(root, "main_deployment", "running")
         deploy(root, meta, password, username, token, config, track="main")
         record_init_progress(root, "main_deployment", "complete", git(root, "rev-parse", "HEAD"))
-    preview_root = prepare_preview_checkout(root, remote, github_login=github_login)
+    preview_root = prepare_preview_checkout(root, remote, github_login=github_login, token=token)
     preview_meta = preview_metadata(meta)
     configure_github_transport(preview_root, remote)
     if _forge_provider() == "gitea":
