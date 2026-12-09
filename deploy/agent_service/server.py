@@ -24,6 +24,24 @@ RELEASE = _RELEASE_DIRECTORY if re.fullmatch(r"[0-9a-f]{64}", _RELEASE_DIRECTORY
 MAX_BODY = 64 * 1024
 MAX_CLIENTS = 8
 ROUTES = {
+    ("POST", "/v1/application/lifecycle/register"): (
+        "controller", "lifecycle_register", ("identity", "project", "registration_request_id")),
+    ("POST", "/v1/application/lifecycle/credential"): (
+        "controller", "lifecycle_credential",
+        ("identity", "registration_generation", "project", "credential_request_id", "token")),
+    ("POST", "/v1/application/lifecycle/source"): (
+        "controller", "lifecycle_source",
+        ("identity", "registration_generation", "operation_id", "source", "kind", "location", "scope")),
+    ("POST", "/v1/application/lifecycle/status"): (
+        "controller", "lifecycle_status", None),
+    ("POST", "/v1/application/lifecycle/quiesce"): (
+        "controller", "lifecycle_quiesce", ("identity", "registration_generation", "operation_id")),
+    ("POST", "/v1/application/lifecycle/drain"): (
+        "controller", "lifecycle_drain", ("identity", "registration_generation", "operation_id")),
+    ("POST", "/v1/application/lifecycle/unregister"): (
+        "controller", "lifecycle_unregister", ("identity", "registration_generation", "operation_id")),
+    ("POST", "/v1/application/lifecycle/restore"): (
+        "controller", "lifecycle_restore", ("identity", "registration_generation", "operation_id")),
     ("POST", "/v1/register"): ("controller", "register", ("project", "environment", "repository")),
     ("POST", "/v1/credential"): ("controller", "credential", ("project", "environment", "enabled")),
     ("POST", "/v1/source"): ("controller", "source", ("project", "source", "kind", "location", "scope", "environment")),
@@ -148,6 +166,15 @@ def dispatch(store, method, path, token, data, *, guard_root=None):
             actual_role = "executor" if principal.agent else "application"
         if actual_role != role and not (role == "budget-client" and actual_role in ("application", "macci")):
             raise ServiceError(403, "credential is out of scope")
+        if actual_role == "application" and principal.lifecycle_app_id is not None and method != "GET":
+            lifecycle = db.execute(
+                """SELECT state, registration_generation FROM application_lifecycle
+                   WHERE app_id=? AND environment=? ORDER BY registration_generation DESC LIMIT 1""",
+                (principal.lifecycle_app_id, principal.environment),
+            ).fetchone()
+            if (lifecycle is None or lifecycle["state"] != "active"
+                    or lifecycle["registration_generation"] != principal.lifecycle_generation):
+                raise ServiceError(409, "lifecycle_fenced_or_stale_generation")
         if actual_role == "application" and not principal.enrolled and operation != "enroll":
             raise ServiceError(403, "application must enroll with its installation identity")
         arguments = (data,) if fields is None else tuple(data[key] for key in fields)

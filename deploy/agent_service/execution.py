@@ -444,6 +444,8 @@ def provision(db, agent, enabled):
 
 def allow(db, agent, project, env, enabled):
     scope = identifier(agent), identifier(project), environment(env)
+    from .application_lifecycle import require_legacy_mutation_allowed
+    require_legacy_mutation_allowed(db, scope[1], scope[2])
     if type(enabled) is not bool:
         raise ServiceError(400, "invalid enabled value")
     if enabled:
@@ -458,6 +460,8 @@ def allow(db, agent, project, env, enabled):
 
 def automatic(db, project, env, enabled):
     project, env = identifier(project), environment(env)
+    from .application_lifecycle import require_legacy_mutation_allowed
+    require_legacy_mutation_allowed(db, project, env)
     if type(enabled) is not bool:
         raise ServiceError(400, "invalid enabled value")
     if enabled:
@@ -478,6 +482,8 @@ def owner_of(db, project, env):
 
 def handoff(db, project, env, expected, owner):
     project, env = identifier(project), environment(env)
+    from .application_lifecycle import require_legacy_mutation_allowed
+    require_legacy_mutation_allowed(db, project, env)
     if expected not in (None, "source", "project") or owner not in ("source", "project"):
         raise ServiceError(400, "invalid development owner")
     scope = project, env
@@ -894,7 +900,22 @@ def recover_expired(db, root, now):
             continue
         try:
             with hold_guard(path, row["inode"]):
-                if row["reason"] in OPERATOR_STOPS:
+                lifecycle = db.execute(
+                    """SELECT state FROM application_lifecycle WHERE project=? AND environment=?
+                       ORDER BY registration_generation DESC LIMIT 1""",
+                    (row["project"], row["environment"]),
+                ).fetchone()
+                if lifecycle is not None and lifecycle["state"] != "active":
+                    # The guard proves the previous worker has exited. During
+                    # quiesce, terminalize rather than requeue this expired lease.
+                    db.execute(
+                        """UPDATE executions SET state='stopped', expires=NULL,
+                           reason='lifecycle_quiesce' WHERE id=? AND generation=? AND state='leased'""",
+                        (row["id"], row["generation"]),
+                    )
+                    if db.execute("SELECT changes()").fetchone()[0]:
+                        record(db, row["id"], "lifecycle_quiesce")
+                elif row["reason"] in OPERATOR_STOPS:
                     db.execute("UPDATE executions SET state='stopped', expires=NULL WHERE id=?", (row["id"],))
                     record(db, row["id"], "stopped")
                 else:
@@ -1015,6 +1036,11 @@ _SCHEMA_READY = False
 def ensure_schema(db):
     """Guarded in-place column addition for state databases from before W15-C."""
     global _SCHEMA_READY
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='application_lifecycle'").fetchone() is None:
+        from .application_lifecycle import SCHEMA as LIFECYCLE_SCHEMA
+        for statement in LIFECYCLE_SCHEMA.split(";"):
+            if statement.strip():
+                db.execute(statement)
     if _SCHEMA_READY:
         return
     try:
@@ -1093,6 +1119,13 @@ def claim(db, principal, guard_root=None):
                WHERE handed.execution=e.id AND handed.agent=?)
              AND (e.candidate IS NULL OR EXISTS (SELECT 1 FROM macci_candidates c WHERE c.sequence=e.candidate AND c.current=1))
              AND NOT EXISTS (SELECT 1 FROM executions a WHERE a.project=e.project AND a.task=e.task AND a.state='leased')
+             AND NOT EXISTS (
+               SELECT 1 FROM application_lifecycle lifecycle
+               WHERE lifecycle.project=e.project AND lifecycle.environment=e.environment
+                 AND lifecycle.registration_generation=(
+                   SELECT MAX(latest.registration_generation) FROM application_lifecycle latest
+                   WHERE latest.project=e.project AND latest.environment=e.environment)
+                 AND lifecycle.state<>'active')
            ORDER BY (e.repair IS NULL), COALESCE(priority.priority, 0) DESC, COALESCE(t.turn, 0), e.id LIMIT 64""",
         (agent, agent, reassign, quota_skip, now - PREFERRED_AGENT_GRACE, now, agent),
     ).fetchall()
