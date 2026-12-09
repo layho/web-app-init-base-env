@@ -5,6 +5,7 @@ browser/config path. It must run as root because the application workspace and
 LaunchDaemons are host resources.
 """
 import argparse
+import errno
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 RUNTIME = Path("/usr/local/libexec/base-agent/current")
@@ -34,11 +36,61 @@ def run(command):
 
 
 def private_file(path, content, owner=BASE_PREVIEW, mode=0o600):
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    os.chown(path.parent, 0, 0) if path.parent == AUTOMATION else None
-    path.write_text(content, encoding="utf-8")
-    os.chmod(path, mode)
-    os.chown(path, owner.pw_uid, owner.pw_gid)
+    if path.parent == AUTOMATION:
+        os.chown(path.parent, 0, 0)
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        current = None
+    if current is not None and (not path.is_file() or path.is_symlink()):
+        raise RuntimeError("refusing non-regular application credential path: " + str(path))
+
+    # Do not truncate an existing credential in place. A same-directory
+    # private staging file makes retries atomic and prevents a stale symlink
+    # or partial write from redirecting/exposing the credential.
+    fd = None
+    staging = None
+    try:
+        fd, staging = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".staging",
+                                       dir=str(path.parent))
+        os.fchmod(fd, mode)
+        os.fchown(fd, owner.pw_uid, owner.pw_gid)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        fd = None
+        os.replace(staging, path)
+        staging = None
+        parent_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(parent_fd)
+        finally:
+            os.close(parent_fd)
+    except OSError as error:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if staging is not None:
+            try:
+                os.unlink(staging)
+            except OSError:
+                pass
+        try:
+            parent = path.parent.stat()
+            parent_state = "uid=%s gid=%s mode=%04o" % (
+                parent.st_uid, parent.st_gid, parent.st_mode & 0o777)
+        except OSError:
+            parent_state = "unavailable"
+        message = "%s (installer_euid=%s parent=%s)" % (
+            error.strerror, os.geteuid(), parent_state)
+        if error.errno in {errno.EACCES, errno.EPERM}:
+            raise PermissionError(error.errno, message, str(path)) from error
+        raise OSError(error.errno, message, str(path)) from error
 
 
 def write_plist(label, payload, *, service_dir=Path("/Library/LaunchDaemons")):
@@ -74,6 +126,8 @@ def chmod_acl(path):
 
 
 def install(args):
+    if os.geteuid() != 0:
+        raise SystemExit("app automation installer must run as root; refusing partial installation")
     repository = args.repository
     project = args.project
     runtime = Path(args.runtime or RUNTIME)

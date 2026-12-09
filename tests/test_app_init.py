@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import importlib.util
 import json
@@ -834,6 +835,39 @@ def test_app_automation_service_install_is_idempotent_without_restarting(tmp_pat
     calls.clear()
     module.write_plist(payload["Label"], payload, service_dir=tmp_path)
     assert calls == [["launchctl", "print", "system/com.appinit.test.preview.web"]]
+
+
+def test_app_automation_private_file_is_atomic_private_and_refuses_symlinks(tmp_path, monkeypatch):
+    import importlib.util
+    import pwd
+    from types import SimpleNamespace
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pwd, "getpwnam", lambda _name: SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid()))
+        spec = importlib.util.spec_from_file_location(
+            "app_automation_private_file_test", SOURCE / "deploy/app-init/app_automation_install.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+    target = tmp_path / "private.token"
+    module.private_file(target, "credential\n")
+    assert target.read_text() == "credential\n"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert not list(tmp_path.glob("*.staging"))
+    assert not list(tmp_path.glob(".*.staging"))
+
+    link = tmp_path / "linked.token"
+    link.symlink_to(target)
+    with pytest.raises(RuntimeError, match="non-regular application credential path"):
+        module.private_file(link, "must-not-follow\n")
+    assert target.read_text() == "credential\n"
+
+    def permission_denied(*_args, **_kwargs):
+        raise PermissionError(errno.EACCES, "permission denied")
+
+    monkeypatch.setattr(module.tempfile, "mkstemp", permission_denied)
+    with pytest.raises(PermissionError, match=r"installer_euid=.*parent=uid="):
+        module.private_file(tmp_path / "blocked.token", "credential\n")
 
 
 def test_enrollment_keeps_existing_scheduler_registration(tmp_path, monkeypatch):
