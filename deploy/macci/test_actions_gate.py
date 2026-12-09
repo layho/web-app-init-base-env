@@ -421,14 +421,61 @@ def test_open_pr_counts_only_after_preview_is_the_tested_commit(monkeypatch):
         assert m.isolated_publish_evidence("token", data) is True
         pull["state"] = "open"
 
+    child = "e" * 40
+
+    def later_preview(token, path):
+        if path.startswith("/git/commits/"):
+            return commit
+        if path == "/branches/delivery-base":
+            return {"commit": {"sha": child}}
+        if path == "/compare/" + MERGE + "..." + child:
+            return {"total_commits": 1, "merge_base_commit": {"sha": MERGE}}
+        raise AssertionError(path)
+
+    with patch.object(m, "api", side_effect=later_preview), \
+            patch.object(m, "all_pages", return_value=[pull]), \
+            patch.object(m, "actions_receipt_reason", return_value=None):
+        assert m.isolated_publish_evidence("token", data) is True
+        assert data["candidate_sha"] == MERGE
+
     def other_preview(token, path):
         if path.startswith("/git/commits/"):
             return commit
         if path == "/branches/delivery-base":
             return {"commit": {"sha": "f" * 40}}
+        if path == "/compare/" + MERGE + "..." + ("f" * 40):
+            return {"total_commits": 2, "merge_base_commit": {"sha": "b" * 40}}
         raise AssertionError(path)
 
     with patch.object(m, "api", side_effect=other_preview), \
+            patch.object(m, "all_pages", return_value=[pull]), \
+            patch.object(m, "actions_receipt_reason", return_value=None):
+        assert m.isolated_publish_evidence("token", data) is False
+
+    def missing_base(token, path):
+        if path.startswith("/git/commits/"):
+            return commit
+        if path == "/branches/delivery-base":
+            return {"commit": {"sha": child}}
+        if path == "/compare/" + MERGE + "..." + child:
+            return {"total_commits": 0}
+        raise AssertionError(path)
+
+    with patch.object(m, "api", side_effect=missing_base), \
+            patch.object(m, "all_pages", return_value=[pull]), \
+            patch.object(m, "actions_receipt_reason", return_value=None):
+        assert m.isolated_publish_evidence("token", data) is False
+
+    def compare_down(token, path):
+        if path.startswith("/git/commits/"):
+            return commit
+        if path == "/branches/delivery-base":
+            return {"commit": {"sha": child}}
+        if path.startswith("/compare/"):
+            raise OSError("compare unavailable")
+        raise AssertionError(path)
+
+    with patch.object(m, "api", side_effect=compare_down), \
             patch.object(m, "all_pages", return_value=[pull]), \
             patch.object(m, "actions_receipt_reason", return_value=None):
         assert m.isolated_publish_evidence("token", data) is False
