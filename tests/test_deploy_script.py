@@ -231,6 +231,15 @@ exec /usr/bin/python3 "$@"
     assert (root / "pytest-cwd").read_text().strip() != str(root)
 
 
+def test_host_pytest_diagnostics_use_pytest_exit_codes_and_allowlisted_identities():
+    script = SCRIPT.read_text()
+    body = script[script.index("test_app() {"):script.index("build() {")]
+    assert '1) class=test_failure ;;' in body
+    assert '4) class=usage ;;' in body
+    assert '5) class=no_tests ;;' in body
+    assert 'ERROR collecting (tests/[A-Za-z0-9_/]{1,120}\\.py)' in body
+
+
 def test_reinstall_preserves_previous_assets_until_healthy():
     script = SCRIPT.read_text()
     install_body = script.split("install() {", 1)[1].split("\nfeedback() {", 1)[0]

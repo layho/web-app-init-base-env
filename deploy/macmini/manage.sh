@@ -269,9 +269,13 @@ import re,sys
 from pathlib import Path
 raw=Path(sys.argv[1]).read_text(errors="replace")
 for line in raw.splitlines():
-    m=re.fullmatch(r"(?:FAILED|ERROR) (tests/[A-Za-z0-9_/]{1,120}\.py)::([A-Za-z_][A-Za-z0-9_]{0,79})(?:::([A-Za-z_][A-Za-z0-9_]{0,79}))?(?:\[[^\r\n]*\])?(?: - .*)?",line)
+    m=re.match(r"(?:FAILED|ERROR) (tests/[A-Za-z0-9_/]{1,120}\.py)::([A-Za-z_][A-Za-z0-9_]{0,79})(?:::(?P<method>[A-Za-z_][A-Za-z0-9_]{0,79}))?(?:\[.*)?",line)
     if m:
-        print(m[1]+"::"+m[2]+("::"+m[3] if m[3] else ""))
+        print(m[1]+"::"+m[2]+("::"+m["method"] if m["method"] else ""))
+        continue
+    m=re.fullmatch(r"ERROR collecting (tests/[A-Za-z0-9_/]{1,120}\.py)",line)
+    if m:
+        print(m[1]+"::collection")
 ' "$output" > "$output.safe" || { rm -f "$output" "$output.safe"; return 1; }
   if test "$rc" != 0; then
     local identity
@@ -286,10 +290,11 @@ for line in raw.splitlines():
       # an empty failures list. The class is derived from the exit status only.
       local class=unknown
       case "$rc" in
-        1) class=usage ;;
+        1) class=test_failure ;;
         2) class=interrupt ;;
         3) class=internal ;;
         4) class=usage ;;
+        5) class=no_tests ;;
         124|125) class=timeout ;;
         126|127) class=launch ;;
         137) class=killed ;;

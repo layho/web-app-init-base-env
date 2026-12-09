@@ -84,7 +84,7 @@ RESERVED_SHA256 = {
     "app/auth.py": "1e5052bbf634d00d1ba22bcde0ae07ef2336775a2d40fa33082c6b8409d57df0",
     # #236 adds an allowlisted TypeScript diagnostic event; W09 isolation assertions still apply.
     # #512 instruments the existing remote version check for API timing.
-    "app/operations.py": "bfe508b12032bb7575f1642a1ab8c6fd02f693c6fe578103fd640acdf9f7559a",
+    "app/operations.py": "60fe72e031410b0c9ec6d764ce3c41aa36db7395cd0e2bbad70579c290f3879a",
 }
 INIT_NAMES = [
     "README.md",

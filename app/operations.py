@@ -50,7 +50,8 @@ def recent_operations(path: Path, *, deployments_only: bool = False) -> list[dic
             if len(fields) == 4 and code == "host_test_case_failed" and re.fullmatch(r"tests/[A-Za-z0-9_/]{1,120}\.py::[A-Za-z_][A-Za-z0-9_]{0,79}(?:::[A-Za-z_][A-Za-z0-9_]{0,79})?",fields[3]):
                 event["detail"] = fields[3]
             if len(fields) == 4 and code == "host_test_runner_failed" and fields[3] in {
-                    "usage", "interrupt", "internal", "timeout", "launch", "killed", "signal", "unknown"}:
+                    "test_failure", "usage", "interrupt", "internal", "no_tests",
+                    "timeout", "launch", "killed", "signal", "unknown"}:
                 event["detail"] = fields[3]
             if len(fields) == 4 and code == "update_test_build_failed" and fields[3] in {"host_test_failed","frontend_build_failed"}:
                 event["detail"] = fields[3]
