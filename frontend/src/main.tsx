@@ -62,7 +62,7 @@ type Feedback = Omit<FeedbackInput, 'documents'> & {
   progress_synced_at?: string | null; progress_stale?: boolean
   developer_agent?: string | null; developer_actor?: string | null
   attachments?: {id:string;url:string}[]
-  documents?: {id:string; name:string; kind:'pdf'|'html'; bytes:number; url:string}[]
+  documents?: {id:string; name:string; kind:'pdf'|'html'; bytes:number; url:string; handoff?: string}[]
   legacy?: boolean; phase_text?: string; executor_label?: string
   next_trigger_label?: string; issue_label?: string
   delivery?: Delivery
@@ -922,11 +922,18 @@ function App({preference,onThemeChange}:AppearanceProps) {
                   {selectedFeedback.documents.map(doc => {
                     const href = /^\/api\/v1\/development-documents\/feedback\/[0-9a-f]{1,40}\/[0-9a-f]{32}$/.test(doc.url) ? doc.url : ''
                     const label = `${doc.name}（${doc.kind === 'pdf' ? 'PDF' : 'HTML'}，${Math.max(1, Math.ceil(doc.bytes / 1024))} KB）`
-                    return href
-                      ? <a key={doc.id} href={href} download={doc.name}>{label}</a>
-                      : <Typography.Text key={doc.id}>{label}</Typography.Text>
+                    const handoff = doc.handoff === 'complete'
+                      ? '全文已保存，提取出的文本可以放进提示词。'
+                      : doc.handoff === 'excerpt'
+                        ? '全文已保存。提示词只有共享 12KB 摘录，不是全文。'
+                        : doc.handoff === 'no_text'
+                          ? '全文已保存。这个 PDF 没有可提取的文本层，提示词里没有正文。'
+                          : '文件已登记，交接状态还没有核对。'
+                    return <div key={doc.id}>
+                      {href ? <a href={href} download={doc.name}>{label}</a> : <Typography.Text>{label}</Typography.Text>}
+                      <Typography.Text type="secondary" style={{display:'block'}}>{handoff}</Typography.Text>
+                    </div>
                   })}
-                  <Typography.Text type="secondary">Agent 领取后会先阅读这些文档，再开始开发。</Typography.Text>
                 </Space> : <Typography.Text type="secondary">未附带开发文档</Typography.Text>}
               </Card>
               <Descriptions bordered size="small" column={1} items={[

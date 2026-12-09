@@ -83,7 +83,7 @@ export function DocumentPicker({value = [], onChange = () => undefined, disabled
       beforeUpload={(_, batch) => { if (_ === batch[0]) void add(batch); return false }}>
       <Typography.Text>{reading ? '读取文档中…' : '点击或拖入 PDF 架构文稿、原型 HTML'}</Typography.Text>
     </Upload.Dragger>
-    <Typography.Text type="secondary">最多 3 个。提交后 Agent 会先阅读这些文档，再开始开发。</Typography.Text>
+    <Typography.Text type="secondary">最多 3 个。全文会保存。提示词只放能提取的文本，多个文件共享 12KB，超出部分只保留摘录。</Typography.Text>
     {error && <Alert type="error" message={error} />}
     <Space direction="vertical" style={{width: '100%'}}>
       {value.map((file, index) => <Space key={`${file.name}-${index}`} wrap>
