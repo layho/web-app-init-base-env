@@ -1253,3 +1253,19 @@ def test_unified_tasks_show_agent_execution_before_pr_exists():
                                               {"122": {"agent": "deepseek-main", "state": "started"}})[0]
     assert started["status"] == "开发中"
     assert started["delivery_status"] == "Agent 正在执行"
+
+
+@pytest.mark.parametrize("state", ["queued", "blocked", "published", "unknown"])
+def test_release_status_is_independent_of_unknown_historical_ancestry(tmp_path, monkeypatch, state):
+    from app import main, pr_tracking
+    _run_application_refresh(tmp_path, monkeypatch, lambda: {"source": "gitea_api"})
+    monkeypatch.setattr(pr_tracking, "project_snapshot", lambda data, **kwargs: {
+        **data, "projection_stale": True})
+    monkeypatch.setattr(main, "build_release_notes_projection", lambda *args: {
+        "acceptance": {"state": state, "issue": 240, "ready": False}})
+    assert sync_development_tasks.run_refresh() == 0
+    snapshot = json.loads((tmp_path / "api-query-snapshot.json").read_text())
+    statuses = snapshot["module_statuses"]
+    assert statuses["pr_tracking"]["sanitized_error"] == "PublicationEvidenceUnknown"
+    assert statuses["release_notes"]["stale"] == (state == "unknown")
+    assert snapshot["release_notes"]["acceptance"]["state"] == state

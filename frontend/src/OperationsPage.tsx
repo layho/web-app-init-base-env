@@ -314,12 +314,11 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
   }
   function acceptanceAction() {
     if (!acceptance?.enabled) return null
-    if (submittedForRunningSha) return <Button size="small" disabled>验收通过 · 发布处理中</Button>
     if (acceptance.state === 'rejected') return <Tag color="error">验收不通过 · 待修复</Tag>
     if (acceptance.state === 'published') return <Button size="small" disabled>验收通过 · 已发布 main</Button>
     if (acceptance.state === 'blocked') return <Tag color="error">发布受阻，请查看验收任务</Tag>
-    if (acceptedSha === data?.running_sha) return <Button size="small" disabled>验收通过 · 发布处理中</Button>
-    if (acceptance.state === 'queued') return <Button size="small" disabled>验收通过 · 发布处理中</Button>
+    if (submittedForRunningSha) return <Button size="small" disabled>验收通过 · 发布处理中</Button>
+    if (acceptance.state === 'queued') return <Button size="small" disabled>验收通过 · 等待发布</Button>
     if (acceptance.state === 'unknown') return <Tag color="warning">发布状态待刷新</Tag>
     if (!canAccept) return <Button size="small" disabled title={acceptance.reason || '候选未就绪'}>验收通过</Button>
     return <Button size="small" type="primary" onClick={requestAcceptance} disabled={accepting || loading} aria-haspopup="dialog" title="打开验收确认；需在确认窗口再次提交">验收通过</Button>

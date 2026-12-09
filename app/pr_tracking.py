@@ -920,6 +920,12 @@ def read_snapshot(data=None):
     return {**data, "stale": stale}
 
 
+def _publication_error(error):
+    # Only retain the existing machine code, never transport text or a URL.
+    match = re.match(r"(GH-[A-Z0-9-]{1,40})(?:：|:|$)", str(error))
+    return match.group(1) if match else type(error).__name__
+
+
 def project_snapshot(data=None, *, running_sha=None):
     """Derive expensive publication/deployment evidence in a sync worker.
 
@@ -938,29 +944,39 @@ def project_snapshot(data=None, *, running_sha=None):
     evidence = data.get("release_evidence", {}) if current == (REPO, "preview") else {}
     published = data.get("published_commits", {}) if current == (REPO, "preview") else {}
     main_sha = None
+    main_error = "InvalidMainReference"
     acceptance_receipt = None
     if current == (REPO, "preview"):
         try:
             main_sha = release_acceptance.ref("main")
-            acceptance_receipt = release_acceptance.load_receipt(main_sha)
-        except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
+        except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError) as exc:
+            main_error = _publication_error(exc)
             main_sha = None
+        if valid_sha(main_sha):
+            try:
+                acceptance_receipt = release_acceptance.load_receipt(main_sha)
+            except release_acceptance.AcceptanceError:
+                acceptance_receipt = None
     running_sha = running if valid_sha(running) else None
     relation_unknown = False
     for row in data["prs"]:
+        row.pop("publication_error", None)
+        reason = main_error if not valid_sha(main_sha) else "InvalidPullRequestSHA"
         sha = row.get("merge_sha")
         if row.get("merge_state") == "merged":
             if current != (REPO, "preview"):
                 relation = row.get("published_in_main") if type(row.get("published_in_main")) is bool else False
-            elif valid_sha(sha) and published.get(sha) is True:
+            elif (valid_sha(sha) and valid_sha(main_sha) and data.get("published_main_sha") == main_sha
+                  and published.get(sha) is True):
                 relation = True
             elif valid_sha(sha) and sha == main_sha:
                 relation = True
             elif valid_sha(sha) and valid_sha(main_sha):
                 try:
                     relation = release_acceptance.contains(sha, main_sha)
-                except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
+                except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError) as exc:
                     relation = None
+                    reason = _publication_error(exc)
             else:
                 relation = None
             row["published_in_main"] = relation
@@ -984,14 +1000,17 @@ def project_snapshot(data=None, *, running_sha=None):
                 if valid_sha(row.get("head")) and valid_sha(main_sha):
                     try:
                         relation = release_acceptance.contains(row["head"], main_sha)
-                    except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
+                    except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError) as exc:
                         relation = None
+                        reason = _publication_error(exc)
                 row["published_in_main"] = relation
                 row["published_in_main_state"] = ("published" if relation is True else
                                                    "not_published" if relation is False else "unknown")
                 relation_unknown = relation_unknown or relation is None
             else:
                 row["published_in_main"] = bool(row.get("published_in_main") is True)
+        if row.get("published_in_main_state") == "unknown":
+            row["publication_error"] = reason
         event = next((e for e in events if sha and e["sha"] == sha and e["code"] in {"install_ok", "update_ok", "rollback", "install_failed"}), None)
         if (current == (REPO, "preview")
                 and (row.get("merge_state") == "merged" or row.get("published_in_main") is True)

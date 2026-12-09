@@ -1107,18 +1107,18 @@ def test_gitea_ancestry_falls_back_to_exact_compare_and_caches_only_proven_resul
 
     def compare(path, **kwargs):
         calls.append(path)
-        return {"status": "ahead"}
+        return {"status": "behind"}
 
     monkeypatch.setattr(acceptance, "api", compare)
     assert acceptance.contains("a" * 40, "b" * 40) is True
-    assert calls == [f"/compare/{'a' * 40}...{'b' * 40}"]
+    assert calls == [f"/compare/{'b' * 40}...{'a' * 40}"]
     monkeypatch.setattr(acceptance, "api", lambda *_args, **_kwargs: {"status": "diverged"})
     assert acceptance.contains("c" * 40, "d" * 40) is False
-    monkeypatch.setattr(acceptance, "api", lambda *_args, **_kwargs: {"status": "ahead"})
+    monkeypatch.setattr(acceptance, "api", lambda *_args, **_kwargs: {"status": "behind"})
     assert acceptance.contains("e" * 40, "f" * 40) is True
 
 
-def test_gitea_compare_without_status_uses_both_directional_counts(monkeypatch, tmp_path):
+def test_gitea_compare_without_status_uses_only_ancestor_side_count(monkeypatch, tmp_path):
     import subprocess
     monkeypatch.setattr(acceptance, "ANCESTRY_CACHE", tmp_path / "ancestry-cache.json")
     monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
@@ -1138,9 +1138,9 @@ def test_gitea_compare_without_status_uses_both_directional_counts(monkeypatch, 
 
     monkeypatch.setattr(acceptance, "api", forward_only)
     assert acceptance.contains(ancestor, descendant) is True
-    assert calls == [f"/compare/{ancestor}...{descendant}", f"/compare/{descendant}...{ancestor}"]
+    assert calls == [f"/compare/{descendant}...{ancestor}"]
     assert acceptance.contains(ancestor, descendant) is True
-    assert len(calls) == 2  # only the proven result was cached
+    assert len(calls) == 1  # only the proven result was cached
 
     other_ancestor, other_descendant = "c" * 40, "d" * 40
     def diverged(path, **_kwargs):
@@ -1353,3 +1353,28 @@ def test_commit_identity_supports_both_dialects(monkeypatch):
     assert ra._commit_id({"sha": "c" * 40, "id": "d" * 40}) == "c" * 40
     with pytest.raises(ValueError):
         ra._commit_id({})
+
+
+def test_issue_closes_between_main_read_and_issue_read(github, monkeypatch):
+    refs, _, issues, _ = github
+    acceptance.submit(RUNNING, "0.1.2", True)
+    receipt = acceptance.load_receipt(RUNNING)
+    api = acceptance.api
+
+    def finish_publication(path, *args, **kwargs):
+        if path == "/issues/91":
+            refs["main"] = RUNNING
+            issues[0]["state"] = "closed"
+        return api(path, *args, **kwargs)
+
+    monkeypatch.setattr(acceptance, "api", finish_publication)
+    assert acceptance.state(RUNNING) == {
+        "enabled": True, "state": "published", "issue": 91,
+        "main_sha": RUNNING, "is_published": True}
+    assert acceptance.load_receipt(RUNNING) == receipt
+
+
+@pytest.mark.parametrize("response", [None, {}, {"total_commits": -1}, {"total_commits": False}])
+def test_inconclusive_reverse_compare_cannot_authorize_publication(monkeypatch, response):
+    monkeypatch.setattr(acceptance, "api", lambda *_: response)
+    assert acceptance._gitea_compare_contains(HEAD, MAIN) is None

@@ -682,11 +682,12 @@ def _run_refresh(force=False, immediate=False):
             state["phase"] = "agent_capabilities"
             write_status(state)
             capabilities, notification_stats = agent_service_projection(previous_api)
-            release_stale = (projected_tracking.get("projection_stale") is True
-                             or release_projection.get("acceptance", {}).get("state") == "unknown"
+            release_stale = (release_projection.get("acceptance", {}).get("state") == "unknown"
                              or release_projection.get("acceptance", {}).get("features_unavailable") is True)
-            if release_stale and isinstance(previous_api, dict) and isinstance(previous_api.get("release_notes"), dict):
-                release_projection = previous_api["release_notes"]
+            prior_release = previous_api.get("release_notes") if isinstance(previous_api, dict) else None
+            if (release_projection.get("acceptance", {}).get("state") == "unknown"
+                    and isinstance(prior_release, dict) and prior_release.get("running_sha") == running_sha):
+                release_projection = prior_release
             if not release_acceptance.valid_sha(running_sha) and isinstance(previous_api, dict):
                 deploy_status = previous_api.get("deploy_status", deploy_status)
                 deploy_check = previous_api.get("deploy_check", deploy_check)
@@ -726,7 +727,6 @@ def _run_refresh(force=False, immediate=False):
                 "PublicationEvidenceUnknown" if projected_tracking.get("projection_stale") is True else None,
                 old_statuses.get("pr_tracking"))
             module_statuses["release_notes"] = module("release_notes", release_stale,
-                "PublicationEvidenceUnknown" if projected_tracking.get("projection_stale") is True else
                 "ReleaseEvidenceUnknown" if release_stale else None, old_statuses.get("release_notes"))
             module_statuses["deployment"] = module("deployment", not release_acceptance.valid_sha(running_sha),
                 "RuntimeIdentityUnavailable" if not release_acceptance.valid_sha(running_sha) else None,
