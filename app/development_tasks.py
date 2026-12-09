@@ -270,7 +270,9 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | No
         elif not linked:
             stage = task.get("status", "未记录开发状态")
         elif active and all(p.get("published_in_main") for p in active):
-            stage = "关联代码已正式发布 · 需求待结项"
+            stage = ("已完成 · 已正式发布"
+                     if all((p.get("acceptance") or {}).get("decision") == "accepted" for p in active)
+                     else "关联代码已正式发布 · 需求待结项")
         elif active and all(p.get("delivered_preview") for p in active):
             stage = "已交付 · 预览已包含"
         elif any((p.get("conflict") or {}).get("blocked") for p in active):
@@ -284,7 +286,9 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | No
         elif any(x not in {"running", "deployed"} for x in deploys):
             stage = "代码已合并 · 部署待核验"
         elif active and all((p.get("acceptance") or {}).get("decision") == "accepted" for p in active):
-            stage = "用户验收通过 · 已正式发布" if all((p.get("acceptance") or {}).get("published_at") for p in active) else "用户验收通过 · 待正式发布"
+            stage = ("用户验收通过 · 已正式发布"
+                     if all((p.get("published_in_main") or (p.get("acceptance") or {}).get("published_at")) for p in active)
+                     else "用户验收通过 · 待正式发布")
         elif any((p.get("acceptance") or {}).get("decision") == "rejected" for p in active):
             stage = "验收不通过 · 待修复"
         else:
