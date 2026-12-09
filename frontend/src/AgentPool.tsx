@@ -9,7 +9,7 @@ type Agent = { id: string; vendor: string; account: string; model: string | null
   current_task_title?: string | null; progress?: string | null; quota_retry_at?: number | null; quota_state?: string | null;
   quota_resets_at?: number | null; last_assignment_reason?: string | null }
 type SchedulingPolicy = { parallel_enabled: number; max_parallel: number; quota_skip: number; auto_recover: number; reassign_on_recovery_failure: number }
-type Application = { project: string; repository: string; environment: Environment; enrolled: number; suspended?: number }
+type Application = { lifecycle?: {identity: Record<string, string>; registration_generation: number}; project: string; repository: string; environment: Environment; enrolled: number; suspended?: number }
 type Grant = { project: string; environment: Environment; agent: string }
 type Source = { id: string; kind: string; location: string; scope: string; enabled?: number; project?: string; environment?: Environment; since?: string | null; poll_interval_seconds?: number; next_trigger?: string }
 type Audit = { at: string; project: string; environment: string; subject: string; action: string; detail: string }
@@ -21,7 +21,7 @@ type Project = { project: string; repository: string; environment: Environment; 
   delivery: {merge: string; state: string} | null;
   logs: {sequence: number; execution: number; stage: string; timestamp: number}[] }
 type ProjectAction = {action: 'accept' | 'run' | 'instruction' | 'control'; values: Record<string, unknown>}
-type Change = { action: 'resources' | 'application' | 'authorization' | 'source' | 'source_control' | 'application_control' | 'github_budget' | 'scheduling'; values: Record<string, unknown> }
+type Change = { action: 'resources' | 'application' | 'authorization' | 'lifecycle_authorization' | 'source' | 'source_control' | 'application_control' | 'github_budget' | 'scheduling'; values: Record<string, unknown> }
 export type AgentPoolApi = {
   pool: (signal: AbortSignal) => Promise<Pool>
   save: (change: Change) => Promise<Pool>
@@ -223,7 +223,10 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
       change = {action: 'resources', values: {...values, model: values.model || null, effort: values.effort || null,
         enabled: values.enabled ?? true}}
     } else if (command === 'authorization') {
-      change = {action: command, values: {...values, enabled: values.enabled ?? true}}
+      const lifecycle = editor.values.lifecycle as Application['lifecycle']
+      change = lifecycle
+        ? {action: 'lifecycle_authorization', values: {...lifecycle, agent: values.agent, enabled: values.enabled ?? true}}
+        : {action: command, values: {...values, enabled: values.enabled ?? true}}
     } else if (command === 'capacity' || command === 'account') {
       change = {action: 'resources', values}
     } else {
@@ -391,9 +394,9 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
         <Table<Application> size="small" rowKey={row=>row.project+'/'+row.environment} scroll={{x:740}} dataSource={pool.applications} pagination={false} columns={[
           {title:'应用',dataIndex:'project'},{title:'仓库',dataIndex:'repository'},{title:'环境',dataIndex:'environment'},{title:'登记',dataIndex:'enrolled',render:v=>v?'已登记':'待登记'},
           {title:'调度',dataIndex:'suspended',render:value=>value?<Tag>已停用</Tag>:<Tag color="success">启用</Tag>},
-          {title:'授权实例',render:(_,row)=><Space wrap>{pool.grants.filter(g=>g.project===row.project&&g.environment===row.environment).map(g=><Tag key={g.agent}>{g.agent} <Button size="small" type="link" danger disabled={saving} onClick={()=>openEditor('authorization',{project:row.project,environment:row.environment,agent:g.agent,enabled:false},['project','environment','agent'])}>撤销</Button></Tag>)}{!pool.grants.some(g=>g.project===row.project&&g.environment===row.environment)&&'未授权'}</Space>},
+          {title:'授权实例',render:(_,row)=><Space wrap>{pool.grants.filter(g=>g.project===row.project&&g.environment===row.environment).map(g=><Tag key={g.agent}>{g.agent} <Button size="small" type="link" danger disabled={saving} onClick={()=>openEditor('authorization',{lifecycle:row.lifecycle,project:row.project,environment:row.environment,agent:g.agent,enabled:false},['project','environment','agent'])}>撤销</Button></Tag>)}{!pool.grants.some(g=>g.project===row.project&&g.environment===row.environment)&&'未授权'}</Space>},
           {title:'操作',render:(_,row)=><Space wrap>
-            <Button size="small" disabled={saving||!row.enrolled} onClick={()=>openEditor('authorization',{project:row.project,environment:row.environment,enabled:true},['project','environment'])}>授权实例</Button>
+            <Button size="small" disabled={saving||!row.enrolled} onClick={()=>openEditor('authorization',{lifecycle:row.lifecycle,project:row.project,environment:row.environment,enabled:true},['project','environment'])}>授权实例</Button>
             {!protectedApplication(row) && <>
               <Button size="small" disabled={saving} onClick={()=>confirmControl(row.suspended?'启用应用':'停用应用', row.suspended?'恢复后需要重新登记该应用自己的凭据和授权。':'停用会撤销该应用的专属凭据、授权和调度，保留历史执行记录。', {action:'application_control', values:{project:row.project, environment:row.environment, action:row.suspended?'enable':'disable'}}, '应用状态已更新。')}>{row.suspended?'启用':'停用'}</Button>
               <Button size="small" danger disabled={saving} onClick={()=>confirmControl('删除应用', '删除前会检查待领取和执行中的任务。历史执行与审计保留。不删除远端仓库，也不删除其他应用的共用凭据。', {action:'application_control', values:{project:row.project, environment:row.environment, action:'remove'}}, '应用已从当前列表移除，审计记录已保留。')}>删除</Button>

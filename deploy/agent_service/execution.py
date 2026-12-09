@@ -446,6 +446,10 @@ def allow(db, agent, project, env, enabled):
     scope = identifier(agent), identifier(project), environment(env)
     from .application_lifecycle import require_legacy_mutation_allowed
     require_legacy_mutation_allowed(db, scope[1], scope[2])
+    return set_executor_grant(db, scope, enabled)
+
+
+def set_executor_grant(db, scope, enabled):
     if type(enabled) is not bool:
         raise ServiceError(400, "invalid enabled value")
     if enabled:

@@ -29,6 +29,8 @@ ROUTES = {
     ("POST", "/v1/application/lifecycle/credential"): (
         "controller", "lifecycle_credential",
         ("identity", "registration_generation", "project", "credential_request_id", "token")),
+    ("POST", "/v1/application/lifecycle/grant"): (
+        "controller", "lifecycle_grant", ("identity", "registration_generation", "agent", "enabled")),
     ("POST", "/v1/application/lifecycle/source"): (
         "controller", "lifecycle_source",
         ("identity", "registration_generation", "operation_id", "source", "kind", "location", "scope")),

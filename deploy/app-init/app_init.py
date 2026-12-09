@@ -1969,9 +1969,13 @@ def _observe_resource(resource, manifest):
         return "owned-reservation" if item.get("app") == identity.get("label") else "foreign-reservation"
     if kind == "path":
         path = Path(identity["path"])
-        if path.is_symlink():
-            return "unsafe-symlink"
-        return "present" if path.exists() else "not-found"
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            return "not-found"
+        except PermissionError:
+            return "inspection-requires-owner"
+        return "unsafe-symlink" if stat.S_ISLNK(mode) else "present"
     return {"present": "registered-created", "preserved": "registered-preexisting",
             "blocked": "ownership-unknown",
             "removed": "already-removed", "planned": "partial-or-unobserved"}.get(

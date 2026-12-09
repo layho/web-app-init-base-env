@@ -2283,3 +2283,38 @@ def test_lifecycle_uses_only_trusted_host_forge_configuration(tmp_path, monkeypa
         with pytest.raises(ServiceError, match="forge_configuration_invalid"):
             lifecycle.configured_forge(public_service=True, poll_unit=unit)
     assert lifecycle.configured_forge(public_service=False, poll_unit=unit)[0] == "github"
+
+
+def test_generation_bound_executor_grant_is_scoped_and_fenced(service):
+    call, *_ = service
+    identity = _lifecycle_identity("example/grant-probe")
+    registration = call("application/lifecycle/register", project="grant-probe", identity=identity,
+                        registration_request_id=str(uuid4()))
+    generation = registration["registration_generation"]
+    scope = {"identity": identity, "registration_generation": generation}
+    assert call("pool")["applications"][0]["lifecycle"] == scope
+    call("resources", account="probe-account", concurrency=1)
+    call("resources", agent="probe-agent", vendor="codex", account="probe-account",
+         model=None, effort=None, enabled=True)
+    grant = {**scope, "agent": "probe-agent", "enabled": True}
+    for _ in range(2):
+        assert call("application/lifecycle/grant", **grant) == {"enabled": True}
+    assert len(call("pool")["grants"]) == 1
+    with pytest.raises(RequestError, match="stale_generation"):
+        call("application/lifecycle/grant", **{**grant, "registration_generation": generation + 1})
+    call("application/lifecycle/grant", **{**grant, "enabled": False})
+    assert call("pool")["grants"] == []
+    call("application/lifecycle/quiesce", **scope, operation_id=str(uuid4()))
+    with pytest.raises(RequestError, match="lifecycle_fenced"):
+        call("application/lifecycle/grant", **grant)
+
+
+def test_agent_pool_routes_generation_bound_grant_to_controller(monkeypatch):
+    from app import agent_pool
+    calls = []
+    monkeypatch.setattr(agent_pool, "verify", lambda *_: None)
+    monkeypatch.setattr(agent_pool, "call", lambda *args: calls.append(args))
+    values = {"identity": _lifecycle_identity("example/grant-probe"),
+              "registration_generation": 1, "agent": "probe-agent", "enabled": True}
+    agent_pool.update(agent_pool.Change(action="lifecycle_authorization", values=values), None, None, None)
+    assert calls == [("controller", "application/lifecycle/grant", values), ("controller", "pool")]
