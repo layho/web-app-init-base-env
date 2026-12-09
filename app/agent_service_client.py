@@ -19,8 +19,8 @@ class RequestError(RuntimeError):
 
 
 class Connection(http.client.HTTPConnection):
-    def __init__(self, path):
-        super().__init__("localhost", timeout=6)
+    def __init__(self, path, *, timeout=6):
+        super().__init__("localhost", timeout=timeout)
         self.path = path
 
     def connect(self):
@@ -29,8 +29,8 @@ class Connection(http.client.HTTPConnection):
         self.sock.connect(str(self.path))
 
 
-def request(path, route, *, token=None, data=None, allow_list=False, method=None):
-    connection = Connection(path)
+def request(path, route, *, token=None, data=None, allow_list=False, method=None, timeout=6):
+    connection = Connection(path, timeout=timeout)
     try:
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         if method not in (None, "GET", "POST", "PUT"):

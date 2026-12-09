@@ -138,11 +138,12 @@ def _runtime_maintenance():
 
 # Same inventory the release installer hashes. The generation directory is not
 # a checkout, and macos_executor.py is not one of the installed files.
+_HOSTOPS_RELEASE_FILE = "deploy/agent_service/hostops_lifecycle.py"
 _RELEASE_FILES = (
     "app/__init__.py", "app/agent_service_client.py", "app/github_budget.py",
     *("deploy/agent_service/" + name for name in (
         "__init__.py", "budget.py", "client.py", "codex.py", "codex_quota.py", "enrollment.py", "execution.py", "executor.py", "hosts.py", "notifications.py", "notify_channels.py", "sessions.py",
-        "application_lifecycle.py", "github.py", "grok.py", "macci.py", "polling.py", "project.py", "release.py", "server.py", "store.py",
+        "application_lifecycle.py", "github.py", "hostops_lifecycle.py", "grok.py", "macci.py", "polling.py", "project.py", "release.py", "server.py", "store.py",
         "service/base-agent.service", "service/com.layho.base-agent.plist",
     )),
 )
@@ -151,7 +152,10 @@ _RELEASE_FILES = (
 def _installed_artifact(root):
     """Artifact of one installed generation. None when the tree is not that inventory."""
     files = {}
+    legacy = not os.path.lexists(Path(root) / _HOSTOPS_RELEASE_FILE)
     for name in _RELEASE_FILES:
+        if legacy and name == _HOSTOPS_RELEASE_FILE:
+            continue
         try:
             fd = os.open(Path(root) / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError:

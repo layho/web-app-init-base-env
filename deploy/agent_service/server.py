@@ -14,7 +14,7 @@ import stat
 import subprocess
 import sys
 
-from . import budget, execution, hosts, macci, notifications, notify_channels, sessions
+from . import budget, execution, hostops_lifecycle, hosts, macci, notifications, notify_channels, sessions
 from .polling import load_sources, start_polling
 from .store import PROTOCOL, ServiceError, Store
 
@@ -152,6 +152,29 @@ HOST_ROUTES = {
 def dispatch(store, method, path, token, data, *, guard_root=None):
     if (method, path) == ("GET", "/v1/health"):
         return {**({"release": RELEASE} if RELEASE else {}), "protocol": PROTOCOL}
+    if (method, path) == ("POST", hostops_lifecycle.ROUTE):
+        if (isinstance(data, dict) and isinstance(data.get("operation"), str)
+                and data["operation"] in hostops_lifecycle.REGISTRATION_OPERATIONS):
+            return hostops_lifecycle.register_application(store, token, data)
+        def check_business(repository, request):
+            # No Agent Service transaction stays open while the host operation runs.
+            with store.transaction() as db:
+                if request.get("operation") == "automation.prepare":
+                    applicant = store.authenticate(db, request["credentials"]["application"])
+                    if applicant.lifecycle_generation != request["generation"] or not applicant.enrolled:
+                        return False
+                    binding = store.identity(db, applicant)
+                    if binding["repository"] != repository or binding["environment"] != "preview":
+                        return False
+                    try:
+                        store.authenticate(db, request["credentials"]["forge"])
+                    except ServiceError as error:
+                        if error.status != 401:
+                            raise
+                    else:
+                        return False
+                return hostops_lifecycle.match_registered_application(db, repository, request)
+        return hostops_lifecycle.forward(token, data, check_business=check_business)
     route = ROUTES.get((method, path)) or HOST_ROUTES.get((method, path))
     if route is None:
         raise ServiceError(404, "unknown endpoint")
@@ -215,10 +238,16 @@ class Handler(BaseHTTPRequestHandler):
                 or len(lengths[0]) > 6 or self.headers.get("Transfer-Encoding") is not None):
             raise ServiceError(400, "invalid Content-Length")
         size = int(lengths[0])
-        if size > MAX_BODY:
+        lifecycle = self.path == hostops_lifecycle.ROUTE
+        limit = hostops_lifecycle.MAX_BODY if lifecycle else MAX_BODY
+        if size > limit:
             raise ServiceError(413, "request too large")
         try:
-            return json.loads(self.rfile.read(size), parse_constant=self.invalid_constant)
+            body = self.rfile.read(size)
+            if lifecycle:
+                return json.loads(body, object_pairs_hook=hostops_lifecycle._strict_object,
+                                  parse_constant=self.invalid_constant)
+            return json.loads(body, parse_constant=self.invalid_constant)
         except (ValueError, RecursionError):
             raise ServiceError(400, "invalid JSON body") from None
 
