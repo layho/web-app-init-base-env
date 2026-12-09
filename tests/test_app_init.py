@@ -340,6 +340,59 @@ def test_gitea_seed_only_records_a_local_port_without_host_enrollment(tmp_path, 
     assert meta["port"] == 18971
 
 
+def test_existing_gitea_application_resume_defines_transport_mode_before_deploy(tmp_path, monkeypatch):
+    root = tmp_path / "existing-app"
+    root.mkdir()
+    repository = "example/lifecycle-resume"
+    domain = "lifecycle-resume.example.test"
+    label = "com.appinit." + hashlib.sha256(repository.encode()).hexdigest()[:12]
+    meta = {"repository": repository, "domain": domain, "port": 18971, "label": label,
+            "title": "Lifecycle Resume", "environments": {"preview": {
+                "domain": "pre-lifecycle-resume.example.test", "port": 19971}}}
+    (root / ".app-init.json").write_text(json.dumps(meta), encoding="utf-8")
+    observed = {}
+
+    def fake_git(path, *args, **_kwargs):
+        if str(path) == str(app_init.SOURCE) and args == ("rev-parse", "HEAD"):
+            return "a" * 40
+        if args == ("remote", "get-url", "origin"):
+            return "http://127.0.0.1:3000/" + repository + ".git"
+        raise AssertionError((path, args))
+
+    def deploy_environments(*_args, **kwargs):
+        observed["github_login"] = kwargs["github_login"]
+        return tmp_path / "existing-app-preview", app_init.preview_metadata(meta)
+
+    monkeypatch.setattr(app_init, "application_directory", lambda *_args: root)
+    monkeypatch.setattr(app_init, "check_dependencies", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app_init, "load_cloudflare_config", lambda *_args: {})
+    monkeypatch.setattr(app_init, "map_domain", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(app_init, "configured_gitea_token", lambda: "a" * 40)
+    monkeypatch.setattr(app_init, "ensure_forge_repository", lambda *_args: None)
+    monkeypatch.setattr(app_init, "require_github_push", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app_init, "reserve_environment_ports", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app_init, "initialize_app_resource_manifest", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app_init, "git", fake_git)
+    monkeypatch.setattr(app_init, "configure_github_transport", lambda *_args: None)
+    monkeypatch.setattr(app_init, "configure_service_git", lambda *_args: None)
+    monkeypatch.setattr(app_init, "sync_rollback_test_fix", lambda *_args: None)
+    monkeypatch.setattr(app_init, "deploy_application_environments", deploy_environments)
+    monkeypatch.setattr(app_init, "connect_application_automation", lambda *_args, **_kwargs: None)
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setenv("APP_INIT_REPO", repository)
+    monkeypatch.setenv("APP_INIT_DOMAIN", domain)
+    monkeypatch.setenv("APP_INIT_TITLE", "Lifecycle Resume")
+    monkeypatch.setenv("APP_INIT_USERNAME", "probe-admin")
+    monkeypatch.setenv("APP_INIT_PASSWORD", "not-a-real-password")
+    monkeypatch.setattr(sys, "argv", ["app_init.py", "--gitea"])
+    monkeypatch.setattr(app_init.sys, "platform", "darwin")
+    monkeypatch.setattr(app_init.os, "getuid", lambda: 501)
+
+    assert app_init.main() == 0
+    assert observed["github_login"] is False
+
+
 def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch):
     source_version = {"schema": 1, "repository": "layho/web-app-init-base-env", "sha": "a" * 40, "version": "0.1.5"}
     monkeypatch.setattr(app_init, "foundation_provenance", lambda source: source_version)
