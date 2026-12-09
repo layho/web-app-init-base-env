@@ -83,7 +83,7 @@ def test_manual_merge_kicks_only_trusted_coordinator(monkeypatch):
     assert result["accepted"] is True
     assert result["action"] == "merge-check"
     assert commands == [["/bin/launchctl", "kickstart",
-                         f"gui/{os.getuid()}/com.layho.macci-preview-merge"]]
+                         f"gui/{os.getuid()}/com.layho.delivery.preview-merge"]]
     assert "已唤醒" in result["message"]
 
 
@@ -491,7 +491,7 @@ def test_host_service_account_ordinary_merge_stays_on_launchctl(monkeypatch):
     )
     result = m.request_merge(71, HEAD, BASE)
     assert result["accepted"] is True
-    assert commands == [["/bin/launchctl", "kickstart", "gui/487/com.layho.macci-preview-merge"]]
+    assert commands == [["/bin/launchctl", "kickstart", "gui/487/com.layho.delivery.preview-merge"]]
     assert "已唤醒" in result["message"]
 
 

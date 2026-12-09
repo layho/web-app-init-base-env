@@ -4,7 +4,7 @@ After the MacCI runtime containing `--receipts-only` has passed trusted review a
 
 The receipt agent invokes `runner.py --receipts-only` every 60 seconds. It posts Preview deployment status (`macmini/deployment-v1`) and a deployment-failure issue, then retries those on the next tick. It does not post CI test status: Gitea Actions writes `delivery-ci/exact-candidate`. It does not invoke Docker or run candidate tests. A delivery failure returns nonzero and remains queued for retry. Loading this document does not switch an already running LaunchAgent.
 
-Verify with `launchctl print gui/$(id -u)/com.layho.macci-receipt-delivery` and inspect `~/.local/share/macmini-pr-tests/receipt-delivery.log`. For a manual run, use `python3 ~/.local/share/macmini-pr-tests/runner.py --receipts-only`. Do not load this agent until the installed runner is the reviewed version. Real offline/restart recovery still needs a host validation record.
+Verify with `launchctl print gui/$(id -u)/com.layho.delivery.receipts` and inspect `~/.local/share/macmini-pr-tests/receipt-delivery.log`. For a manual run, use `python3 ~/.local/share/macmini-pr-tests/runner.py --receipts-only`. Do not load this agent until the installed runner is the reviewed version. Real offline/restart recovery still needs a host validation record.
 
 
 ## Single-maintainer unattended preview policy

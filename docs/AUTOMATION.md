@@ -18,10 +18,10 @@
 | 逻辑任务 | launchd 标签 | 频率/触发 | 最近核验 |
 |---|---|---|---|
 | Agent poll/bridge/executor | com.layho.base-agent 系列 | 轮询+事件 | 以宿主对账为准 |
-| 旧 MacCI 执行器 | com.layho.macci | 未加载；已移出默认列表 | plist 保留作回滚 |
-| Preview 合并协调器 | com.layho.macci-preview-merge | 轮询 | 以宿主对账为准 |
-| Main 发布器 | com.layho.macci-main-publish | 60s | 2026-12-05 现场修复后恢复 |
-| 部署状态回执 | com.layho.macci-receipt-delivery | 60s | 只重试部署状态；已安装代次在受审安装前仍是旧逻辑 |
+| 旧测试执行器 | com.layho.macci | 未加载；保持禁用 | 不参与交付；plist 保留作回滚 |
+| Preview 合并协调器 | com.layho.delivery.preview-merge | 60s，RunAtLoad | 旧名 com.layho.macci-preview-merge 已停用 |
+| Main 发布器 | com.layho.delivery.main-publish | 60s，RunAtLoad | 只发布已有合法验收；旧名 com.layho.macci-main-publish 已停用 |
+| 部署状态回执 | com.layho.delivery.receipts | 60s，RunAtLoad | 只重试部署状态和失败任务；旧名 com.layho.macci-receipt-delivery 已停用 |
 | Preview updater | com.layho.basepreview.updater | 300s | 2026-12-05 DEPLOY_OK 4eca4b25 |
 | 反馈同步 | com.layho.basepreview.feedback | 60s | 以宿主对账为准 |
 | Preview 观察者 | com.layho.basepreview.observer | 轮询 | 以宿主对账为准 |

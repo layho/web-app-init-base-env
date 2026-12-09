@@ -6,7 +6,8 @@ cd "$(dirname "$0")"
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 root="$HOME/.local/share/macmini-pr-tests"
 python="$(command -v python3)"
-label="com.layho.macci-main-publish"
+label="com.layho.delivery.main-publish"
+legacy="com.layho.macci-main-publish"
 domain="gui/$(id -u)"
 plist="$HOME/Library/LaunchAgents/$label.plist"
 forge_api="${MACCI_FORGE_API:-}"
@@ -28,7 +29,7 @@ install -m 700 publish_main.py "$root/publish_main.py"
 import plistlib, sys
 from pathlib import Path
 root, python, name, forge_api, forge_repo = sys.argv[1:]
-job = {"Label": "com.layho.macci-main-publish",
+job = {"Label": "com.layho.delivery.main-publish",
        "ProgramArguments": [python, root+"/publish_main.py"],
        "WorkingDirectory": root, "StartInterval": 60, "RunAtLoad": True,
        "EnvironmentVariables": {"HOME": str(Path.home()), "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
@@ -43,6 +44,10 @@ with path.open("wb") as f:
     plistlib.dump(job,f)
 path.chmod(0o600)
 PY
+if launchctl print "$domain/$legacy" >/dev/null 2>&1; then
+    launchctl bootout "$domain/$legacy"
+fi
+launchctl disable "$domain/$legacy"
 plutil -lint "$plist"
 launchctl bootstrap "$domain" "$plist"
 echo 'Main publisher loaded: every 60 seconds; only locally accepted exact candidates.'

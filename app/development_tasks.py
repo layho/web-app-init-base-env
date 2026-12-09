@@ -155,7 +155,7 @@ def pr_stage(pr: dict) -> tuple[str, str]:
             diagnostic = test.get("receipt_diagnostic")
             if isinstance(diagnostic, dict) and diagnostic.get("source") == "gitea_exact_candidate":
                 return "精确候选回执待核实", "开发中"
-            return "MacCI 回执待核实", "开发中"
+            return "历史测试回执待核实", "开发中"
         return "测试通过 · 待合并", "待验收"
     return "等待测试状态回执", "开发中"
 

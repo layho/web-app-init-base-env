@@ -37,7 +37,7 @@
 2. **任务调度器**：保留现有来料（Issue/PR/回执）→ 由 Gitea `push`/`pull_request` 事件触发；
    精确候选由工作流内的 `git merge` 生成并断言双父。替代范围：MacCI 的 worker 轮询与
    候选构建调度；保留 PREVIEW-MERGE 协调器（自动合并/部署仍由现有服务执行）。
-3. **部署状态回执**：`com.layho.macci-receipt-delivery` 只重试 Preview 部署状态
+3. **部署状态回执**：`com.layho.delivery.receipts` 只重试 Preview 部署状态
    `macmini/deployment-v1` 和部署失败任务。CI 测试状态由工作流 publish 作业写入
    `delivery-ci/exact-candidate`，该服务不再补发 `macmini/isolated-tests-v1` 或测试评论。
    旧执行器 `com.layho.macci` 已移出默认服务列表；plist 与运行代次保留作回滚。

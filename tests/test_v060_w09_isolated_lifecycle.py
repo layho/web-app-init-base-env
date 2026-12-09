@@ -74,7 +74,8 @@ RESERVED_SHA256 = {
     "deploy/app-init/upgrade_auto_merge.py": "295f0b277e2d523b58fa5da641e1e226e0bfea72e85e96d1f4db7942f85f270e",
     "deploy/app-init/upgrade_runtime_auto.py": "7c32c3502ecd5f7691c79964759437c8b72e34e2e3d1e5b71e8d342257deffbe",
     # Reviewed W09-A protected maintenance service entry point.
-    "deploy/app-init/maintenance.py": "bc2626a1de38a4cb819819b2e47e233fc6dd1dc6099d2d4ac52ffd6f397f5753",
+    # 2026-12-10: the three delivery labels are com.layho.delivery.*.
+    "deploy/app-init/maintenance.py": "afb61aea9fcca89834fe59dd04702c9db4f1df3d7c8466ddb773471d52cefca3",
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
     "app/foundation_version.py": "dadffa7cee79380c721e32f0542b6b810068002ca4bcfda40898434d50a54ff5",
     # Direct browser origins share one allowlist. Password hash, session and CSRF stay.

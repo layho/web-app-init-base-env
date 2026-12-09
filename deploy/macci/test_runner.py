@@ -722,7 +722,8 @@ class ReceiptAvailabilityTests(unittest.TestCase):
                  patch.object(runner, "docker_command", events.docker), \
                  patch("sys.argv", ["runner.py"]):
                 self.assertEqual(runner.main(), 1)
-            self.assertEqual(events.mock_calls, [call.deploy("a"*40), call.flush("a"*40), call.docker()])
+            self.assertEqual(events.mock_calls, [call.deploy("a"*40), call.docker()])
+            events.flush.assert_not_called()
 
     def test_receipts_only_never_accesses_docker_or_candidates(self):
         from contextlib import nullcontext
@@ -774,9 +775,9 @@ class ReceiptAvailabilityTests(unittest.TestCase):
                 self.assertEqual(pause.call_count, runner.RECEIPT_LOCK_ATTEMPTS - 1)
                 deploy.assert_not_called()
                 flush.assert_not_called()
-                runner.deliver_pending_reports("fake")
+                runner.deliver_pending_reports("fake", test_receipts=True)
                 deploy.assert_called_once_with("fake")
-                flush.assert_called_once_with("fake")
+                flush.assert_not_called()
 
     def test_receipts_only_yields_when_peer_holds_the_lock(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -922,10 +923,12 @@ class ReceiptAvailabilityTests(unittest.TestCase):
     def test_delivery_status_distinguishes_failure_and_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(runner, "ROOT", Path(tmp)), \
-                 patch.object(runner, "report_base_deployments", return_value=True), \
-                 patch.object(runner, "flush_reports", side_effect=[False, True]):
-                self.assertFalse(runner.deliver_pending_reports("fake"))
-                self.assertTrue(runner.deliver_pending_reports("fake"))
+                 patch.object(runner, "report_base_deployments", side_effect=[False, True]) as deploy, \
+                 patch.object(runner, "flush_reports") as flush:
+                self.assertFalse(runner.deliver_pending_reports("fake", test_receipts=True))
+                self.assertTrue(runner.deliver_pending_reports("fake", test_receipts=True))
+                self.assertEqual(deploy.call_count, 2)
+                flush.assert_not_called()
 
     def test_missing_deployment_journal_is_not_delivery_success(self):
         with tempfile.TemporaryDirectory() as tmp:
