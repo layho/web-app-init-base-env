@@ -17,6 +17,38 @@ from app import api_performance
 from scripts.sync_feedback import REPO, github
 
 
+def annotate_receipt_heads(prs, executions):
+    """Bind an older submission receipt to a rebuilt head only by ancestry.
+
+    The check runs while the snapshot is written. A request must not discover
+    containment by guessing a title or by trusting a deployed SHA.
+    """
+    if not isinstance(prs, list) or not isinstance(executions, dict):
+        return
+    by_pr = {}
+    for row in executions.values():
+        if not isinstance(row, dict) or type(row.get("pr")) is not int:
+            continue
+        head = row.get("head")
+        if release_acceptance.valid_sha(head):
+            by_pr.setdefault(row["pr"], []).append(head)
+    for pr in prs:
+        if not isinstance(pr, dict) or type(pr.get("number")) is not int:
+            continue
+        current = pr.get("head")
+        contained = []
+        for receipt_head in by_pr.get(pr["number"], []):
+            if receipt_head == current:
+                continue
+            try:
+                if release_acceptance.contains(receipt_head, current):
+                    contained.append(receipt_head)
+            except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
+                continue
+        if contained:
+            pr["contains_receipt_heads"] = contained
+
+
 def feedback_issue_state_projection(main, prior):
     """Refresh non-legacy feedback Issue states in the existing sync worker."""
     from app import feedback_progress
@@ -651,6 +683,8 @@ def _run_refresh(force=False, immediate=False):
                 published = publication_history(request, target[0], main_sha, tracking, prs)
             elif target == (release_acceptance.REPO, "main"):
                 main_sha = ref_shas.get("main")
+            if not release_acceptance.valid_sha(main_sha) and release_acceptance.valid_sha(ref_shas.get("main")):
+                main_sha = ref_shas.get("main")
             pr_data = {"synced_at": stamp, "repository": target[0], "branch": target[1], "prs": prs, "release_evidence": evidence,
                        "published_main_sha":main_sha, "published_commits":published, "scan_started_at":scan_started,
                         "last_full_at":last_full.isoformat() if delta else scan_started}
@@ -663,8 +697,10 @@ def _run_refresh(force=False, immediate=False):
             from app import feedback_queue, foundation_version, main, operations
             with api_performance.measure("aggregation_ms"):
                 projected_tracking = pr_tracking.project_snapshot(pr_data, running_sha=running_sha)
+                execution_rows = feedback_queue.execution_evidence()
+                annotate_receipt_heads(projected_tracking.get("prs") or [], execution_rows)
                 tasks = development_tasks.unified_tasks(
-                    issues["tasks"], projected_tracking, feedback_queue.execution_evidence())
+                    issues["tasks"], projected_tracking, execution_rows)
             releases = json.loads(main.RELEASE_NOTES.read_text(encoding="utf-8"))
             state["phase"] = "deployment"
             write_status(state)

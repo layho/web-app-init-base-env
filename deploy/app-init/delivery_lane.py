@@ -37,6 +37,22 @@ def queue_action(facts):
     preview, main, head = facts.get("preview"), facts.get("main"), facts.get("head")
     if not sha(preview) or not sha(main) or not sha(head):
         raise ValueError("sha")
+    conflicts = facts.get("preview_conflict") is True or facts.get("recovery_conflict") is True
+    receipt_head = facts.get("receipt_head") or ""
+    receipt_merge = facts.get("receipt_merge") or ""
+    # The version note belongs to the candidate. Record it before publishing
+    # and before treating an already contained head as finished.
+    if facts.get("version_due") is True and not conflicts:
+        return "record_version"
+    # A git push can leave the forge pull open. Close it only for the tested
+    # head that Preview already contains. A stale base that is not this merge
+    # still rebuilds below.
+    tested_here = (facts.get("pr_open") is True and facts.get("preview_contains_head")
+                   and facts.get("ever_tested") and sha(receipt_head) and receipt_head == head)
+    delivered_here = ((sha(receipt_merge) and receipt_merge == preview)
+                      or (facts.get("preview_contains_head") and facts.get("main_contains_head")))
+    if tested_here and delivered_here and not conflicts:
+        return "reconcile_merged"
     # The head is already on both published branches. Rebuilding it would open
     # the same request again after this queue moved Preview and Main.
     if facts.get("preview_contains_head") and facts.get("main_contains_head"):
@@ -63,9 +79,8 @@ def queue_action(facts):
     fresh = sha(receipt_head) and receipt_head == head and sha(receipt_merge) and receipt_merge == computed
     if not fresh:
         return "wait_test"
-    # A derived app publishes Preview and Main together. Rebuilding first keeps
-    # Main able to fast-forward, so Preview moving cannot close the request
-    # before Main can receive the same candidate.
+    # Preview receives the tested candidate. Main moves only when this call
+    # already carries the acceptance authorization, and only as a fast-forward.
     if preview != computed:
         if policy == "auto_main" and not facts.get("main_can_fast_forward"):
             return "recover_merge"

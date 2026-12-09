@@ -705,19 +705,24 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None, ref_s
     latest_sha = branch_row.get("sha") or branch_row.get("id")
     if not valid_sha(latest_sha):
         raise ValueError("Invalid current branch")
-    if isinstance(ref_shas, dict):
-        ref_shas["preview" if branch == "preview" else "main"] = latest_sha
-    main_sha = latest_sha if branch == "main" else None
-    if main_sha is None:
+    def branch_tip(name):
+        from app import release_acceptance
         try:
-            main_row = github("GET", prefix + "/branches/main")["commit"]
-            candidate_main = main_row.get("sha") or main_row.get("id")
-            if valid_sha(candidate_main):
-                main_sha = candidate_main
-                if isinstance(ref_shas, dict):
-                    ref_shas["main"] = candidate_main
+            row = github("GET", prefix + "/branches/" + name)["commit"]
         except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
-            main_sha = None
+            return None
+        value = row.get("sha") or row.get("id")
+        return value if valid_sha(value) else None
+
+    if branch == "preview":
+        preview_sha, main_sha = latest_sha, branch_tip("main")
+    else:
+        main_sha, preview_sha = latest_sha, branch_tip("preview")
+    if isinstance(ref_shas, dict):
+        if valid_sha(main_sha):
+            ref_shas["main"] = main_sha
+        if valid_sha(preview_sha):
+            ref_shas["preview"] = preview_sha
     rows = []
     contained = {}
     cached = cached or {}
@@ -730,8 +735,12 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None, ref_s
         head, base = pr["head"]["sha"], pr["base"]["sha"]
         if type(number) is not int or number <= 0 or not valid_sha(head) or not valid_sha(base):
             continue
-        if pr["base"]["ref"] != branch or (pr["head"].get("repo") or {}).get("full_name") != repo:
+        # Same-repository preview and main requests both belong to this app.
+        # A preview-base delivery was invisible while the app tracked main.
+        base_ref = pr["base"].get("ref")
+        if base_ref not in {"main", "preview"} or (pr["head"].get("repo") or {}).get("full_name") != repo:
             continue
+        tip = preview_sha if base_ref == "preview" else main_sha
         # Forge conflict gate: GitHub exposes mergeable_state=dirty, Gitea only
         # mergeable=false; both mean the open PR cannot be merged as-is.
         # /pulls/N/files lists PR-changed files, not necessarily the exact
@@ -751,8 +760,8 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None, ref_s
                               if isinstance(f, dict) and isinstance(f.get("filename"), str)
                               and len(f["filename"]) <= 180 and not f["filename"].startswith("/")
                               and ".." not in Path(f["filename"]).parts][:100]
-        if pr.get("state") == "open":
-            base = latest_sha
+        if pr.get("state") == "open" and valid_sha(tip):
+            base = tip
         merged = bool(pr.get("merged_at"))
         merge = pr.get("merge_commit_sha") if merged else None
         old = cached.get(number, {})
@@ -766,7 +775,7 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None, ref_s
             # Closed PR base ref may advance. Use the actual merged parents.
             base = parents[0] if len(parents) == 2 and parents[1] == head and valid_sha(parents[0]) else None
         eligible = not merged and pr.get("state") == "open" and not pr.get("draft")
-        delivery_relation = (branch_contains_head(github, prefix, latest_sha, head, contained)
+        delivery_relation = (branch_contains_head(github, prefix, preview_sha, head, contained)
                              if eligible else False)
         delivered = delivery_relation is True
         publication_relation = (branch_contains_head(github, prefix, main_sha, head, contained)
@@ -868,7 +877,7 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None, ref_s
                      "head_status": head_status_diagnostic(statuses),
                      "merge_state": "merged" if merged else "closed" if pr.get("state") == "closed" else "draft" if pr.get("draft") else "open",
                      "merge_blocked": blocked,
-                     "conflict": {"blocked": blocked, "base_sha": latest_sha,
+                     "conflict": {"blocked": blocked, "base_sha": tip if valid_sha(tip) else latest_sha,
                                   "candidate_files": candidates,
                                   "file_scope": "PR 修改文件（非已确认的逐文件冲突）",
                                   "reason": (("目标分支存在合并冲突" if gitea else "GitHub 确认 PR 与目标分支存在合并冲突") if blocked else None)},
@@ -938,7 +947,7 @@ def project_snapshot(data=None, *, running_sha=None):
     dt = instant(data.get("synced_at"))
     if current is None or dt is None or not isinstance(data.get("prs"), list):
         return data
-    events = operations.recent_operations(operations.OPERATIONS_LOG)
+    events = operations.deployment_events(operations.OPERATIONS_LOG)
     running = running_sha if isinstance(running_sha, str) else os.getenv("APP_RUNNING_SHA", "unknown")
     from app import release_acceptance
     evidence = data.get("release_evidence", {}) if current == (REPO, "preview") else {}
@@ -965,7 +974,14 @@ def project_snapshot(data=None, *, running_sha=None):
         sha = row.get("merge_sha")
         if row.get("merge_state") == "merged":
             if current != (REPO, "preview"):
-                relation = row.get("published_in_main") if type(row.get("published_in_main")) is bool else False
+                derived_main = data.get("published_main_sha")
+                if valid_sha(sha) and valid_sha(derived_main):
+                    try:
+                        relation = release_acceptance.contains(sha, derived_main)
+                    except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
+                        relation = row.get("published_in_main") if type(row.get("published_in_main")) is bool else False
+                else:
+                    relation = row.get("published_in_main") if type(row.get("published_in_main")) is bool else False
             elif (valid_sha(sha) and valid_sha(main_sha) and data.get("published_main_sha") == main_sha
                   and published.get(sha) is True):
                 relation = True
@@ -1008,10 +1024,21 @@ def project_snapshot(data=None, *, running_sha=None):
                                                    "not_published" if relation is False else "unknown")
                 relation_unknown = relation_unknown or relation is None
             else:
-                row["published_in_main"] = bool(row.get("published_in_main") is True)
+                derived_main = data.get("published_main_sha")
+                head = row.get("head")
+                relation = None
+                if valid_sha(head) and valid_sha(derived_main):
+                    try:
+                        relation = release_acceptance.contains(head, derived_main)
+                    except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
+                        relation = None
+                if relation is None:
+                    row["published_in_main"] = bool(row.get("published_in_main") is True)
+                else:
+                    row["published_in_main"] = relation is True
+                    row["published_in_main_state"] = ("published" if relation is True else "not_published")
         if row.get("published_in_main_state") == "unknown":
             row["publication_error"] = reason
-        event = next((e for e in events if sha and e["sha"] == sha and e["code"] in {"install_ok", "update_ok", "rollback", "install_failed"}), None)
         if (current == (REPO, "preview")
                 and (row.get("merge_state") == "merged" or row.get("published_in_main") is True)
                 and (valid_sha(sha) or valid_sha(row.get("head")))):
@@ -1031,21 +1058,33 @@ def project_snapshot(data=None, *, running_sha=None):
             if not saved and isinstance(row.get("acceptance"), dict):
                 saved = row["acceptance"]
             row["acceptance"] = saved
-        running_event = next((e for e in events if running_sha and e["sha"] == running_sha
-                              and e["code"] in {"install_ok", "update_ok"}), None)
+        delivered = (row.get("merge_state") == "merged" or row.get("delivered_preview") is True
+                     or row.get("published_in_main") is True)
+        deployment_ref = sha if valid_sha(sha) else row.get("head") if delivered and valid_sha(row.get("head")) else None
+        event = next((item for item in events if deployment_ref and item["sha"] == deployment_ref), None)
+        running_event = next((item for item in events if running_sha and item["sha"] == running_sha
+                              and item["code"] in {"install_ok", "update_ok"}), None)
         deployed_by_running = False
-        deployment_ref = sha if valid_sha(sha) else row.get("head")
-        if (row["merge_state"] == "merged" or row.get("published_in_main") is True)                 and valid_sha(deployment_ref) and running_sha and running_event:
+        if delivered and valid_sha(deployment_ref) and running_sha and running_event:
             try:
                 deployed_by_running = release_acceptance.contains(deployment_ref, running_sha)
             except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
                 deployed_by_running = False
-        row["deployment"] = {"state": "not_merged" if row["merge_state"] != "merged" else
-                             "running" if sha and sha == running and event and event["code"] in {"install_ok", "update_ok"} else
-                             "running" if deployed_by_running else
-                             "deployed" if event and event["code"] in {"install_ok", "update_ok"} else
-                             "failed" if event else "unverified",
-                             "at": running_event["at"] if deployed_by_running else event["at"] if event else None}
+        installed = event is not None and event["code"] in {"install_ok", "update_ok"}
+        if not delivered:
+            deploy_state = "not_merged"
+        elif deployed_by_running or (deployment_ref == running and installed):
+            deploy_state = "running"
+        elif installed:
+            deploy_state = "deployed"
+        elif event is not None:
+            deploy_state = "failed"
+        else:
+            deploy_state = "unverified"
+        row["deployment"] = {
+            "state": deploy_state,
+            "at": running_event["at"] if deployed_by_running and running_event else event["at"] if event else None,
+        }
     data["projection_stale"] = relation_unknown
     active_stamp = instant(data.get("active_synced_at"))
     stale = ((datetime.now(timezone.utc) - dt).total_seconds() > 600 or relation_unknown)

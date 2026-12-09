@@ -54,6 +54,10 @@ def test_queue_keeps_one_decision_for_both_policies():
     assert delivery_lane.queue_action(waiting) == "wait_acceptance"
     assert delivery_lane.queue_action(facts(
         policy="acceptance", main_can_fast_forward=False)) == "publish_preview"
+    assert delivery_lane.queue_action(facts(
+        version_due=True, preview_contains_head=True, main_contains_head=True)) == "record_version"
+    assert delivery_lane.queue_action(facts(
+        pr_open=True, preview_contains_head=True, receipt_merge=PREVIEW)) == "reconcile_merged"
     assert delivery_lane.main_publish_action({
         "policy": "acceptance", "preview_contains_candidate": True,
         "main_contains_candidate": False, "acceptance_ready": True,
@@ -170,7 +174,22 @@ class Forge:
         if method == "GET" and path.startswith("/pulls"):
             for pr in self.prs:
                 pr["head"]["sha"] = self.ref(pr["head"]["ref"])
-            return [dict(pr) for pr in self.prs]
+            rows = [dict(pr) for pr in self.prs]
+            if "state=open" in path:
+                rows = [pr for pr in rows if pr.get("state") != "closed" and pr.get("merged") is not True]
+            return rows
+        if method == "POST" and path.endswith("/merge"):
+            if not isinstance(data, dict) or data.get("do") != "manually-merged":
+                raise AssertionError("merge method")
+            if data.get("delete_branch_after_merge") is not False:
+                raise AssertionError("delete branch")
+            number = int(path.split("/")[2])
+            for pr in self.prs:
+                if pr["number"] == number:
+                    pr["state"] = "closed"
+                    pr["merged"] = True
+                    return {"state": "closed", "merged": True}
+            return None
         if method == "GET" and "/statuses" in path:
             head = path.split("/commits/")[1].split("/")[0]
             return self.statuses.get(head, [])
@@ -298,19 +317,26 @@ def test_publish_moves_preview_and_main_together(tmp_path, monkeypatch):
         return original(args, cwd=cwd, env=env)
 
     coord.git = record
+    main_before = git(origin, "rev-parse", "refs/heads/main").stdout.strip()
     coord.tick()
     assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == built
-    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == built
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main_before
     assert git(origin, "show", built + ":business.txt").stdout == "biz-kept\n"
     assert git(origin, "show", built + ":upgrade.txt").stdout == "v0810\n"
     pushed = [args for args in commands if "push" in args]
-    assert pushed and "--atomic" in pushed[-1]
+    assert pushed and all("--atomic" not in args for args in pushed)
     assert all("--force" not in args and "--force-with-lease" not in args for args in commands)
+    assert any(arg.endswith(":refs/heads/preview") for args in pushed for arg in args)
+    assert not any(arg.endswith(":refs/heads/main") for args in pushed for arg in args)
     published_head = git(origin, "rev-parse", "refs/heads/agent/business").stdout.strip()
     coordinator(tmp_path, origin, forge).tick()
     assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == built
-    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == built
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main_before
     assert git(origin, "rev-parse", "refs/heads/agent/business").stdout.strip() == published_head
+    merged = [call for call in forge.calls if call[0] == "POST" and str(call[1]).endswith("/merge")]
+    assert len(merged) == 1 and merged[0][2]["do"] == "manually-merged"
+    assert merged[0][2]["merge_commit_id"] == built
+    assert forge.prs[0]["state"] == "closed"
 
 
 def test_unfetchable_head_does_not_block_the_other_request(tmp_path, monkeypatch):
@@ -350,9 +376,10 @@ def test_unfetchable_head_does_not_block_the_other_request(tmp_path, monkeypatch
         return original(args, cwd=cwd, env=env)
 
     coord.git = git_cmd
+    main_before = git(origin, "rev-parse", "refs/heads/main").stdout.strip()
     coord.tick()
     assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == built
-    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == built
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main_before
     assert git(origin, "rev-parse", "refs/heads/agent/other").stdout.strip() == other
 
 
@@ -397,14 +424,15 @@ def test_preview_without_main_resumes_after_restart(tmp_path, monkeypatch):
     built = merge.deterministic_merge(folder, preview_before, business)
     git(folder, "update-ref", "refs/heads/built", built)
     git(origin, "fetch", "-q", str(folder), "refs/heads/built:refs/heads/preview")
+    main_before = git(origin, "rev-parse", "refs/heads/main").stdout.strip()
     forge = Forge(origin)
     forge.statuses[business] = receipt(business, preview_before, built)
     coordinator(tmp_path, origin, forge).tick()
-    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == built
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main_before
+    assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == built
     assert git(origin, "show", built + ":business.txt").stdout == "biz-kept\n"
-    main_tip = git(origin, "rev-parse", "refs/heads/main").stdout.strip()
     coordinator(tmp_path, origin, forge).tick()
-    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main_tip
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main_before
 
 
 def test_conflict_opens_one_repair_and_rejected_push_is_not_forced(tmp_path, monkeypatch, capsys):
@@ -498,7 +526,68 @@ def test_two_applications_publish_in_parallel(tmp_path, monkeypatch):
     assert errors == []
     for origin, (coord, built) in zip(origins, coords):
         assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == built
-        assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == built
+        assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() != built
+
+
+def test_record_release_is_stable_and_skips_a_missing_note(tmp_path):
+    work = tmp_path / "notes"
+    work.mkdir()
+    git(work, "init", "-q")
+    merge = load_merge()
+    plain = commit(work, "business.txt", "biz\n", "base")
+    assert merge.version_due(work, plain, "[V0.1.1] 测试") is False
+    assert merge.record_release(work, plain, "[V0.1.1] 测试") is None
+    notes = (
+        '[\n  {"version": "0.1.0", "title": "应用初始化", "summary": "应用初始化",\n'
+        '   "changes": ["应用初始化"], "acceptance_required": true,\n'
+        '   "acceptance_status": "pending", "validation_steps": []}\n]\n'
+    )
+    head = commit(work, "app/release_notes.json", notes, "notes")
+    first = merge.record_release(work, head, "[V0.1.1] 测试")
+    second = merge.record_release(work, head, "[V0.1.1] 测试")
+    assert first and first == second
+    assert '"version": "0.1.1"' in git(work, "show", first + ":app/release_notes.json").stdout
+    assert merge.version_due(work, first, "[V0.1.1] 测试") is False
+    assert merge.record_release(work, first, "[V0.1.1] 测试") is None
+
+
+def test_version_note_lands_on_the_request_before_preview_moves(tmp_path, monkeypatch):
+    monkeypatch.setattr(delivery_lane, "LOCK_ROOT", tmp_path / "locks")
+    work, origin = repository(tmp_path, "versioned")
+    notes = (
+        '[\n  {"version": "0.1.0", "title": "应用初始化", "summary": "应用初始化",\n'
+        '   "changes": ["应用初始化"], "acceptance_required": true,\n'
+        '   "acceptance_status": "pending", "validation_steps": []}\n]\n'
+    )
+    git(work, "checkout", "-q", "main")
+    commit(work, "app/release_notes.json", notes, "notes")
+    git(work, "push", "-q", "origin", "main")
+    git(work, "checkout", "-q", "preview")
+    git(work, "merge", "--ff-only", "-q", "main")
+    git(work, "push", "-q", "origin", "preview")
+    git(work, "checkout", "-q", "-b", "agent/business", "preview")
+    business = commit(work, "business.txt", "biz-kept\n", "business")
+    git(work, "push", "-q", "origin", "agent/business")
+    preview = git(origin, "rev-parse", "refs/heads/preview").stdout.strip()
+    main_before = git(origin, "rev-parse", "refs/heads/main").stdout.strip()
+    forge = Forge(origin)
+    forge.statuses[business] = receipt(business, preview, "a" * 40)
+    forge.prs.append({
+        "number": 35, "draft": False, "state": "open", "title": "[V0.1.1] 测试",
+        "head": {"sha": business, "ref": "agent/business"},
+        "base": {"ref": "preview", "sha": preview},
+    })
+    coordinator(tmp_path, origin, forge).tick()
+    recorded = git(origin, "rev-parse", "refs/heads/agent/business").stdout.strip()
+    assert recorded != business
+    assert git(origin, "merge-base", "--is-ancestor", business, recorded).returncode == 0
+    assert '"version": "0.1.1"' in git(origin, "show", recorded + ":app/release_notes.json").stdout
+    assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == preview
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main_before
+    coordinator(tmp_path, origin, forge).tick()
+    assert git(origin, "rev-parse", "refs/heads/agent/business").stdout.strip() == recorded
+    assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == preview
+    assert not any(call[0] == "POST" and str(call[1]).endswith("/merge") for call in forge.calls)
 
 
 def test_refresh_copies_bytes_and_signals_only_that_coordinator(tmp_path, monkeypatch):
