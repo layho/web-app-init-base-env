@@ -3,7 +3,9 @@
 import subprocess
 from pathlib import Path
 
-from deploy.agent_service.project import Forge, Project, actions_receipt, commit_parents, commit_tree, git
+from deploy.agent_service.project import (
+    Forge, Project, actions_failure_report, actions_receipt, commit_parents, commit_tree, git,
+)
 
 HEAD = "b" * 40
 BASE = "a" * 40
@@ -215,6 +217,113 @@ def test_gitea_receipt_waits_until_preview_absorbs_the_merge(tmp_path, monkeypat
     forge.head = git(checkout, "rev-parse", "HEAD")
     assert project.publish({"task": "task172", "checked_head": forge.head}) is None
     assert project.integrated is None
+
+
+def test_exact_candidate_exit_codes_map_to_one_repair_phase():
+    pytest_log = (
+        "FAILED tests/test_demo.py::test_one - AssertionError\n"
+        "##[error]Process completed with exit code 41.\n"
+    )
+    assert actions_failure_report(pytest_log) == {
+        "phase": "pytest-failed",
+        "failures": [{"file": "tests/test_demo.py", "test": "test_one"}],
+    }
+    assert actions_failure_report("##[error]Process completed with exit code 42.\n") == {
+        "phase": "compile-failed", "failures": [{"category": "compile-failed"}],
+    }
+    assert actions_failure_report("##[error]Process completed with exit code 43.\n")["phase"] == "frontend-failed"
+    assert actions_failure_report("##[error]Process completed with exit code 2.\n") is None
+    both = ("##[error]Process completed with exit code 41.\n"
+            "##[error]Process completed with exit code 43.\n")
+    assert actions_failure_report(both) is None
+    assert actions_failure_report("pytest failed without an exit line\n") is None
+
+
+def test_actions_failure_reads_only_the_exact_candidate_job():
+    forge = Forge("layho/web-app-init-base-env")
+    forge.forge_provider = "gitea"
+    seen = []
+
+    def api(path, *fields):
+        seen.append(path)
+        return {"jobs": [
+            {"id": 1, "name": "prepare", "conclusion": "success"},
+            {"id": 2, "name": "exact-candidate", "conclusion": "failure"},
+            {"id": "9", "name": "exact-candidate", "conclusion": "failure"},
+        ]}
+
+    forge.api = api
+    forge._gitea_text = lambda path: "##[error]Process completed with exit code 43.\n"
+    assert forge.actions_failure("348")["phase"] == "frontend-failed"
+    assert seen == ["repos/layho/web-app-init-base-env/actions/runs/348/jobs"]
+    forge._gitea_text = lambda path: "##[error]Process completed with exit code 7.\n"
+    assert forge.actions_failure("348") is None
+    assert forge.actions_failure("0") is None
+
+
+def test_current_base_failure_is_reassigned_and_an_unknown_exit_is_not(tmp_path, monkeypatch):
+    import deploy.agent_service.project as project_module
+    monkeypatch.setattr(project_module, "verify_ready", lambda *a, **k: None)
+
+    class Bridge(Forge):
+        def __init__(self):
+            super().__init__("layho/web-app-init-base-env")
+            self.forge_provider = "gitea"
+            self.report = {"run_id": "348", "pr": 170, "head": "", "base": "",
+                           "merge": MERGE, "tree": TREE, "phase": "pytest-failed",
+                           "failures": [{"file": "tests/test_demo.py", "test": "test_one"}]}
+
+        def find(self, branch):
+            return {"number": 170, "state": "open", "draft": False, "merge_commit_sha": None,
+                    "base": {"ref": "preview", "repo": {"full_name": self.repo}},
+                    "head": {"ref": branch, "sha": self.head, "repo": {"full_name": self.repo}}}
+
+        def check_pull(self, pr, branch, head=None):
+            return pr
+
+        def ready(self, pr, branch, head):
+            return pr
+
+        def preview_head(self):
+            return self.base
+
+        def candidate(self, pr):
+            return None
+
+        def repairable_failure(self, pr, base):
+            if self.report is None:
+                return None
+            return {**self.report, "head": self.head, "base": self.base}
+
+    class Host(Project):
+        def call(self, endpoint, data=None):
+            if endpoint == "identity":
+                return {"repository": "layho/web-app-init-base-env", "environment": "preview", "project": "demo"}
+            self.calls.append((endpoint, data))
+            return {"state": "pending"}
+
+    forge = Bridge()
+    project = Host(Path("/dev/null"), "token", "layho/web-app-init-base-env", tmp_path / "ws", forge=forge)
+    project.calls = []
+    checkout = project.root / "task348"
+    checkout.mkdir()
+    git(checkout, "init", "-b", "agent/task348")
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "-c", "user.name=Test",
+                    "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
+                    "commit", "--allow-empty", "-m", "base"], check=True)
+    forge.base = git(checkout, "rev-parse", "HEAD")
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "-c", "user.name=Test",
+                    "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
+                    "commit", "--allow-empty", "-m", "head"], check=True)
+    forge.head = git(checkout, "rev-parse", "HEAD")
+    assert project.publish({"task": "task348", "checked_head": forge.head, "id": 7}) is None
+    endpoint, payload = project.calls[-1]
+    assert endpoint == "execution/repair"
+    assert payload["id"] == 7 and payload["phase"] == "pytest-failed" and payload["run_id"] == "348"
+    forge.report = None
+    project.calls.clear()
+    assert project.publish({"task": "task348", "checked_head": forge.head, "id": 7}) is None
+    assert project.calls == []
 
 
 def test_foreign_preview_move_still_queues_integration(tmp_path):
