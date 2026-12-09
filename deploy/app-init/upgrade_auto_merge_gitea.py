@@ -12,8 +12,16 @@ import upgrade_pr as upgrade
 
 APPROVED_REPOS = frozenset({"layho/xz-ti-hunter"})
 CONTEXT = "delivery-ci/exact-candidate"
+FILE_STATUSES = {"added", "modified", "changed"}
 MAX_BODY = 400_000
+_ANCESTOR_WALK = 256
 last_reason = "not_checked"
+_page_total = None
+
+
+def approved_repos():
+    """Historical Hunter seed plus app-init grants. The seed cannot be revoked."""
+    return frozenset(APPROVED_REPOS) | upgrade.persisted_auto_merge_repos("gitea")
 
 
 def deny(reason):
@@ -23,7 +31,24 @@ def deny(reason):
 
 
 def api(repo, path, *, method="GET", payload=None):
-    if not re.fullmatch(r"/pulls/[1-9][0-9]*(?:/files|/merge)?|/commits/[0-9a-f]{40}/statuses|/git/commits/[0-9a-f]{40}|/branches/main", path):
+    global _page_total
+    _page_total = None
+    if not re.fullmatch(
+            r"/pulls/[1-9][0-9]*(?:/merge)?"
+            r"|/pulls/[1-9][0-9]*/files(?:\?limit=50&page=[1-8])?"
+            r"|/issues/[1-9][0-9]*/comments"
+            r"|/commits/[0-9a-f]{40}/statuses(?:\?limit=50&page=[1-8])?"
+            r"|/git/commits/[0-9a-f]{40}"
+            r"|/branches/main"
+            r"|/compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40}", path):
+        raise ValueError("Unsupported Gitea auto-merge endpoint")
+    if "/compare/" in path and method != "GET":
+        raise ValueError("Unsupported Gitea auto-merge endpoint")
+    if "/files" in path and method != "GET":
+        raise ValueError("Unsupported Gitea auto-merge endpoint")
+    if path.endswith("/comments") and method != "POST":
+        raise ValueError("Unsupported Gitea auto-merge endpoint")
+    if path.endswith("/merge") and method != "POST":
         raise ValueError("Unsupported Gitea auto-merge endpoint")
     base = upgrade.forge_settings()[1]
     data = None if payload is None else json.dumps(payload).encode()
@@ -34,6 +59,9 @@ def api(repo, path, *, method="GET", payload=None):
     opener = build_opener(ProxyHandler({}), upgrade.NoRedirect())
     try:
         with opener.open(request, timeout=20) as response:
+            header = response.headers.get("X-Total-Count")
+            if isinstance(header, str) and header.isdigit():
+                _page_total = int(header)
             raw = response.read(8 * 1024 * 1024 + 1)
             if len(raw) > 8 * 1024 * 1024:
                 raise ValueError("Oversized Gitea response")
@@ -47,9 +75,13 @@ def api(repo, path, *, method="GET", payload=None):
 
 
 def _report(pr, repo, app_sha, head, target_sha):
+    def reject(reason):
+        deny(reason)
+        return None, reason
+
     body = pr.get("body")
     if not isinstance(body, str) or len(body) > MAX_BODY or "\n\n" not in body:
-        return None, deny("upgrade_report_missing")
+        return reject("upgrade_report_missing")
     try:
         report = json.loads(body.split("\n\n", 1)[1])
         changes = report["changes"]
@@ -58,30 +90,66 @@ def _report(pr, repo, app_sha, head, target_sha):
                 or report.get("app_sha") != app_sha or target.get("sha") != target_sha
                 or target.get("repository") != upgrade.FOUNDATION
                 or not isinstance(changes, list) or len(changes) > 100):
-            return None, deny("upgrade_report_mismatch")
+            return reject("upgrade_report_mismatch")
         expected = {".app-init.json"}
         for change in changes:
             if (not isinstance(change, dict) or change.get("action") not in {"add", "replace", "merge"}
                     or not isinstance(change.get("path"), str)):
-                return None, deny("upgrade_change_invalid")
+                return reject("upgrade_change_invalid")
             expected.add(change["path"])
     except (TypeError, ValueError, KeyError):
-        return None, deny("upgrade_report_invalid")
-    files = api(repo, "/pulls/" + str(pr["number"]) + "/files")
-    if (not isinstance(files, list) or len(files) > 100
+        return reject("upgrade_report_invalid")
+    files = _pull_files(repo, pr["number"])
+    if (files is None or len(files) > 100
             or not expected.issubset({item.get("filename") for item in files if isinstance(item, dict)})
             or not {item.get("filename") for item in files if isinstance(item, dict)}.issubset(expected | {"app/project_info.json"})
-            or any(item.get("status") not in {"added", "modified"} for item in files if isinstance(item, dict))):
-        return None, deny("file_scope_mismatch")
+            or any(item.get("status") not in FILE_STATUSES for item in files if isinstance(item, dict))):
+        return reject("file_scope_mismatch")
     return expected, None
 
 
-def _receipt(repo, head, app_sha):
-    statuses = api(repo, "/commits/" + head + "/statuses")
+def _context_rows(statuses):
     if not isinstance(statuses, list):
+        return None
+    return [item for item in statuses if isinstance(item, dict) and item.get("context") == CONTEXT]
+
+
+def _state_of(row):
+    value = row.get("status")
+    if not isinstance(value, str):
+        value = row.get("state")
+    return value if isinstance(value, str) else ""
+
+
+def _pull_files(repo, number):
+    def fetch(page):
+        global _page_total
+        _page_total = None
+        body = api(repo, "/pulls/" + str(number) + "/files?limit=50&page=" + str(page))
+        return body, _page_total
+
+    return upgrade.complete_pages(fetch)
+
+
+def _all_statuses(repo, head):
+    def fetch(page):
+        global _page_total
+        _page_total = None
+        body = api(repo, "/commits/" + head + "/statuses?limit=50&page=" + str(page))
+        return body, _page_total
+
+    return upgrade.complete_pages(fetch)
+
+
+def _receipt(repo, head, app_sha):
+    statuses = _all_statuses(repo, head)
+    if statuses is None:
         return deny("status_response_invalid")
-    row = next((item for item in statuses if isinstance(item, dict) and item.get("context") == CONTEXT), None)
-    if not row or row.get("status") != "success":
+    rows = _context_rows(statuses)
+    row = upgrade.latest_status(rows)
+    if row is False:
+        return deny("status_response_invalid")
+    if not isinstance(row, dict) or _state_of(row) != "success":
         return deny("exact_candidate_not_success")
     match = re.search(r"\bhead=([0-9a-f]{40}) base=([0-9a-f]{40}) merge=([0-9a-f]{40}) tree=([0-9a-f]{40})",
                       row.get("description") or "")
@@ -93,10 +161,156 @@ def _receipt(repo, head, app_sha):
     return True
 
 
+def _history_contains(latest, target_sha):
+    """Follow parents from official main. An unfinished walk is not ancestry."""
+    pending = [latest]
+    seen = set()
+    while pending and len(seen) < _ANCESTOR_WALK:
+        current = pending.pop(0)
+        if current in seen or not upgrade.SHA.fullmatch(current):
+            continue
+        seen.add(current)
+        if current == target_sha:
+            return True
+        commit = api(upgrade.FOUNDATION, "/git/commits/" + current)
+        parents = commit.get("parents") if isinstance(commit, dict) else None
+        if not isinstance(parents, list):
+            return False
+        for item in parents:
+            sha = item.get("sha") if isinstance(item, dict) else None
+            if isinstance(sha, str) and upgrade.SHA.fullmatch(sha) and sha not in seen:
+                pending.append(sha)
+    return False
+
+
+def official_foundation_target(target_sha):
+    """True when the candidate is current official main or a proved ancestor.
+
+    A compare with total_commits == 0 and no merge base also happens for
+    unrelated histories, so that field alone is not ancestry.
+    """
+    if not isinstance(target_sha, str) or not upgrade.SHA.fullmatch(target_sha):
+        return False
+    latest = upgrade.remote_ref(upgrade.SOURCE_URL, "refs/heads/main")
+    if latest == target_sha:
+        return True
+    if not isinstance(latest, str) or not upgrade.SHA.fullmatch(latest):
+        raise ValueError("Official foundation main unavailable")
+    comparison = api(upgrade.FOUNDATION, "/compare/" + latest + "..." + target_sha)
+    total = comparison.get("total_commits") if isinstance(comparison, dict) else None
+    if type(total) is not int:
+        raise ValueError("Invalid foundation compare")
+    if total != 0:
+        return False
+    base = comparison.get("merge_base_commit") if isinstance(comparison, dict) else None
+    if base is None and isinstance(comparison, dict) and "merge_base_commit" not in comparison:
+        return _history_contains(latest, target_sha)
+    base_sha = base.get("sha") if isinstance(base, dict) else None
+    if not isinstance(base_sha, str) or not upgrade.SHA.fullmatch(base_sha):
+        return False
+    return base_sha == target_sha
+
+
+def _auto_draft(pr):
+    """A human Ready transition is never treated as a scheduler draft."""
+    if not isinstance(pr, dict) or pr.get("draft") is False:
+        return False
+    if pr.get("draft") is True:
+        return True
+    title = pr.get("title") if isinstance(pr.get("title"), str) else ""
+    return re.match(r"(?i)^wip\s*[:：]", title) is not None
+
+
+def _status_decision(repo, head):
+    """absent, terminal, keep, or None when the status list is not complete."""
+    statuses = _all_statuses(repo, head)
+    if statuses is None:
+        return None
+    rows = _context_rows(statuses)
+    if rows is None:
+        return None
+    latest = upgrade.latest_status(rows)
+    if latest is False:
+        return None
+    if latest is None:
+        return "absent"
+    if _state_of(latest) in {"failure", "error"}:
+        return "terminal"
+    return "keep"
+
+
+def _stale_draft(repo, number, app_sha, target_sha):
+    """Head of one auto-generated older draft, or None when it must be kept."""
+    pr = api(repo, "/pulls/" + str(number))
+    if (not isinstance(pr, dict) or pr.get("state") != "open" or pr.get("merged") is True
+            or not _auto_draft(pr)):
+        deny("not_replacable_draft")
+        return None
+    head = (pr.get("head") or {}).get("sha", "")
+    ref = (pr.get("head") or {}).get("ref", "")
+    match = re.fullmatch(r"base-upgrade/([0-9a-f]{40})", ref or "")
+    if (not isinstance(head, str) or not upgrade.SHA.fullmatch(head) or not match
+            or match.group(1) == target_sha or (pr.get("base") or {}).get("sha") != app_sha):
+        deny("not_a_stale_target")
+        return None
+    source = api(repo, "/git/commits/" + head)
+    parents = source.get("parents", []) if isinstance(source, dict) else None
+    if (not isinstance(parents, list)
+            or [item.get("sha") for item in parents if isinstance(item, dict)] != [app_sha]):
+        deny("human_commit_present")
+        return None
+    files = _pull_files(repo, number)
+    if (files is None or len(files) > 100 or not files
+            or any(not isinstance(item, dict) or item.get("status") not in FILE_STATUSES
+                   or not isinstance(item.get("filename"), str) or ".." in item.get("filename")
+                   for item in files)):
+        deny("file_scope_not_auto")
+        return None
+    return head
+
+
+def safe_replace(repo, row, app_sha, target_sha, reason):
+    deny("not_checked")
+    number = row.get("number")
+    if repo not in approved_repos() or not upgrade.is_gitea():
+        return deny("repo_not_approved")
+    if type(number) is not int or number <= 0:
+        return deny("invalid_pr_number")
+    head = _stale_draft(repo, number, app_sha, target_sha)
+    if head is None:
+        return False
+    decision = _status_decision(repo, head)
+    if decision is None:
+        return deny("status_response_invalid")
+    if decision == "keep":
+        return deny("tested_or_in_flight")
+    if _status_decision(repo, head) != decision:
+        return deny("status_changed")
+    confirmed = _stale_draft(repo, number, app_sha, target_sha)
+    if confirmed != head:
+        if confirmed is not None:
+            return deny("replace_preflight_changed")
+        return False
+    closed = api(repo, "/pulls/" + str(number), method="PATCH", payload={"state": "closed"})
+    if not isinstance(closed, dict) or closed.get("state") != "closed":
+        return deny("close_not_confirmed")
+    comment = ("自动升级对账：该草稿目标已过期，精确候选未通过或尚未测试，且提交仍是调度器的单次生成。"
+               "由升级调度器关闭此候选，下一轮再规划最新正式版本。不复用本候选的测试结果。关闭原因："
+               + str(reason)[:120])
+    try:
+        api(repo, "/issues/" + str(number) + "/comments", method="POST", payload={"body": comment})
+    except ValueError:
+        pass
+    deny("replaced")
+    return True
+
+
 def promote(repo, row, app_sha, target_sha):
     deny("not_checked")
-    if repo not in APPROVED_REPOS or not upgrade.is_gitea():
+    if repo not in approved_repos() or not upgrade.is_gitea():
         return deny("repo_not_approved")
+    if not official_foundation_target(target_sha):
+        return deny("foundation_target_unverified")
     number = row.get("number")
     if type(number) is not int or number <= 0:
         return deny("invalid_pr_number")
@@ -116,14 +330,18 @@ def promote(repo, row, app_sha, target_sha):
     source = api(repo, "/git/commits/" + head)
     if [item.get("sha") for item in source.get("parents", [])] != [app_sha]:
         return deny("human_commit_present")
-    _, problem = _report(pr, repo, app_sha, head, target_sha)
-    if problem:
+    paths, problem = _report(pr, repo, app_sha, head, target_sha)
+    if paths is None or problem:
         return False
     if not _receipt(repo, head, app_sha):
         return False
+    # A conflict blocks the merge. It does not by itself authorize closing the PR.
+    if pr.get("mergeable") is not True:
+        return deny("merge_not_ready")
     # Re-read immediately before the write; the receipt and head must still bind.
     fresh = api(repo, "/pulls/" + str(number))
-    if fresh.get("head", {}).get("sha") != head or fresh.get("base", {}).get("sha") != app_sha:
+    if (fresh.get("head", {}).get("sha") != head or fresh.get("base", {}).get("sha") != app_sha
+            or fresh.get("mergeable") is not True):
         return deny("preflight_changed")
     title = fresh.get("title") or ""
     if re.match(r"(?i)^wip\s*[:：]", title):
@@ -137,7 +355,7 @@ def promote(repo, row, app_sha, target_sha):
     if fresh.get("head", {}).get("sha") != head or fresh.get("base", {}).get("sha") != app_sha:
         return deny("ready_ref_changed")
     merged = api(repo, "/pulls/" + str(number) + "/merge", method="POST",
-                 payload={"Do": "merge", "head_commit_id": head})
+                 payload={"Do": "merge", "head_commit_id": head, "delete_branch_after_merge": False})
     if merged.get("merged") is True:
         deny("merged")
         return True

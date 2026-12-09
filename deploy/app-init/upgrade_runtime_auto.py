@@ -1,9 +1,7 @@
 """Opt-in, fail-closed runtime updater for the Mac mini foundation scheduler.
 
 Only an explicitly enabled, private scheduler installation may run this.
-A candidate must be the exact official GitHub main SHA AND have a closed,
-OWNER-accepted BASE-ACCEPTANCE issue. The existing trusted installer remains
-the only mutator, including its regression tests, backup, and tick lock.
+A missing receipt does not clone or run the installer.
 """
 import json
 import os
@@ -44,15 +42,59 @@ def private_value(path):
         return None
 
 
+def _acceptance_issue(issue, sha, *, gitea):
+    """Owner acceptance. Gitea has no closed_by field; the author must still be layho."""
+    if not isinstance(issue, dict):
+        return False
+    if (issue.get("title") != f"[BASE-ACCEPTANCE {sha}]"
+            or issue.get("state") != "closed"
+            or (issue.get("user") or {}).get("login") != "layho"
+            or issue.get("pull_request")):
+        return False
+    if not gitea and (issue.get("closed_by") or {}).get("login") != "layho":
+        return False
+    body = issue.get("body") or ""
+    if not isinstance(body, str) or not body.startswith("[BASE_ACCEPTANCE] "):
+        return False
+    try:
+        data = json.loads(body[len("[BASE_ACCEPTANCE] "):])
+    except ValueError:
+        return False
+    return (isinstance(data, dict) and data.get("schema") == 1
+            and data.get("candidate_sha") == sha
+            and data.get("tested_merge") == sha
+            and SHA.fullmatch(data.get("expected_main_sha") or "")
+            and SHA.fullmatch(data.get("test_head") or "")
+            and SHA.fullmatch(data.get("tree") or ""))
+
+
 def candidate_accepted(sha):
     """The release was accepted, not merely pushed to the official branch."""
     if not SHA.fullmatch(sha):
         return False
     token = upgrade.read_token()
+    if upgrade.is_gitea():
+        def fetch(page):
+            req = Request(
+                API + f"?state=closed&limit=50&page={page}",
+                headers={"Authorization": "token " + token, "Accept": "application/json",
+                         "User-Agent": "foundation-runtime-updater"},
+            )
+            opener = build_opener(ProxyHandler({}), NoRedirect())
+            with upgrade.github_open(req, lambda outbound: opener.open(outbound, timeout=20)) as response:
+                header = response.headers.get("X-Total-Count")
+                total = int(header) if isinstance(header, str) and header.isdigit() else None
+                rows = json.load(response)
+            return rows, total
+
+        rows = upgrade.complete_pages(fetch, limit=50, max_pages=8)
+        if rows is None:
+            raise ValueError("Invalid acceptance issue listing")
+        return any(_acceptance_issue(issue, sha, gitea=True) for issue in rows)
     for page in range(1, 11):
         req = Request(
             API + f"?state=closed&per_page=100&page={page}",
-            headers={"Authorization": ("token " if upgrade.is_gitea() else "Bearer ") + token,
+            headers={"Authorization": "Bearer " + token,
                      "Accept": "application/vnd.github+json",
                      "User-Agent": "foundation-runtime-updater"},
         )
@@ -61,30 +103,39 @@ def candidate_accepted(sha):
             rows = json.load(response)
         if not isinstance(rows, list) or len(rows) > 100:
             raise ValueError("Invalid acceptance issue listing")
-        for issue in rows:
-            if (issue.get("title") != f"[BASE-ACCEPTANCE {sha}]"
-                    or issue.get("state") != "closed"
-                    or (issue.get("user") or {}).get("login") != "layho"
-                    or (issue.get("closed_by") or {}).get("login") != "layho"
-                    or issue.get("pull_request")):
-                continue
-            body = issue.get("body") or ""
-            if not body.startswith("[BASE_ACCEPTANCE] "):
-                continue
-            try:
-                data = json.loads(body[len("[BASE_ACCEPTANCE] "):])
-            except ValueError:
-                continue
-            if (isinstance(data, dict) and data.get("schema") == 1
-                    and data.get("candidate_sha") == sha
-                    and data.get("tested_merge") == sha
-                    and SHA.fullmatch(data.get("expected_main_sha") or "")
-                    and SHA.fullmatch(data.get("test_head") or "")
-                    and SHA.fullmatch(data.get("tree") or "")):
-                return True
+        if any(_acceptance_issue(issue, sha, gitea=False) for issue in rows):
+            return True
         if len(rows) < 100:
             return False
-    return False
+    raise ValueError("Invalid acceptance issue listing")
+
+
+def _install(remote, ref):
+    """Clone one exact ref and hand it to the reviewed installer. No other ref."""
+    with TemporaryDirectory(prefix="foundation-runtime-") as folder:
+        root = Path(folder) / "source"
+        subprocess.run(["git", *upgrade.git_network_config(), "clone", "--quiet", "--single-branch",
+                        "--branch", ref, OFFICIAL, str(root)],
+                       env=upgrade.git_network_env(), check=True, timeout=120)
+        observed = upgrade.line(root, "rev-parse", "HEAD")
+        if observed != remote or upgrade.line(root, "status", "--porcelain", "--untracked-files=normal"):
+            raise ValueError("Foundation main advanced during runtime check")
+        if upgrade.remote_ref(OFFICIAL, "refs/heads/" + ref) != remote:
+            raise ValueError("Foundation changed; retry next tick")
+        installer = root / "deploy/app-init/install-upgrade-scheduler.py"
+        if not installer.is_file() or installer.is_symlink():
+            raise ValueError("Reviewed installer unavailable")
+        command = [sys.executable, "-B", str(installer),
+                   "--sha", remote, "--check-repo", _CHECK_REPO,
+                   "--apply", "--upgrade"]
+        if ref != "main":
+            command.extend(["--source-ref", ref])
+        subprocess.run(command, check=True, timeout=300, env={
+                           **os.environ, "GIT_TERMINAL_PROMPT": "0",
+                           "GH_PROMPT_DISABLED": "1",
+                           "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
+                       })
+    return "upgraded" if ref == "main" else "preview_upgraded"
 
 
 def run_once():
@@ -102,32 +153,15 @@ def run_once():
         raise ValueError("No exact official main SHA")
     if current == remote:
         return "current"
-    if not candidate_accepted(remote):
+    if candidate_accepted(remote):
+        return _install(remote, "main")
+    preview = upgrade.remote_ref(OFFICIAL, "refs/heads/preview")
+    if (not isinstance(preview, str) or not SHA.fullmatch(preview)
+            or preview == remote or preview == current):
         return "unaccepted"
-    # A separately checked-out immutable source is inspected by the existing
-    # trusted installer. No remote code is executed before acceptance review.
-    with TemporaryDirectory(prefix="foundation-runtime-") as folder:
-        root = Path(folder) / "source"
-        subprocess.run(["git", *upgrade.git_network_config(), "clone", "--quiet", "--single-branch",
-                        "--branch", "main", OFFICIAL, str(root)],
-                       env=upgrade.git_network_env(), check=True, timeout=120)
-        observed = upgrade.line(root, "rev-parse", "HEAD")
-        if observed != remote or upgrade.line(root, "status", "--porcelain", "--untracked-files=normal"):
-            raise ValueError("Foundation main advanced during runtime check")
-        if upgrade.remote_ref(OFFICIAL, "refs/heads/main") != remote:
-            raise ValueError("Foundation changed; retry next tick")
-        installer = root / "deploy/app-init/install-upgrade-scheduler.py"
-        if not installer.is_file() or installer.is_symlink():
-            raise ValueError("Reviewed installer unavailable")
-        subprocess.run([sys.executable, "-B", str(installer),
-                        "--sha", remote, "--check-repo", _CHECK_REPO,
-                        "--apply", "--upgrade"],
-                       check=True, timeout=300, env={
-                           **os.environ, "GIT_TERMINAL_PROMPT": "0",
-                           "GH_PROMPT_DISABLED": "1",
-                           "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
-                       })
-    return "upgraded"
+    if not upgrade.preview_tip_authorized(preview):
+        return "unaccepted"
+    return _install(preview, "preview")
 
 
 def main():
@@ -137,6 +171,8 @@ def main():
         state = run_once()
         if state == "upgraded":
             print("Official accepted foundation scheduler runtime upgraded")
+        elif state == "preview_upgraded":
+            print("Tested preview foundation scheduler runtime upgraded")
         return 0
     except (OSError, ValueError, subprocess.SubprocessError, TypeError):
         # Host scheduler continues its normal work; the updater will retry

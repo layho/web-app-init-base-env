@@ -30,7 +30,8 @@ def run(*args, env=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sha", required=True, help="exact accepted foundation main SHA")
+    parser.add_argument("--sha", required=True, help="exact accepted foundation main SHA, or a tested preview tip")
+    parser.add_argument("--source-ref", choices=("main", "preview"), default="main")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--upgrade", action="store_true", help="Safely replace an existing reviewed scheduler runtime; requires --apply")
     parser.add_argument("--check-repo", required=True, help="downstream repo for API/SSH preflight")
@@ -45,8 +46,31 @@ def main():
         raise SystemExit("Invalid SHA")
     if upgrade.line(HERE, "rev-parse", "HEAD") != args.sha or upgrade.line(HERE, "status", "--porcelain", "--untracked-files=normal"):
         raise SystemExit("Use a clean checkout at the exact reviewed SHA")
-    if upgrade.remote_ref(upgrade.SOURCE_URL, "refs/heads/main") != args.sha:
-        raise SystemExit("Only current official main may install the scheduler")
+    if args.source_ref == "main":
+        if upgrade.remote_ref(upgrade.SOURCE_URL, "refs/heads/main") != args.sha:
+            raise SystemExit("Only current official main may install the scheduler")
+    else:
+        if upgrade.remote_ref(upgrade.SOURCE_URL, "refs/heads/preview") != args.sha:
+            raise SystemExit("Only the current tested preview tip may refresh the scheduler")
+        if not upgrade.preview_tip_authorized(args.sha):
+            raise SystemExit("Preview scheduler update requires an exact-candidate receipt for this tree")
+        installed_path = scheduler.ROOT / "runtime-installed-sha"
+        try:
+            info = installed_path.lstat()
+        except FileNotFoundError:
+            info = None
+        if info is not None:
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or info.st_size > 256):
+                raise SystemExit("Unsafe installed runtime record")
+            installed = installed_path.read_text(encoding="ascii").strip()
+            if not upgrade.SHA.fullmatch(installed):
+                raise SystemExit("Invalid installed runtime SHA record")
+            if installed != args.sha:
+                try:
+                    upgrade.line(HERE, "merge-base", "--is-ancestor", installed, args.sha)
+                except subprocess.CalledProcessError:
+                    raise SystemExit("Preview is not a descendant of the installed scheduler") from None
     if sys.platform != "darwin" or os.getuid() == 0:
         raise SystemExit("Run as the existing Mac administrator user, without sudo")
     os.environ["PATH"] = PATH

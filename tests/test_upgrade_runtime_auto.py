@@ -149,6 +149,136 @@ class RuntimeAutoUpdateTests(unittest.TestCase):
         self.assertFalse(run_issue([{**issue, "title": "other"}]))
         self.assertFalse(run_issue([{**issue, "body": "[BASE_ACCEPTANCE] {}"}]))
 
+    def test_gitea_acceptance_is_complete_and_stays_layho(self):
+        body = "[BASE_ACCEPTANCE] " + json.dumps({
+            "schema": 1, "candidate_sha": B, "tested_merge": B,
+            "expected_main_sha": A, "test_head": A, "tree": A,
+        })
+        layho = {"id": 1, "title": "[BASE-ACCEPTANCE " + B + "]", "state": "closed",
+                 "user": {"login": "layho"}, "pull_request": None, "body": body}
+        service = {**layho, "id": 2, "user": {"login": "basepreview-web"}}
+
+        class Response:
+            def __init__(self, rows, total):
+                self.rows = rows
+                self.headers = {"X-Total-Count": str(total)}
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def run(rows, total):
+            class Opener:
+                def open(self, req, timeout):
+                    page = int(req.full_url.rsplit("page=", 1)[-1])
+                    if page == 1:
+                        return Response(rows, total)
+                    return Response([], total)
+            with patch.object(auto.upgrade, "is_gitea", return_value=True), \
+                 patch.object(auto.upgrade, "read_token", return_value="test-token"), \
+                 patch.object(auto, "build_opener", return_value=Opener()), \
+                 patch.object(auto.json, "load", side_effect=lambda response: response.rows):
+                return auto.candidate_accepted(B)
+
+        self.assertTrue(run([layho], 1))
+        self.assertFalse(run([service], 1))
+
+        filler = {"title": "other", "state": "closed", "user": {"login": "layho"},
+                  "closed_by": {"login": "layho"}, "body": ""}
+
+        class GithubResponse:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        class GithubOpener:
+            def open(self, req, timeout):
+                return GithubResponse()
+
+        full_pages = {"n": 0}
+
+        def full(_response):
+            full_pages["n"] += 1
+            return [filler] * 100
+
+        with patch.object(auto.upgrade, "is_gitea", return_value=False), \
+             patch.object(auto.upgrade, "read_token", return_value="test-token"), \
+             patch.object(auto, "build_opener", return_value=GithubOpener()), \
+             patch.object(auto.json, "load", side_effect=full):
+            with self.assertRaisesRegex(ValueError, "acceptance issue"):
+                auto.candidate_accepted(B)
+        self.assertEqual(full_pages["n"], 10)
+
+        short_pages = {"n": 0}
+
+        def short(_response):
+            short_pages["n"] += 1
+            return [filler] * (100 if short_pages["n"] == 1 else 1)
+
+        with patch.object(auto.upgrade, "is_gitea", return_value=False), \
+             patch.object(auto.upgrade, "read_token", return_value="test-token"), \
+             patch.object(auto, "build_opener", return_value=GithubOpener()), \
+             patch.object(auto.json, "load", side_effect=short):
+            self.assertFalse(auto.candidate_accepted(B))
+        self.assertEqual(short_pages["n"], 2)
+        with self.assertRaisesRegex(ValueError, "acceptance issue"):
+            run([layho], 80)
+        with patch.object(auto.upgrade, "is_gitea", return_value=True), \
+             patch.object(auto.upgrade, "read_token", return_value="test-token"), \
+             patch.object(auto.upgrade, "complete_pages", return_value=None):
+            with self.assertRaisesRegex(ValueError, "acceptance issue"):
+                auto.candidate_accepted(B)
+        self.enable()
+        with patch.object(auto.upgrade, "remote_ref", return_value=B), \
+             patch.object(auto, "candidate_accepted", side_effect=ValueError("Invalid acceptance issue listing")), \
+             patch.object(auto.subprocess, "run") as run_install:
+            with self.assertRaisesRegex(ValueError, "acceptance issue"):
+                auto.run_once()
+            run_install.assert_not_called()
+
+    def test_preview_without_receipt_never_executes_source(self):
+        self.enable()
+        preview = "c" * 40
+
+        def refs(_url, ref):
+            return B if ref.endswith("/main") else preview
+
+        with patch.object(auto.upgrade, "remote_ref", side_effect=refs), \
+             patch.object(auto, "candidate_accepted", return_value=False), \
+             patch.object(auto.upgrade, "preview_tip_authorized", return_value=False) as allowed, \
+             patch.object(auto.subprocess, "run") as run:
+            self.assertEqual(auto.run_once(), "unaccepted")
+            allowed.assert_called_once_with(preview)
+            run.assert_not_called()
+
+    def test_tested_preview_installs_without_publishing_main(self):
+        self.enable()
+        preview = "c" * 40
+        refs = iter([B, preview, preview])
+        invokes = []
+
+        def command(args, **kwargs):
+            invokes.append(args)
+            if args[0] == "git" and "clone" in args:
+                self.assertIn("--branch", args)
+                self.assertEqual(args[args.index("--branch") + 1], "preview")
+                root = Path(args[-1])
+                (root / "deploy/app-init").mkdir(parents=True)
+                (root / "deploy/app-init/install-upgrade-scheduler.py").write_text("# reviewed")
+            return None
+
+        with patch.object(auto.upgrade, "remote_ref", side_effect=lambda *_: next(refs)), \
+             patch.object(auto, "candidate_accepted", return_value=False), \
+             patch.object(auto.upgrade, "preview_tip_authorized", return_value=True), \
+             patch.object(auto.upgrade, "line", side_effect=[preview, ""]), \
+             patch.object(auto.subprocess, "run", side_effect=command):
+            self.assertEqual(auto.run_once(), "preview_upgraded")
+        self.assertEqual(invokes[1][invokes[1].index("--sha") + 1], preview)
+        self.assertEqual(invokes[1][invokes[1].index("--source-ref") + 1], "preview")
+        self.assertIn("--upgrade", invokes[1])
+        self.assertNotIn("--source-ref", invokes[0])
+
 
 if __name__ == "__main__":
     unittest.main()

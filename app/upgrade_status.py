@@ -15,7 +15,10 @@ SCHED_ROOT = Path.home() / ".local/share/macmini-foundation-upgrades"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
 STATES = {"current", "blocked", "closed_pr", "waiting_adoption", "no_main", "upgrade_pending",
-          "draft_created", "error", "upgrade_merged", "upgrade_waiting_verification", "upgrade_review_required"}
+          "draft_created", "error", "upgrade_merged", "upgrade_waiting_verification",
+          "upgrade_review_required", "upgrade_replaced", "upgrade_admitted"}
+ACTIONS = {"plan_latest_on_next_tick", "wait_for_exact_candidate", "review", "retry", "none"}
+TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,79}\Z")
 MAX_AGE = 15 * 60
 
 
@@ -56,10 +59,37 @@ def checked_time(value):
         return None, True
 
 
+def allowed_pr_url(repo, value):
+    """Keep this app's GitHub or configured Gitea pull URL. Drop every other host."""
+    if not isinstance(value, str) or len(value) > 300:
+        return None
+    if re.fullmatch(r"https://github\.com/" + re.escape(repo) + r"/pull/[1-9]\d*", value):
+        return value
+    roots = ["http://127.0.0.1:3000", "https://git.layho.com"]
+    configured = os.getenv("APP_FORGE_BASE_URL", "").strip().rstrip("/")
+    if configured.endswith("/api/v1"):
+        root = configured[:-len("/api/v1")]
+        if re.fullmatch(r"https?://(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?", root):
+            roots.append(root)
+    number_at = None
+    for root in roots:
+        prefix = root.rstrip("/") + "/" + repo + "/pulls/"
+        if value.startswith(prefix) and re.fullmatch(r"[1-9]\d*", value[len(prefix):]):
+            number_at = value
+            break
+    return number_at
+
+
+def safe_token(value):
+    return value if isinstance(value, str) and TOKEN.fullmatch(value) else None
+
+
 def snapshot(app_root):
     result = {"registered": False, "mode": "unregistered", "state": "unavailable",
               "checked_at": None, "stale": True, "pr_url": None,
-              "target_sha": None, "app_sha": None, "review_count": None, "blocked_files": []}
+              "target_sha": None, "app_sha": None, "review_count": None, "blocked_files": [],
+              "reason": None, "next_action": None, "last_success_at": None,
+              "pending_target_sha": None}
     try:
         meta = json.loads((app_root / ".app-init.json").read_text(encoding="utf-8"))
         repo = meta["repository"]
@@ -82,10 +112,7 @@ def snapshot(app_root):
     if status.get("mode") != mode or status.get("state") not in STATES:
         return result
     checked, stale = checked_time(status.get("checked_at"))
-    raw_url = status.get("pr_url")
-    if (isinstance(raw_url, str) and not re.fullmatch(
-            r"https://github\.com/" + re.escape(repo) + r"/pull/[1-9]\d*", raw_url)):
-        raw_url = None
+    raw_url = allowed_pr_url(repo, status.get("pr_url"))
     review = status.get("review_count")
     files = []
     for entry in status.get("blocked_files", []) if isinstance(status.get("blocked_files"), list) else []:
@@ -95,8 +122,15 @@ def snapshot(app_root):
         if (isinstance(path, str) and len(path) <= 180 and not path.startswith("/")
                 and ".." not in Path(path).parts and action in {"conflict", "review"}):
             files.append({"path": path, "action": action})
+    pending = (safe_sha(status.get("pending_target_sha")) or safe_sha(status.get("replaced_target_sha"))
+               or safe_sha(status.get("promoted_target_sha")))
+    success = status.get("last_success_at")
+    success_text = success if isinstance(success, str) and len(success) <= 40 else None
     result.update(state=status["state"], checked_at=checked, stale=stale,
                   pr_url=raw_url, target_sha=safe_sha(status.get("target_sha")),
                   app_sha=safe_sha(status.get("app_sha")), blocked_files=files if status["state"] == "blocked" else [],
-                  review_count=review if type(review) is int and 0 <= review <= 1000 else None)
+                  review_count=review if type(review) is int and 0 <= review <= 1000 else None,
+                  reason=safe_token(status.get("promotion_reason")) or safe_token(status.get("reason")),
+                  next_action=status.get("next_action") if status.get("next_action") in ACTIONS else None,
+                  last_success_at=success_text, pending_target_sha=pending)
     return result

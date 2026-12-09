@@ -114,6 +114,7 @@
     "access = subprocess.run([\"git\", \"-C\", root, \"ls-remote\", \"origin\", f\"refs/heads/{track}\"],",
     "active = subprocess.run([\"launchctl\", \"print\", f\"system/{label}\"], capture_output=True)",
     "answer = subprocess.run([\"/usr/bin/dig\", \"+short\", \"@1.1.1.1\", host],",
+    "granted = subprocess.run(",
     "if not node or not shutil.which(\"npm\", path=SERVICE_PATH) or subprocess.run([node, \"-e\", node_check]).returncode:",
     "listing = subprocess.run([sys.executable, str(source), \"list\"],",
     "response = subprocess.run([*cmd, url], input=json.dumps(data).encode() if data is not None else b\"\",",
@@ -156,7 +157,7 @@
   ],
   "deploy/app-init/upgrade_runtime_auto.py": [
     "subprocess.run([\"git\", *upgrade.git_network_config(), \"clone\", \"--quiet\", \"--single-branch\",",
-    "subprocess.run([sys.executable, \"-B\", str(installer),"
+    "subprocess.run(command, check=True, timeout=300, env={"
   ],
   "deploy/app-init/upgrade_scheduler.py": [
     "update_result = subprocess.run([sys.executable, \"-B\", str(updater)],"

@@ -16,7 +16,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
 from urllib.error import HTTPError, URLError
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 import upgrade_plan as planner
 import ownership_preflight
@@ -428,6 +428,311 @@ def read_token():
     if not valid_token(token):
         raise ValueError("Invalid scheduler token")
     return token
+
+
+AUTH_NAME = "auto-merge-authorization.json"
+_EXACT_CONTEXT = "delivery-ci/exact-candidate"
+_EXACT_RECEIPT = re.compile(
+    r"\bhead=([0-9a-f]{40}) base=([0-9a-f]{40}) merge=([0-9a-f]{40}) tree=([0-9a-f]{40})")
+
+
+def auto_merge_authorization_path():
+    """Persistent app authorization lives beside the scheduler, not in source."""
+    return TOKEN_FILE.parent / AUTH_NAME
+
+
+def _write_private_json(path, data):
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    blob = json.dumps(data, ensure_ascii=False, sort_keys=True).encode()
+    if len(blob) > 65536:
+        raise ValueError("Auto-merge authorization is too large")
+    with NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
+        name = Path(temporary.name)
+        try:
+            os.fchmod(temporary.fileno(), 0o600)
+            temporary.write(blob)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+            temporary.close()
+            os.replace(name, path)
+        finally:
+            name.unlink(missing_ok=True)
+
+
+def persisted_auto_merge_repos(forge):
+    """Repos granted by app-init. A missing or unsafe file adds nothing.
+
+    Historical seeds stay in the merge modules, so this file cannot revoke an
+    existing authorization and cannot drop one when it is absent.
+    """
+    if forge not in {"github", "gitea"}:
+        return frozenset()
+    path = auto_merge_authorization_path()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return frozenset()
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_size > 65536):
+            return frozenset()
+        try:
+            data = json.load(handle)
+        except (ValueError, UnicodeError):
+            return frozenset()
+    if not isinstance(data, dict) or data.get("schema") != 1 or not isinstance(data.get("forges"), dict):
+        return frozenset()
+    rows = data["forges"].get(forge, [])
+    if not isinstance(rows, list) or len(rows) > 200:
+        return frozenset()
+    return frozenset(item for item in rows
+                     if isinstance(item, str) and REPO.fullmatch(item) and item.lower() != FOUNDATION.lower())
+
+
+def grant_auto_merge(repo, forge=None):
+    """Record one new app. Seeds are not stored here and are not removed."""
+    if forge is None:
+        forge = forge_settings()[0]
+    if (forge not in {"github", "gitea"} or not isinstance(repo, str) or not REPO.fullmatch(repo)
+            or repo.lower() == FOUNDATION.lower()):
+        raise ValueError("Invalid auto-merge authorization")
+    path = auto_merge_authorization_path()
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    current = {"schema": 1, "forges": {"github": [], "gitea": []}}
+    if path.exists() or path.is_symlink():
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_size > 65536):
+            raise ValueError("Unsafe auto-merge authorization file")
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError):
+            raise ValueError("Auto-merge authorization is unreadable") from None
+        if not (isinstance(loaded, dict) and loaded.get("schema") == 1 and isinstance(loaded.get("forges"), dict)):
+            raise ValueError("Auto-merge authorization is invalid")
+        current = loaded
+    forges = current.setdefault("forges", {})
+    for name in ("github", "gitea"):
+        rows = forges.get(name, [])
+        if not isinstance(rows, list) or len(rows) > 200:
+            raise ValueError("Auto-merge authorization is invalid")
+        cleaned = []
+        for item in rows:
+            if (not isinstance(item, str) or not REPO.fullmatch(item)
+                    or item.lower() == FOUNDATION.lower()):
+                raise ValueError("Auto-merge authorization is invalid")
+            cleaned.append(item)
+        forges[name] = cleaned
+    if repo not in forges[forge]:
+        forges[forge].append(repo)
+        forges[forge].sort()
+    if len(forges[forge]) > 200:
+        raise ValueError("Auto-merge authorization is too large")
+    current["schema"] = 1
+    _write_private_json(path, current)
+    return repo
+
+
+_foundation_total = None
+
+
+def foundation_api(path):
+    """Read one foundation commit or its statuses. No other endpoint is accepted."""
+    global _foundation_total
+    _foundation_total = None
+    if not re.fullmatch(
+            r"/repos/layho/web-app-init-base-env/(?:commits/[0-9a-f]{40}/statuses(?:\?limit=50&page=[1-8])?|git/commits/[0-9a-f]{40})",
+            path):
+        raise ValueError("Unsupported foundation read")
+    provider, base = forge_settings()
+    scheme = "token " if provider == "gitea" else "Bearer "
+    request = Request(base + path, headers={
+        "Authorization": scheme + read_token(), "Accept": "application/json",
+        "User-Agent": "foundation-upgrade-scheduler"})
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    try:
+        with github_open(request, lambda outbound: opener.open(outbound, timeout=20)) as response:
+            header = response.headers.get("X-Total-Count")
+            if isinstance(header, str) and header.isdigit():
+                _foundation_total = int(header)
+            raw = response.read(1024 * 1024 + 1)
+    except HTTPError as exc:
+        raise ValueError("Foundation read HTTP " + str(exc.code)) from None
+    except (URLError, OSError, ValueError):
+        raise ValueError("Foundation read failed") from None
+    if len(raw) > 1024 * 1024:
+        raise ValueError("Oversized foundation response")
+    return json.loads(raw)
+
+
+def complete_pages(fetch, *, limit=50, max_pages=8):
+    """Return every row, or None when the response may still be truncated.
+
+    A short page is not the end: only an empty page or an equal X-Total-Count
+    finishes the list. A declared total that the rows do not match is refused.
+    A later page must identify every row by an integer id or a filename.
+    """
+    collected = []
+    seen = set()
+    total = None
+    for page in range(1, max_pages + 1):
+        body, page_total = fetch(page)
+        if not isinstance(body, list) or any(not isinstance(item, dict) for item in body):
+            return None
+        if page_total is not None:
+            if type(page_total) is not int or page_total < 0 or page_total > limit * max_pages:
+                return None
+            if total is None:
+                total = page_total
+            elif total != page_total:
+                return None
+        if not body:
+            if total is not None and len(collected) != total:
+                return None
+            break
+        identities = []
+        for item in body:
+            identifier = item.get("id")
+            filename = item.get("filename")
+            if type(identifier) is int:
+                identities.append(("id", identifier))
+            elif (isinstance(filename, str) and 0 < len(filename) <= 4096
+                    and "\n" not in filename and "\x00" not in filename):
+                identities.append(("file", filename))
+            else:
+                identities.append(None)
+        named = [item for item in identities if item is not None]
+        if len(named) != len(set(named)) or any(item in seen for item in named):
+            return None
+        if page > 1 and any(item is None for item in identities):
+            return None
+        seen.update(named)
+        collected.extend(body)
+        if total is not None and len(collected) > total:
+            return None
+        if total is not None and len(collected) == total:
+            break
+    else:
+        if total is None or len(collected) != total:
+            return None
+    if total is not None and len(collected) != total:
+        return None
+    return collected
+
+
+def latest_status(rows):
+    """Newest status row. False when several rows do not identify a newest one."""
+    if not rows:
+        return None
+    if any(type(row.get("id")) is not int for row in rows):
+        return rows[0] if len(rows) == 1 else False
+    return max(rows, key=lambda row: row["id"])
+
+
+def _status_value(row):
+    if not isinstance(row, dict):
+        return None
+    value = row.get("status")
+    if not isinstance(value, str):
+        value = row.get("state")
+    return value if isinstance(value, str) else None
+
+
+def _exact_rows(sha):
+    """Complete status list, or None when the sha or the pages cannot be proved."""
+    if not isinstance(sha, str) or not SHA.fullmatch(sha):
+        return None
+
+    def fetch(page):
+        global _foundation_total
+        _foundation_total = None
+        body = foundation_api(
+            "/repos/" + FOUNDATION + "/commits/" + sha + "/statuses?limit=50&page=" + str(page))
+        return body, _foundation_total
+
+    try:
+        return complete_pages(fetch)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def exact_candidate_state(sha):
+    """Newest exact-candidate result: success, other, absent, or unreadable."""
+    rows = _exact_rows(sha)
+    if rows is None:
+        return "unreadable"
+    exact = [row for row in rows if row.get("context") == _EXACT_CONTEXT]
+    latest = latest_status(exact)
+    if latest is False:
+        return "unreadable"
+    if not isinstance(latest, dict):
+        return "absent"
+    if _status_value(latest) != "success":
+        return "other"
+    match = _EXACT_RECEIPT.search(latest.get("description") or "")
+    if match and match.group(1) == sha:
+        return "success"
+    return "other"
+
+
+def exact_candidate_receipt(sha):
+    """True only when the newest exact-candidate row is a success for this sha."""
+    return exact_candidate_state(sha) == "success"
+
+
+def _commit_tree(commit):
+    if not isinstance(commit, dict):
+        return None
+    nested = commit.get("commit") if isinstance(commit.get("commit"), dict) else {}
+    for source in (commit, nested):
+        tree = source.get("tree")
+        if isinstance(tree, dict) and isinstance(tree.get("sha"), str) and SHA.fullmatch(tree["sha"]):
+            return tree["sha"]
+    return None
+
+
+def _commit_parents(commit):
+    rows = commit.get("parents") if isinstance(commit, dict) else None
+    if not isinstance(rows, list):
+        return []
+    parents = []
+    for item in rows[:2]:
+        sha = item.get("sha") if isinstance(item, dict) else None
+        if isinstance(sha, str) and SHA.fullmatch(sha):
+            parents.append(sha)
+    return parents
+
+
+def foundation_commit(sha):
+    if not isinstance(sha, str) or not SHA.fullmatch(sha):
+        raise ValueError("Invalid SHA")
+    commit = foundation_api("/repos/" + FOUNDATION + "/git/commits/" + sha)
+    if not isinstance(commit, dict):
+        raise ValueError("Invalid foundation commit")
+    return commit
+
+
+def preview_tip_authorized(sha):
+    """Use a parent receipt only when this tip itself has no exact-candidate row."""
+    if not isinstance(sha, str) or not SHA.fullmatch(sha):
+        return False
+    state = exact_candidate_state(sha)
+    if state == "success":
+        return True
+    if state != "absent":
+        return False
+    try:
+        tip = foundation_commit(sha)
+        tip_tree = _commit_tree(tip)
+        if tip_tree is None:
+            return False
+        for parent in _commit_parents(tip):
+            if _commit_tree(foundation_commit(parent)) == tip_tree and exact_candidate_state(parent) == "success":
+                return True
+    except (OSError, ValueError, TypeError):
+        return False
+    return False
 
 
 def github(path, *, query=None, payload=None, token=None):

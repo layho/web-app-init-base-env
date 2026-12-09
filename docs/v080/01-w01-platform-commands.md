@@ -121,3 +121,15 @@ sites because it installs root-owned launchd jobs for a new macOS application:
 
 The public HTTPS verification path uses `/usr/bin/curl` with `--noproxy '*'`
 because newly mapped Cloudflare hostnames can fail TLS through a host proxy.
+
+A newly initialized app also runs the already installed
+`upgrade_scheduler.py register --authorize-merge`. That records the repository
+in the private auto-merge authorization file. It does not merge, deploy, or
+edit the scheduler source. An older scheduler falls back to the previous
+register command only when it exits 2 and reports an unrecognized argument.
+Any other registration failure stays failed.
+
+`deploy/app-init/upgrade_runtime_auto.py` still has two external commands:
+`git clone` of one named ref, and the reviewed `install-upgrade-scheduler.py`.
+The installer arguments are built in a list. Preview is selected only after an
+exact-candidate receipt; a missing receipt does not start either command.
