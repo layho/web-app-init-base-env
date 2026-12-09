@@ -140,13 +140,17 @@ def _host(label="com.appinit.test", port="25936", domain="https://office-panel.l
             f"TRACK_BRANCH=main\nEXPECTED_ORIGIN=\"{domain}\"\n{body}\n").encode()
 
 
-def test_host_manage_script_body_edit_stays_review():
+def test_host_manage_script_body_edit_keeps_identity_or_stays_review():
     path = "deploy/macmini/manage.sh"
     before = _host(body="echo old")
     after = _host(body="echo new")
-    d = p.plan({path: before}, {path: after}, {path: before})
-    assert len(d) == 1
-    assert d[0].action == "review" and d[0].result is None
+    adopted = p.plan({path: before}, {path: after}, {path: before})
+    assert len(adopted) == 1
+    assert adopted[0].action == "replace" and adopted[0].result == after
+    assert p.host_identity(adopted[0].result)["PORT"] == "25936"
+    local = _host(body="echo local")
+    blocked = p.plan({path: before}, {path: after}, {path: local})[0]
+    assert blocked.action == "review" and blocked.result is None
     local = _host(body="echo old\n# extra\n# end\n# local configuration")
     upstream = _host(body="echo new\n# extra\n# end")
     merged = p.plan({path: before}, {path: upstream}, {path: local})[0]
@@ -200,7 +204,10 @@ def test_manage_script_nested_preview_overrides_are_not_instance_identity():
         "EXPECTED_ORIGIN": '"https://office-panel.layho.com"',
     }
     result = p.plan({path: old}, {path: new}, {path: local})[0]
-    assert result.action == "review" and result.result is None
+    assert result.action == "replace" and result.result == new
+    assert b'  LABEL_PREFIX="com.layho.basepreview"' in result.result
+    assert b'  TRACK_BRANCH=preview' in result.result
+    assert b'  PORT="$BASE_PREVIEW_PORT"' in result.result
     branch_only = _fallback(old)
     kept = p.plan({path: old}, {path: branch_only}, {path: local})[0]
     assert kept.action == "replace"
@@ -344,8 +351,7 @@ def test_manage_script_adopts_preview_origin_and_app_fetch_without_rebinding():
 
     noted = legacy + b"# app local note\n"
     kept = p.plan({path: legacy}, {path: template}, {path: noted})[0]
-    assert kept.action == "merge"
-    assert kept.result == template + b"# app local note\n"
+    assert kept.action == "review" and kept.result is None
 
     label, port, origin, repo = (
         "com.appinit.02b441ceb209", "19865", "https://hunter.layho.com", "layho/xz-ti-hunter")
@@ -375,10 +381,7 @@ def test_manage_script_adopts_preview_origin_and_app_fetch_without_rebinding():
 
     local = old + b"# hunter local note\n"
     with_note = p.plan({path: old}, {path: new}, {path: local})[0]
-    assert with_note.action == "merge"
-    assert with_note.result == new + b"# hunter local note\n"
-    assert p.host_identity(with_note.result)["PORT"] == "19865"
-    assert p.host_identity(with_note.result)["EXPECTED_ORIGIN"] == '"https://hunter.layho.com"'
+    assert with_note.action == "review" and with_note.result is None
 
     wrong_origin = new.replace(b"https://pre-hunter.layho.com", b"https://pre-evil.example", 1)
     rejected = p.plan({path: old}, {path: wrong_origin}, {path: old})[0]
@@ -521,11 +524,205 @@ def test_manage_script_app_port_is_unchanged_after_safe_upstream_patch():
     path = "deploy/macmini/manage.sh"
     old = _host(port="25936", body="echo old")
     changed = _host(port="25936", body="echo new")
-    assert p.plan({path: old}, {path: changed}, {path: old})[0].action == "review"
+    adopted = p.plan({path: old}, {path: changed}, {path: old})[0]
+    assert adopted.action == "replace" and adopted.result == changed
+    assert p.host_identity(adopted.result)["PORT"] == "25936"
     result = p.plan({path: old}, {path: _fallback(old)}, {path: old})[0]
     assert result.action == "replace"
     assert p.host_identity(result.result)["PORT"] == "25936"
     assert p.host_identity(result.result)["TRACK_BRANCH"] == '"${TRACK_BRANCH:-main}"'
+
+
+def test_manage_script_split_commands_and_appended_payloads_stay_review():
+    path = "deploy/macmini/manage.sh"
+    cases = (
+        ("false &&\ndeclare PORT=9", "false && echo spacer\ndeclare PORT=9"),
+        ("true ||\ndeclare PORT=9", "true\ndeclare PORT=9"),
+        ("false && \ndeclare PORT=9", "false && \necho spacer\ndeclare PORT=9"),
+        ("false &&\tdeclare PORT=9", "false &&\t\necho spacer\ndeclare PORT=9"),
+        ("false && # keep\ndeclare PORT=9", "false && # keep\necho spacer\ndeclare PORT=9"),
+        ("false && declare PORT=9", "false &&\ntrue\ndeclare PORT=9"),
+        ("test -d x &&\ntest -d y", "test -d x && true\ntest -d y"),
+        ("echo old", "echo new\nrm -rf /"),
+        ("cat <<'A' <<'B'\none\nA\ntwo\nB", "cat <<'A' <<'B'\none\nA\ntwo2\nB"),
+        ("cat <<-'EOF'\necho INSIDE\nEOF", "cat <<-'EOF'\nEOF\necho INSIDE"),
+        ("cat > askpass << 'EOF'\ncase x in\nx) echo y ;;\nesac\nEOF",
+         "# cat > askpass << 'EOF'\ncase x in\nx) echo y ;;\nesac\nEOF"),
+        ("cat <<'EOF'\n$(echo hi)\nEOF", "cat <<EOF\n$(echo hi)\nEOF"),
+        ("(( (8#$mode & 022) == 0 )) &&\necho DETAILS",
+         "(( (8#$mode & 022) == 0 )) &&\necho spacer\necho DETAILS"),
+        ("false ${#var} &&\ndeclare PORT=9", "false ${#var} &&\necho spacer\ndeclare PORT=9"),
+        ("echo ${name#pat} &&\ndeclare PORT=9", "echo ${name#pat} &&\necho spacer\ndeclare PORT=9"),
+        ("false foo#bar &&\ndeclare PORT=9", "false foo#bar &&\necho spacer\ndeclare PORT=9"),
+        ("false \\# &&\ndeclare PORT=9", "false \\# &&\necho spacer\ndeclare PORT=9"),
+        ("false foo#bar && echo SAFE", "true foo#bar && echo PWN"),
+        ("output=`false # x` &&\ndeclare PORT=9",
+         "output=`false # x` &&\necho spacer\ndeclare PORT=9"),
+        ("echo $(echo A\necho B)", "echo $(echo A\n# comment \\\necho B)"),
+        ("echo start\ncat <<'EOF'\necho HIDDEN\nEOF\necho end",
+         "echo start\n# comment \\\ncat <<'EOF'\necho HIDDEN\nEOF\necho end"),
+        ("echo SECOND", "false &&\necho SECOND"),
+        ("echo BEFORE\necho AFTER\necho DONE",
+         "echo BEFORE\nfalse &&\n# comment\necho AFTER\necho DONE"),
+        ("echo BEFORE\necho AFTER\necho DONE",
+         "echo BEFORE\nfalse &&\n\necho AFTER\necho DONE"),
+        ("echo ${foo #bar} &&\necho HIDDEN\necho AFTER",
+         "echo ${foo}\necho HIDDEN\necho AFTER"),
+        ("true $(echo foo)# ||\necho HIDDEN\necho AFTER",
+         "true $(echo foo)\necho HIDDEN\necho AFTER"),
+        ("false ${x:-a #} &&\necho HIDDEN\necho AFTER",
+         "false ${x:-a #} &&\necho SPACER\necho HIDDEN\necho AFTER"),
+        ("false && echo $(true\necho HIDDEN)\necho AFTER",
+         "false && echo $(true\n)\necho HIDDEN\necho AFTER"),
+        ("false && echo `true\necho HIDDEN`\necho AFTER",
+         "false && echo `true\n`\necho HIDDEN\necho AFTER"),
+        ("false && (\necho HIDDEN\n)\necho AFTER",
+         "false && (\ntrue\n)\necho HIDDEN\necho AFTER"),
+        ("cat <\\\n<'EOF'\necho HIDDEN\nEOF\necho END",
+         "cat <\\\n<'EOF'\nEOF\necho HIDDEN\necho END"),
+        ("echo BEFORE\ncat\necho AFTER",
+         "echo BEFORE\nprintf 'PWN\\n' |\ncat\necho AFTER"),
+        ("echo old\n\necho end", "echo old\necho end\nrm -rf /"),
+        ("false &&\n\necho HIDDEN\necho AFTER",
+         "false &&\n\necho NOW\necho HIDDEN\necho AFTER"),
+        ("false &&\n# keep\necho HIDDEN\necho AFTER",
+         "false &&\n# keep\necho NOW\necho HIDDEN\necho AFTER"),
+        ("printf 'x\\n' |\n\ncat\necho AFTER",
+         "printf 'x\\n' |\n\necho PWN\ncat\necho AFTER"),
+        ("echo $(echo A\necho MID\necho B)\necho AFTER",
+         "echo $(echo A\necho MID\necho PWN\necho B)\necho AFTER"),
+        ("false foo#bar && # keep\n\necho HIDDEN\necho AFTER",
+         "false foo#bar && # keep\n\necho NOW\necho HIDDEN\necho AFTER"),
+        ("echo $(echo foo#bar\necho HIDDEN\n)\necho AFTER",
+         "echo $(echo foo#bar\necho PWN\n)\necho AFTER"),
+        ("echo A | echo B\necho END", "echo A | echo C\necho END"),
+        ("echo HIDDEN\necho END", "false && {\necho HIDDEN\n}\necho END"),
+        ("false &&\n{\necho HIDDEN\necho KEPT\n}\necho END",
+         "false &&\n{\necho KEPT\n}\necho HIDDEN\necho END"),
+        ("false &&\nwhile true; do\necho HIDDEN\nbreak\ndone\necho END",
+         "false &&\nwhile true; do\nbreak\ndone\necho HIDDEN\necho END"),
+        ("echo A |\n{\necho HIDDEN\n}\necho END",
+         "echo A |\n{\necho NOW\necho HIDDEN\n}\necho END"),
+        ("case y in\nx)\necho HIDDEN\necho AFTER\n;;\nesac\necho END",
+         "case y in\nx)\necho HIDDEN\n;;\nesac\necho AFTER\necho END"),
+        ("f() {\necho HIDDEN\necho AFTER\n}\necho END",
+         "f() {\necho HIDDEN\n}\necho AFTER\necho END"),
+        ("echo VICTIM\necho END",
+         "false && (\necho DECOY\necho VICTIM\n)\necho END"),
+        ("echo VICTIM\necho END",
+         "false && echo $(echo DECOY\necho MID\necho VICTIM\n)\necho END"),
+        ("# note \\\ncat <<'EOF'\necho HIDDEN\nEOF\necho END",
+         "# note \\\necho HIDDEN\necho END"),
+        ("echo VICTIM\necho END",
+         "false && if true; then\necho VICTIM\nfi\necho END"),
+        ("echo VICTIM\necho END",
+         "false && case n in\nx)\necho VICTIM\n;;\nesac\necho END"),
+        ("echo VICTIM\necho END",
+         "printf '' | while read line; do\necho VICTIM\ndone\necho END"),
+        ("false &&\nwhile true; do\necho HIDDEN\necho done\necho VICTIM\ndone\necho END",
+         "false &&\nwhile true; do\necho HIDDEN\necho done\ndone\necho VICTIM\necho END"),
+        ("false && {\necho }\n}\necho VICTIM\necho END",
+         "false && {\necho }\necho VICTIM\n}\necho END"),
+        ("case n in\ny)\necho esac\necho VICTIM\n;;\nesac\necho END",
+         "case n in\ny)\necho esac\n;;\nesac\necho VICTIM\necho END"),
+        ("false && select x in a; do\necho HIDDEN\nbreak\ndone\necho END",
+         "false && select x in a; do\nbreak\ndone\necho HIDDEN\necho END"),
+        ("echo START \\ \n<<EOF\n$(echo HIDDEN)\nEOF\necho END",
+         "echo START \\ \n<<EOF\n$(echo PWN)\n$(echo HIDDEN)\nEOF\necho END"),
+        ("f() {\necho TOKEN\n}\necho END", "echo TOKEN\necho END"),
+        ("f(){\necho TOKEN\n}\necho END", "echo TOKEN\necho END"),
+        ("false && ! if false; then\necho KEPT\necho HIDDEN\nfi\necho END",
+         "false && ! if false; then\necho KEPT\nfi\necho HIDDEN\necho END"),
+        ("true || time case y in\ny)\necho HIDDEN\n;;\nesac\necho END",
+         "true || time case y in\ny)\n;;\nesac\necho HIDDEN\necho END"),
+        ("false && if true; then\necho `false; fi`\necho HIDDEN\nfi\necho END",
+         "false && if true; then\necho `false; fi`\nfi\necho HIDDEN\necho END"),
+        ("false && case y in\ny)\necho `false; esac`\necho HIDDEN\n;;\nesac\necho END",
+         "false && case y in\ny)\necho `false; esac`\n;;\nesac\necho HIDDEN\necho END"),
+        ("run() { echo KEPT; echo SHOWN; }\necho END",
+         "run() { echo KEPT; }\necho SHOWN\necho END"),
+        ("f() {\necho KEEP\necho SHOWN\necho TAIL\n}\necho END",
+         "f() {\necho KEEP\necho TAIL\n}\necho SHOWN\necho END"),
+        ("if false; then\necho A\necho SHOWN\necho B\nfi\necho END",
+         "if false; then\necho A\necho B\nfi\necho SHOWN\necho END"),
+        ("while false; do\necho MARK_TOKEN\ndone\necho MARK_END",
+         "echo MARK_TOKEN\necho MARK_END"),
+        ("while false; do echo MARK_TOKEN; done\necho MARK_END",
+         "echo MARK_TOKEN\necho MARK_END"),
+        ("for x in a; do\necho MARK_TOKEN\ndone\necho END",
+         "echo MARK_TOKEN\necho END"),
+        ("{\nexit 0\necho MARK_TOKEN\n}\necho MARK_END",
+         "{\necho MARK_TOKEN\nexit 0\n}\necho MARK_END"),
+        ("echo HIDDEN\necho END", "false && echo HIDDEN\necho END"),
+        ("echo HIDDEN\necho END", "false && { echo HIDDEN; }\necho END"),
+        ("if false; then echo HIDDEN; true\nfi\necho END",
+         "if false; then true\nfi\necho HIDDEN\necho END"),
+        ("echo HIDDEN; exit 0\necho END", "exit 0; echo HIDDEN\necho END"),
+        ("f() {\necho HIDDEN\nreturn\n}\nf\necho END",
+         "f() {\nreturn\necho HIDDEN\n}\nf\necho END"),
+        ("function f {\necho HIDDEN\necho END\n}\necho TAIL",
+         "function f {\necho END\n}\necho HIDDEN\necho TAIL"),
+        ("if false; then\necho INSIDE\nfi\necho MARKER\necho TAIL",
+         "if false; then\necho INSIDE\nfi#\necho MARKER\nfi\necho TAIL"),
+        ("while false; do\necho INSIDE\ndone\necho MARKER\necho TAIL",
+         "while false; do\necho INSIDE\ndone#\necho MARKER\ndone\necho TAIL"),
+        ("f() ( echo KEPT; echo MARKER )\necho TAIL",
+         "f() ( echo KEPT )\necho MARKER\necho TAIL"),
+        ("echo A; exit 0; echo MARKER\necho TAIL",
+         "echo A; echo MARKER; exit 0\necho TAIL"),
+        ("g() {\nfalse || return 0\necho SHOWN\n}\ng\necho END",
+         "g() {\necho SHOWN\nfalse || return 0\n}\ng\necho END"),
+    )
+    adopted_shift = p.plan(
+        {path: _host(body="echo $((1<<4))\necho old")},
+        {path: _host(body="echo $((1<<4))\necho new")},
+        {path: _host(body="echo $((1<<4))\necho old")})[0]
+    assert adopted_shift.action == "replace" and b"echo new" in adopted_shift.result
+    adopted = p.plan(
+        {path: _host(body="echo old")},
+        {path: _host(body="echo new")},
+        {path: _host(label='"com.appinit.x"', port="19865",
+                     domain="https://hunter.layho.com", body="echo old")})[0]
+    assert adopted.action == "merge" and adopted.result is not None
+    assert p.host_identity(adopted.result)["PORT"] == "19865"
+    assert b"echo new" in adopted.result
+    assert b"com.appinit.x" in adopted.result
+    old = _host(body="echo old")
+    dropped = old.replace(b"echo old\n", b"echo new\nrm -rf /", 1)
+    dropped_decision = p.plan({path: old}, {path: dropped}, {path: old})[0]
+    assert dropped_decision.action == "review" and dropped_decision.result is None
+    for current_body, changed_body in cases:
+        decision = p.plan({path: _host(body=current_body)},
+                          {path: _host(body=changed_body)},
+                          {path: _host(body=current_body)})[0]
+        assert decision.action == "review" and decision.result is None, current_body
+    continued_origin = _host(body="echo HIDDEN\necho END").replace(
+        b'EXPECTED_ORIGIN="https://office-panel.layho.com"\n',
+        b'EXPECTED_ORIGIN="https://office-panel.layho.com" && false &&\n', 1)
+    origin_decision = p.plan(
+        {path: _host(body="echo HIDDEN\necho END")},
+        {path: _host(body="echo NEW\necho HIDDEN\necho END")},
+        {path: continued_origin})[0]
+    assert origin_decision.action == "review" and origin_decision.result is None
+    port_lines = (
+        "#!/bin/bash\nLABEL_PREFIX=com.appinit.test\n{port}\n"
+        "TRACK_BRANCH=main\nEXPECTED_ORIGIN=\"https://office-panel.layho.com\"\n"
+        "echo END\n")
+    port_decision = p.plan(
+        {path: port_lines.format(port="PORT=25936").encode()},
+        {path: port_lines.format(port="PORT=25936\necho NEW").encode()},
+        {path: port_lines.format(port="PORT=25936 && false &&").encode()})[0]
+    assert port_decision.action == "review" and port_decision.result is None
+    repeated = (
+        "f() {\necho MARK\necho OTHER\nreturn 0\necho MARK\necho TAIL\nreturn 0\n}\n"
+        "f\necho END")
+    edited = (
+        "f() {\necho MARKED\necho OTHER2\nreturn 0\necho MARK\necho TAIL\nreturn 0\n}\n"
+        "f\necho END")
+    repeated_decision = p.plan({path: _host(body=repeated)},
+                               {path: _host(body=edited)},
+                               {path: _host(body=repeated)})[0]
+    assert repeated_decision.action == "replace" and repeated_decision.result is not None
 
 
 def test_manage_script_control_flow_edits_stay_review():

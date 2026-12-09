@@ -177,196 +177,1077 @@ def _physical_lines(content):
     return text.split("\n")
 
 
-_OLD_ORIGIN_CHECK = '  test "$APP_PUBLIC_ORIGIN" = "$EXPECTED_ORIGIN" || { log \'Wrong origin\'; exit 1; }'
-_NEW_ORIGIN_CHECK = '  test "$APP_PUBLIC_ORIGIN" = "$expected_origin" || { log \'Wrong origin\'; exit 1; }'
-_FEEDBACK_PREVIEW = (
-    '    if test "${TRACK_BRANCH:-main}" = preview; then',
-    "      export APP_PREVIEW_FEEDBACK=1",
-    "    fi",
-)
-_OLD_APP_FETCH = (
-    "  # Preview auto-deploy accepts the canonical GitHub remote or the one loopback",
-    "  # foundation repository. The display host and the contract fixture stay rejected.",
-    '  if test "${TRACK_BRANCH:-}" = preview; then',
-    '    case "$origin" in',
-    "      git@github.com:layho/web-app-init-base-env.git|https://github.com/layho/web-app-init-base-env.git|http://127.0.0.1:3000/layho/web-app-init-base-env.git) ;;",
-    "      *)",
-    "        UPDATE_DETAIL=repository_access",
-    "        log 'Preview origin is not the canonical repository'",
-    "        return 1",
-    "        ;;",
-    "    esac",
-    "  fi",
-)
-_APP_REPO_PREFIX = '  local app_repo="'
-_APP_REPO_SUFFIX = '" app_base="${APP_FORGE_BASE_URL:-}"'
-_REPO_VALUE = re.compile(
-    r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
-_ORIGIN_HOST = re.compile(
-    r'EXPECTED_ORIGIN="https://((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})"\Z')
-
-
-def _replace_span(lines, old, new):
-    """Replace one exact contiguous span. Leave the list unchanged when absent."""
-    if not old:
-        return lines
-    width = len(old)
-    found = None
-    for index in range(len(lines) - width + 1):
-        if tuple(lines[index:index + width]) != old:
-            continue
-        if found is not None:
-            return None
-        found = index
-    if found is None:
-        return lines
-    return lines[:found] + list(new) + lines[found + width:]
-
-
-def _origin_host(lines):
-    found = None
-    for line in lines:
-        match = _ORIGIN_HOST.fullmatch(line)
-        if match is None:
-            continue
-        if found is not None:
-            return None
-        found = match.group(1)
-    return found
-
-
-def _rendered_app_repo(lines):
-    found = None
-    for line in lines:
-        if not (line.startswith(_APP_REPO_PREFIX) and line.endswith(_APP_REPO_SUFFIX)):
-            continue
-        if found is not None:
-            return None
-        found = line[len(_APP_REPO_PREFIX):-len(_APP_REPO_SUFFIX)]
-    if found is None or _REPO_VALUE.fullmatch(found) is None:
+def _replace_exact_line(content, source, target):
+    """Replace one physical assignment line. A repeated line is not identity."""
+    if source == target:
+        return content
+    if not isinstance(content, (bytes, bytearray)):
         return None
-    return found
+    try:
+        text = content.decode("utf-8")
+    except UnicodeError:
+        return None
+    needle = source + "\n"
+    if text.count(needle) != 1:
+        return None
+    return text.replace(needle, target + "\n", 1).encode("utf-8")
 
 
-def _preview_port_block(host):
-    return [
-        'if test -n "${APP_INIT_PORT:-}"; then',
-        '  test "${TRACK_BRANCH:-main}" = preview && test "${APP_BASE_PREVIEW:-0}" != 1 &&',
-        '    [[ "$APP_INIT_PORT" =~ ^[0-9]{5}$ ]] &&',
-        '    test "$APP_INIT_PORT" -ge 18000 && test "$APP_INIT_PORT" -lt 29000 || {',
-        "      echo 'Unsafe application Preview port' >&2",
-        "      exit 2",
-        "    }",
-        '  PORT="$APP_INIT_PORT"',
-        '  LABEL_PREFIX="$LABEL_PREFIX.preview"',
-        "fi",
-        'expected_origin="$EXPECTED_ORIGIN"',
-        'if test "$TRACK_BRANCH" = preview && test "${APP_BASE_PREVIEW:-0}" != 1; then',
-        f'  expected_origin="https://pre-{host}"',
-        "fi",
-    ]
+def _with_template_identity(content, source_lines, template_lines):
+    """Put the template label, port, and origin back onto one rendered script."""
+    rendered = content
+    for key in ("LABEL_PREFIX", "PORT", "EXPECTED_ORIGIN"):
+        rendered = _replace_exact_line(rendered, source_lines[key], template_lines[key])
+        if rendered is None:
+            return None
+    return rendered
 
 
-def _app_fetch_block(repo):
-    return [
-        "  # Generated apps use their own repository and existing path-scoped credentials.",
-        f'  local app_repo="{repo}" app_base="${{APP_FORGE_BASE_URL:-}}"',
-        '  if test "${TRACK_BRANCH:-}" = preview && test "${APP_BASE_PREVIEW:-0}" != 1; then',
-        '    case "${APP_FORGE_PROVIDER:-github}" in',
-        "      gitea)",
-        '        if [[ ! "$app_base" =~ ^http://127[.]0[.]0[.]1:[0-9]{1,5}/api/v1$ ]] ||',
-        '           test "$origin" != "${app_base%/api/v1}/$app_repo.git"; then',
-        "          UPDATE_DETAIL=repository_access",
-        "          log 'Application Preview origin mismatch'",
-        "          return 1",
-        "        fi",
-        "        transport+=(-c http.proxy= -c http.followRedirects=false -c credential.useHttpPath=true)",
-        "        bypass='localhost,127.0.0.1,::1'",
-        "        ;;",
-        "      github)",
-        '        if test "$origin" != "https://github.com/$app_repo.git" &&',
-        '           test "$origin" != "git@github.com:$app_repo.git"; then',
-        "          UPDATE_DETAIL=repository_access",
-        "          log 'Application Preview origin mismatch'",
-        "          return 1",
-        "        fi",
-        "        ;;",
-        "      *) UPDATE_DETAIL=repository_access; return 1 ;;",
-        "    esac",
-        '  elif test "${TRACK_BRANCH:-}" = preview; then',
-        '    case "$origin" in',
-        "      git@github.com:layho/web-app-init-base-env.git|https://github.com/layho/web-app-init-base-env.git|http://127.0.0.1:3000/layho/web-app-init-base-env.git) ;;",
-        "      *)",
-        "        UPDATE_DETAIL=repository_access",
-        "        log 'Preview origin is not the canonical repository'",
-        "        return 1",
-        "        ;;",
-        "    esac",
-        "  fi",
-    ]
+_SIMPLE_HEREDOC = re.compile(
+    r"<<\s*(?:'([^'\n]*)'|\"([^\"\n]*)\"|([A-Za-z0-9_]+))\s*$")
 
 
-def _upgrade_known_host(lines, result_lines):
-    """Apply only the reviewed manage.sh upgrades. None means the shape is unsafe.
+_WORD_BREAK = set(" \t;|&(")
 
-    The application label, port, and origin lines are not rewritten here.
-    A generated app may gain the preview port block, the derived preview
-    origin, the app-repository fetch check, and may drop the retired preview
-    feedback export. Anything else stays review.
+
+def _line_scan(line):
+    """Find a real comment, or a hash Bash would not treat as one.
+
+    An unescaped hash starts a comment only at the beginning of a word.
+    Any other hash, and a hash after a backtick, can hide an operator.
     """
-    host = _origin_host(lines)
-    if host is None or _origin_host(result_lines) != host:
+    quote = None
+    saw_backtick = False
+    index = 0
+    length = len(line)
+    while index < length:
+        char = line[index]
+        if quote:
+            if char == "\\" and quote == '"':
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char == "\\":
+            index += 2
+            continue
+        if char in ("'", '"'):
+            quote = char
+            index += 1
+            continue
+        if char == "`":
+            saw_backtick = True
+            index += 1
+            continue
+        if char == "$" and index + 1 < length and line[index + 1] == "{":
+            depth = 1
+            index += 2
+            while index < length and depth:
+                inner = line[index]
+                if inner == "\\":
+                    index += 2
+                    continue
+                if inner in ("'", '"'):
+                    closing = inner
+                    index += 1
+                    while index < length and line[index] != closing:
+                        if line[index] == "\\" and closing == '"':
+                            index += 2
+                            continue
+                        index += 1
+                    if index >= length:
+                        return "open", None
+                    index += 1
+                    continue
+                if inner in ("&", "|"):
+                    return "ambiguous", None
+                if inner == "#":
+                    index += 1
+                    continue
+                if inner == "$" and index + 1 < length and line[index + 1] == "{":
+                    depth += 1
+                    index += 2
+                    continue
+                if inner == "}":
+                    depth -= 1
+                index += 1
+            if depth:
+                return "open", None
+            continue
+        if char == "#":
+            previous = line[index - 1] if index else ""
+            if saw_backtick:
+                return "ambiguous", None
+            if not (index == 0 or previous in _WORD_BREAK):
+                index += 1
+                continue
+            return "comment", index
+        index += 1
+    if quote:
+        return "open", None
+    return "code", None
+
+
+def _unquoted_code(line):
+    """Line text outside quotes, before a real comment. None if ambiguous."""
+    text = line.rstrip(" \t\r")
+    kind, index = _line_scan(text)
+    if kind in ("ambiguous", "open"):
         return None
-    repo = _rendered_app_repo(result_lines)
-    if repo is None:
-        repo = _rendered_app_repo(lines)
-    upgraded = list(lines)
-    fallback = "TRACK_BRANCH=" + _FALLBACK_BRANCH
-    if fallback in result_lines:
-        upgraded = _replace_span(upgraded, ("TRACK_BRANCH=" + _DEFAULT_BRANCH,), (fallback,))
-        if upgraded is None:
-            return None
-    block = tuple(_preview_port_block(host))
-    if block in _windows(result_lines, len(block)) and block not in _windows(upgraded, len(block)):
-        agent = 'AGENT_DIR="$HOME/Library/LaunchAgents"'
-        indexes = [index for index, line in enumerate(upgraded) if line == agent]
-        if len(indexes) != 1:
-            return None
-        at = indexes[0]
-        upgraded = upgraded[:at] + list(block) + upgraded[at:]
-    if _NEW_ORIGIN_CHECK in result_lines:
-        upgraded = _replace_span(upgraded, (_OLD_ORIGIN_CHECK,), (_NEW_ORIGIN_CHECK,))
-        if upgraded is None:
-            return None
-    if _FEEDBACK_PREVIEW not in _windows(result_lines, len(_FEEDBACK_PREVIEW)):
-        upgraded = _replace_span(upgraded, _FEEDBACK_PREVIEW, ())
-        if upgraded is None:
-            return None
-    if repo is not None and tuple(_app_fetch_block(repo)) in _windows(result_lines, len(_app_fetch_block(repo))):
-        upgraded = _replace_span(upgraded, _OLD_APP_FETCH, tuple(_app_fetch_block(repo)))
-        if upgraded is None:
-            return None
-    return upgraded
+    if kind == "comment":
+        text = text[:index]
+    return text.rstrip()
 
 
-def _windows(lines, width):
-    return {tuple(lines[index:index + width]) for index in range(len(lines) - width + 1)}
+def _continues_command(line):
+    """True when this physical line does not finish its command.
+
+    A trailing backslash still joins the next physical line when it sits
+    inside a comment. Bash keeps that join inside ``$(...)`` and backticks.
+    """
+    raw = line.rstrip(" \t\r")
+    if (len(raw) - len(raw.rstrip("\\"))) % 2 == 1:
+        return True
+    code = _unquoted_code(line)
+    if code is None:
+        return True
+    if code.endswith(("&&", "||")) or code.endswith("|"):
+        return True
+    return _group_stays_open(code)
+
+
+def _feed_groups(code, stack, quote=None):
+    """Update an open-group stack. Return a quote that stays open.
+
+    Command substitution still starts inside double quotes.
+    """
+    index = 0
+    length = len(code)
+    while index < length:
+        char = code[index]
+        if quote == "'":
+            if char == "'":
+                quote = None
+            index += 1
+            continue
+        if quote == '"':
+            if char == "\\":
+                index += 2
+                continue
+            if char == '"':
+                quote = None
+                index += 1
+                continue
+            if char == "$" and index + 1 < length and code[index + 1] == "(":
+                stack.append("$")
+                index += 2
+                continue
+            if char == "`":
+                if stack and stack[-1] == "`":
+                    stack.pop()
+                else:
+                    stack.append("`")
+                index += 1
+                continue
+            if char == ")" and stack and stack[-1] == "$":
+                stack.pop()
+                index += 1
+                continue
+            index += 1
+            continue
+        if char == "\\":
+            index += 2
+            continue
+        if char in ("'", '"'):
+            quote = char
+            index += 1
+            continue
+        if char == "`":
+            if stack and stack[-1] == "`":
+                stack.pop()
+            else:
+                stack.append("`")
+            index += 1
+            continue
+        if char == "$" and index + 1 < length and code[index + 1] == "(":
+            stack.append("$")
+            index += 2
+            continue
+        if char == "(":
+            stack.append("(")
+            index += 1
+            continue
+        if char == ")" and stack and stack[-1] in ("(", "$"):
+            stack.pop()
+            index += 1
+            continue
+        index += 1
+    return quote
+
+
+def _group_stays_open(code):
+    """True when ``$(``, a backtick, or ``(`` is still open after this text."""
+    stack = []
+    return _feed_groups(code, stack) is not None or bool(stack)
+
+
+def _line_ends_join(text):
+    """True for a trailing &&, ||, or a single |."""
+    if text.endswith(("&&", "||")):
+        return True
+    return text.endswith("|")
+
+
+def _shell_structure(code):
+    """Command-position case, list, operator-rhs, and brace deltas.
+
+    ``echo done``, ``echo }``, and words inside ``$(...)``, backticks, or
+    ``${...}`` are not the reserved word that closes an outer compound.
+    ``!`` and ``time`` leave the next word in command position. An ``if``
+    after ``&&`` / ``||`` / ``|`` is. An ``if`` before that operator is only
+    a condition.
+    """
+    case_net = list_kw = rhs = brace = 0
+    index = 0
+    length = len(code)
+    quote = None
+    command = True
+    after_op = False
+    after_function = False
+    frames = []
+    while index < length:
+        char = code[index]
+        if quote:
+            if char == "\\" and quote == '"':
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char == "\\":
+            index += 2
+            command = False
+            after_op = False
+            continue
+        if char in ("'", '"'):
+            quote = char
+            command = False
+            after_op = False
+            index += 1
+            continue
+        if char in " \t":
+            index += 1
+            continue
+        if char == "#" and (index == 0 or code[index - 1] in _WORD_BREAK):
+            break
+        if char == "$" and index + 1 < length and code[index + 1] == "{":
+            depth = 1
+            index += 2
+            while index < length and depth:
+                if code[index] == "\\":
+                    index += 2
+                    continue
+                if code[index] == "{":
+                    depth += 1
+                elif code[index] == "}":
+                    depth -= 1
+                index += 1
+            command = False
+            after_op = False
+            continue
+        if char == ";" or (char == "&" and not code.startswith("&&", index)):
+            command = True
+            after_op = False
+            index += 1
+            continue
+        if not frames and (code.startswith(("&&", "||"), index) or char == "|"):
+            command = True
+            after_op = True
+            index += 2 if code.startswith(("&&", "||"), index) else 1
+            continue
+        if (char == "!" and not frames and command
+                and (index + 1 >= length or code[index + 1] in " \t;|&")):
+            index += 1
+            continue
+        if char == "`":
+            if frames and frames[-1] == "b":
+                frames.pop()
+            else:
+                frames.append("b")
+            index += 1
+            continue
+        if char == "(":
+            frames.append("p")
+            command = True
+            after_op = False
+            index += 1
+            continue
+        if char == ")":
+            if frames and frames[-1] == "p":
+                frames.pop()
+            command = True
+            index += 1
+            continue
+        if char in "{}":
+            if not frames and command:
+                brace += 1 if char == "{" else -1
+                if char == "{" and after_op:
+                    rhs += 1
+                elif char == "}" and rhs > 0:
+                    rhs -= 1
+            command = True
+            after_op = False
+            index += 1
+            continue
+        if char.isalpha() or char == "_":
+            end = index + 1
+            while end < length and (code[end].isalnum() or code[end] == "_"):
+                end += 1
+            word = code[index:end]
+            delimited = end >= length or code[end] in " \t;|&"
+            if not frames and after_function and delimited:
+                after_function = False
+                index = end
+                continue
+            after_function = False
+            if not frames and command and delimited and word in {"time", "function"}:
+                after_function = word == "function"
+                index = end
+                continue
+            if not frames and command and delimited:
+                if word == "case":
+                    case_net += 1
+                elif word == "esac":
+                    case_net -= 1
+                elif word in {"if", "while", "for", "until", "select"}:
+                    list_kw += 1
+                    if after_op:
+                        rhs += 1
+                elif word in {"fi", "done"}:
+                    list_kw -= 1
+                    if rhs > 0:
+                        rhs -= 1
+            command = False
+            after_op = False
+            index = end
+            continue
+        command = False
+        after_op = False
+        index += 1
+    return case_net, list_kw, rhs, brace
+
+
+def _join_open_before(lines, index):
+    """True when a command before index is still open.
+
+    A blank line or a comment does not finish an ``&&`` / ``||`` / ``|`` list,
+    an unclosed ``$(``, backtick, or ``(``, a ``case``, or a compound command
+    that belongs to that list. A function body on its own does not.
+    """
+    stack = []
+    quote = None
+    operator = False
+    case_depth = 0
+    list_depth = 0
+    for line in lines[:index]:
+        raw = line.rstrip(" \t\r")
+        slash = (len(raw) - len(raw.rstrip("\\"))) % 2 == 1
+        if quote is not None:
+            quote = _feed_groups(line, stack, quote)
+            if quote is not None or stack or slash or case_depth or list_depth:
+                operator = True
+            continue
+        code = _unquoted_code(line)
+        if code is None:
+            quote = _feed_groups(line, stack, None)
+            if slash or _line_ends_join(raw) or stack or quote is not None or case_depth or list_depth:
+                operator = True
+            else:
+                operator = False
+            continue
+        if code == "":
+            if case_depth or list_depth:
+                operator = True
+            continue
+        case_net, list_kw, rhs, brace_delta = _shell_structure(code)
+        case_depth = max(0, case_depth + case_net)
+        # "if cond || cond; then" is a condition. "false && if" is a list body.
+        pending = operator or list_depth > 0
+        if pending:
+            list_depth = max(0, list_depth + list_kw + brace_delta)
+        else:
+            list_depth = max(0, list_depth + rhs)
+        quote = _feed_groups(code, stack, None)
+        if quote is not None or slash or _line_ends_join(code) or stack or case_depth or list_depth:
+            operator = True
+        else:
+            operator = False
+    return operator or bool(stack) or quote is not None or case_depth > 0 or list_depth > 0
+
+
+def _operator_suffix(line):
+    """Raw text from the first unquoted && or ||. True when the line is ambiguous."""
+    kind, cut = _line_scan(line)
+    if kind in ("ambiguous", "open"):
+        return True
+    if kind == "comment":
+        line = line[:cut]
+    quote = None
+    index = 0
+    length = len(line)
+    while index < length:
+        char = line[index]
+        if quote:
+            if char == "\\" and quote == '"':
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char == "\\":
+            index += 2
+            continue
+        if char in ("'", '"'):
+            quote = char
+            index += 1
+            continue
+        if char == "#":
+            return True
+        if line.startswith(("&&", "||"), index) or line.startswith("|", index):
+            return line[index:].rstrip(" \t\r")
+        index += 1
+    if quote:
+        return True
+    return None
+
+
+def _heredoc_operator_count(line):
+    """Count real here-document openers, not shifts, quotes, or comments."""
+    kind, cut = _line_scan(line)
+    if kind in ("ambiguous", "open"):
+        return 2 if "<<" in line else 0
+    text = line[:cut] if kind == "comment" else line
+    count = 0
+    quote = None
+    arith = 0
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if quote:
+            if char == "\\" and quote == '"':
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char == "\\":
+            index += 2
+            continue
+        if char in ("'", '"'):
+            quote = char
+            index += 1
+            continue
+        if arith:
+            if text.startswith("))", index):
+                arith -= 1
+                index += 2
+                continue
+            if text.startswith("$((", index):
+                arith += 1
+                index += 3
+                continue
+            index += 1
+            continue
+        if text.startswith("$((", index):
+            arith += 1
+            index += 3
+            continue
+        if text.startswith("<<<", index):
+            index += 3
+            continue
+        if text.startswith("<<", index):
+            count += 1
+            index += 2
+            continue
+        index += 1
+    return count
+
+
+def _heredoc_signature(lines):
+    """Start line, quoting, and body of each here-document. None if ambiguous."""
+    signature = []
+    index = 0
+    while index < len(lines):
+        count = _heredoc_operator_count(lines[index])
+        if count == 0:
+            index += 1
+            continue
+        if count != 1 or "<<-" in lines[index]:
+            return None
+        match = _SIMPLE_HEREDOC.search(lines[index])
+        if match is None:
+            return None
+        delimiter = next(group for group in match.groups() if group is not None)
+        quote = "'" if match.group(1) is not None else '"' if match.group(2) is not None else ""
+        start = lines[index]
+        index += 1
+        body = []
+        while index < len(lines) and lines[index] != delimiter:
+            body.append(lines[index])
+            index += 1
+        if index >= len(lines):
+            return None
+        signature.append((start, quote, delimiter, tuple(body)))
+        index += 1
+    return tuple(signature)
+
+
+def _backslash_joins(line):
+    """A final odd backslash joins the next physical line.
+
+    A backslash before a blank only escapes that blank, and a comment
+    backslash does not continue. Treating either as a join hides ``<<``.
+    """
+    raw = line.rstrip("\r")
+    if not raw.endswith("\\") or (len(raw) - len(raw.rstrip("\\"))) % 2 == 0:
+        return False
+    kind, index = _line_scan(raw)
+    if kind == "comment" and isinstance(index, int) and index <= len(raw.rstrip("\\")):
+        return False
+    return True
+
+
+def _logical_lines(lines):
+    """Join a real trailing backslash so a split here-document opener is visible."""
+    logical = []
+    pending = None
+    for line in lines:
+        text = line if pending is None else pending + line
+        if _backslash_joins(line):
+            pending = text[:-1]
+            continue
+        logical.append(text)
+        pending = None
+    if pending is not None:
+        return None
+    return logical
+
+
+def _span_ends_open(span):
+    """True when this hunk still has a list, group, or brace open at the end.
+
+    The closer may be a later hunk. An unchanged command between them would
+    then run inside the new group.
+    """
+    stack = []
+    quote = None
+    operator = False
+    brace = 0
+    case_depth = 0
+    compound = 0
+    for line in span:
+        raw = line.rstrip(" \t\r")
+        slash = (len(raw) - len(raw.rstrip("\\"))) % 2 == 1
+        if quote is not None:
+            quote = _feed_groups(line, stack, quote)
+            operator = True
+            continue
+        code = _unquoted_code(line)
+        if code is None:
+            return True
+        if code == "":
+            continue
+        case_net, list_kw, rhs, brace_delta = _shell_structure(code)
+        case_depth = max(0, case_depth + case_net)
+        quote = _feed_groups(code, stack, None)
+        brace += brace_delta
+        if operator or compound:
+            compound = max(0, compound + list_kw + brace_delta)
+        else:
+            compound = max(0, compound + rhs)
+        if (quote is not None or slash or _line_ends_join(code) or stack or brace
+                or case_depth or compound):
+            operator = True
+        else:
+            operator = False
+    return (operator or bool(stack) or quote is not None or brace != 0
+            or case_depth > 0 or compound > 0)
+
+
+def _trailing_join(span):
+    """True when blanks or comments still leave a join onto the next command."""
+    for line in reversed(span):
+        code = _unquoted_code(line)
+        if code is None:
+            return True
+        if code == "":
+            continue
+        return _continues_command(line)
+    return False
+
+
+def _no_trailing_payload(old_lines, new_lines):
+    """Reject a non-empty line placed after the old file's last command."""
+    import difflib
+    last_real = max((index for index, line in enumerate(old_lines) if line != ""), default=-1)
+    if last_real < 0:
+        return all(line == "" for line in new_lines)
+    mapped = None
+    matcher = difflib.SequenceMatcher(a=old_lines, b=new_lines, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if not (i1 <= last_real < i2):
+            continue
+        if tag == "equal":
+            mapped = j1 + (last_real - i1)
+        elif tag == "replace":
+            mapped = j1 + (last_real - i1)
+            if mapped >= j2 or any(line != "" for line in new_lines[mapped + 1:j2]):
+                return False
+        else:
+            return False
+        break
+    if mapped is None:
+        return False
+    return all(line == "" for line in new_lines[mapped + 1:])
+
+
+def _command_segments(text):
+    """Split on a command-ending semicolon. Quotes stay in one segment."""
+    parts = []
+    buf = []
+    quote = None
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == quote:
+                quote = None
+            buf.append(char)
+            index += 1
+            continue
+        if char in "'\"":
+            quote = char
+            buf.append(char)
+            index += 1
+            continue
+        if char == "\\" and index + 1 < len(text):
+            buf.append(char)
+            buf.append(text[index + 1])
+            index += 2
+            continue
+        if char == ";":
+            piece = "".join(buf).strip()
+            if piece:
+                parts.append(piece)
+            buf = []
+            index += 1
+            continue
+        buf.append(char)
+        index += 1
+    piece = "".join(buf).strip()
+    if piece:
+        parts.append(piece)
+    return parts
+
+
+def _inner_command_rows(code, base):
+    """Commands after ``then`` or ``do`` on this line sit one level deeper."""
+    rows = []
+    depth = base
+    for segment in _command_segments(code):
+        body = segment
+        if body == "then" or body.startswith("then "):
+            depth += 1
+            body = body[4:].strip()
+        elif body == "do" or body.startswith("do "):
+            depth += 1
+            body = body[2:].strip()
+        if body and depth != base:
+            rows.append((depth, body))
+        head = body.split()[:1]
+        if head in (["fi"], ["done"], ["esac"]):
+            depth = max(base, depth - 1)
+    return rows
+
+
+def _depth_rows(lines):
+    """Depth before each real command. Quotes and here-documents are not shell.
+
+    The number is brace depth plus ``if`` / loop / ``case`` depth. A command
+    that moves to a smaller number runs outside the group that used to skip it.
+    """
+    brace = compound = 0
+    quote = None
+    stack = []
+    rows = []
+    pending = None
+    for line in lines:
+        if pending is not None:
+            if line == pending:
+                pending = None
+            continue
+        if quote is not None:
+            quote = _feed_groups(line, stack, quote)
+            continue
+        code = _unquoted_code(line)
+        if code is None:
+            quote = _feed_groups(line, stack, None)
+            continue
+        if code:
+            base = brace + compound
+            rows.append((base, line.strip()))
+            rows.extend(_inner_command_rows(code, base))
+            case_net, list_kw, _rhs, brace_delta = _shell_structure(code)
+            brace = max(0, brace + brace_delta)
+            compound = max(0, compound + list_kw + case_net)
+        count = _heredoc_operator_count(line)
+        if count == 1 and "<<-" not in line:
+            match = _SIMPLE_HEREDOC.search(line)
+            if match is not None:
+                pending = next(group for group in match.groups() if group is not None)
+        quote = _feed_groups(code, stack, None)
+    return rows
+
+
+def _moved_out_of_compound(old_lines, new_lines):
+    """True when the same command sits at a different compound depth.
+
+    Shallower means it now runs outside the group that used to skip it.
+    Deeper means a closer such as ``fi`` was replaced by an ordinary word
+    and the command now sits inside the group.
+    """
+    from collections import Counter
+    skip = {"fi", "done", "esac", "else", "then", "do", "{", "}"}
+    old_rows = Counter((depth, text) for depth, text in _depth_rows(old_lines)
+                       if text and text not in skip)
+    new_rows = Counter((depth, text) for depth, text in _depth_rows(new_lines)
+                       if text and text not in skip)
+    for text in {item for _depth, item in old_rows}:
+        old_depths = Counter(depth for (depth, item), count in old_rows.items() if item == text
+                             for _copy in range(count))
+        new_depths = Counter(depth for (depth, item), count in new_rows.items() if item == text
+                             for _copy in range(count))
+        for depth in list(old_depths):
+            matched = min(old_depths[depth], new_depths[depth])
+            old_depths[depth] -= matched
+            new_depths[depth] -= matched
+        leftover_old = [depth for depth, count in old_depths.items() if count]
+        leftover_new = [depth for depth, count in new_depths.items() if count]
+        if leftover_old and leftover_new:
+            return True
+    return False
+
+
+def _closed_compound_text(line):
+    """Body of a compound that opens and closes on this line. None if it stays open."""
+    code = _unquoted_code(line)
+    if code is None:
+        return None
+    if code == "":
+        return ()
+
+    def depth(prefix):
+        if not prefix:
+            return 0
+        case_net, list_kw, _rhs, brace = _shell_structure(prefix)
+        paren = 0
+        for index, char in enumerate(prefix):
+            if char == "(" and not (index and prefix[index - 1] == "$"):
+                paren += 1
+            elif char == ")" and paren:
+                paren -= 1
+        return max(0, brace) + max(0, list_kw) + max(0, case_net) + paren
+
+    if depth(code) != 0:
+        return None
+    parts = []
+    start = None
+    for index in range(1, len(code) + 1):
+        current = depth(code[:index])
+        if current > 0 and start is None:
+            start = index - 1
+        elif current == 0 and start is not None:
+            parts.append(code[start:index])
+            start = None
+    return tuple(parts)
+
+
+def _closed_compounds_preserved(old_lines, new_lines):
+    """A one-line group may change around the braces, not inside them."""
+    import difflib
+    matcher = difflib.SequenceMatcher(a=old_lines, b=new_lines, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        old_bodies = []
+        for line in old_lines[i1:i2]:
+            body = _closed_compound_text(line)
+            if body:
+                old_bodies.append(body)
+        new_bodies = []
+        for line in new_lines[j1:j2]:
+            body = _closed_compound_text(line)
+            if body:
+                new_bodies.append(body)
+        for body in old_bodies:
+            if body not in new_bodies:
+                return False
+            new_bodies.remove(body)
+    return True
+
+
+def _exit_barrier(segment):
+    """True when this segment runs ``exit`` or ``return``.
+
+    ``false || return`` stops the commands before it. ``echo return`` does not.
+    """
+    pieces = []
+    buf = []
+    quote = None
+    index = 0
+    while index < len(segment):
+        char = segment[index]
+        if quote:
+            buf.append(char)
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in "'\"":
+            quote = char
+            buf.append(char)
+            index += 1
+            continue
+        if char == "\\" and index + 1 < len(segment):
+            buf.append(char)
+            buf.append(segment[index + 1])
+            index += 2
+            continue
+        if segment.startswith(("&&", "||"), index) or char == "|":
+            pieces.append("".join(buf).strip())
+            buf = []
+            index += 2 if segment.startswith(("&&", "||"), index) else 1
+            continue
+        buf.append(char)
+        index += 1
+    pieces.append("".join(buf).strip())
+    return any(piece.split()[:1] in (["exit"], ["return"]) for piece in pieces)
+
+
+def _exit_order_crossed(old_lines, new_lines):
+    """True when a command moves to the other side of ``exit`` or ``return``.
+
+    Editing one copy of a repeated command stays eligible. Only a copy that
+    leaves the live side and appears after the barrier, or the reverse, is a move.
+    """
+    from collections import defaultdict
+    def sequences(lines):
+        grouped = defaultdict(list)
+        for depth, text in _depth_rows(lines):
+            for segment in _command_segments(text):
+                grouped[depth].append(segment)
+        return grouped
+
+    def placed(sequence, text):
+        before = after = 0
+        for index, line in enumerate(sequence):
+            if line != text:
+                continue
+            if any(_exit_barrier(later) for later in sequence[index + 1:]):
+                before += 1
+            elif any(_exit_barrier(earlier) for earlier in sequence[:index]):
+                after += 1
+        return before, after
+
+    old_groups = sequences(old_lines)
+    new_groups = sequences(new_lines)
+    for depth in set(old_groups) | set(new_groups):
+        old_seq = old_groups.get(depth, [])
+        new_seq = new_groups.get(depth, [])
+        if old_seq == new_seq:
+            continue
+        for text in set(old_seq) & set(new_seq):
+            if text in {"fi", "done", "esac", "else", "then", "do", "{", "}"}:
+                continue
+            if text.split()[:1] in (["exit"], ["return"]):
+                continue
+            old_before, old_after = placed(old_seq, text)
+            new_before, new_after = placed(new_seq, text)
+            if ((new_before < old_before and new_after > old_after)
+                    or (new_before > old_before and new_after < old_after)):
+                return True
+    return False
+
+
+_PREVIEW_ORIGIN_HOST = re.compile(r'^\s*expected_origin="https://([^"]*)"\s*$')
+
+
+def _preview_origin_consistent(content):
+    """A preview origin host must be ``pre-`` plus this file's own origin host.
+
+    The grafted result may still name the template host. This check is for the
+    template itself, so a retargeted preview host cannot ride along with it.
+    """
+    identity = _stable_identity_lines(content)
+    lines = _physical_lines(content)
+    if not identity or lines is None:
+        return False
+    origin = re.fullmatch(r'EXPECTED_ORIGIN="https://([^"]+)"', identity["EXPECTED_ORIGIN"])
+    if origin is None:
+        return False
+    previews = [match.group(1) for line in lines if (match := _PREVIEW_ORIGIN_HOST.fullmatch(line))]
+    return not previews or all(host == "pre-" + origin.group(1) for host in previews)
+
+
+def _substitution_marks(line):
+    """Count command substitutions. Single quotes hide them; double quotes do not."""
+    count = 0
+    single = False
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if single:
+            if char == "'":
+                single = False
+            index += 1
+            continue
+        if char == "'":
+            single = True
+            index += 1
+            continue
+        if line.startswith("$(", index) or char == "`":
+            count += 1
+        index += 1
+    return count
+
+
+def _template_edit_keeps_commands(old, new):
+    """Reject a template edit that can change which command runs.
+
+    A generated script may receive the rest of a reviewed template. It may
+    not receive an edit that splits a continued line, an &&/|| list, or a
+    here-document, or that moves a command into or out of a group or past ``exit``.
+    Same-depth edits inside a function stay eligible.
+    """
+    import difflib
+    old_lines = _physical_lines(old)
+    new_lines = _physical_lines(new)
+    if old_lines is None or new_lines is None:
+        return False
+    if not _no_trailing_payload(old_lines, new_lines):
+        return False
+    matcher = difflib.SequenceMatcher(a=old_lines, b=new_lines, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        old_span = old_lines[i1:i2]
+        new_span = new_lines[j1:j2]
+        if _join_open_before(old_lines, i1):
+            return False
+        for line in old_span:
+            if _continues_command(line) or _unquoted_code(line) is None:
+                return False
+        for line in new_span:
+            raw = line.rstrip(" \t\r")
+            if (len(raw) - len(raw.rstrip("\\"))) % 2 == 1:
+                return False
+            code = _unquoted_code(line)
+            if code is None:
+                return False
+            if (len(code) - len(code.rstrip("\\"))) % 2 == 1:
+                return False
+        if _span_ends_open(old_span) or _trailing_join(new_span) or _span_ends_open(new_span):
+            return False
+        if any(_operator_suffix(line) is True for line in old_span):
+            return False
+        if sum(_substitution_marks(line) for line in new_span) > sum(
+                _substitution_marks(line) for line in old_span):
+            return False
+        if len(old_span) == len(new_span):
+            for left, right in zip(old_span, new_span):
+                if _operator_suffix(left) != _operator_suffix(right):
+                    return False
+                old_host = _PREVIEW_ORIGIN_HOST.fullmatch(left)
+                new_host = _PREVIEW_ORIGIN_HOST.fullmatch(right)
+                if old_host and new_host and old_host.group(1) != new_host.group(1):
+                    return False
+        elif any(_operator_suffix(line) for line in old_span):
+            return False
+    old_logical = _logical_lines(old_lines)
+    new_logical = _logical_lines(new_lines)
+    if old_logical is None or new_logical is None:
+        return False
+    old_docs = _heredoc_signature(old_logical)
+    new_docs = _heredoc_signature(new_logical)
+    if old_docs is None or old_docs != new_docs:
+        return False
+    return not (
+        _moved_out_of_compound(old_lines, new_lines)
+        or not _closed_compounds_preserved(old_lines, new_lines)
+        or _exit_order_crossed(old_lines, new_lines))
+
+
+def _rendered_template(old, new, current, result):
+    """True when the app script is the old template plus its own identity.
+
+    The result is then the new template with that same label, port, and
+    origin. A second local edit is not overwritten. The grafted script is
+    checked again, so an identity line that continues a list cannot retarget
+    the next command.
+    """
+    old_lines = _stable_identity_lines(old)
+    new_lines = _stable_identity_lines(new)
+    current_lines = _stable_identity_lines(current)
+    result_lines = _stable_identity_lines(result)
+    if not old_lines or not new_lines or not current_lines or not result_lines:
+        return False
+    if old_lines != new_lines:
+        return False
+    old_branch = _exact_branch_line(old)
+    new_branch = _exact_branch_line(new)
+    if old_branch != new_branch and not (
+            old_branch == "TRACK_BRANCH=" + _DEFAULT_BRANCH
+            and new_branch == "TRACK_BRANCH=" + _FALLBACK_BRANCH):
+        return False
+    restored_current = _with_template_identity(current, current_lines, old_lines)
+    restored_result = _with_template_identity(result, result_lines, new_lines)
+    if restored_current != old or restored_result != new:
+        return False
+    return (_template_edit_keeps_commands(old, new)
+            and _template_edit_keeps_commands(current, result))
 
 
 def _assignment_preserved(current, result):
-    """Allow the branch spelling and the reviewed preview-origin script edits.
+    """Allow only the one branch spelling change. Any other line stays review.
 
     A blank line, comment, or echo can split a join, an ``&&`` list, or a
-    here-document. Those edits are not one of the known foundation upgrades
-    and stay review. The application's label, port, and main origin cannot
-    move, and the preview origin has to be ``pre-`` plus that same host.
+    here-document. Those edits are not safe on a host script.
     """
+    import difflib
     current_lines = _physical_lines(current)
     result_lines = _physical_lines(result)
     if current_lines is None or result_lines is None:
         return False
-    upgraded = _upgrade_known_host(current_lines, result_lines)
-    return upgraded == result_lines
+    allowed = "TRACK_BRANCH=" + _DEFAULT_BRANCH
+    fallback = "TRACK_BRANCH=" + _FALLBACK_BRANCH
+    changed = False
+    matcher = difflib.SequenceMatcher(a=current_lines, b=result_lines, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        left = current_lines[i1:i2]
+        right = result_lines[j1:j2]
+        if not changed and left == [allowed] and right == [fallback]:
+            changed = True
+            continue
+        return False
+    return True
 
 
 def _exact_branch_line(content):
@@ -476,12 +1357,29 @@ def resolve_host_script(path, old, new, current):
         original_line = _exact_branch_line(current)
         if _stable_identity_lines(current) is None or original_line is None:
             return None
+        if not _preview_origin_consistent(new):
+            return None
         old_merge, current_merge = _align_default_branch_spelling(old, new, current)
-        result = new if current_merge == old_merge else merge_text(old_merge, new, current_merge)
+        if current_merge == old_merge:
+            result = new
+        else:
+            result = merge_text(old_merge, new, current_merge)
+        if result is None:
+            # The identity lines sit next to the edit, so merge-file conflicts.
+            # Accept only the new template with this app's own three lines.
+            current_identity = _stable_identity_lines(current)
+            template_identity = _stable_identity_lines(new)
+            synthesized = None
+            if current_identity and template_identity:
+                synthesized = _with_template_identity(new, template_identity, current_identity)
+            if synthesized is not None and _rendered_template(old, new, current, synthesized):
+                result = synthesized
         if result is None or not _identity_preserved(
                 current, result, original_line, _exact_branch_line(result)):
             return None
-        if not _assignment_preserved(current, result):
+        # A second local edit must stay review. The rendered template may update.
+        if not _assignment_preserved(current, result) and not _rendered_template(
+                old, new, current, result):
             return None
         result.decode("utf-8", "strict")
     except (UnicodeError, ValueError):
