@@ -59,7 +59,9 @@ def timeline(feedback, prs=None):
     linked = next((row for row in related if primary_number == row.get("number")
                    and valid_sha(feedback.get("delivered_sha"))
                    and row.get("head") == feedback["delivered_sha"]
-                   and (not feedback.get("managed_merge") or row.get("merge_sha") == feedback["managed_merge"])), None)
+                   and (not feedback.get("managed_merge")
+                        or row.get("merge_state") == "merged"
+                        or row.get("merge_sha") == feedback["managed_merge"])), None)
     direct_delivery = False
     if linked is None:
         # Preview is advanced by an exact tested direct push, not by a forge
