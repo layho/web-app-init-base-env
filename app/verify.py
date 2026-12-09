@@ -201,12 +201,14 @@ def run_check(rule, workspace=None):
             result.state, result.detail, result.repair = state, detail, repair
             result.localization = "deploy/app-init/maintenance.py"
         elif rule.check == "noop":
-            result.state = "pass"
-            result.detail = "observation rule; no blocking assertion"
+            # No assertion ran. skip is not a pass and does not block Ready.
+            result.state = "skip"
+            result.detail = "observation rule; not executed; not a pass"
         else:
             result.state = "invalid"
             result.detail = f"unknown check {rule.check!r}"
-        result.executed = True
+        if rule.check != "noop":
+            result.executed = True
     except VerifyError as error:
         result.state, result.detail, result.repair = "fail", str(error), "restore the trusted snapshot"
     except Exception as error:  # a check crash is a failure, never a pass
