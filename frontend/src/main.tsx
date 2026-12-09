@@ -50,7 +50,7 @@ type RunningVersion = { version: string; running_sha: string; manual_update_avai
 type Session = { username: string; csrf_token: string }
 type AgentCapabilities = { host_management: boolean; application_agent: boolean; host_diagnostics: boolean }
 type FeedbackInput = { category: string; message: string; task_name?: string; version_enabled?: boolean; screenshots?: string[]; documents?: DevelopmentDocumentInput[] }
-type Feedback = FeedbackInput & {
+type Feedback = Omit<FeedbackInput, 'documents'> & {
   id: number; status: string; github_issue_number: number | null
   task_name?: string | null; version?: string | null; version_enabled?: boolean
   created_at?: string | null; synced_at?: string | null
