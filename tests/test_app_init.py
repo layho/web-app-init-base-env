@@ -16,6 +16,56 @@ app_init = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(app_init)
 
 
+@pytest.mark.parametrize(("provider", "base", "repository", "environment"), [
+    ("gitea", "HTTP://127.0.0.1:3000//api/v1/", "Layho/Issue513-Lifecycle-Probe", "main"),
+    ("github", "https://API.GITHUB.COM:443/", "Layho/Issue513-Lifecycle-Probe", "preview"),
+])
+def test_lifecycle_identity_is_provider_instance_repository_and_environment_bound(
+        provider, base, repository, environment):
+    identity = app_init._lifecycle_identity(repository, environment, provider=provider, forge_instance=base)
+    expected_base = "http://127.0.0.1:3000/api/v1" if provider == "gitea" else "https://api.github.com"
+    assert identity["forge_instance"] == expected_base
+    assert identity["repository"] == repository.lower()
+    assert identity["environment"] == environment
+    expected_id = hashlib.sha256(
+        f"app-init-lifecycle-v1\n{provider}\n{expected_base}\n{repository.lower()}".encode()).hexdigest()
+    assert identity["app_id"] == expected_id
+
+
+@pytest.mark.parametrize("value", ["https://user:pass@example.test/api", "https://example.test/api?x=1",
+                                    "https://example.test/a/../b", "https://example.test/%2e%2e/a"])
+def test_lifecycle_canonical_forge_rejects_ambiguous_or_unsafe_urls(value):
+    with pytest.raises(RuntimeError, match="Forge API base"):
+        app_init._canonical_forge_instance(value)
+
+
+def test_lifecycle_response_requires_exact_identity_and_generation():
+    identity = app_init._lifecycle_identity("owner/sample", "preview", provider="gitea",
+                                            forge_instance="http://127.0.0.1:3000/api/v1")
+    valid = {"schema": 1, "identity": identity, "registration_generation": 7, "state": "active"}
+    assert app_init._validate_lifecycle_response(valid, identity, generation=7,
+                                                 expected_states={"active"}) == 7
+    with pytest.raises(RuntimeError, match="identity or generation"):
+        app_init._validate_lifecycle_response({**valid, "registration_generation": 8}, identity,
+                                              generation=7, expected_states={"active"})
+    with pytest.raises(RuntimeError, match="identity or generation"):
+        app_init._validate_lifecycle_response({**valid, "identity": {**identity, "repository": "owner/other"}},
+                                              identity, expected_states={"active"})
+    minimal = {"identity": identity, "registration_generation": 7,
+               "credential_request_id": "same-request", "code": "already_applied"}
+    assert app_init._validate_lifecycle_response(
+        minimal, identity, generation=7, expected_states=None,
+        request_id_field="credential_request_id", request_id="same-request") == 7
+    with pytest.raises(RuntimeError, match="identity or generation"):
+        app_init._validate_lifecycle_response(
+            {**minimal, "credential_request_id": "different-request"}, identity,
+            generation=7, expected_states=None, request_id_field="credential_request_id",
+            request_id="same-request")
+    with pytest.raises(RuntimeError, match="identity or generation"):
+        app_init._validate_lifecycle_response({**minimal, "code": "identity_mismatch"}, identity,
+                                              generation=7, expected_states=None)
+
+
 def test_cloudflare_first_run_prompts_once_and_saves_private_config(tmp_path, monkeypatch):
     values = iter(["a" * 32, "b" * 32, "12345678-abcd-abcd-abcd-123456789abc"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(values))
@@ -114,7 +164,7 @@ def test_uninstall_accepts_absent_launchdaemon_with_absent_plist(tmp_path, monke
     assert app_init._uninstall_launchd(resource, {"repository": "owner/sample"}) == "removed"
 
 
-def test_uninstall_blocks_before_mutation_when_foundation_merge_grant_cannot_be_revoked(tmp_path, monkeypatch):
+def test_uninstall_preflight_does_not_read_or_edit_shared_authorization_state(tmp_path, monkeypatch):
     monkeypatch.setattr(app_init.Path, "home", lambda: tmp_path)
     grants = tmp_path / ".local/share/macmini-foundation-upgrades/auto-merge-authorization.json"
     grants.parent.mkdir(parents=True)
@@ -122,21 +172,18 @@ def test_uninstall_blocks_before_mutation_when_foundation_merge_grant_cannot_be_
     grants.chmod(0o600)
     manifest = {"repository": "owner/sample", "resources": []}
 
-    with pytest.raises(RuntimeError, match="不可撤销.*任何卸载步骤均未执行"):
-        app_init._preflight_scheduler_uninstall(manifest)
+    assert app_init._preflight_lifecycle_uninstall(manifest)
+    assert json.loads(grants.read_text())["forges"]["gitea"] == ["owner/sample"]
 
 
 def test_uninstall_fails_closed_when_registered_scheduler_runtime_is_missing(tmp_path, monkeypatch):
     monkeypatch.setattr(app_init.Path, "home", lambda: tmp_path)
-    calls = []
-    monkeypatch.setattr(app_init.subprocess, "run", lambda *args, **kwargs: calls.append(args))
     manifest = {"repository": "owner/sample", "resources": [
         {"kind": "scheduler_registration", "state": "present"},
-    ]}
+    ], "lifecycle": {"scheduler/main": {"identity": {"repository": "owner/sample"}}}}
 
-    with pytest.raises(RuntimeError, match="调度运行时不可用"):
-        app_init._preflight_scheduler_uninstall(manifest)
-    assert calls == []
+    with pytest.raises(RuntimeError, match="调度生命周期 API 不可用"):
+        app_init._preflight_lifecycle_uninstall(manifest)
 
 
 def test_uninstall_fails_closed_when_scheduler_runtime_is_symlinked(tmp_path, monkeypatch):
@@ -149,24 +196,115 @@ def test_uninstall_fails_closed_when_scheduler_runtime_is_symlinked(tmp_path, mo
     source.symlink_to(target)
     manifest = {"repository": "owner/sample", "resources": [
         {"kind": "scheduler_registration", "state": "present"},
-    ]}
+    ], "lifecycle": {"scheduler/main": {"identity": {"repository": "owner/sample"}}}}
+
+    with pytest.raises(RuntimeError, match="公共升级调度生命周期 API 不可用"):
+        app_init._preflight_lifecycle_uninstall(manifest)
+
+
+def test_scheduler_resource_is_not_removed_until_public_tombstone_is_journaled(tmp_path):
+    import application_resources
+    root = tmp_path / "owner--sample"
+    root.mkdir()
+    label = "com.appinit." + hashlib.sha256(b"owner/sample").hexdigest()[:12]
+    meta = {"repository": "owner/sample", "label": label, "domain": "sample.example.test", "port": 18321}
+    preview = {**meta, "label": label + ".preview", "domain": "pre-sample.example.test", "port": 19321,
+               "environment": "preview"}
+    application_resources.create_manifest(root, meta, provider="gitea", preview_meta=preview)
+    identity = app_init._lifecycle_identity("owner/sample", "main", provider="gitea",
+                                            forge_instance="http://127.0.0.1:3000/api/v1")
+    application_resources.lifecycle_registration(root, "scheduler/main", identity)
+    application_resources.record_lifecycle(root, "scheduler/main", state="active", registration_generation=1)
+    resource = {"identity": {"repository": "owner/sample"}, "state": "present"}
+    manifest = {"repository": "owner/sample", "root": str(root)}
+    with pytest.raises(RuntimeError, match="注销尚未确认"):
+        app_init._unregister_scheduler(resource, manifest)
+    application_resources.record_lifecycle(root, "scheduler/main", state="removed")
+    assert app_init._unregister_scheduler(resource, manifest) == "removed"
+
+
+def test_uninstall_fences_scheduler_and_agent_before_drain_and_unregister(tmp_path, monkeypatch):
+    import application_resources
+    root = tmp_path / "owner--sample"
+    root.mkdir()
+    label = "com.appinit." + hashlib.sha256(b"owner/sample").hexdigest()[:12]
+    meta = {"repository": "owner/sample", "label": label, "domain": "sample.example.test", "port": 18321}
+    preview = {**meta, "label": label + ".preview", "domain": "pre-sample.example.test", "port": 19321,
+               "environment": "preview"}
+    manifest = application_resources.create_manifest(root, meta, provider="gitea", preview_meta=preview)
+    scheduler_identity = app_init._lifecycle_identity("owner/sample", "main", provider="gitea",
+                                                       forge_instance="http://127.0.0.1:3000/api/v1")
+    agent_identity = app_init._lifecycle_identity("owner/sample", "preview", provider="gitea",
+                                                   forge_instance="http://127.0.0.1:3000/api/v1")
+    application_resources.lifecycle_registration(root, "scheduler/main", scheduler_identity)
+    application_resources.record_lifecycle(root, "scheduler/main", state="active", registration_generation=1)
+    application_resources.lifecycle_registration(root, "agent/preview", agent_identity)
+    application_resources.record_lifecycle(root, "agent/preview", state="active", registration_generation=1)
+    for kind in ("scheduler_registration", "agent_application", "agent_source"):
+        row = next(item for item in manifest["resources"] if item["kind"] == kind)
+        application_resources.record(root, resource=row["identity"], kind=kind, resource_state="present")
+    manifest = application_resources.load_manifest(root)
+    monkeypatch.setattr(app_init, "run_sudo", lambda args, **kwargs: subprocess.CompletedProcess(
+        args, 0, stdout="a" * 43 + "\n", stderr=""))
     calls = []
-    monkeypatch.setattr(app_init.subprocess, "run", lambda *args, **kwargs: calls.append(args))
 
-    with pytest.raises(RuntimeError, match="调度运行时是符号链接"):
-        app_init._preflight_scheduler_uninstall(manifest)
-    assert calls == []
+    def record(service, current_manifest, action):
+        calls.append((service, action))
+        phase_state = {"quiesce": "quiescing", "drain": "drained", "unregister": "removed"}[action]
+        application_resources.record_lifecycle(
+            root, service, state=phase_state, operation=action)
+        return {"state": phase_state}
+
+    monkeypatch.setattr(app_init, "_scheduler_lifecycle_request",
+                        lambda current, action: record("scheduler/main", current, action))
+    monkeypatch.setattr(app_init, "_agent_lifecycle_request",
+                        lambda current, action, _token: record("agent/preview", current, action))
+    assert app_init._uninstall_lifecycle_gate(manifest)
+    assert calls == [("scheduler/main", "quiesce"), ("agent/preview", "quiesce"),
+                     ("scheduler/main", "drain"), ("agent/preview", "drain"),
+                     ("scheduler/main", "unregister"), ("agent/preview", "unregister")]
 
 
-def test_scheduler_uninstall_handler_does_not_report_missing_runtime_as_removed(tmp_path, monkeypatch):
-    monkeypatch.setattr(app_init.Path, "home", lambda: tmp_path)
+def test_uninstall_drain_failure_leaves_both_services_fenced_and_resources_untouched(tmp_path, monkeypatch):
+    import application_resources
+    root = tmp_path / "owner--sample"
+    root.mkdir()
+    label = "com.appinit." + hashlib.sha256(b"owner/sample").hexdigest()[:12]
+    meta = {"repository": "owner/sample", "label": label, "domain": "sample.example.test", "port": 18321}
+    preview = {**meta, "label": label + ".preview", "domain": "pre-sample.example.test", "port": 19321,
+               "environment": "preview"}
+    manifest = application_resources.create_manifest(root, meta, provider="gitea", preview_meta=preview)
+    for service, environment in (("scheduler/main", "main"), ("agent/preview", "preview")):
+        identity = app_init._lifecycle_identity("owner/sample", environment, provider="gitea",
+                                               forge_instance="http://127.0.0.1:3000/api/v1")
+        application_resources.lifecycle_registration(root, service, identity)
+        application_resources.record_lifecycle(root, service, state="active", registration_generation=2)
+    for kind in ("scheduler_registration", "agent_application", "agent_source"):
+        row = next(item for item in manifest["resources"] if item["kind"] == kind)
+        application_resources.record(root, resource=row["identity"], kind=kind, resource_state="present")
+    manifest = application_resources.load_manifest(root)
+    monkeypatch.setattr(app_init, "run_sudo", lambda args, **kwargs: subprocess.CompletedProcess(
+        args, 0, stdout="a" * 43 + "\n", stderr=""))
     calls = []
-    monkeypatch.setattr(app_init.subprocess, "run", lambda *args, **kwargs: calls.append(args))
-    resource = {"identity": {"repository": "owner/sample"}}
 
-    with pytest.raises(RuntimeError, match="调度运行时不可用"):
-        app_init._unregister_scheduler(resource, {"repository": "owner/sample", "root": str(tmp_path)})
-    assert calls == []
+    def record(service, action):
+        calls.append((service, action))
+        if service == "agent/preview" and action == "drain":
+            raise RuntimeError("active lease")
+        state = "quiescing" if action == "quiesce" else "drained"
+        application_resources.record_lifecycle(root, service, state=state, operation=action)
+        return {"state": state}
+
+    monkeypatch.setattr(app_init, "_scheduler_lifecycle_request",
+                        lambda _manifest, action: record("scheduler/main", action))
+    monkeypatch.setattr(app_init, "_agent_lifecycle_request",
+                        lambda _manifest, action, _token: record("agent/preview", action))
+    with pytest.raises(RuntimeError, match="active lease"):
+        app_init._uninstall_lifecycle_gate(manifest)
+    assert not any(action == "unregister" for _service, action in calls)
+    assert application_resources.load_manifest(root)["state"] == "provisioning"
+    assert all(row["state"] == "present" for row in application_resources.load_manifest(root)["resources"]
+               if row["kind"] in {"scheduler_registration", "agent_application", "agent_source"})
 
 
 def test_purge_refuses_application_path_reached_through_symlink_parent(tmp_path):
@@ -989,96 +1127,236 @@ def test_app_automation_private_file_is_atomic_private_and_refuses_symlinks(tmp_
         module.private_file(tmp_path / "blocked.token", "credential\n")
 
 
-def test_enrollment_keeps_existing_scheduler_registration(tmp_path, monkeypatch):
-    script = tmp_path / ".local/share/macmini-foundation-upgrades/runtime/upgrade_scheduler.py"
-    script.parent.mkdir(parents=True)
-    script.write_text("# installed scheduler runtime")
-    script.chmod(0o600)
-    monkeypatch.setattr(app_init.Path, "home", lambda: tmp_path)
-    calls = []
-
-    def fake_run(args, **kwargs):
-        calls.append(args)
-        assert args[2] == "list"
-        return subprocess.CompletedProcess(args, 0, stdout=json.dumps({
-            "schema": 1, "apps": {"example/demo": {"mode": "observe", "legacy_base": None}}
-        }))
-
-    monkeypatch.setattr(app_init.subprocess, "run", fake_run)
-    assert app_init.enroll_foundation_scheduler(tmp_path, {
-        "repository": "example/demo", "foundation": {"sha": "a" * 40}
-    })
-    assert len(calls) == 1
-
-
-def test_enrollment_registers_with_older_scheduler_cli(tmp_path, monkeypatch):
-    script = tmp_path / ".local/share/macmini-foundation-upgrades/runtime/upgrade_scheduler.py"
-    script.parent.mkdir(parents=True)
-    script.write_text("# installed scheduler runtime")
-    script.chmod(0o600)
-    monkeypatch.setattr(app_init.Path, "home", lambda: tmp_path)
-    calls = []
-
-    def fake_run(args, **kwargs):
-        calls.append(args)
-        if args[2] == "list":
-            return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"schema": 1, "apps": {}}))
-        return subprocess.CompletedProcess(args, 0)
-
-    monkeypatch.setattr(app_init.subprocess, "run", fake_run)
-    assert app_init.enroll_foundation_scheduler(tmp_path, {
-        "repository": "example/demo", "foundation": {"sha": "a" * 40}
-    })
-    assert calls[1][2:] == ["register", "--repo", "example/demo", "--mode", "create", "--authorize-merge"]
-
-
 def _scheduler_script(tmp_path, monkeypatch):
     script = tmp_path / ".local/share/macmini-foundation-upgrades/runtime/upgrade_scheduler.py"
     script.parent.mkdir(parents=True)
     script.write_text("# installed scheduler runtime")
     script.chmod(0o600)
     monkeypatch.setattr(app_init.Path, "home", lambda: tmp_path)
-    return script
+    root = tmp_path / "example--demo"
+    root.mkdir()
+    label = "com.appinit." + hashlib.sha256(b"example/demo").hexdigest()[:12]
+    meta = {"repository": "example/demo", "label": label, "domain": "demo.example.test", "port": 18321}
+    preview = {**meta, "label": label + ".preview", "domain": "pre-demo.example.test",
+               "port": 19321, "environment": "preview"}
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    import application_resources
+    application_resources.create_manifest(root, meta, provider="gitea", preview_meta=preview)
+    return script, root, {**meta, "foundation": {"sha": "a" * 40}}
+
+
+def _scheduler_success(args):
+    identity = app_init._lifecycle_identity("example/demo", "main")
+    request_id = args[args.index("--registration-request-id") + 1]
+    return subprocess.CompletedProcess(args, 0, stdout=json.dumps({
+        "schema": 1, "identity": identity, "registration_request_id": request_id,
+        "registration_generation": 5, "state": "active",
+        "authorization": {"auto_merge": "active"}}))
+
+
+def test_scheduler_lifecycle_registration_is_exact_and_idempotent(tmp_path, monkeypatch):
+    _script, root, meta = _scheduler_script(tmp_path, monkeypatch)
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        assert args[2:4] == ["lifecycle", "register"]
+        return _scheduler_success(args)
+
+    monkeypatch.setattr(app_init.subprocess, "run", fake_run)
+    assert app_init.enroll_foundation_scheduler(root, meta)
+    assert app_init.enroll_foundation_scheduler(root, meta)
+    first_id = calls[0][calls[0].index("--registration-request-id") + 1]
+    second_id = calls[1][calls[1].index("--registration-request-id") + 1]
+    assert first_id == second_id
+    assert "--environment" in calls[0] and calls[0][calls[0].index("--environment") + 1] == "main"
+    assert calls[0][calls[0].index("--mode") + 1] == "create"
+    import application_resources
+    assert application_resources.load_manifest(root)["lifecycle"]["scheduler/main"]["registration_generation"] == 5
+
+
+def test_scheduler_lifecycle_registration_refuses_an_unrecognized_old_cli(tmp_path, monkeypatch):
+    _script, root, meta = _scheduler_script(tmp_path, monkeypatch)
+    calls = []
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 2, stderr="unrecognized arguments: lifecycle")
+
+    monkeypatch.setattr(app_init.subprocess, "run", fake_run)
+    assert not app_init.enroll_foundation_scheduler(root, meta)
+    assert len(calls) == 1 and calls[0][2:4] == ["lifecycle", "register"]
+    import application_resources
+    lifecycle = application_resources.load_manifest(root)["lifecycle"]["scheduler/main"]
+    assert lifecycle["state"] == "registering" and lifecycle["registration_generation"] is None
 
 
 def test_enrollment_keeps_a_grant_failure(tmp_path, monkeypatch):
-    _scheduler_script(tmp_path, monkeypatch)
+    _script, root, meta = _scheduler_script(tmp_path, monkeypatch)
     calls = []
 
     def fake_run(args, **kwargs):
         calls.append(args)
-        if args[2] == "list":
-            return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"schema": 1, "apps": {}}))
         return subprocess.CompletedProcess(args, 1, stderr="scheduler_failed")
 
     monkeypatch.setattr(app_init.subprocess, "run", fake_run)
-    assert app_init.enroll_foundation_scheduler(tmp_path, {
-        "repository": "example/demo", "foundation": {"sha": "a" * 40}
-    }) is False
-    assert [args[2:] for args in calls] == [
-        ["list"],
-        ["register", "--repo", "example/demo", "--mode", "create", "--authorize-merge"],
-    ]
+    assert app_init.enroll_foundation_scheduler(root, meta) is False
+    assert len(calls) == 1 and calls[0][2:4] == ["lifecycle", "register"]
 
 
-def test_enrollment_falls_back_only_for_an_unrecognized_flag(tmp_path, monkeypatch):
-    _scheduler_script(tmp_path, monkeypatch)
+def test_scheduler_registration_rejects_wrong_identity_generation_or_missing_auto_merge(tmp_path, monkeypatch):
+    _script, root, meta = _scheduler_script(tmp_path, monkeypatch)
     calls = []
 
     def fake_run(args, **kwargs):
         calls.append(args)
-        if args[2] == "list":
-            return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"schema": 1, "apps": {}}))
-        if "--authorize-merge" in args:
-            return subprocess.CompletedProcess(
-                args, 2, stderr="error: unrecognized arguments: --authorize-merge")
-        return subprocess.CompletedProcess(args, 0)
+        response = json.loads(_scheduler_success(args).stdout)
+        response["identity"] = {**response["identity"], "repository": "example/other"}
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(response))
 
     monkeypatch.setattr(app_init.subprocess, "run", fake_run)
-    assert app_init.enroll_foundation_scheduler(tmp_path, {
-        "repository": "example/demo", "foundation": {"sha": "a" * 40}
-    }) is True
-    assert calls[2][2:] == ["register", "--repo", "example/demo", "--mode", "create"]
+    assert not app_init.enroll_foundation_scheduler(root, meta)
+    assert len(calls) == 1
+
+
+def test_agent_lifecycle_enrollment_persists_retry_ids_and_checks_identity(tmp_path, monkeypatch):
+    import application_resources
+    from deploy.agent_service import client
+
+    main = tmp_path / "example--demo"
+    preview = tmp_path / "example--demo-preview"
+    main.mkdir()
+    preview.mkdir()
+    (preview / ".git").mkdir()
+    (preview / ".env").write_text("APP_PUBLIC_ORIGIN=https://pre-demo.example.test\n", encoding="utf-8")
+    (preview / ".env").chmod(0o600)
+    label = "com.appinit." + hashlib.sha256(b"example/demo").hexdigest()[:12]
+    main_meta = {"repository": "example/demo", "label": label, "domain": "demo.example.test", "port": 18321}
+    preview_meta = {**main_meta, "label": label + ".preview", "domain": "pre-demo.example.test",
+                    "port": 19321, "environment": "preview"}
+    application_resources.create_manifest(main, main_meta, provider="gitea", preview_meta=preview_meta)
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    service_socket = tmp_path / "agent-service.sock"
+    service_socket.touch()
+    monkeypatch.setattr(app_init, "_agent_service_socket_path", lambda: service_socket)
+    monkeypatch.setattr(app_init, "run_sudo", lambda args, **kwargs: subprocess.CompletedProcess(
+        args, 0, stdout="controller-token\n" if args[-1].endswith("controller-token") else "", stderr=""))
+    calls = []
+
+    def fake_request(_socket, endpoint, *, token, data=None, **kwargs):
+        calls.append((endpoint, token, data))
+        identity = data["identity"] if data and "identity" in data else app_init._lifecycle_identity(
+            "example/demo", "preview", provider="gitea", forge_instance="http://127.0.0.1:3000/api/v1")
+        envelope = {"schema": 1, "identity": identity, "registration_generation": 4,
+                    "registration_request_id": data.get("registration_request_id", "request"), "state": "active"}
+        if endpoint.endswith("/register"):
+            return envelope
+        if endpoint.endswith("/credential"):
+            assert data["token"] and data["credential_request_id"]
+            return {"identity": identity, "registration_generation": 4,
+                    "credential_request_id": data["credential_request_id"], "code": "ok"}
+        if endpoint == "/v1/enroll":
+            assert token and data == {"repository": "example/demo", "environment": "preview"}
+            return envelope
+        raise AssertionError(endpoint)
+
+    monkeypatch.setattr(client, "request", fake_request)
+    result = app_init.enroll_agent_service(preview, preview_meta)
+    assert result == "registered"
+    first_registration = next(data["registration_request_id"] for route, _token, data in calls
+                             if route.endswith("/register"))
+    first_credential = next(data["credential_request_id"] for route, _token, data in calls
+                            if route.endswith("/credential"))
+    assert app_init.enroll_agent_service(preview, preview_meta) == "registered"
+    second_registration = next(data["registration_request_id"] for route, _token, data in calls
+                               if route.endswith("/register") and data["registration_request_id"] != "request")
+    assert first_registration == second_registration
+    assert first_credential == application_resources.load_manifest(main)["lifecycle"][
+        "agent/preview"]["operation_ids"]["credential"]
+
+
+def test_agent_registration_lost_reply_is_journaled_for_uninstall_recovery(tmp_path, monkeypatch):
+    import application_resources
+    from deploy.agent_service import client
+
+    main = tmp_path / "example--demo"
+    preview = tmp_path / "example--demo-preview"
+    main.mkdir()
+    preview.mkdir()
+    (preview / ".git").mkdir()
+    (preview / ".env").write_text("APP_PUBLIC_ORIGIN=https://pre-demo.example.test\n", encoding="utf-8")
+    (preview / ".env").chmod(0o600)
+    label = "com.appinit." + hashlib.sha256(b"example/demo").hexdigest()[:12]
+    main_meta = {"repository": "example/demo", "label": label, "domain": "demo.example.test", "port": 18321}
+    preview_meta = {**main_meta, "label": label + ".preview", "domain": "pre-demo.example.test",
+                    "port": 19321, "environment": "preview"}
+    application_resources.create_manifest(main, main_meta, provider="gitea", preview_meta=preview_meta)
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    service_socket = tmp_path / "agent-service.sock"
+    service_socket.touch()
+    monkeypatch.setattr(app_init, "_agent_service_socket_path", lambda: service_socket)
+    monkeypatch.setattr(app_init, "run_sudo", lambda args, **kwargs: subprocess.CompletedProcess(
+        args, 0, stdout="controller-token\n", stderr=""))
+    calls = []
+
+    def lost_reply(_socket, endpoint, *, token, data=None, **kwargs):
+        calls.append(endpoint)
+        assert endpoint == "/v1/application/lifecycle/register"
+        raise client.RequestError(503, "reply lost after service commit")
+
+    monkeypatch.setattr(client, "request", lost_reply)
+    assert app_init.enroll_agent_service(preview, preview_meta) == "not_configured"
+    entry = application_resources.load_manifest(main)["lifecycle"]["agent/preview"]
+    assert entry["state"] == "registering"
+    assert entry["registration_generation"] is None
+    assert entry["registration_request_id"]
+    assert calls == ["/v1/application/lifecycle/register"]
+
+
+@pytest.mark.parametrize(("remote_credential", "local_credential", "allowed"), [
+    ("revoked", True, True),
+    ("not_issued", False, True),
+    ("not_issued", True, False),
+])
+def test_agent_uninstall_requires_revocation_or_proven_absence(
+        tmp_path, monkeypatch, remote_credential, local_credential, allowed):
+    import application_resources
+    from deploy.agent_service import client
+
+    root = tmp_path / "owner--sample"
+    root.mkdir()
+    preview_root = root.with_name(root.name + "-preview")
+    preview_root.mkdir()
+    (preview_root / ".git").mkdir()
+    label = "com.appinit." + hashlib.sha256(b"owner/sample").hexdigest()[:12]
+    meta = {"repository": "owner/sample", "label": label, "domain": "sample.example.test", "port": 18321}
+    preview = {**meta, "label": label + ".preview", "domain": "pre-sample.example.test", "port": 19321,
+               "environment": "preview", "root": str(preview_root)}
+    manifest = application_resources.create_manifest(root, meta, provider="gitea", preview_meta=preview)
+    identity = app_init._lifecycle_identity("owner/sample", "preview", provider="gitea",
+                                           forge_instance="http://127.0.0.1:3000/api/v1")
+    application_resources.lifecycle_registration(root, "agent/preview", identity)
+    application_resources.record_lifecycle(root, "agent/preview", state="drained", registration_generation=1)
+    if local_credential:
+        credential = preview_root / ".git" / "agent-service-token"
+        credential.write_text("sensitive-test-token\n", encoding="ascii")
+        credential.chmod(0o600)
+        row = next(item for item in manifest["resources"] if item["kind"] == "credential"
+                   and item["identity"].get("purpose") == "agent-service")
+        application_resources.record(root, resource=row["identity"], kind="credential",
+                                     resource_state="present")
+    response = {"schema": 1, "identity": identity, "registration_generation": 1,
+                "state": "removed", "authorization": {"application_credential": remote_credential}}
+    monkeypatch.setattr(client, "request", lambda *_args, **_kwargs: response)
+    current = application_resources.load_manifest(root)
+    if allowed:
+        assert app_init._agent_lifecycle_request(current, "unregister", "controller-token") == response
+        assert application_resources.load_manifest(root)["lifecycle"]["agent/preview"]["state"] == "removed"
+    else:
+        with pytest.raises(RuntimeError, match="撤销未确认"):
+            app_init._agent_lifecycle_request(current, "unregister", "controller-token")
 
 
 def _generated_fixture(tmp_path):
