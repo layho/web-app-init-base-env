@@ -710,11 +710,6 @@ def public_curl_resolve(url):
         return []
     host = match.group(1).split(":")[0]
     try:
-        socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-        return []
-    except OSError:
-        pass
-    try:
         answer = subprocess.run(["/usr/bin/dig", "+short", "@1.1.1.1", host],
                                 text=True, capture_output=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
