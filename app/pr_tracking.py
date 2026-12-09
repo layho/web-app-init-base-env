@@ -10,11 +10,13 @@ import stat
 from tempfile import NamedTemporaryFile
 
 from . import operations
+from .application_root import root as application_root
 
-CACHE = Path(__file__).resolve().parents[1] / "logs" / "pr-tracking.json"
+APP_ROOT = application_root(__file__)
+CACHE = APP_ROOT / "logs" / "pr-tracking.json"
 LOG_ROOT = Path.home() / ".local/share/macmini-pr-tests"
 REPO = "layho/web-app-init-base-env"
-METADATA = Path(__file__).resolve().parents[1] / ".app-init.json"
+METADATA = APP_ROOT / ".app-init.json"
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 CONTEXT = "macmini/isolated-tests-v1"
 SHA = re.compile(r"[0-9a-f]{40}\Z")

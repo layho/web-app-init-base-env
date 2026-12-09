@@ -1,12 +1,12 @@
 """Local snapshot of GitHub Issues explicitly tracked as development tasks."""
 from datetime import datetime, timedelta, timezone
 import json
-from pathlib import Path
 import re
 
+from app.application_root import root as application_root
 from app.feedback_progress import progress_from_comments
 
-CACHE_PATH = Path(__file__).resolve().parents[1] / "logs" / "development-tasks.json"
+CACHE_PATH = application_root(__file__) / "logs" / "development-tasks.json"
 
 
 def task_category(task: dict) -> str:
