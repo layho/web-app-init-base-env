@@ -72,13 +72,13 @@ RESERVED_SHA256 = {
     # 2026-12-13: Preview app port is bound through the manager prepare and LaunchDaemon environment.
     # 2026-12-13: recover lifecycle registrations, retry failed revocations, rotate IDs,
     # honor confirmed tombstones, and serialize restore with init/uninstall per app.
-    "deploy/app-init/app_init.py": "483b5ca9d2a026febc8f84f578b7192f136764bacefde735ea645640bb87ffd4",
+    "deploy/app-init/app_init.py": "2aff7592241a75c593e0df8b7775567b4175d028a2cf9c567d974ca81256e6b8",
     # 2026-12-13: persist generation-scoped lifecycle operation sets and restore history.
     "deploy/app-init/application_resources.py": "35d128129dec1557d4e71fb4630614a0a56bb2616b2ea422f58d74bd6bdc04a5",
     "deploy/app-init/upgrade_plan.py": "90fec9750e405e9244da95dff5f9681a8995163972fcca73c600b918974c4920",
     # #513 generation-bound scheduler lifecycle and auto-merge revocation.
-    "deploy/app-init/upgrade_pr.py": "2954f896851685b6979aebf7450f19bb6912fac54b4cf84bcefaa206f68f30c9",
-    "deploy/app-init/upgrade_scheduler.py": "6e3e9cfdfc3ed74faed13a479455a347b4ffc7b520bf2c58ffa620c1c6a98d19",
+    "deploy/app-init/upgrade_pr.py": "ccdd120659a538c9981fee9a7381f819c029281fe624055e7d5f4bedc5111fcf",
+    "deploy/app-init/upgrade_scheduler.py": "c9e54c3db1888418e8ca491911b9ce08482f61f1c8563115740ef089c0e63b28",
     "deploy/app-init/scheduler_lifecycle.py": "b3735fdd9ebfb3f42cef549773e08e5fd84324668ab9b444a01bdfb40a2836be",
     "deploy/app-init/upgrade_auto_merge.py": "e10f26d1edd9372d9cf09a5df2fe247bda2c5676d515b09e4b568d3e79a80ad4",
     "deploy/app-init/upgrade_runtime_auto.py": "c216b1e6509c3b137f7f55e5b62fd008dda1b08838ae8c8c8565aef0860ec2f7",

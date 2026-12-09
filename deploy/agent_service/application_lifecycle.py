@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import os
+from pathlib import Path
+import plistlib
+import stat
 import re
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
@@ -61,6 +65,36 @@ def canonical_api_base(value):
         return urlunsplit((parts.scheme.lower(), host, path, "", ""))
     except (UnicodeError, ValueError):
         raise ServiceError(400, "identity_mismatch") from None
+
+
+def configured_forge(*, public_service, poll_unit=Path(
+        "/Library/LaunchDaemons/com.layho.base-agent.preview-poll.plist")):
+    settings = os.environ
+    keys = ("APP_FORGE_PROVIDER", "APP_FORGE_BASE_URL")
+    if public_service and not any(key in settings for key in keys):
+        try:
+            fd = os.open(poll_unit, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            raise ServiceError(503, "forge_configuration_invalid") from None
+        else:
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                    raise ServiceError(503, "forge_configuration_invalid")
+                try:
+                    settings = plistlib.load(stream).get("EnvironmentVariables", {})
+                except (AttributeError, ValueError, plistlib.InvalidFileException):
+                    raise ServiceError(503, "forge_configuration_invalid") from None
+    if not isinstance(settings, (dict, type(os.environ))):
+        raise ServiceError(503, "forge_configuration_invalid")
+    provider, base = (settings.get(key) for key in keys)
+    if provider is None and base is None:
+        return "github", "https://api.github.com"
+    if provider not in ("github", "gitea") or not isinstance(base, str):
+        raise ServiceError(503, "forge_configuration_invalid")
+    return provider, base
 
 
 def identity_document(value, *, provider=None, api_base=None):

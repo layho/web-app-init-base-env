@@ -858,7 +858,7 @@ def main():
                                               | set(auto_merge.APPROVED_REPOS)
                                               | set(gitea_merge.APPROVED_REPOS)
                                               | set(upgrade.persisted_auto_merge_repos(
-                                                  identity["provider"], identity["forge_instance"])))
+                                                  identity["provider"], identity["forge_instance"], include_lifecycle=False)))
                     result = lifecycle.register(ROOT, identity, args.registration_request_id, args.mode,
                                                 legacy_repositories=protected_repositories)
             else:

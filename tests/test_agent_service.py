@@ -2263,3 +2263,23 @@ def test_application_reads_only_its_own_granted_agents(service):
     assert [row["agent"] for row in call("grants", token=other)["grants"]] == ["agent-b"]
     with pytest.raises(RequestError):
         call("grants", token="not-a-credential")
+
+
+def test_lifecycle_uses_only_trusted_host_forge_configuration(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    import plistlib
+    from types import SimpleNamespace
+    from deploy.agent_service import application_lifecycle as lifecycle
+    from deploy.agent_service.store import ServiceError
+    for key in ("APP_FORGE_PROVIDER", "APP_FORGE_BASE_URL"):
+        monkeypatch.delenv(key, raising=False)
+    unit = tmp_path / "poll.plist"
+    base = "http://localhost:4123/api/v1"
+    unit.write_bytes(plistlib.dumps({"EnvironmentVariables": {
+        "APP_FORGE_PROVIDER": "gitea", "APP_FORGE_BASE_URL": base}}))
+    with patch.object(lifecycle.os, "fstat", return_value=SimpleNamespace(st_uid=0, st_mode=0o100644)):
+        assert lifecycle.configured_forge(public_service=True, poll_unit=unit) == ("gitea", base)
+    with patch.object(lifecycle.os, "fstat", return_value=SimpleNamespace(st_uid=501, st_mode=0o100644)):
+        with pytest.raises(ServiceError, match="forge_configuration_invalid"):
+            lifecycle.configured_forge(public_service=True, poll_unit=unit)
+    assert lifecycle.configured_forge(public_service=False, poll_unit=unit)[0] == "github"

@@ -399,10 +399,10 @@ class Store:
 
     def _lifecycle_identity(self, value, *, configured=False):
         from . import application_lifecycle
-        return application_lifecycle.identity_document(
-            value,
-            provider=os.getenv("APP_FORGE_PROVIDER", "github") if configured else None,
-            api_base=os.getenv("APP_FORGE_BASE_URL", "https://api.github.com") if configured else None)
+        provider, base = application_lifecycle.configured_forge(
+            public_service=self.path == Path("/private/var/db/base-agent/state/state.sqlite3")
+        ) if configured else (None, None)
+        return application_lifecycle.identity_document(value, provider=provider, api_base=base)
 
     def _lifecycle_row(self, db, identity, generation):
         from . import application_lifecycle
