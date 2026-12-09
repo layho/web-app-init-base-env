@@ -143,6 +143,25 @@ def test_purge_refuses_application_path_reached_through_symlink_parent(tmp_path)
     assert marker.read_text() == "keep"
 
 
+def test_agent_uninstall_requires_exact_registered_repository_identity():
+    manifest = {"repository": "owner/sample"}
+    identity = {"project": "sample", "environment": "preview"}
+
+    def request(_socket, route, *, token):
+        assert route == "/v1/identity"
+        assert token == "app-scoped-token"
+        return {"repository": "owner/sample", "project": "sample", "environment": "preview"}
+
+    assert app_init._verify_agent_application_identity(
+        request, Path("/unused"), manifest, identity, "app-scoped-token")["repository"] == "owner/sample"
+    for wrong in ({"repository": "other/sample", "project": "sample", "environment": "preview"},
+                  {"repository": "owner/sample", "project": "different", "environment": "preview"},
+                  {"repository": "owner/sample", "project": "sample", "environment": "main"}):
+        with pytest.raises(RuntimeError, match="拒绝注销"):
+            app_init._verify_agent_application_identity(
+                lambda *_a, **_k: wrong, Path("/unused"), manifest, identity, "app-scoped-token")
+
+
 def test_cloudflare_first_run_does_not_save_invalid_config(tmp_path, monkeypatch):
     monkeypatch.setattr("builtins.input", lambda prompt: "invalid")
     monkeypatch.setattr(app_init, "getpass", lambda prompt: "sample_token")

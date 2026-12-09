@@ -1854,6 +1854,16 @@ def _uninstall_launchd(resource, manifest):
     return "removed"
 
 
+def _verify_agent_application_identity(request, socket_path, manifest, identity, application_token):
+    registered = request(socket_path, "/v1/identity", token=application_token)
+    if (not isinstance(registered, dict)
+            or registered.get("repository", "").lower() != manifest["repository"].lower()
+            or registered.get("project") != identity["project"]
+            or registered.get("environment") != identity["environment"]):
+        raise RuntimeError("Agent Service 当前 project 属于其他应用或身份不一致；拒绝注销")
+    return registered
+
+
 def _uninstall_agent(resource, manifest):
     identity = resource["identity"]
     socket_path = Path("/private/var/db/base-agent/socket/service.sock")
@@ -1863,13 +1873,40 @@ def _uninstall_agent(resource, manifest):
         raise RuntimeError("公共 Agent Service 不可达；无法确认应用登记已注销，卸载可在服务恢复后重试") from None
     if not stat.S_ISSOCK(socket_info.st_mode):
         raise RuntimeError("Agent Service socket 类型异常；拒绝将注销标记为成功")
+    preview_root = Path(manifest["root"]).with_name(Path(manifest["root"]).name + "-preview")
+    application_token_path = preview_root / ".git" / "agent-service-token"
+    try:
+        token_info = application_token_path.lstat()
+    except FileNotFoundError:
+        raise RuntimeError("缺少该应用的 Agent 身份凭据；拒绝按 project 名称注销") from None
+    try:
+        agent_uid = pwd.getpwnam("_basepreview").pw_uid
+    except KeyError:
+        raise RuntimeError("无法确认 Agent Service 账户身份；拒绝注销") from None
+    if (not stat.S_ISREG(token_info.st_mode) or application_token_path.is_symlink()
+            or token_info.st_mode & 0o077
+            or token_info.st_uid not in {os.getuid(), agent_uid}):
+        raise RuntimeError("应用 Agent 身份凭据不安全；拒绝注销")
+    try:
+        application_token = application_token_path.read_text(encoding="ascii").strip()
+    except PermissionError:
+        token_read = run_sudo(["cat", str(application_token_path)], capture=True, timeout=15)
+        if token_read.returncode != 0:
+            raise RuntimeError("无法核验应用 Agent 身份；没有执行注销") from None
+        application_token = token_read.stdout.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{20,300}", application_token):
+        raise RuntimeError("应用 Agent 身份凭据格式异常；拒绝注销")
     controller_path = Path("/private/var/db/base-agent/config/controller-token")
-    read = run_sudo(["cat", str(controller_path)], capture=True)
+    read = run_sudo(["cat", str(controller_path)], capture=True, timeout=15)
     if read.returncode != 0 or not read.stdout.strip():
         raise RuntimeError("无法取得 Agent Service 一次性控制授权；没有执行注销")
     sys.path.insert(0, str(SOURCE))
     try:
         from deploy.agent_service.client import RequestError, request
+        try:
+            _verify_agent_application_identity(request, socket_path, manifest, identity, application_token)
+        except RequestError as error:
+            raise RuntimeError(f"无法验证 Agent 应用身份（HTTP {error.status}）；没有执行注销") from None
         try:
             if resource["kind"] == "agent_source":
                 request(socket_path, "/v1/source/control", token=read.stdout.strip(), data={
