@@ -979,7 +979,8 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
         # nested delivery object. Keep them derived from the same evidence.
         if "phase_text" in delivery:
             extra["phase_text"] = delivery["phase_text"]
-        extra["next_trigger_label"] = delivery["next_trigger_label"]
+        if "next_trigger_label" in delivery:
+            extra["next_trigger_label"] = delivery["next_trigger_label"]
         if extra.get("issue_url", "") is None:
             issue_url = None
         else:
