@@ -23,6 +23,8 @@ import { WorkspaceShell } from './WorkspaceShell'
 import { LoginPage } from './LoginPage'
 import { FeedbackDelivery } from './FeedbackDelivery'
 import { ScreenshotPicker } from './ScreenshotPicker'
+import { DocumentPicker } from './DocumentPicker'
+import type { DevelopmentDocumentInput } from './DocumentPicker'
 import { MarkdownPreview } from './MarkdownPreview'
 import { widthsKey, expandedKey } from './task-tree-view'
 import { getWorkspaceTheme, parseTheme, resolveTheme, themeStorageKey } from './workspace-theme.ts'
@@ -47,8 +49,8 @@ type AppBranding = { workspace_name: string; reference_name: string }
 type RunningVersion = { version: string; running_sha: string; manual_update_available: boolean }
 type Session = { username: string; csrf_token: string }
 type AgentCapabilities = { host_management: boolean; application_agent: boolean; host_diagnostics: boolean }
-type FeedbackInput = { category: string; message: string; task_name?: string; version_enabled?: boolean; screenshots?: string[] }
-type Feedback = FeedbackInput & {
+type FeedbackInput = { category: string; message: string; task_name?: string; version_enabled?: boolean; screenshots?: string[]; documents?: DevelopmentDocumentInput[] }
+type Feedback = Omit<FeedbackInput, 'documents'> & {
   id: number; status: string; github_issue_number: number | null
   task_name?: string | null; version?: string | null; version_enabled?: boolean
   created_at?: string | null; synced_at?: string | null
@@ -59,6 +61,7 @@ type Feedback = FeedbackInput & {
   progress_synced_at?: string | null; progress_stale?: boolean
   developer_agent?: string | null; developer_actor?: string | null
   attachments?: {id:string;url:string}[]
+  documents?: {id:string; name:string; kind:'pdf'|'html'; bytes:number; url:string}[]
   legacy?: boolean; phase_text?: string; executor_label?: string
   next_trigger_label?: string; issue_label?: string
   delivery?: Delivery
@@ -426,7 +429,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
 
   function openFeedbackDraft(row?:Feedback) {
     setDraftId(row?.id??null)
-    form.setFieldsValue({category:row?.category??'suggestion',message:row?.message??'',task_name:row?.task_name??'',version_enabled:row?.version_enabled??true,screenshots:[]})
+    form.setFieldsValue({category:row?.category??'suggestion',message:row?.message??'',task_name:row?.task_name??'',version_enabled:row?.version_enabled??true,screenshots:[],documents:[]})
     setFeedbackOpen(true)
   }
   async function saveFeedback(values:FeedbackInput, draft:boolean) {
@@ -435,7 +438,8 @@ function App({preference,onThemeChange}:AppearanceProps) {
     try {
       const path=draft ? (draftId===null?'/api/v1/feedback/drafts':'/api/v1/feedback/drafts/'+draftId)
         : (draftId===null?'/api/v1/feedback':'/api/v1/feedback/drafts/'+draftId+'/submit')
-      const result=await api<Pick<Feedback,'id'|'status'>>(path,{method:draft&&draftId!==null?'PUT':'POST',body:JSON.stringify(values)},session.csrf_token)
+      const payload=draft ? {category:values.category,message:values.message??'',task_name:values.task_name,version_enabled:values.version_enabled} : values
+      const result=await api<Pick<Feedback,'id'|'status'>>(path,{method:draft&&draftId!==null?'PUT':'POST',body:JSON.stringify(payload)},session.csrf_token)
       const submittedName=String(values.task_name??'').trim()
       form.resetFields();setDraftId(null);setFeedbackOpen(false)
       setNotice({type:'success',text:draft?'草稿已保存，不会同步到代码平台。':`需求${submittedName?`「${submittedName}」`:''}已提交，等待同步到 Gitea。`})
@@ -836,7 +840,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
                 { title: '任务名称', key: 'task', width: 240, render: (_, row) =>
                   <Space direction="vertical" size={2}>
                     <Button type="link" style={{ padding: 0, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', textAlign: 'left', display: 'block', fontWeight: 600 }} onClick={() => row.status==='draft'?openFeedbackDraft(row):setSelectedFeedbackId(row.id)}>{row.task_name || '未命名任务'}</Button>
-                    <Space size={4}><Tag color={row.version?'blue':'default'}>{row.version ? 'V'+row.version : '临时任务'}</Tag><Typography.Text type="secondary" style={{fontSize:12}}>#{row.id}</Typography.Text></Space>
+                    <Space size={4} wrap><Tag color={row.version?'blue':'default'}>{row.version ? 'V'+row.version : '临时任务'}</Tag>{row.documents?.length ? <Tag>{row.documents.length} 个文档</Tag> : null}<Typography.Text type="secondary" style={{fontSize:12}}>#{row.id}</Typography.Text></Space>
                   </Space> },
                 { title: '需求内容', dataIndex: 'message', ellipsis: true, render: (message: string, row) =>
                   <Typography.Text style={{whiteSpace:'normal'}}>{plainMarkdownSnippet(message).slice(0,120)}</Typography.Text> },
@@ -870,7 +874,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
               ]} />
           </Card>
           <Modal title={draftId===null?"提交需求":"编辑需求草稿"} open={feedbackOpen} onCancel={() => { if (!busy) setFeedbackOpen(false) }} footer={null} width="min(560px,100vw)">
-            <Form form={form} layout="vertical" onFinish={values=>void saveFeedback(values,false)} initialValues={{ category: 'suggestion', version_enabled: true, screenshots: [] }}>
+            <Form form={form} layout="vertical" onFinish={values=>void saveFeedback(values,false)} initialValues={{ category: 'suggestion', version_enabled: true, screenshots: [], documents: [] }}>
               <Form.Item name="category" label="类型" rules={[{ required: true }]}>
                 <Select options={[
                   { label: '需求 / 建议', value: 'suggestion' },
@@ -889,12 +893,15 @@ function App({preference,onThemeChange}:AppearanceProps) {
               </Form.Item> : <Alert type="info" showIcon message="临时任务" description="不启用版本号：该需求会归入「临时任务」分组，后续任务与 PR 使用任务名称显示。" />}
               <Tabs items={[
                 { key: 'edit', label: '编辑 Markdown', children: <Form.Item name="message" label="需求内容（支持 Markdown）" rules={[{ required: true, whitespace: true, min: 5, max: 12000 }]}>
-                  <Input.TextArea rows={8} maxLength={12000} showCount placeholder="支持 Markdown：# 标题、**加粗**、- 列表、`代码`、[链接](https://...)；图片请通过下方附件上传，请勿填写密码或密钥" />
+                  <Input.TextArea rows={8} maxLength={12000} showCount placeholder="支持 Markdown：# 标题、**加粗**、- 列表、`代码`、[链接](https://...)；图片、架构 PDF 和原型 HTML 请通过下方附件上传，请勿填写密码或密钥" />
                 </Form.Item> },
                 { key: 'preview', label: '预览', children: <Card size="small"><MarkdownPreview text={String(feedbackMessage ?? '')} /></Card> },
               ]} />
               <Form.Item name="screenshots" label="图片附件（最多9张，正式提交时保存）">
                 <ScreenshotPicker />
+              </Form.Item>
+              <Form.Item name="documents" label="开发文档（PDF 架构设计或原型 HTML，最多 3 个，正式提交时保存）">
+                <DocumentPicker disabled={busy} />
               </Form.Item>
               <Space style={{ display: 'flex', justifyContent: 'flex-end' }}>
                 <Button disabled={busy} onClick={() => setFeedbackOpen(false)}>取消</Button>
@@ -909,6 +916,18 @@ function App({preference,onThemeChange}:AppearanceProps) {
             {selectedFeedback ? <Space direction="vertical" size="middle" style={{ width: '100%' }}>
               <FeedbackDelivery delivery={selectedFeedback.delivery} issueBase={issueCollection(selectedFeedback.issue_url) ?? (basePreview ? null : githubIssues)} />
               <Card size="small" title="需求内容（Markdown）"><MarkdownPreview text={selectedFeedback.message} /></Card>
+              <Card size="small" title="开发文档">
+                {selectedFeedback.documents?.length ? <Space direction="vertical" style={{width:'100%'}}>
+                  {selectedFeedback.documents.map(doc => {
+                    const href = /^\/api\/v1\/development-documents\/feedback\/[0-9a-f]{1,40}\/[0-9a-f]{32}$/.test(doc.url) ? doc.url : ''
+                    const label = `${doc.name}（${doc.kind === 'pdf' ? 'PDF' : 'HTML'}，${Math.max(1, Math.ceil(doc.bytes / 1024))} KB）`
+                    return href
+                      ? <a key={doc.id} href={href} download={doc.name}>{label}</a>
+                      : <Typography.Text key={doc.id}>{label}</Typography.Text>
+                  })}
+                  <Typography.Text type="secondary">Agent 领取后会先阅读这些文档，再开始开发。</Typography.Text>
+                </Space> : <Typography.Text type="secondary">未附带开发文档</Typography.Text>}
+              </Card>
               <Descriptions bordered size="small" column={1} items={[
                 { key: 'task', label: '任务名称', children: selectedFeedback.task_name || '未命名任务' },
                 { key: 'version', label: '版本', children: selectedFeedback.version ? 'V'+selectedFeedback.version : '临时任务' },

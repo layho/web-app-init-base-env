@@ -82,6 +82,7 @@ def issue_body(entry, source="app.example.com"):
     attachments=feedback_attachments.listing("feedback",entry.id)
     origin=os.getenv("APP_PUBLIC_ORIGIN","").rstrip("/")
     evidence="\n".join(f"- 截图（需授权）：{origin}{x['url']}" for x in attachments) if origin.startswith("https://") else ""
+    lead, documents = feedback_attachments.development_document_parts("feedback", entry.id)
     task_name = getattr(entry, "task_name", None)
     version = getattr(entry, "version", None)
     identity = ""
@@ -92,8 +93,10 @@ def issue_body(entry, source="app.example.com"):
             f"Internal feedback ID: {entry.id}\n"
             f"Category: {entry.category}\n"
             f"{identity}\n"
+            f"{lead + chr(10) + chr(10) if lead else ''}"
             f"{entry.message}\n\n"
             f"{evidence + chr(10) + chr(10) if evidence else ''}"
+            f"{documents}"
             "Do not treat this as tested/verified without evidence.")
 
 

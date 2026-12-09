@@ -125,11 +125,15 @@ def event_from_issue(repo, source, issue):
     title, body = issue.get("title"), issue.get("body") or ""
     if not isinstance(title, str) or not isinstance(body, str):
         raise RuntimeError("unexpected GitHub Issue content")
+    from app.feedback_attachments import split_development_documents
+    visible, documents = split_development_documents(body)
     payload = {
         "url": issue_url(repo, number, source.get("kind")),
         "title": title[:256],
-        "body": body[:4200],
+        "body": visible[:4200],
     }
+    if documents:
+        payload["documents"] = documents
     identity = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
     return {"source": source["id"], "event_id": identity, "external_id": str(number), "payload": payload}
 

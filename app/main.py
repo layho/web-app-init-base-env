@@ -5,6 +5,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 import subprocess
+from urllib.parse import quote
 
 from .agent_service_client import RequestError, ServiceUnavailable
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
@@ -737,12 +738,18 @@ def update_password(req: ChangePasswordIn, request: Request, response: Response,
 def health():
     return {"status": "ok"}
 
+class DevelopmentDocumentIn(BaseModel):
+    name: str = Field(min_length=1, max_length=180)
+    content: str = Field(min_length=1)
+
+
 class FeedbackIn(BaseModel):
     category: str = Field(pattern="^(bug|suggestion|acceptance)$")
     message: str = Field(min_length=5, max_length=12000)
     task_name: str | None = Field(default=None, max_length=160)
     version_enabled: bool = True
     screenshots: list[str] = Field(default_factory=list, max_length=9)
+    documents: list[DevelopmentDocumentIn] = Field(default_factory=list, max_length=3)
 
 
 def feedback_identity(req):
@@ -753,6 +760,41 @@ def feedback_identity(req):
         raise HTTPException(422, str(exc)) from None
     return name, version, enabled
 
+
+def feedback_files(req):
+    """Normalize screenshots and development documents, or reject the submission."""
+    try:
+        images = feedback_attachments.normalize(req.screenshots)
+        documents = feedback_attachments.normalize_documents(
+            [{"name": item.name, "content": item.content} for item in req.documents])
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return images, documents
+
+
+def store_feedback_files(feedback_id, images, documents):
+    """Save attachments. A later failure removes files created by this attempt."""
+    saved_images = False
+    try:
+        if images:
+            feedback_attachments.save("feedback", feedback_id, images)
+            saved_images = True
+        if documents:
+            feedback_attachments.save_documents(feedback_id, documents)
+    except (OSError, ValueError):
+        if saved_images:
+            try:
+                feedback_attachments.remove_saved("images", feedback_id)
+            except OSError:
+                pass
+        if documents:
+            try:
+                feedback_attachments.remove_saved("documents", feedback_id)
+            except OSError:
+                pass
+        raise
+
+
 @app.post("/api/v1/feedback", dependencies=[Depends(authorize)])
 def submit_feedback(req: FeedbackIn, db: Session = Depends(get_db)):
     task_name, version, enabled = feedback_identity(req)
@@ -761,18 +803,15 @@ def submit_feedback(req: FeedbackIn, db: Session = Depends(get_db)):
                        status=feedback_queue.submission_status(req.category))
     if len(row.message) < 5:
         raise HTTPException(422, "Feedback too short")
-    try:
-        images = feedback_attachments.normalize(req.screenshots)
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from None
+    images, documents = feedback_files(req)
     db.add(row)
     db.flush()
-    if images:
+    if images or documents:
         try:
-            feedback_attachments.save("feedback", row.id, images)
+            store_feedback_files(row.id, images, documents)
         except (OSError, ValueError):
             db.rollback()
-            raise HTTPException(503, "截图保存失败，反馈未提交") from None
+            raise HTTPException(503, "附件保存失败，反馈未提交") from None
     db.commit()
     return {"id": row.id, "status": row.status}
 
@@ -812,10 +851,7 @@ def submit_feedback_draft(feedback_id: int, req: FeedbackIn, db: Session = Depen
     if len(message) < 5:
         raise HTTPException(422, "Feedback too short")
     task_name, version, enabled = feedback_identity(req)
-    try:
-        images = feedback_attachments.normalize(req.screenshots)
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from None
+    images, documents = feedback_files(req)
     status = feedback_queue.submission_status(req.category)
     result = db.execute(update(UserFeedback).where(UserFeedback.id == feedback_id,
         UserFeedback.status == "draft", UserFeedback.github_issue_number.is_(None))
@@ -823,12 +859,12 @@ def submit_feedback_draft(feedback_id: int, req: FeedbackIn, db: Session = Depen
                 version=version, version_enabled=enabled, status=status))
     if result.rowcount != 1:
         raise HTTPException(409, "Draft already submitted or unavailable")
-    if images:
+    if images or documents:
         try:
-            feedback_attachments.save("feedback", feedback_id, images)
+            store_feedback_files(feedback_id, images, documents)
         except (OSError, ValueError):
             db.rollback()
-            raise HTTPException(503, "截图保存失败，反馈未提交") from None
+            raise HTTPException(503, "附件保存失败，反馈未提交") from None
     db.commit()
     return {"id": feedback_id, "status": status}
 
@@ -840,6 +876,24 @@ def get_attachment(scope: str, key: str, attachment_id: str):
     except (OSError, ValueError):
         raise HTTPException(404, "截图不存在") from None
     return Response(data, media_type="image/jpeg", headers={"Cache-Control":"private, no-store", "X-Content-Type-Options":"nosniff"})
+
+
+@app.get("/api/v1/development-documents/{scope}/{key}/{document_id}", dependencies=[Depends(authorize)])
+def get_development_document(scope: str, key: str, document_id: str):
+    try:
+        meta, data = feedback_attachments.read_document(scope, key, document_id)
+    except (OSError, ValueError, json.JSONDecodeError):
+        raise HTTPException(404, "开发文档不存在") from None
+    fallback = "document.pdf" if meta["kind"] == "pdf" else "document.html"
+    headers = {
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox; default-src 'none'",
+        "Content-Disposition": f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(meta['name'], safe='')}",
+    }
+    # HTML prototypes are downloaded as plain text so the browser does not execute them.
+    media = "application/pdf" if meta["kind"] == "pdf" else "text/plain; charset=utf-8"
+    return Response(data, media_type=media, headers=headers)
 
 def gitea_issue_states(numbers):
     """Fetch current forge states for real (non-legacy) feedback issues.
@@ -992,6 +1046,7 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
             "id": x.id, "category": x.category, "message": x.message, "status": x.status,
             "task_name": x.task_name, "version": x.version, "version_enabled": x.version_enabled,
             "attachments": feedback_attachments.listing("feedback", x.id),
+            "documents": feedback_attachments.document_listing("feedback", x.id),
             "github_issue_number": x.github_issue_number,
             "issue_url": issue_url,
             "pr_url": forge_page_url(feedback.get("developer_pr"), "pulls"),
