@@ -7,8 +7,8 @@ import sys
 
 from deploy.agent_service.client import RequestError, ServiceUnavailable
 from deploy.agent_service.executor import (
-    TurnError, acknowledge_execution, executor_session_spool, remember_session_event,
-    replay_spooled_events, session_spool,
+    TurnError, account_home, acknowledge_execution, execute_job, executor_session_spool,
+    remember_session_event, replay_spooled_events, session_spool,
 )
 from deploy.agent_service.sessions import spool_event, take_spooled_events
 
@@ -123,6 +123,51 @@ def test_spool_follows_the_account_home(tmp_path, monkeypatch):
     monkeypatch.setattr("deploy.agent_service.executor.account_home", lambda: account)
     assert executor_session_spool() == account / "session-spool"
     assert not (provider / "session-spool").exists()
+
+
+def test_account_home_skips_an_unwritable_passwd_home(tmp_path, monkeypatch):
+    blocked = tmp_path / "blocked"
+    usable = tmp_path / "account"
+    blocked.mkdir()
+    usable.mkdir()
+    os.chmod(blocked, 0o500)
+    monkeypatch.setattr(
+        "deploy.agent_service.executor.pwd.getpwuid",
+        lambda _uid: type("Entry", (), {"pw_dir": str(blocked)})(),
+    )
+    monkeypatch.setenv("HOME", str(usable))
+    try:
+        assert account_home() == usable
+    finally:
+        os.chmod(blocked, 0o700)
+
+
+def test_account_home_rejects_the_empty_service_home(tmp_path, monkeypatch):
+    usable = tmp_path / "account"
+    usable.mkdir()
+    monkeypatch.setattr(
+        "deploy.agent_service.executor.pwd.getpwuid",
+        lambda _uid: type("Entry", (), {"pw_dir": "/var/empty"})(),
+    )
+    monkeypatch.setenv("HOME", str(usable))
+    assert account_home() == usable
+
+
+def test_missing_account_home_fails_the_job(monkeypatch):
+    monkeypatch.setattr(
+        "deploy.agent_service.executor.account_home",
+        lambda: (_ for _ in ()).throw(TurnError("executor account home is not writable")),
+    )
+    calls = []
+
+    def call(endpoint, payload):
+        calls.append((endpoint, payload["outcome"]))
+        return {}
+
+    job = {"id": 7, "generation": 1, "lease": "lease"}
+    result = execute_job(call, job, None, None, None, "codex", None, None, None, None, None)
+    assert result == {"execution": 7, "outcome": "failed"}
+    assert calls == [("finish", "failed"), ("sessions/finish", "failed")]
 
 
 def test_killed_process_leaves_a_replayable_event(tmp_path):

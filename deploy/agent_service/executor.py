@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import stat
 import subprocess
 import sys
 from threading import Event, Thread
@@ -32,15 +33,46 @@ from .store import identifier
 
 
 _FENCE_KEYS = ("id", "generation", "lease")
+_UNUSABLE_HOMES = frozenset({"/var/empty", "/private/var/empty"})
+
+
+def _usable_account_home(path):
+    """A real writable directory. Symlinks and the empty service home are rejected."""
+    try:
+        base = Path(path)
+        if not base.is_absolute() or base.is_symlink():
+            return False
+        info = base.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+        if base.resolve(strict=True).as_posix() in _UNUSABLE_HOMES:
+            return False
+    except OSError:
+        return False
+    if os.geteuid() != 0 and info.st_uid == 0:
+        return False
+    return os.access(base, os.W_OK | os.X_OK)
 
 
 def account_home():
-    """Home directory of this uid.
+    """Directory shared by executors of this uid.
 
-    Provider homes differ per agent. The spool stays on the account home so a
-    restarted executor or another agent of the same uid can replay one execution.
+    The passwd home wins when it is a real writable directory, so agents with
+    different provider homes still share one spool. A service account whose
+    passwd entry is /var/empty uses HOME, which launchd sets to the service home.
     """
-    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    candidates = []
+    try:
+        candidates.append(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        pass
+    env_home = os.environ.get("HOME")
+    if env_home:
+        candidates.append(env_home)
+    for candidate in candidates:
+        if _usable_account_home(candidate):
+            return Path(candidate)
+    raise TurnError("executor account home is not writable")
 
 
 def session_spool(root):
@@ -357,7 +389,20 @@ def acknowledge_execution(call, fence, directory, execution, *, deferral, checke
 def execute_job(call, job, workspace_root, binary, home, vendor, provider_home, provider_proxy,
                 run_turn, check_command, guard_fd):
     fence = {key: job[key] for key in ("id", "generation", "lease")}
-    spool = executor_session_spool()
+    try:
+        spool = executor_session_spool()
+    except (TurnError, OSError) as error:
+        # A spool failure must finish this lease. Escaping here exits the daemon.
+        print(f"agent executor: {error if isinstance(error, TurnError) else type(error).__name__}", flush=True)
+        for endpoint, payload in (
+            ("finish", {**fence, "outcome": "failed"}),
+            ("sessions/finish", {**fence, "outcome": "failed", "summary": "任务终结：failed"}),
+        ):
+            try:
+                call(endpoint, payload)
+            except (RequestError, ServiceUnavailable):
+                pass
+        return {"execution": job["id"], "outcome": "failed"}
     replay_spooled_events(call, fence, spool, job["id"])
     remember_session_event(
         call, fence, spool, job["id"], "sessions/record",
