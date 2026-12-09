@@ -413,6 +413,8 @@ def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch)
     assert meta["environments"]["preview"]["domain"] == "pre-demo.example.com"
     manager = (repo / "deploy/macmini/manage.sh").read_text(encoding="utf-8")
     assert 'EXPECTED_ORIGIN="https://demo.example.com"' in manager
+    assert 'test "${TRACK_BRANCH:-main}" = preview && test "${APP_BASE_PREVIEW:-0}" != 1' in manager
+    assert 'PORT="$APP_INIT_PORT"' in manager
     assert 'if test "$TRACK_BRANCH" = preview && test "${APP_BASE_PREVIEW:-0}" != 1; then' in manager
     assert 'expected_origin="https://pre-demo.example.com"' in manager
     assert 'test "$APP_PUBLIC_ORIGIN" = "$expected_origin"' in manager
@@ -515,6 +517,17 @@ def test_generated_manager_keeps_main_and_preview_origins_repo_scoped(
     assert 'if test "$TRACK_BRANCH" = preview && test "${APP_BASE_PREVIEW:-0}" != 1; then' in manager
     assert f'expected_origin="https://pre-{domain}"' in manager
     assert 'test "$APP_PUBLIC_ORIGIN" = "$expected_origin"' in manager
+    preview_port = 19123
+    accepted = subprocess.run(
+        ["bash", str(target / "deploy/macmini/manage.sh"), "__matrix_probe__"],
+        env={**os.environ, "TRACK_BRANCH": "preview", "APP_INIT_PORT": str(preview_port)},
+        capture_output=True, text=True, check=False)
+    assert accepted.returncode == 2 and "Usage:" in accepted.stderr
+    rejected = subprocess.run(
+        ["bash", str(target / "deploy/macmini/manage.sh"), "__matrix_probe__"],
+        env={**os.environ, "TRACK_BRANCH": "preview", "APP_INIT_PORT": "17999"},
+        capture_output=True, text=True, check=False)
+    assert rejected.returncode == 2 and "Unsafe application Preview port" in rejected.stderr
     if provider == "gitea":
         assert app_init.forge_remote(repository) == f"http://127.0.0.1:3000/{repository}.git"
         assert app_init.forge_web(repository) == f"http://127.0.0.1:3000/{repository}"
@@ -883,11 +896,25 @@ def test_launchd_preview_branch_is_explicit_without_changing_main_defaults(tmp_p
     monkeypatch.setattr(app_init.subprocess, "run", run)
     app_init.install_job(tmp_path, "com.appinit.test.preview.web", ["/bin/true"],
                          keepalive=True, track="preview")
+    # Upgrade the exact legacy Preview plist that lacked an explicit app port.
+    app_init.install_job(tmp_path, "com.appinit.test.preview.web", ["/bin/true"],
+                         keepalive=True, track="preview", port=19999)
     preview = plistlib.loads((tmp_path / "com.appinit.test.preview.web.plist").read_bytes())
     assert preview["EnvironmentVariables"]["TRACK_BRANCH"] == "preview"
+    assert preview["EnvironmentVariables"]["APP_INIT_PORT"] == "19999"
     app_init.install_job(tmp_path, "com.appinit.test.web", ["/bin/true"], keepalive=True)
     main = plistlib.loads((tmp_path / "com.appinit.test.web.plist").read_bytes())
     assert "TRACK_BRANCH" not in main["EnvironmentVariables"]
+    assert "APP_INIT_PORT" not in main["EnvironmentVariables"]
+
+
+def test_launchd_rejects_unscoped_or_out_of_range_preview_port(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_init, "LAUNCH_DAEMONS", tmp_path)
+    with pytest.raises(RuntimeError, match="应用 Preview 端口配置无效"):
+        app_init.install_job(tmp_path, "com.appinit.test.web", ["/bin/true"], port=19999)
+    with pytest.raises(RuntimeError, match="应用 Preview 端口配置无效"):
+        app_init.install_job(tmp_path, "com.appinit.test.preview.web", ["/bin/true"],
+                             track="preview", port=17999)
 
 
 def test_init_progress_journal_is_atomic_private_and_redacts_secrets(tmp_path, capsys):
