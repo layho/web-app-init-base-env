@@ -1,9 +1,11 @@
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 
 import pytest
 
@@ -81,6 +83,64 @@ def test_https_service_credential_is_private_and_scoped(tmp_path):
 
     assert "password=test_token" in fill("example/demo-app.git").stdout
     assert fill("example/other.git").returncode != 0
+
+
+def test_gitea_seed_only_records_a_local_port_without_host_enrollment(tmp_path, monkeypatch):
+    """Gitea --seed-only must keep a port for the generated app and stay off the host."""
+    calls = []
+    seen = {}
+
+    def forbid(name):
+        def rejected(*_args, **_kwargs):
+            raise AssertionError(name)
+        return rejected
+
+    def fake_git(path, *args, github_login=False):
+        if args[:2] == ("rev-parse", "HEAD"):
+            return "c" * 40
+        if args[:1] == ("ls-remote",):
+            return ""
+        if args[:3] == ("remote", "get-url", "origin"):
+            return "http://127.0.0.1:3000/example/a510-seed.git"
+        raise AssertionError(args)
+
+    def fake_seed(source, remote, target, repository, title, domain, port, label, *, github_login=False):
+        calls.append(("seed", port, domain, repository))
+        target.mkdir(parents=True)
+        (target / ".app-init.json").write_text(json.dumps({
+            "repository": repository, "domain": domain, "label": label, "port": port,
+        }), encoding="utf-8")
+        return json.loads((target / ".app-init.json").read_text(encoding="utf-8"))
+
+    monkeypatch.setattr(app_init, "git", fake_git)
+    monkeypatch.setattr(app_init, "application_directory", lambda home, repo: tmp_path / "app")
+    monkeypatch.setattr(app_init, "configured_gitea_token", lambda: "a" * 40)
+    monkeypatch.setattr(app_init, "ensure_forge_repository", lambda repository, token: calls.append(("repo", repository)))
+    def fake_find_port(start):
+        seen["start"] = start
+        return 18971
+
+    monkeypatch.setattr(app_init, "find_port", fake_find_port)
+    monkeypatch.setattr(app_init, "seed", fake_seed)
+    monkeypatch.setattr(app_init, "configure_github_transport", lambda root, remote: calls.append(("transport",)))
+    monkeypatch.setattr(app_init, "map_domain", forbid("map_domain"))
+    monkeypatch.setattr(app_init, "load_cloudflare_config", forbid("load_cloudflare_config"))
+    monkeypatch.setattr(app_init, "enroll_agent_service", forbid("enroll_agent_service"))
+    monkeypatch.setattr(app_init, "register_app_source", forbid("register_app_source"))
+    monkeypatch.setattr(app_init, "install_app_automation", forbid("install_app_automation"))
+    monkeypatch.setattr(app_init, "enroll_foundation_scheduler", forbid("enroll_foundation_scheduler"))
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setenv("APP_INIT_REPO", "example/a510-seed")
+    monkeypatch.setenv("APP_INIT_DOMAIN", "a510-seed.example.test")
+    monkeypatch.setattr(sys, "argv", ["app_init.py", "--gitea", "--seed-only"])
+    assert app_init.main() == 0
+    assert ("repo", "example/a510-seed") in calls
+    assert ("seed", 18971, "a510-seed.example.test", "example/a510-seed") in calls
+    label = "com.appinit." + hashlib.sha256(b"example/a510-seed").hexdigest()[:12]
+    assert seen["start"] == 18000 + int(label.rsplit(".", 1)[-1], 16) % 8000
+    meta = json.loads((tmp_path / "app" / ".app-init.json").read_text(encoding="utf-8"))
+    assert meta["port"] == 18971
 
 
 def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch):
