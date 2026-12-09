@@ -89,7 +89,7 @@ def test_real_host_pytest_archive_and_failure_receipt(tmp_path, probe, status, r
     if receipt is None:
         assert "operation " not in result.stdout
     else:
-        detail = {143: "signal", 5: "unknown"}.get(status, "tests/test_gate_probe.py::test_archived_child")
+        detail = {143: "signal", 5: "no_tests"}.get(status, "tests/test_gate_probe.py::test_archived_child")
         assert f"operation {receipt} {sha} {detail}" in result.stdout
     assert (checkout / ".live-deploy-lock").read_text() == "untouched"
     assert before == set(checkout.glob("logs/*"))
