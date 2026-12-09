@@ -450,7 +450,9 @@ def test_feedback_task_name_version_and_markdown_are_persisted(client):
 def test_issue_state_sync_exposes_sanitized_gitea_http_failure(monkeypatch):
     from app import main, release_acceptance
 
-    monkeypatch.setattr(release_acceptance, "enabled", lambda: True)
+    monkeypatch.setattr(release_acceptance, "forge_provider", lambda: "gitea")
+    monkeypatch.setattr(release_acceptance, "github_token", lambda: "configured")
+    monkeypatch.setattr(main.pr_tracking, "target", lambda: ("layho/app-repo", "main"))
     def missing_issue(*_args, **_kwargs):
         raise release_acceptance.AcceptanceError("GH-REST-404：GitHub 请求失败")
     monkeypatch.setattr(release_acceptance, "github", missing_issue)
@@ -460,3 +462,36 @@ def test_issue_state_sync_exposes_sanitized_gitea_http_failure(monkeypatch):
     assert result["sanitized_error"] == "GiteaIssueStatusUnavailable (HTTP404)"
     assert result["missing_numbers"] == [323]
     assert result["failed_numbers"] == {"323": "HTTP404"}
+
+
+def test_issue_state_sync_uses_bound_application_repository(monkeypatch):
+    from app import main, release_acceptance
+
+    calls = []
+    monkeypatch.setattr(release_acceptance, "forge_provider", lambda: "gitea")
+    monkeypatch.setattr(release_acceptance, "github_token", lambda: "configured")
+    monkeypatch.setattr(main.pr_tracking, "target", lambda: ("layho/issue513-lifecycle-probe", "main"))
+    monkeypatch.setattr(release_acceptance, "github", lambda path, **kwargs: (
+        calls.append((path, kwargs)) or {"number": 2, "state": "open", "closed_at": None}))
+
+    result = main.gitea_issue_states([2], include_status=True)
+
+    assert calls == [("/repos/layho/issue513-lifecycle-probe/issues/2", {"consumer": "delivery"})]
+    assert result["states"] == {2: {"state": "open", "closed_at": None}}
+    assert result["stale"] is False
+
+
+def test_issue_state_sync_without_application_binding_does_not_query_forge(monkeypatch):
+    from app import main, release_acceptance
+
+    monkeypatch.setattr(release_acceptance, "forge_provider", lambda: "gitea")
+    monkeypatch.setattr(release_acceptance, "github_token", lambda: "configured")
+    monkeypatch.setattr(main.pr_tracking, "target", lambda: None)
+    monkeypatch.setattr(release_acceptance, "github", lambda *_args, **_kwargs: (
+        pytest.fail("unbound app must not query forge")))
+
+    result = main.gitea_issue_states([2], include_status=True)
+
+    assert result["states"] == {}
+    assert result["stale"] is True
+    assert result["sanitized_error"] == "ForgeUnavailable"

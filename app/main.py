@@ -983,14 +983,19 @@ def gitea_issue_states(numbers, *, include_status=False):
     failed = False
     failure_codes = set()
     failed_numbers = {}
-    if not release_acceptance.enabled():
+    target = pr_tracking.target()
+    if (release_acceptance.forge_provider() != "gitea"
+            or not release_acceptance.github_token()
+            or not isinstance(target, tuple) or len(target) != 2
+            or not isinstance(target[0], str)):
         return {"states": result, "stale": True, "sanitized_error": "ForgeUnavailable"} if include_status else result
+    repository = target[0]
     for number in list(dict.fromkeys(numbers))[:100]:
         if type(number) is not int or number <= 0:
             continue
         try:
             row = release_acceptance.github(
-                f"/repos/{release_acceptance.REPO}/issues/{number}", consumer="delivery")
+                f"/repos/{repository}/issues/{number}", consumer="delivery")
         except release_acceptance.AcceptanceError as exc:
             failed = True
             message = str(exc)
