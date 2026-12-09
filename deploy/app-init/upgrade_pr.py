@@ -981,6 +981,28 @@ def foundation_commit(sha):
     return commit
 
 
+def _receipt_names_tip(parent, tip, tip_tree):
+    """Authorize a diverged preview merge only when the parent receipt names it.
+
+    The parent's own tree differs after a real merge. The recorded merge commit
+    and tree are the same evidence the preview gate already accepted.
+    """
+    rows = _exact_rows(parent)
+    if rows is None:
+        return False
+    exact = [row for row in rows
+             if isinstance(row, dict) and row.get("context") == _EXACT_CONTEXT
+             and not _unbuilt_candidate(row)]
+    latest = latest_status(exact)
+    if not isinstance(latest, dict) or _status_value(latest) != "success":
+        return False
+    match = _EXACT_RECEIPT.search(latest.get("description") or "")
+    if match is None:
+        return False
+    head, _base, merge, tree = match.groups()
+    return head == parent and merge == tip and tree == tip_tree
+
+
 def preview_tip_authorized(sha):
     """Use a parent receipt only when this tip has no completed exact-candidate row."""
     if not isinstance(sha, str) or not SHA.fullmatch(sha):
@@ -997,6 +1019,8 @@ def preview_tip_authorized(sha):
             return False
         for parent in _commit_parents(tip):
             if _commit_tree(foundation_commit(parent)) == tip_tree and exact_candidate_state(parent) == "success":
+                return True
+            if _receipt_names_tip(parent, sha, tip_tree):
                 return True
     except (OSError, ValueError, TypeError):
         return False
