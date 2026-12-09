@@ -261,16 +261,23 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | No
     prs = [p for p in (tracking.get("prs", []) if isinstance(tracking, dict) else [])
            if isinstance(p, dict) and type(p.get("number")) is int and p["number"] > 0]
     by_number = {p["number"]: p for p in prs}
+    # Parse each PR's explicit Issue links once. Task snapshots can contain
+    # thousands of Issues; rescanning every PR for every task made this join
+    # quadratic in the number of tasks and PRs.
+    prs_by_issue: dict[int, list[dict]] = {}
+    for pr in prs:
+        for issue_number in pr_linked_issues(pr):
+            prs_by_issue.setdefault(issue_number, []).append(pr)
     real_issues = [t for t in issue_tasks if isinstance(t, dict)
                    and type(t.get("number")) is int and t["number"] > 0]
     known_issue_numbers = {t["number"] for t in real_issues}
     # An explicit reference must remain visible even when the Issue cache
     # is older than the PR cache. These placeholders are not Issue evidence.
-    missing = sorted({n for p in prs for n in pr_linked_issues(p)} - known_issue_numbers)
+    missing = sorted(prs_by_issue.keys() - known_issue_numbers)
     repo = tracking.get("repository") if isinstance(tracking, dict) else None
     if isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         for n in missing:
-            referencing = [p for p in prs if n in pr_linked_issues(p)]
+            referencing = prs_by_issue[n]
             if referencing and all(p.get("merge_state") == "closed" for p in referencing):
                 # A closed historical attempt must not leave a phantom task
                 # behind after its Issue is intentionally removed.
@@ -291,7 +298,7 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | No
         # when the forge Issue/PR does not carry a textual back-reference.
         if isinstance(activity, dict) and type(activity.get("pr")) is int:
             referenced.add(activity["pr"])
-        referenced |= {p["number"] for p in prs if number in pr_linked_issues(p)}
+        referenced |= {p["number"] for p in prs_by_issue.get(number, ())}
         linked = [by_number[n] for n in sorted(referenced) if n in by_number]
         attached.update(p["number"] for p in linked)
         # Closed, unmerged attempts remain in the drawer but no longer

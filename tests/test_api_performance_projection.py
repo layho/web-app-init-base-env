@@ -105,6 +105,10 @@ def test_release_get_uses_durable_acceptance_receipt_when_projection_missed_it(t
     from app import main, release_acceptance
 
     _publish(tmp_path, monkeypatch)
+    # The isolated projection above represents the versioned Preview
+    # candidate; production's app.version is normally read from the exact
+    # candidate tree assembled by Gitea Actions.
+    monkeypatch.setattr(main.app, "version", "0.8.9")
     running = "2" * 40
     receipt_dir = tmp_path / "acceptance-receipts"
     receipt_dir.mkdir()
