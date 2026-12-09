@@ -66,6 +66,7 @@ type Feedback = Omit<FeedbackInput, 'documents'> & {
   legacy?: boolean; phase_text?: string; executor_label?: string
   next_trigger_label?: string; issue_label?: string
   issue_state_stale?: boolean; sync_error?: string
+  issue_sync_status?: {state?:string;stale?:boolean;last_attempt_at?:string|null;last_success_at?:string|null;last_failure_at?:string|null;consecutive_failures?:number;next_retry_at?:string|null;sanitized_error?:string|null}
   delivery?: Delivery
 }
 const feedbackStatus: Record<string, { label: string; color: string }> = {
@@ -235,6 +236,8 @@ function ThemeSelect({preference,onThemeChange}:AppearanceProps) {
 }
 function App({preference,onThemeChange}:AppearanceProps) {
   const [session, setSession] = useState<Session | null>(null)
+  const sessionRef = useRef<Session | null>(session)
+  sessionRef.current = session
   const [branding, setBranding] = useState<AppBranding>({ workspace_name: appName, reference_name: appName })
   const [helpOpen,setHelpOpen]=useState(false)
   const [helpSnapshot,setHelpSnapshot]=useState<VersionBoundGuide<NonNullable<ProjectInfo['operating_guide']>>|null>(null)
@@ -268,7 +271,9 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [feedbackFilter,setFeedbackFilter]=useState('all')
   const [selectedFeedbackId, setSelectedFeedbackId] = useState<number | null>(null)
   const [feedbackLoading, setFeedbackLoading] = useState(false)
+  const feedbackReadPending = useRef(false)
   const selectedFeedback = records.find(row => row.id === selectedFeedbackId)
+  const issueSyncStatus = records.find(row => row.issue_state_stale)?.issue_sync_status
   const feedbackLabels: Record<string, string> = { suggestion: '需求 / 建议', bug: '问题反馈', acceptance: '验收意见' }
   const feedbackDate = (value?: string | null) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '未记录'
   const [releaseHistory, setReleaseHistory] = useState<ReleaseHistory | null>(null)
@@ -504,15 +509,37 @@ function App({preference,onThemeChange}:AppearanceProps) {
   }
 
   async function loadFeedback() {
+    if (feedbackReadPending.current || !session) return
+    feedbackReadPending.current = true
     setFeedbackLoading(true)
     try {
-      setRecords(await api<Feedback[]>('/api/v1/feedback'))
+      const result = await api<Feedback[]>('/api/v1/feedback')
+      if (sessionRef.current?.csrf_token === session.csrf_token) setRecords(result)
     } catch (error) {
       showError(error)
     } finally {
+      feedbackReadPending.current = false
       setFeedbackLoading(false)
     }
   }
+
+  useEffect(() => {
+    if (!session || page !== 'feedback') return
+    let active = true
+    const refresh = () => {
+      if (active && document.visibilityState === 'visible') void loadFeedback()
+    }
+    refresh()
+    const timer = window.setInterval(refresh, 15000)
+    window.addEventListener('focus', refresh)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+      window.removeEventListener('focus', refresh)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [session, page])
 
   function openFeedbackDraft(row?:Feedback) {
     setDraftId(row?.id??null)
@@ -927,7 +954,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
             <Button type="primary" onClick={() => openFeedbackDraft()}>新建需求</Button>
           </Space>}>
             <Typography.Paragraph type="secondary">一条反馈、一条交付链。点击详情查看提交 → 领取 → 开发 → 测试 → 合并 → 部署 → 验收的真实证据和任务执行状态。</Typography.Paragraph>
-            {records.some(row=>row.issue_state_stale)&&<Alert type="warning" showIcon message="Issue 状态同步异常" description="列表保留上次状态；后台恢复后会自动更新，不会把缺失状态判断为已关闭或已验收。" style={{marginBottom:12}}/>}
+            {records.some(row=>row.issue_state_stale)&&<Alert type="warning" showIcon message="Issue 状态同步异常" description={<span>列表保留上次有效状态；后台恢复后会自动更新，不会把缺失状态判断为已关闭或已验收。最近成功：{feedbackDate(issueSyncStatus?.last_success_at)}；最近尝试：{feedbackDate(issueSyncStatus?.last_attempt_at)}；最近失败：{feedbackDate(issueSyncStatus?.last_failure_at)}；连续失败：{issueSyncStatus?.consecutive_failures??0} 次；原因：{issueSyncStatus?.sanitized_error??'未记录'}；下次重试：{feedbackDate(issueSyncStatus?.next_retry_at)}。</span>} style={{marginBottom:12}}/>}
             <Space style={{marginBottom:12}}><Select value={feedbackFilter} onChange={setFeedbackFilter} options={[{value:'all',label:'全部需求'},{value:'draft',label:'草稿'},{value:'submitted',label:'已提交'}]}/></Space>
             <Table<Feedback> rowKey="id" size="small" dataSource={records.filter(row=>feedbackFilter==='all'||(feedbackFilter==='draft'?row.status==='draft':row.status!=='draft'))} loading={feedbackLoading}
               scroll={{ x: 1200 }} pagination={{ pageSize: 15, showSizeChanger: true }} columns={[

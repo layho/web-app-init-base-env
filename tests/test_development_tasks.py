@@ -39,6 +39,93 @@ def test_active_refresh_starts_one_worker_and_releases_lock(monkeypatch, tmp_pat
     assert sync_development_tasks.enqueue_active_refresh()["state"] == "queued"
     os.close(inherited.pop())
 
+
+def test_feedback_issue_projection_skips_legacy_github_numbers(monkeypatch, tmp_path):
+    from app import feedback_progress, main
+    from app.models import UserFeedback
+
+    row = UserFeedback(id=19, github_issue_number=323)
+
+    class Result:
+        def all(self):
+            return [row]
+
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def scalars(self, _query):
+            return Result()
+
+    import app.db
+    monkeypatch.setattr(app.db, "SessionLocal", Session)
+    monkeypatch.setattr(feedback_progress, "load_cache", lambda: {
+        "323": {"feedback_id": 19, "checked_at": datetime.now(timezone.utc).isoformat(),
+                "legacy": True, "overall_status": "legacy_migration_record"},
+    })
+    requests = []
+    monkeypatch.setattr(main, "gitea_issue_states", lambda numbers, include_status=False: (
+        requests.append(list(numbers)) or {"states": {}, "stale": False}))
+    previous = {"feedback_issue_states": {
+        "stale": True, "states": {"323": {"state": "open"}},
+        "sanitized_error": "ForgeIssueStatusUnavailable"}}
+    result = sync_development_tasks.feedback_issue_state_projection(main, previous)
+    assert requests == [[]]
+    assert result["stale"] is False
+    assert result["states"]["323"] == {"state": "open"}
+
+
+def test_feedback_issue_projection_backoff_preserves_last_success(monkeypatch):
+    from app import feedback_progress, main
+
+    class Result:
+        def all(self):
+            return []
+
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def scalars(self, _query):
+            return Result()
+
+    import app.db
+    monkeypatch.setattr(app.db, "SessionLocal", Session)
+    monkeypatch.setattr(feedback_progress, "load_cache", lambda: {})
+    calls = []
+    monkeypatch.setattr(main, "gitea_issue_states", lambda *_args, **_kwargs: (
+        calls.append("attempt") or {
+            "states": {}, "stale": True, "sanitized_error": "ForgeIssueStatusUnavailable"}))
+    previous = {"feedback_issue_states": {
+        "stale": False, "synced_at": "2026-12-10T00:00:00+00:00",
+        "last_success_at": "2026-12-10T00:00:00+00:00", "states": {"42": {"state": "open"}}}}
+    result = sync_development_tasks.feedback_issue_state_projection(main, previous)
+    assert result["stale"] is True
+    assert result["states"]["42"] == {"state": "open"}
+    assert result["last_success_at"] == previous["feedback_issue_states"]["last_success_at"]
+    assert result["consecutive_failures"] == 1
+    assert result["next_retry_at"]
+    deferred = sync_development_tasks.feedback_issue_state_projection(
+        main, {"feedback_issue_states": result})
+    assert calls == ["attempt"]
+    assert deferred["consecutive_failures"] == 1
+
+    retry_due = {**result, "next_retry_at": "2020-01-01T00:00:00+00:00"}
+    monkeypatch.setattr(main, "gitea_issue_states", lambda *_args, **_kwargs: {
+        "states": {"42": {"state": "closed"}}, "stale": False})
+    recovered = sync_development_tasks.feedback_issue_state_projection(
+        main, {"feedback_issue_states": retry_due})
+    assert recovered["stale"] is False
+    assert recovered["states"]["42"] == {"state": "closed"}
+    assert recovered["consecutive_failures"] == 0
+    assert recovered["next_retry_at"] is None
+
 ISSUE = {
     "number": 42,
     "title": "模块联调",

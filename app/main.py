@@ -978,6 +978,7 @@ def gitea_issue_states(numbers, *, include_status=False):
     """
     result = {}
     failed = False
+    failure_codes = set()
     if not release_acceptance.enabled():
         return {"states": result, "stale": True, "sanitized_error": "ForgeUnavailable"} if include_status else result
     for number in list(dict.fromkeys(numbers))[:100]:
@@ -986,14 +987,23 @@ def gitea_issue_states(numbers, *, include_status=False):
         try:
             row = release_acceptance.github(
                 f"/repos/{release_acceptance.REPO}/issues/{number}", consumer="delivery")
-        except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
+        except release_acceptance.AcceptanceError as exc:
             failed = True
+            message = str(exc)
+            code = next((status for status in (401, 403, 404, 408, 429, 500, 502, 503, 504)
+                         if f"GH-REST-{status}" in message), None)
+            failure_codes.add(f"HTTP{code}" if code else "ForgeUnavailable")
+            continue
+        except (OSError, ValueError, KeyError, TypeError):
+            failed = True
+            failure_codes.add("ForgeUnavailable")
             continue
         if isinstance(row, dict) and row.get("number") == number:
             result[number] = {"state": row.get("state"),
                              "closed_at": row.get("closed_at")}
     return ({"states": result, "stale": failed,
-             "sanitized_error": "ForgeIssueStatusUnavailable" if failed else None}
+             "sanitized_error": ("GiteaIssueStatusUnavailable (" + ", ".join(sorted(failure_codes)) + ")")
+             if failed else None}
             if include_status else result)
 
 
@@ -1018,6 +1028,11 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
                              or not isinstance(feedback_status, dict)
                              or feedback_status.get("stale", True)
                              or api_query_snapshot.module_status(snapshot, "feedback_issue_states").get("stale", True))
+    feedback_issue_sync_status = api_query_snapshot.module_status(snapshot, "feedback_issue_states") if snapshot else {
+        "state": "initializing", "stale": True, "sanitized_error": "SnapshotUnavailable",
+        "last_attempt_at": None, "last_success_at": None, "last_failure_at": None,
+        "consecutive_failures": 0, "next_retry_at": None,
+    }
     if isinstance(issue_states, dict):
         issue_states = {int(key): value for key, value in issue_states.items() if str(key).isdigit()}
     result = []
@@ -1054,6 +1069,7 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
                      "next_trigger_label": "—（历史记录）"}
         elif gitea_feedback and feedback_states_stale:
             extra = {"issue_state_stale": True,
+                     "issue_sync_status": feedback_issue_sync_status,
                      "phase_text": "Issue 同步异常 · 保留上次交付状态",
                      "executor_label": "状态暂不可用",
                      "next_trigger_label": "等待后台同步恢复"}

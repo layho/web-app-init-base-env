@@ -30,24 +30,52 @@ def feedback_issue_state_projection(main, prior):
     old_states = previous.get("states") if isinstance(previous.get("states"), dict) else {}
     old_stamp = pr_tracking.instant(previous.get("synced_at"))
     progress = feedback_progress.load_cache()
+
+    def failed_projection(error, *, states=None):
+        attempt = datetime.now(timezone.utc)
+        try:
+            previous_failures = int(previous.get("consecutive_failures", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            previous_failures = 0
+        failures = min(10, max(0, previous_failures) + 1)
+        retry_seconds = min(300 * (2 ** (failures - 1)), 1800)
+        return {**previous, "states": states if isinstance(states, dict) else old_states,
+                "stale": True, "sanitized_error": error,
+                "last_attempt_at": attempt.isoformat(),
+                "last_failure_at": attempt.isoformat(),
+                "consecutive_failures": failures,
+                "next_retry_at": (attempt + timedelta(seconds=retry_seconds)).isoformat(),
+                "synced_at": previous.get("synced_at")}
+
     try:
         with SessionLocal() as db:
             rows = db.scalars(select(UserFeedback).order_by(UserFeedback.id.desc()).limit(100)).all()
     except SQLAlchemyError:
-        return {**previous, "stale": True,
-                "sanitized_error": "FeedbackDatabaseUnavailable",
-                "last_attempt_at": datetime.now(timezone.utc).isoformat()}
+        return failed_projection("FeedbackDatabaseUnavailable")
     numbers = [row.github_issue_number for row in rows
                if isinstance(row.github_issue_number, int)
-               and not feedback_progress.feedback_details(progress, row.id, row.github_issue_number).get("legacy")]
+               and not (
+                   (detail := feedback_progress.feedback_details(progress, row.id, row.github_issue_number)).get("legacy")
+                   or detail.get("overall_status") == "legacy_migration_record"
+               )]
     required = {str(number) for number in numbers}
     now = datetime.now(timezone.utc)
+    retry_at = pr_tracking.instant(previous.get("next_retry_at"))
+    if previous.get("stale") is True and retry_at and now < retry_at:
+        return previous
     if (not previous.get("stale") and old_stamp and now - old_stamp < timedelta(minutes=5)
             and required.issubset(old_states)):
         return previous
     fresh = main.gitea_issue_states(numbers, include_status=True)
     states = {**old_states, **fresh.get("states", {})}
-    return {**fresh, "states": states, "synced_at": now.isoformat()}
+    attempted_at = now.isoformat()
+    if fresh.get("stale") is True:
+        return failed_projection(fresh.get("sanitized_error") or "ForgeIssueStatusUnavailable",
+                                 states=states)
+    return {**fresh, "states": states, "synced_at": attempted_at,
+            "last_attempt_at": attempted_at, "last_success_at": attempted_at,
+            "last_failure_at": previous.get("last_failure_at"),
+            "consecutive_failures": 0, "next_retry_at": None}
 
 
 def agent_service_projection(prior):
@@ -645,8 +673,12 @@ def _run_refresh(force=False, immediate=False):
             module_statuses["version"] = module("version", bool(state.get("version_refresh_error")),
                 "VersionProjectionUnavailable" if state.get("version_refresh_error") else None,
                 old_statuses.get("version"))
-            module_statuses["feedback_issue_states"] = module("feedback_issue_states", feedback_states.get("stale") is True,
+            feedback_module_status = module("feedback_issue_states", feedback_states.get("stale") is True,
                 feedback_states.get("sanitized_error"), old_statuses.get("feedback_issue_states"))
+            feedback_module_status.update({key: feedback_states.get(key) for key in (
+                "last_attempt_at", "last_success_at", "last_failure_at",
+                "consecutive_failures", "next_retry_at") if key in feedback_states})
+            module_statuses["feedback_issue_states"] = feedback_module_status
             module_statuses["capabilities"] = module("capabilities", capabilities.get("stale") is True,
                 capabilities.get("sanitized_error"), old_statuses.get("capabilities"))
             module_statuses["notifications"] = module("notifications", notification_stats.get("stale") is True,

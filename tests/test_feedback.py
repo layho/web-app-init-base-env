@@ -445,3 +445,16 @@ def test_feedback_task_name_version_and_markdown_are_persisted(client):
     row = next(item for item in rows if item["id"] == draft_id)
     assert row["task_name"] == "草稿任务改名"
     assert row["version"] == feedback_tasks.next_version()
+
+
+def test_issue_state_sync_exposes_sanitized_gitea_http_failure(monkeypatch):
+    from app import main, release_acceptance
+
+    monkeypatch.setattr(release_acceptance, "enabled", lambda: True)
+    def missing_issue(*_args, **_kwargs):
+        raise release_acceptance.AcceptanceError("GH-REST-404：GitHub 请求失败")
+    monkeypatch.setattr(release_acceptance, "github", missing_issue)
+    result = main.gitea_issue_states([323], include_status=True)
+    assert result["states"] == {}
+    assert result["stale"] is True
+    assert result["sanitized_error"] == "GiteaIssueStatusUnavailable (HTTP404)"
