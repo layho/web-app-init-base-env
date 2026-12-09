@@ -13,7 +13,7 @@ from threading import Event, Thread
 import time
 
 from .client import RequestError, ServiceUnavailable, request
-from .codex import ENV_PATH, TurnError, invoke
+from .codex import ENV_PATH, MAX_PROMPT, TurnError, invoke
 from .codex_quota import read_limits
 from .execution import fence_path, hold_guard
 from .sessions import (
@@ -48,6 +48,41 @@ def task_checkout(root, assignment):
     return checkout
 
 
+def _prompt_document(assignment, integration, follow_up):
+    source = dict(assignment["event"]["payload"])
+    documents = source.get("documents")
+    if isinstance(documents, list):
+        source["documents"] = [dict(item) for item in documents if isinstance(item, dict)]
+    repair = assignment["repair"]
+    document = {"requirement": source, "follow_up": follow_up,
+                "macci_failure": None if follow_up else repair, "integration": integration}
+    if assignment.get("continuation"):
+        document["continuation"] = assignment["continuation"]
+    return document
+
+
+def _shrink_documents(source):
+    documents = source.get("documents") if isinstance(source, dict) else None
+    if not isinstance(documents, list):
+        return False
+    longest = None
+    longest_size = 0
+    for item in documents:
+        size = len(str(item.get("text") or "").encode("utf-8"))
+        if size > longest_size:
+            longest, longest_size = item, size
+    if longest is None or longest_size <= 0:
+        return False
+    encoded = str(longest.get("text") or "").encode("utf-8")[:longest_size // 2]
+    while encoded and (encoded[-1] & 0xC0) == 0x80:
+        encoded = encoded[:-1]
+    if encoded and (encoded[-1] & 0xC0) == 0xC0:
+        encoded = encoded[:-1]
+    longest["text"] = encoded.decode("utf-8", "ignore")
+    longest["truncated"] = True
+    return True
+
+
 def task_prompt(assignment, integration=None):
     source = assignment["event"]["payload"]
     repair = assignment["repair"]
@@ -69,14 +104,23 @@ def task_prompt(assignment, integration=None):
     follow_up = repair["instruction"] if (repair or {}).get("kind") == "instruction" else None
     if follow_up:
         instruction += "Apply the following project operator's follow-up instruction within this task.\n"
-    document = {"requirement": source, "follow_up": follow_up,
-                "macci_failure": None if follow_up else repair, "integration": integration}
-    if assignment.get("continuation"):
-        document["continuation"] = assignment["continuation"]
-    body = json.dumps(document, ensure_ascii=False)
-    if len(body.encode("utf-8")) > 30_000:
-        raise TurnError("task input exceeds the allowed bounds")
-    return instruction + body
+    has_documents = isinstance(source, dict) and isinstance(source.get("documents"), list) and bool(source.get("documents"))
+    if has_documents:
+        instruction += (
+            "The requirement includes development documents in requirement.documents. "
+            "Read every document before changing code. "
+            "PDF entries are architecture design text. HTML entries are prototype source. "
+            "Use them as the design reference for this requirement.\n"
+        )
+    document = _prompt_document(assignment, integration, follow_up)
+    for _ in range(24):
+        body = json.dumps(document, ensure_ascii=False)
+        full = instruction + body
+        if len(body.encode("utf-8")) <= 30_000 and len(full.encode("utf-8")) <= MAX_PROMPT:
+            return full
+        if not _shrink_documents(document["requirement"]):
+            break
+    raise TurnError("task input exceeds the allowed bounds")
 
 
 def integration_context(checkout, repair, command, home, guard_fd):
