@@ -594,6 +594,36 @@ def test_purge_refuses_application_path_reached_through_symlink_parent(tmp_path)
     assert marker.read_text() == "keep"
 
 
+def test_uninstall_observes_each_registered_resource_once_across_plan_phases(monkeypatch):
+    row = {"kind": "launchd", "identity": {"label": "com.appinit.sample.preview"}, "state": "planned"}
+    descriptive = {"kind": "remote_repository", "identity": {"repository": "owner/sample"}}
+    plan = {phase: [] for phase in ("quiesce", "drain", "stop", "unregister", "delete", "preserve", "unknown")}
+    for phase in ("stop", "delete", "unknown"):
+        plan[phase].append(dict(row))
+    plan["preserve"].append(descriptive)
+    calls = []
+
+    def observe(resource, _plan):
+        calls.append(resource["identity"])
+        return "loaded-and-plist-present"
+
+    monkeypatch.setattr(app_init, "_observe_resource", observe)
+    app_init._decorate_uninstall_plan(plan)
+    assert calls == [row["identity"]]
+    assert all(plan[phase][0]["observed"] == "loaded-and-plist-present"
+               for phase in ("stop", "delete", "unknown"))
+    assert "observed" not in descriptive
+
+
+def test_uninstall_observes_dangling_plist_and_credential_links(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_init, "LAUNCH_DAEMONS", tmp_path)
+    path = tmp_path / "sample.plist"
+    path.symlink_to(tmp_path / "missing")
+    for row in ({"kind": "launchd", "identity": {"label": "sample"}},
+                {"kind": "credential", "identity": {"path": str(path)}}):
+        assert app_init._observe_resource(row, {}) == "unsafe-symlink"
+
+
 def test_agent_uninstall_requires_exact_registered_repository_identity():
     manifest = {"repository": "owner/sample"}
     identity = {"project": "sample", "environment": "preview"}
@@ -857,6 +887,10 @@ def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch)
     for branch, source, owner, base_sha, allowed in (
         ("preview", "agent/task", repo_name, base, True),
         ("main", "base-upgrade/" + head, repo_name, base, True),
+        ("main", f"base-upgrade/{head}-{base}", repo_name, base, True),
+        ("main", f"base-upgrade/{head}-{head}", repo_name, base, False),
+        ("main", f"base-upgrade/{head}-{base}", "other/fork", base, False),
+        ("main", f"base-upgrade/{head}-{base}-{base}", repo_name, base, False),
         ("main", "agent/task", repo_name, base, False),
         ("main", "base-upgrade/" + head, "other/fork", base, False),
         ("main", "base-upgrade/" + head, repo_name, head, False),
