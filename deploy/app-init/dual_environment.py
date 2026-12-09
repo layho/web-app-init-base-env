@@ -160,7 +160,7 @@ def inventory_existing_state(meta, root, environment_base=None):
                                   "listening": port_reservation.occupied(environment["port"])}
         if reserved is None and port_reservation.occupied(environment["port"]):
             entries["blocked"].append(f"{name} port {environment['port']} is already listening")
-        if reserved is not None and reserved.get("app") != meta["label"]:
+        if reserved is not None and not port_reservation.reservation_matches(reserved, meta["label"], name):
             entries["blocked"].append(
                 f"{name} port {environment['port']} is reserved by {reserved.get('app')}")
     return entries

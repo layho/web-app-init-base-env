@@ -991,19 +991,14 @@ def deploy(root, meta, password, username, token, config, *, track="main"):
     try:
         import port_reservation
         resource_root = app_init_resource_root(Path.home())
-        reservation = port_reservation.reservation(resource_root, port)
-        if reservation is None:
-            try:
-                reservation = port_reservation.reserve(resource_root, port, meta["label"], track)
-            except port_reservation.PortError as error:
-                raise RuntimeError(f"{track} 端口未登记且不能安全恢复预留：{error}") from None
-        reservation_owned = (isinstance(reservation, dict) and reservation.get("app") == meta["label"]
-                             and reservation.get("environment") == track)
+        owner = label.removesuffix(".preview") if track == "preview" else label
+        try:
+            port_reservation.reserve(resource_root, port, owner, track)
+        except port_reservation.PortError as error:
+            raise RuntimeError(f"{track} 端口无法安全预留：{error}") from None
     finally:
         sys.path.pop(0)
-    if reservation_owned:
-        record_app_resource(root, meta, "port", {"port": port, "label": meta["label"],
-                                                    "environment": track})
+    record_app_resource(root, meta, "port", {"port": port, "label": owner, "environment": track})
     postgres = pg_bin()
     env = {**os.environ, "APP_INIT_SYSTEM_SERVICE": "1", "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
            "GIT_TERMINAL_PROMPT": "0", "TRACK_BRANCH": track}
@@ -1325,8 +1320,8 @@ def select_and_reserve_environment_ports(home, repository, label, start, config,
             map_domain(config, domain, port)
             map_domain(config, preview_domain(domain), preview_port)
         except Exception:
-            release(resource_root, port, label)
-            release(resource_root, preview_port, label)
+            release(resource_root, port, label, environment="main")
+            release(resource_root, preview_port, label, environment="preview")
             raise
         return port, preview_port
     raise RuntimeError("无法原子保留 Main/Preview 端口对")
@@ -1527,20 +1522,21 @@ def plan_initialization(home, repository, title, domain):
                     if type(owner.get("port")) is int:
                         reserved_ports[owner["port"]] = owner.get("repository")
     from dual_environment import PORT_GAP
-    from port_reservation import reservation as port_reservation
+    from port_reservation import reservation as port_reservation, reservation_matches
     resource_root = app_init_resource_root(home)
     for environment, port in (("main", candidate_port), ("preview", candidate_port + PORT_GAP)):
         state = probe_port(port)
         port_states[environment] = {"port": port, "status": state}
         reserved = port_reservation(resource_root, port)
-        if reserved is not None and reserved.get("app") != label:
+        owned_reservation = reservation_matches(reserved, label, environment)
+        if reserved is not None and not owned_reservation:
             conflicts.append({"kind": "port", "blocking": True,
                               "detail": f"{environment} 端口 {port} 已预留给 {reserved.get('app')}"})
         elif port in reserved_ports:
             conflicts.append({"kind": "port", "blocking": True,
                               "detail": f"{environment} 端口 {port} 已由 {reserved_ports[port]} 配置"})
         elif state == "in-use" and port not in owned_ports \
-                and not (reserved is not None and reserved.get("app") == label):
+                and not owned_reservation:
             conflicts.append({"kind": "port", "blocking": True,
                               "detail": f"{environment} 端口 {port} 已被占用"})
         elif state == "unknown":
@@ -1983,7 +1979,8 @@ def _observe_resource(resource, manifest):
         item = module.reservation(app_init_resource_root(Path.home()), identity["port"])
         if item is None:
             return "not-reserved"
-        return "owned-reservation" if item.get("app") == identity.get("label") else "foreign-reservation"
+        return ("owned-reservation" if module.reservation_matches(item, identity["label"], identity["environment"])
+                else "foreign-reservation")
     if kind in {"path", "credential"}:
         path = Path(identity["path"])
         try:
@@ -2363,12 +2360,12 @@ def _release_app_port(resource, *, apply=True):
     identity = resource["identity"]
     root = app_init_resource_root(Path.home())
     existing = port_reservation.reservation(root, identity["port"])
-    if existing is not None and (existing.get("app"), existing.get("environment")) != (
-            identity["label"], identity["environment"]):
+    if existing is not None and not port_reservation.reservation_matches(
+            existing, identity["label"], identity["environment"]):
         raise RuntimeError("端口预留身份与本应用登记不一致，拒绝释放")
     if apply:
         try:
-            port_reservation.release(root, identity["port"], identity["label"])
+            port_reservation.release(root, identity["port"], identity["label"], environment=identity["environment"])
         except port_reservation.PortError as error:
             raise RuntimeError("端口预留不属于本应用，拒绝释放") from error
     return "removed"
