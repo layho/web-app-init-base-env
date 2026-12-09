@@ -608,7 +608,7 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
             candidate_main = main_row.get("sha") or main_row.get("id")
             if valid_sha(candidate_main):
                 main_sha = candidate_main
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
             main_sha = None
     rows = []
     contained = {}
@@ -799,10 +799,32 @@ def snapshot(data=None):
     from app import release_acceptance
     evidence = data.get("release_evidence", {}) if current == (REPO, "preview") else {}
     published = data.get("published_commits", {}) if current == (REPO, "preview") else {}
+    main_sha = None
+    acceptance_receipt = None
+    if current == (REPO, "preview"):
+        try:
+            main_sha = release_acceptance.ref("main")
+            acceptance_receipt = release_acceptance.load_receipt(main_sha)
+        except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
+            main_sha = None
+    running_sha = running if valid_sha(running) else None
     for row in data["prs"]:
         sha = row.get("merge_sha")
         if row.get("merge_state") == "merged":
             row["published_in_main"] = bool(valid_sha(sha) and published.get(sha) is True)
+            if (not row["published_in_main"] and valid_sha(sha) and valid_sha(main_sha)):
+                try:
+                    row["published_in_main"] = release_acceptance.contains(sha, main_sha)
+                except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
+                    row["published_in_main"] = False
+            if (row["published_in_main"] and isinstance(acceptance_receipt, dict)
+                    and acceptance_receipt.get("decision") == "accepted"
+                    and isinstance(acceptance_receipt.get("at"), str)):
+                # A release acceptance covers every merged PR contained in the
+                # accepted candidate, not only the PR whose HEAD was tested last.
+                row["acceptance"] = {"decision": "accepted", "at": acceptance_receipt["at"],
+                                     "issue": acceptance_receipt.get("issue"),
+                                     "candidate_sha": main_sha}
         else:
             # Direct-push delivery leaves the PR open. collect() records
             # whether the current Main/Preview already contains its head.
@@ -818,10 +840,20 @@ def snapshot(data=None):
             if local and (not saved or saved.get("decision") != local.get("decision")):
                 saved = local
             row["acceptance"] = saved
+        running_event = next((e for e in events if running_sha and e["sha"] == running_sha
+                              and e["code"] in {"install_ok", "update_ok"}), None)
+        deployed_by_running = False
+        if row["merge_state"] == "merged" and valid_sha(sha) and running_sha and running_event:
+            try:
+                deployed_by_running = release_acceptance.contains(sha, running_sha)
+            except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
+                deployed_by_running = False
         row["deployment"] = {"state": "not_merged" if row["merge_state"] != "merged" else
                              "running" if sha and sha == running and event and event["code"] in {"install_ok", "update_ok"} else
+                             "running" if deployed_by_running else
                              "deployed" if event and event["code"] in {"install_ok", "update_ok"} else
-                             "failed" if event else "unverified", "at": event["at"] if event else None}
+                             "failed" if event else "unverified",
+                             "at": running_event["at"] if deployed_by_running else event["at"] if event else None}
     return {**data, "running_sha": running if valid_sha(running) else None,
             "can_release_draft": current == (REPO, "preview"),
             "stale": (datetime.now(timezone.utc) - dt).total_seconds() > 600}
