@@ -170,6 +170,17 @@ test('host overview polls the resource cache every five seconds',async()=>{
   assert.ok(main.includes("resources={signal => api('/api/hostops/v1/resources', {signal})}"))
 })
 
+test('host overview formats IP addresses independently', () => {
+  assert.equal(resourceCards(null).localIp, '正在读取')
+  assert.equal(resourceCards(sample()).localIp, '暂不可用')
+  const view = resourceCards({...sample(), local_ip: '192.168.0.141', public_ip: '2606:4700:4700::1111'})
+  assert.equal(view.localIp, '192.168.0.141')
+  assert.equal(view.publicIp, '2606:4700:4700::1111')
+  const offline = resourceCards({...sample(), local_ip: '192.168.0.141', public_ip: null})
+  assert.equal(offline.localIp, '192.168.0.141')
+  assert.equal(offline.publicIp, '暂不可用')
+})
+
 test('detail drawers use the frozen responsive 460px width across modules',async()=>{
   const {readFile}=await import('node:fs/promises')
   for(const name of ['main.tsx','HostOpsTasks.tsx','HostServiceConsole.tsx','OperationsPage.tsx']){

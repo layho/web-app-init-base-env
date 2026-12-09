@@ -80,8 +80,8 @@ RESERVED_SHA256 = {
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
     # #512 moves version refresh I/O to the existing worker and persists status for GET reads.
     "app/foundation_version.py": "b4c13bcff32cc86aa13a5b0ffb582c0b45901fd257e703fb7e87478beb89e1e7",
-    # Direct browser origins share one allowlist. Password hash, session and CSRF stay.
-    "app/auth.py": "0214425911cb03a16546c933b39892dbdc83798c2cce7893216c063452da61e7",
+    # #213 sets new admin sessions to expire after 10 days.
+    "app/auth.py": "1e5052bbf634d00d1ba22bcde0ae07ef2336775a2d40fa33082c6b8409d57df0",
     # #236 adds an allowlisted TypeScript diagnostic event; W09 isolation assertions still apply.
     # #512 instruments the existing remote version check for API timing.
     "app/operations.py": "bfe508b12032bb7575f1642a1ab8c6fd02f693c6fe578103fd640acdf9f7559a",

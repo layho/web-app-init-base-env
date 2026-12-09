@@ -5,10 +5,12 @@ markers so a CI job cannot publish cgroup numbers as the Mac mini. The signed
 host.health heartbeat still leaves cpu_percent empty; this is a separate read.
 """
 import ctypes
+import ipaddress
 import os
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -16,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 INTERVAL_SECONDS = 5
+PUBLIC_IP_INTERVAL_SECONDS = 60
 # This Mac has no kern.cp_time OID. HOST_CPU_LOAD_INFO is the Darwin source.
 _HOST_CPU_LOAD_INFO = 3
 _CPU_STATES = 4
@@ -41,6 +44,8 @@ def blank(reason):
         "load": {"one": None, "five": None, "fifteen": None, **field},
         "uptime": {"seconds": None, **field},
         "network": {"rx_bytes_per_sec": None, "tx_bytes_per_sec": None, "interfaces": [], **field},
+        "local_ip": None,
+        "public_ip": None,
     }
 
 
@@ -207,6 +212,43 @@ def _sysctl_pair():
     return int(lines[0]), int(lines[1])
 
 
+def read_local_ip():
+    # UDP connect selects a source address without sending a packet.
+    for family, destination in ((socket.AF_INET, ("1.1.1.1", 443)),
+                                (socket.AF_INET6, ("2606:4700:4700::1111", 443))):
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as probe:
+                probe.connect(destination)
+                address = ipaddress.ip_address(probe.getsockname()[0])
+        except (OSError, ValueError):
+            continue
+        if not (address.is_loopback or address.is_unspecified or address.is_link_local):
+            return str(address)
+    return None
+
+
+def read_public_ip():
+    try:
+        output = _run(["/usr/bin/curl", "-q", "--noproxy", "*", "--fail", "--silent",
+                       "--max-filesize", "64", "https://api64.ipify.org"])
+        address = ipaddress.ip_address(output.strip())
+    except (HostSampleError, ValueError):
+        return None
+    return str(address) if address.is_global and not address.is_multicast else None
+
+
+def sample_addresses(public, private, previous):
+    local_ip = read_local_ip()
+    public_ip = previous.get("public_ip")
+    checked_at = previous.get("public_ip_checked_at")
+    if (checked_at is None or local_ip != previous.get("local_ip")
+            or private["mono"] - checked_at >= PUBLIC_IP_INTERVAL_SECONDS):
+        public_ip = read_public_ip()
+        checked_at = time.monotonic()
+    public.update(local_ip=local_ip, public_ip=public_ip)
+    private.update(local_ip=local_ip, public_ip=public_ip, public_ip_checked_at=checked_at)
+
+
 def collect(previous=None):
     previous = dict(previous or {})
     reason = refusal_reason()
@@ -289,6 +331,7 @@ def collect(previous=None):
         public["network"] = {
             "rx_bytes_per_sec": None, "tx_bytes_per_sec": None, "interfaces": [], "error": _err(exc),
         }
+    sample_addresses(public, private, previous)
     return public, private
 
 

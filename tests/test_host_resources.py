@@ -103,6 +103,8 @@ def test_one_field_failure_keeps_the_others(monkeypatch):
     monkeypatch.setattr(hr.shutil, "disk_usage", disk_usage)
 
     def run(argv):
+        if argv[0] == "/usr/bin/curl":
+            return "8.8.4.4\n"
         if argv[:3] == ["/usr/sbin/sysctl", "-n", "hw.memsize"]:
             return "1000\n4\n"
         if argv[-1] == "kern.boottime":
@@ -114,6 +116,7 @@ def test_one_field_failure_keeps_the_others(monkeypatch):
         raise AssertionError(argv)
 
     monkeypatch.setattr(hr, "_run", run)
+    monkeypatch.setattr(hr, "read_local_ip", lambda: "192.168.0.141")
     monkeypatch.setattr(hr.time, "time", lambda: 70)
     public, private = hr.collect(None)
     assert public["disk"]["path"] == "/" and public["disk"]["percent"] == 40.0
@@ -123,6 +126,8 @@ def test_one_field_failure_keeps_the_others(monkeypatch):
     assert public["load"]["one"] == 1.5
     assert public["uptime"]["seconds"] == 60
     assert public["network"]["error"] == "速率需等待下一次 5 秒采样"
+    assert public["local_ip"] == "192.168.0.141"
+    assert public["public_ip"] == "8.8.4.4"
     assert private["cpu_ticks"] == (10, 0, 0, 0)
     assert private["net_rx"] == 1000
     assert "cpu_ticks" not in public
@@ -166,7 +171,32 @@ def test_current_serves_cache_and_does_not_collect_inside_the_call():
         sampler.stop()
 
 
-def test_live_collect_matches_this_host():
+def test_public_ip_cache_refreshes_and_clears_failed_results(monkeypatch):
+    addresses = iter(["8.8.4.4", None, "2606:4700:4700::1111"])
+    local_ip = "192.168.0.141"
+    monkeypatch.setattr(hr, "read_local_ip", lambda: local_ip)
+    monkeypatch.setattr(hr, "read_public_ip", lambda: next(addresses))
+    now = 100
+    monkeypatch.setattr(hr.time, "monotonic", lambda: now)
+    public, previous = {}, {}
+    for now, expected in ((100, "8.8.4.4"), (105, "8.8.4.4"), (160, None), (165, None)):
+        private = {"mono": now}
+        hr.sample_addresses(public, private, previous)
+        assert public == {"local_ip": local_ip, "public_ip": expected}
+        previous = private
+    local_ip = "192.168.0.142"
+    hr.sample_addresses(public, {"mono": 170}, previous)
+    assert public == {"local_ip": local_ip, "public_ip": "2606:4700:4700::1111"}
+
+
+@pytest.mark.parametrize("body", ["192.168.0.1", "224.0.0.1", "invalid"])
+def test_public_ip_rejects_unusable_responses(monkeypatch, body):
+    monkeypatch.setattr(hr, "_run", lambda _: body)
+    assert hr.read_public_ip() is None
+
+
+def test_live_collect_matches_this_host(monkeypatch):
+    monkeypatch.setattr(hr, "read_public_ip", lambda: None)
     public, private = hr.collect(None)
     if public.get("blocked"):
         assert "容器" in public["blocked"] or "macOS" in public["blocked"]

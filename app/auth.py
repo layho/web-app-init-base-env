@@ -15,7 +15,7 @@ from .models import AdminSession, utcnow
 from . import admin_settings
 
 COOKIE_NAME = "webapp_session"
-TTL_HOURS = 12
+SESSION_TTL = timedelta(days=10)
 SESSION_CLEANUP_BATCH = 100
 _login_attempts = {}
 _login_lock = Lock()
@@ -234,12 +234,13 @@ def login(request: Request, response: Response, db: Session, username: str, pass
     db.execute(delete(AdminSession).where(AdminSession.id.in_(expired_ids)),
                execution_options={"synchronize_session": False})
     row = AdminSession(token_hash=token_hash(raw_token), csrf_hash=token_hash(raw_csrf), username=expected_user,
-                       expires_at=issued_at + timedelta(hours=TTL_HOURS))
+                       expires_at=issued_at + SESSION_TTL)
     db.add(row)
     db.commit()
+    max_age = int(SESSION_TTL.total_seconds())
     response.set_cookie(key=COOKIE_NAME, value=raw_token, secure=cookie_secure(request),
-                        httponly=True, samesite="strict", max_age=TTL_HOURS*3600, path="/api")
-    return {"authenticated": True, "username": expected_user, "csrf_token": raw_csrf, "expires_in": TTL_HOURS*3600}
+                        httponly=True, samesite="strict", max_age=max_age, path="/api")
+    return {"authenticated": True, "username": expected_user, "csrf_token": raw_csrf, "expires_in": max_age}
 
 def session_row(request: Request, db: Session) -> AdminSession | None:
     raw = request.cookies.get(COOKIE_NAME)

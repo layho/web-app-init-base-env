@@ -15,8 +15,6 @@ type Service = { service_id: string; state: string; last_exit_code?: number | nu
 type Snapshot = { system: string; architecture: string; disk: Disk | null; services: Service[]; capabilities: string[] }
 type Host = { host_id: string; state: string; age_seconds?: number; snapshot: Snapshot | null }
 type HostResponse = { hosts: Host[] }
-type ResourceCard = { label: string; value: string; percent: number | null; detail: string; failed: boolean }
-type ResourceView = { observedAt: string | null; note: string; cards: ResourceCard[] }
 const resourceIcons: Record<string, ReactNode> = {
   'CPU 使用率': <DashboardOutlined/>, '内存使用': <DatabaseOutlined/>, '磁盘剩余': <HddOutlined/>,
   '系统负载': <LineChartOutlined/>, '运行时间': <ClockCircleOutlined/>, '网络速率': <WifiOutlined/>,
@@ -37,7 +35,7 @@ export function HostOpsPage({load,resources,taskApi,evidenceApi,serviceApi,canMa
   const [error,setError] = useState('')
   const [loading,setLoading] = useState(true)
   const [lastRead,setLastRead] = useState<number | null>(null)
-  const [resourceView,setResourceView] = useState<ResourceView>(() => resourceCards(null) as ResourceView)
+  const [resourceView,setResourceView] = useState(() => resourceCards(null))
   const [resourceError,setResourceError] = useState('')
   const [selectedTab,setTab] = useState('overview')
   const [selectedService,setSelectedService]=useState<{hostId:string;serviceId:string}|null>(null)
@@ -75,13 +73,13 @@ export function HostOpsPage({load,resources,taskApi,evidenceApi,serviceApi,canMa
     try {
       const sample = await resourceLoader.current(request.signal)
       if (request.signal.aborted) return
-      setResourceView(resourceCards(sample) as ResourceView)
+      setResourceView(resourceCards(sample))
       setResourceError('')
     } catch (e) {
       if (!request.signal.aborted) {
         const message = e instanceof Error && e.message ? e.message : '请求失败'
         setResourceError(message)
-        setResourceView(current => current.observedAt ? current : resourceCards({blocked: message}) as ResourceView)
+        setResourceView(current => current.observedAt ? current : resourceCards({blocked: message}))
       }
     } finally {
       if (resourceController.current === request) resourceController.current = null
@@ -143,7 +141,15 @@ export function HostOpsPage({load,resources,taskApi,evidenceApi,serviceApi,canMa
           ].map(item=><article key={item.label} className={item.failed ? 'task-kpi task-tone-todo host-resource-failed' : 'task-kpi task-tone-todo'}><span className="task-stat-label"><span>{item.label}</span><span className="task-stat-icon">{item.icon}</span></span>{typeof item.value === 'string' ? <strong>{item.value}</strong> : item.value}{item.percent != null && <Progress percent={item.percent} size="small"/>}<span className={item.failed ? 'task-stat-detail host-resource-detail' : 'task-stat-detail'}>{item.detail}{item.label==='服务状态' && host?.state==='stale'?' · 历史快照':''}</span></article>)}
         </div>
         <Typography.Text type="secondary">最后采集：{resourceView.observedAt ? new Date(resourceView.observedAt).toLocaleString('zh-CN',{hour12:false}) : '尚未完成'} · {resourceView.note} · 每 5 秒刷新</Typography.Text>
-        <Card size="small" title="宿主连接与系统环境"><Space wrap><Typography.Text strong>{host?.host_id??'未连接'}</Typography.Text><Tag color={state.color}>{state.label}</Tag><Typography.Text>{snapshot?.system??'系统未上报'} · {snapshot?.architecture??'架构未上报'}</Typography.Text><Typography.Text type="secondary">心跳年龄：{host?.age_seconds==null?'未上报':host.age_seconds+' 秒'}</Typography.Text></Space></Card>
+        <Card size="small" title="宿主连接与系统环境">
+          <Flex vertical gap={8}>
+            <Space wrap><Typography.Text strong>{host?.host_id??'未连接'}</Typography.Text><Tag color={state.color}>{state.label}</Tag><Typography.Text>{snapshot?.system??'系统未上报'} · {snapshot?.architecture??'架构未上报'}</Typography.Text><Typography.Text type="secondary">心跳年龄：{host?.age_seconds==null?'未上报':host.age_seconds+' 秒'}</Typography.Text></Space>
+            <Space wrap>
+              <Typography.Text>本机 IP：{resourceView.localIp}</Typography.Text>
+              <Typography.Text>公网 IP（出口）：{resourceView.publicIp}</Typography.Text>
+            </Space>
+          </Flex>
+        </Card>
         <Card size="small" title="宿主服务" extra={canManage && <Button type="link" onClick={()=>setTab('services')}>查看服务清单、执行与日志</Button>}>{serviceTable}</Card>
         <Card size="small" title="Agent 能力"><Space wrap>{snapshot?.capabilities.length ? snapshot.capabilities.map(c=><Tag key={c}>{capabilityLabel(c)}</Tag>) : '暂无能力上报'}</Space></Card>
       </Flex>},
