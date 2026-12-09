@@ -24,8 +24,8 @@ FILES = ("upgrade_scheduler.py", "upgrade_pr.py", "upgrade_plan.py", "upgrade_au
 PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 
-def run(*args):
-    subprocess.run(args, check=True, timeout=120)
+def run(*args, env=None):
+    subprocess.run(args, check=True, timeout=120, env=env)
 
 
 def main():
@@ -74,9 +74,10 @@ def main():
         print("Forge REST token and downstream PR read access passed (PR write is verified by actual creation)", flush=True)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise SystemExit("Preflight failed: " + (str(exc) if type(exc) is ValueError else type(exc).__name__)) from None
-    run(sys.executable, "-B", str(HERE.parents[1] / "tests/test_upgrade_scheduler.py"))
-    run(sys.executable, "-B", str(HERE.parents[1] / "tests/test_upgrade_auto_merge.py"))
-    run(sys.executable, "-B", str(HERE.parents[1] / "tests/test_upgrade_runtime_auto.py"))
+    test_env = {key: value for key, value in os.environ.items() if not key.startswith("APP_FORGE_")}
+    run(sys.executable, "-B", str(HERE.parents[1] / "tests/test_upgrade_scheduler.py"), env=test_env)
+    run(sys.executable, "-B", str(HERE.parents[1] / "tests/test_upgrade_auto_merge.py"), env=test_env)
+    run(sys.executable, "-B", str(HERE.parents[1] / "tests/test_upgrade_runtime_auto.py"), env=test_env)
     domain = "gui/" + str(os.getuid())
     run("launchctl", "print", domain)
     if not args.apply:
