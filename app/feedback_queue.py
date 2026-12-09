@@ -1,3 +1,5 @@
+import os
+
 """Route new Foundation feedback through its registered development source."""
 
 from fastapi import HTTPException
@@ -10,14 +12,21 @@ DEVELOPMENT_LABEL = "preview-demand"
 PENDING_DEVELOPMENT = "pending_development"
 
 
+def _current_repository():
+    if os.getenv("APP_BASE_PREVIEW") == "1":
+        return FOUNDATION_REPOSITORY
+    target = pr_tracking.target()
+    return target[0] if target else None
+
+
 def submission_status(category):
-    if pr_tracking.target() == (FOUNDATION_REPOSITORY, "preview") and category in {"bug", "suggestion"}:
+    if _current_repository() and category in {"bug", "suggestion"}:
         return PENDING_DEVELOPMENT
     return "pending"
 
 
 def registered_label(repository):
-    if repository != FOUNDATION_REPOSITORY:
+    if repository != _current_repository():
         return None
     try:
         identity = agent_pool.call("application", "identity")
@@ -35,8 +44,6 @@ def registered_label(repository):
 
 
 def execution_evidence():
-    if pr_tracking.target() != (FOUNDATION_REPOSITORY, "preview"):
-        return {}
     try:
         rows = agent_pool.call("application", "execution/feedback")["feedback"]
     except HTTPException:

@@ -1189,7 +1189,7 @@ def feedback_activity(db, principal):
            LEFT JOIN macci_candidates c ON c.project=st.project AND c.environment=s.environment
                AND c.task=st.task AND c.current=1
            WHERE st.project=? AND s.environment=? AND s.environment='preview'
-             AND s.kind IN ('github', 'gitea') AND s.scope='preview-demand' AND p.repository='layho/web-app-init-base-env'
+             AND s.kind IN ('github', 'gitea') AND s.scope='preview-demand'
            ORDER BY e.id DESC LIMIT 100""", (principal.project, principal.environment)
     ).fetchall()
     return {"feedback": [dict(row) for row in rows if row["external_id"].isascii() and row["external_id"].isdigit()]}
