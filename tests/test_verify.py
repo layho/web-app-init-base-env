@@ -227,3 +227,65 @@ def test_runtime_permissions_reflect_real_state(tmp_path):
     os.chmod(state_root, 0o755)
     state, detail, _ = verify._runtime_permissions(state_root)
     assert state == "fail" and ("root-owned" in detail or "accessible" in detail)
+
+
+def test_quality_guard_reads_the_commit_when_the_worktree_file_is_private(tmp_path):
+    from deploy.agent_service.project import verify_ready
+    base_snapshot = json.dumps({
+        "version": 1,
+        "rules": [{"id": "R-QG-FILE", "category": "platform", "check": "pytest",
+                   "necessity": "required", "cost": "cheap", "timeout": 60,
+                   "args": {"selection": ["tests/test_ok.py"]}}]})
+    import hashlib
+    digest = hashlib.sha256(base_snapshot.encode()).hexdigest()
+    base_verify = Path(verify.__file__).read_text().replace(
+        'SNAPSHOT_DIGEST = "' + verify.SNAPSHOT_DIGEST + '"',
+        'SNAPSHOT_DIGEST = "' + digest + '"')
+    repo, base = _make_base_repo(tmp_path, base_snapshot=base_snapshot, base_verify=base_verify)
+    tests = repo / "tests"
+    tests.mkdir()
+    target = tests / "test_ok.py"
+    target.write_text("def test_ok():\n    assert True\n")
+    subprocess.run(["git", "-C", str(repo), "add", "tests"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "test"], check=True)
+    head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    os.chmod(target, 0)
+    record = verify_ready(repo, head, base, "project-x", "preview")
+    assert record["project"] == "project-x"
+    os.chmod(target, 0o644)
+
+
+def test_checked_tree_rejects_a_symlink(tmp_path):
+    from deploy.agent_service.project import ProjectError, _extract_checked_tree
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+    (repo / "target").write_text("x")
+    (repo / "link").symlink_to("target")
+    subprocess.run(["git", "-C", str(repo), "add", "target", "link"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "link"], check=True)
+    head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    with pytest.raises(ProjectError, match="checked tree archive is unsafe"):
+        _extract_checked_tree(repo, head, tmp_path / "out")
+
+
+def test_watch_detail_redacts_long_secrets():
+    from deploy.agent_service.project import _watch_detail
+    detail = _watch_detail(RuntimeError("Quality Guard blocked Ready: path " + "a" * 40))
+    assert "Quality Guard blocked Ready" in detail
+    assert "a" * 40 not in detail
+    assert "[redacted]" in detail
+    assert len(detail) <= 180
+
+
+def test_archive_name_rejects_escape_paths():
+    from deploy.agent_service.project import _archive_name_is_safe
+    assert _archive_name_is_safe("app/verify.py")
+    assert _archive_name_is_safe(".gitea/workflows/delivery-ci.yml")
+    assert not _archive_name_is_safe("../secret")
+    assert not _archive_name_is_safe("/etc/passwd")
+    assert not _archive_name_is_safe("")
+    assert not _archive_name_is_safe(".")
+    assert not _archive_name_is_safe("a\nb")
