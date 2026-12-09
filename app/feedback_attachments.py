@@ -1,6 +1,7 @@
 """Private, bounded image evidence and development documents for feedback."""
 import base64
 import binascii
+import hashlib
 import io
 import json
 import os
@@ -212,7 +213,11 @@ def save_documents(key, documents):
             with path.open("xb") as out:
                 os.fchmod(out.fileno(), 0o600)
                 out.write(doc["data"])
-            manifest.append({"id": ident, "name": doc["name"], "kind": doc["kind"], "bytes": len(doc["data"])})
+            digest = hashlib.sha256(doc["data"]).hexdigest()
+            manifest.append({
+                "id": ident, "name": doc["name"], "kind": doc["kind"],
+                "bytes": len(doc["data"]), "sha256": digest, "version": digest,
+            })
         meta = staging / "manifest.json"
         with meta.open("x", encoding="utf-8") as out:
             os.fchmod(out.fileno(), 0o600)
@@ -261,8 +266,17 @@ def _manifest(folder):
             raise ValueError("开发文档无效")
         if size < 1 or size > DOC_MAX_BYTES or len(name) > 160:
             raise ValueError("开发文档无效")
+        entry = {"id": ident, "name": name, "kind": kind, "bytes": size}
+        digest = item.get("sha256")
+        version = item.get("version")
+        if digest is not None or version is not None:
+            if (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                    or digest != version):
+                raise ValueError("开发文档无效")
+            entry["sha256"] = digest
+            entry["version"] = version
         seen.add(ident)
-        checked.append({"id": ident, "name": name, "kind": kind, "bytes": size})
+        checked.append(entry)
     return checked
 
 
@@ -660,7 +674,13 @@ def _document_records(key):
             meta, data = read_document("feedback", key, item["id"])
         except (OSError, ValueError, json.JSONDecodeError):
             continue
-        record = {"name": meta["name"], "kind": meta["kind"], "text": ""}
+        digest = hashlib.sha256(data).hexdigest()
+        if meta.get("sha256") not in (None, digest) or meta.get("version") not in (None, digest):
+            continue
+        record = {
+            "id": meta["id"], "key": str(key), "name": meta["name"], "kind": meta["kind"],
+            "bytes": len(data), "sha256": digest, "version": digest, "text": "",
+        }
         if meta["kind"] == "html":
             record["text"] = data.decode("utf-8", "replace")
         else:
@@ -688,6 +708,23 @@ def development_document_parts(scope, key):
     payload = json.dumps({"schema": 1, "files": records}, ensure_ascii=False, separators=(",", ":"))
     block = DOC_BLOCK_START + payload + DOC_BLOCK_END + "\n"
     return lead, block
+
+
+def _document_reference(item):
+    """Return the immutable file identity, False when the identity is present but invalid, or None."""
+    present = [item.get(name) is not None for name in ("id", "key", "sha256", "version", "bytes")]
+    if not any(present):
+        return None
+    if not all(present):
+        return False
+    ident, key, digest, version, size = (item.get("id"), item.get("key"), item.get("sha256"),
+                                          item.get("version"), item.get("bytes"))
+    if (not isinstance(ident, str) or not ID.fullmatch(ident)
+            or not isinstance(key, str) or not _KEY.fullmatch(key)
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or digest != version or type(size) is not int or not 1 <= size <= DOC_MAX_BYTES):
+        return False
+    return {"id": ident, "key": key, "sha256": digest, "version": version, "bytes": size}
 
 
 def split_development_documents(body):
@@ -719,6 +756,11 @@ def split_development_documents(body):
                 or len(name) > 180 or "\n" in name or "\r" in name):
             return body, None
         record = {"name": name, "kind": kind, "text": text}
+        reference = _document_reference(item)
+        if reference is False:
+            return body, None
+        if reference:
+            record.update(reference)
         note = item.get("note")
         if isinstance(note, str) and note and len(note) <= 300 and "\n" not in note and "\r" not in note:
             record["note"] = note

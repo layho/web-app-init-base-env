@@ -7,6 +7,7 @@ import json
 import re
 import os
 import sqlite3
+import stat
 from pathlib import Path
 import subprocess
 import sys
@@ -456,6 +457,135 @@ class Forge:
                              "merge": preview, "tree": tree}
 
 
+_DOC_ID = re.compile(r"[0-9a-f]{32}\Z")
+_DOC_KEY = re.compile(r"[0-9a-f]{1,40}\Z")
+_DOC_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+_DOC_MAX_BYTES = 4 * 1024 * 1024
+
+
+def task_document_directory(checkout):
+    """Original files sit beside the checkout, so git add --all cannot commit them."""
+    checkout = Path(checkout)
+    name = checkout.name
+    if name in {"", ".", ".."} or name.startswith(".") or "/" in name or "\\" in name:
+        raise ProjectError("task document directory is unsafe")
+    return checkout.parent / (".documents-" + name)
+
+
+def _document_refs(documents):
+    """Immutable file identities. Text-only records are ignored. A partial identity is refused."""
+    if not isinstance(documents, list):
+        return []
+    refs = []
+    for item in documents:
+        if not isinstance(item, dict) or item.get("sha256") is None:
+            continue
+        ident, key, digest, version = item.get("id"), item.get("key"), item.get("sha256"), item.get("version")
+        size, kind = item.get("bytes"), item.get("kind")
+        if (not isinstance(ident, str) or not _DOC_ID.fullmatch(ident)
+                or not isinstance(key, str) or not _DOC_KEY.fullmatch(key)
+                or not isinstance(digest, str) or not _DOC_DIGEST.fullmatch(digest)
+                or digest != version or type(size) is not int or not 1 <= size <= _DOC_MAX_BYTES
+                or kind not in {"pdf", "html"}):
+            raise ProjectError("development document reference is invalid")
+        refs.append({"id": ident, "key": key, "sha256": digest, "version": version, "bytes": size, "kind": kind})
+    return refs
+
+
+def _read_exact(path, size):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            raise ProjectError("development document size does not match")
+        data = os.read(fd, size + 1)
+    finally:
+        os.close(fd)
+    if len(data) != size:
+        raise ProjectError("development document size does not match")
+    return data
+
+
+def _source_document(root, ref):
+    folder = root / ref["key"]
+    path = folder / f"{ref['id']}.{'pdf' if ref['kind'] == 'pdf' else 'html'}"
+    if folder.is_symlink() or path.is_symlink():
+        raise ProjectError("task document path is unsafe")
+    try:
+        if not path.is_file() or path.resolve().parent != folder.resolve():
+            raise ProjectError("development document is missing")
+    except OSError as error:
+        raise ProjectError("development document is missing") from error
+    return path
+
+
+def install_task_documents(checkout, documents, source_root):
+    """Copy referenced originals into the task directory. The same bytes are kept on retry."""
+    refs = _document_refs(documents)
+    if not refs:
+        return None
+    root = Path(source_root) if source_root is not None else None
+    if root is None or not root.is_absolute() or root.is_symlink() or not root.is_dir():
+        raise ProjectError("development document root is unavailable")
+    destination = task_document_directory(checkout)
+    if destination.is_symlink():
+        raise ProjectError("task document path is unsafe")
+    destination.mkdir(mode=0o700, exist_ok=True)
+    if not destination.is_dir() or destination.is_symlink():
+        raise ProjectError("task document path is unsafe")
+    os.chmod(destination, 0o700)
+    for ref in refs:
+        source = _source_document(root, ref)
+        data = _read_exact(source, ref["bytes"])
+        if hashlib.sha256(data).hexdigest() != ref["sha256"]:
+            raise ProjectError("development document checksum does not match")
+        name = f"{ref['id']}.{'pdf' if ref['kind'] == 'pdf' else 'html'}"
+        target = destination / name
+        if target.is_symlink():
+            raise ProjectError("task document path is unsafe")
+        if target.exists():
+            current = _read_exact(target, ref["bytes"])
+            if hashlib.sha256(current).hexdigest() != ref["sha256"]:
+                raise ProjectError("task document version changed")
+            continue
+        partial = destination / f".{name}.partial"
+        if partial.is_symlink():
+            raise ProjectError("task document path is unsafe")
+        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(partial, 0o600)
+        os.replace(partial, target)
+    return destination
+
+
+def verify_task_documents(checkout, documents):
+    """The executor accepts only the same bytes the bridge copied. No source root is consulted."""
+    refs = _document_refs(documents)
+    if not refs:
+        return None
+    destination = task_document_directory(checkout)
+    if destination.is_symlink() or not destination.is_dir():
+        raise ProjectError("development documents were not delivered")
+    for ref in refs:
+        name = f"{ref['id']}.{'pdf' if ref['kind'] == 'pdf' else 'html'}"
+        target = destination / name
+        if target.is_symlink() or not target.is_file():
+            raise ProjectError("development documents were not delivered")
+        try:
+            data = _read_exact(target, ref["bytes"])
+        except ProjectError as error:
+            raise ProjectError("development documents were not delivered") from error
+        except OSError as error:
+            raise ProjectError("development documents were not delivered") from error
+        if hashlib.sha256(data).hexdigest() != ref["sha256"]:
+            raise ProjectError("development document checksum does not match")
+    return destination
+
+
 class Project:
     def __init__(self, socket, token, repo, workspaces, *, forge=None):
         self.socket, self.token = socket, token
@@ -500,8 +630,15 @@ class Project:
 
     def consume_sources(self):
         processed = 0
+        root = os.environ.get("APP_FEEDBACK_DOCUMENT_ROOT")
         for event in self.call("events")["events"]:
-            self.prepare(event["task"])
+            checkout = self.prepare(event["task"])
+            payload = event.get("payload") if isinstance(event, dict) else None
+            documents = payload.get("documents") if isinstance(payload, dict) else None
+            if _document_refs(documents):
+                if not root:
+                    raise ProjectError("development document root is not configured")
+                install_task_documents(checkout, documents, root)
             self.call("execution/request", {"sequence": event["sequence"]})
             self.call("events/ack", {"sequence": event["sequence"]})
             processed += 1
