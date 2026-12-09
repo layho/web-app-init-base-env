@@ -69,7 +69,7 @@ RESERVED_SHA256 = {
     # Host service console regression tests stay in generated apps. The host resource sampler is copied because hostops imports it.
     "deploy/app-init/app_init.py": "2e74d98f4b7d4d56557567c08f3fde4867715309599de93a0fc598f249f1a2ff",
     "deploy/app-init/upgrade_plan.py": "b68ec6d46dadd6996e82e7e5dabef9496e36569466e5c69c7d92a410ca949dd5",
-    "deploy/app-init/upgrade_pr.py": "e9cc84322eb90045a6a0e00a6f5f6b3f8fc3231055b2804ada2627bb203c396e",
+    "deploy/app-init/upgrade_pr.py": "00995d827bd6630c153ed0ce1fe0125ea5bd9e90a94340eb876a84001cb4d02f",
     "deploy/app-init/upgrade_scheduler.py": "3368926bef757139f278c83014acd7d7bf22939e585153ca0b47aeeebe861620",
     "deploy/app-init/upgrade_auto_merge.py": "295f0b277e2d523b58fa5da641e1e226e0bfea72e85e96d1f4db7942f85f270e",
     "deploy/app-init/upgrade_runtime_auto.py": "8f91cce655b4d53019a6a4369634f1daa63899235ce266cf59cf37a0c71039e0",
