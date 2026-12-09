@@ -647,7 +647,7 @@ def test_purge_dispatches_only_exact_registered_private_agent_paths(monkeypatch)
     root = Path("/Users/layho/Projects/app-init/owner--sample")
     calls = []
 
-    def remove(path, account, kind):
+    def remove(path, account, kind, *, apply=True):
         calls.append((str(path), account, kind))
         return "removed"
 
@@ -2110,3 +2110,103 @@ def test_interactive_privileged_read_honors_capture_and_timeout(monkeypatch):
     app_init.run_sudo(["cat", "/fixture"], capture=True, timeout=15)
     assert calls == [(["sudo", "cat", "/fixture"],
                       {"text": True, "check": False, "capture_output": True, "timeout": 15})]
+
+
+@pytest.mark.parametrize("changed_field", ["account_id", "zone_id", "tunnel_id"])
+def test_cloudflare_requires_full_application_identity(changed_field):
+    stored = {"account_id": "account", "zone_id": "zone", "tunnel_id": "tunnel"}
+    config = {**stored, changed_field: "different"}
+    for kind, resource_fields in (("cloudflare_dns", ("zone_id", "tunnel_id")),
+                                  ("cloudflare_ingress", ("account_id", "tunnel_id"))):
+        row = {"kind": kind, "identity": {key: stored[key] for key in resource_fields}}
+        app_init._validate_cloudflare_uninstall_identity(row, stored, stored)
+        with pytest.raises(RuntimeError, match=changed_field):
+            app_init._validate_cloudflare_uninstall_identity(row, config, stored)
+
+
+def test_cloudflare_uninstall_preflights_all_legacy_rows_and_resumes(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(app_init.APP_INIT_DIR))
+    import application_resources as resources
+
+    repository = "owner/sample"
+    label = "com.appinit." + hashlib.sha256(repository.encode()).hexdigest()[:12]
+    root = tmp_path / "owner--sample"
+    root.mkdir()
+    env = {"repository": repository, "domain": "sample.example.com", "port": 18123, "label": label}
+    preview = {**env, "domain": "pre-sample.example.com", "port": 19123,
+               "label": label + ".preview", "environment": "preview"}
+    config = {"account_id": "account", "zone_id": "zone", "tunnel_id": "tunnel"}
+    cf_path = tmp_path / ".config/app-init/cloudflare.json"
+    cf_path.parent.mkdir(parents=True)
+    cf_path.touch()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(app_init, "application_directory", lambda *_: root)
+    monkeypatch.setattr(app_init, "load_cloudflare_config", lambda _: config)
+    monkeypatch.setattr(app_init, "configured_gitea_token", lambda: "")
+    monkeypatch.setattr(app_init, "_decorate_uninstall_plan", lambda _: None)
+    monkeypatch.setattr(app_init, "_preflight_lifecycle_uninstall", lambda _: None)
+    monkeypatch.setattr(app_init, "_uninstall_agent", lambda *_: "removed")
+    monkeypatch.setattr(app_init, "_unregister_scheduler", lambda *_: "removed")
+    monkeypatch.setattr(app_init, "_uninstall_forge_label", lambda *_, **kw: "removed")
+
+    mutations = []
+    monkeypatch.setattr(app_init, "_uninstall_lifecycle_gate", lambda _: mutations.append("fence"))
+    monkeypatch.setattr(app_init, "_uninstall_launchd", lambda *_, apply=True:
+                        (mutations.append("stop") if apply else None) or "removed")
+    monkeypatch.setattr(app_init, "_release_app_port", lambda *_, apply=True:
+                        (mutations.append("port") if apply else None) or "removed")
+
+    # Register resources with the legacy schema, then upgrade the checkout metadata.
+    old = {**env, "foundation": {"version": "0.8.9"}}
+    resources.create_manifest(root, old, provider="gitea", preview_meta=preview, cloudflare=config)
+    (root / ".app-init.json").write_text(json.dumps({**env, "foundation": {"version": "0.8.10"}}))
+    ingress = [{"hostname": env["domain"], "service": "http://127.0.0.1:18123"},
+               {"hostname": preview["domain"], "service": "http://127.0.0.1:9999"},
+               {"hostname": "another.example.com", "service": "http://127.0.0.1:10101"},
+               {"service": "http_status:404"}]
+    dns = {e["domain"]: {"id": e["domain"], "type": "CNAME", "proxied": True,
+                         "content": "tunnel.cfargotunnel.com"} for e in (env, preview)}
+    fail_ingress_write = True
+
+    def cloudflare(_config, method, path, data=None):
+        nonlocal fail_ingress_write
+        if method == "GET":
+            if "/dns_records?" in path:
+                record = dns.get(path.split("name=", 1)[1])
+                return [record] if record else []
+            return {"config": {"ingress": ingress}}
+        if method == "DELETE":
+            mutations.append(path.split("/")[-1])
+            del dns[path.split("/")[-1]]
+        elif method == "PUT":
+            if fail_ingress_write:
+                fail_ingress_write = False
+                raise RuntimeError("temporary Cloudflare failure")
+            ingress[:] = data["config"]["ingress"]
+
+    monkeypatch.setattr(app_init, "cloudflare", cloudflare)
+
+    def uninstall():
+        plan = app_init.uninstall_application(repository)
+        return app_init.uninstall_application(repository, apply=True, confirmation=repository,
+                                              expected_plan_sha256=plan["plan_sha256"])
+
+    journal = resources.manifest_path(root).read_bytes()
+    with pytest.raises(RuntimeError, match="Tunnel 回源已改变"):
+        uninstall()
+    assert not mutations
+    assert resources.manifest_path(root).read_bytes() == journal
+
+    ingress[1]["service"] = "http://127.0.0.1:19123"
+    with pytest.raises(RuntimeError, match="temporary Cloudflare failure"):
+        uninstall()
+    assert resources.load_manifest(root)["state"] == "uninstall_failed"
+    stop_count = mutations.count("stop")
+    assert stop_count > 0
+
+    assert uninstall()["state"] == "uninstalled"
+    assert uninstall()["state"] == "uninstalled"
+    assert mutations.count("stop") == stop_count
+    assert mutations.count(env["domain"]) == mutations.count(preview["domain"]) == 1
+    assert ingress == [{"hostname": "another.example.com", "service": "http://127.0.0.1:10101"},
+                       {"service": "http_status:404"}]

@@ -2040,7 +2040,7 @@ def _verify_app_plist(path, label, repository, app_label):
     return payload
 
 
-def _uninstall_launchd(resource, manifest):
+def _uninstall_launchd(resource, manifest, *, apply=True):
     label = resource["identity"].get("label")
     if not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,200}", label):
         raise RuntimeError("应用服务标签无效")
@@ -2049,19 +2049,19 @@ def _uninstall_launchd(resource, manifest):
     payload = _verify_app_plist(path, label, manifest["repository"], app_label)
     active = subprocess.run(["/bin/launchctl", "print", f"system/{label}"],
                             capture_output=True, text=True, timeout=15)
-    if payload is None:
-        if active.returncode == 0:
-            raise RuntimeError(f"LaunchDaemon 正在运行但缺少可核验配置，拒绝停止未知服务：{label}")
-        if not any(text in (active.stderr + active.stdout).lower()
-                   for text in ("could not find service", "service not found", "no such process")):
-            raise RuntimeError(f"无法确认 LaunchDaemon 状态，拒绝继续卸载：{label}")
+    if path.is_symlink():
+        raise RuntimeError(f"LaunchDaemon 路径为符号链接，拒绝卸载：{label}")
+    if active.returncode and not any(
+            text in (active.stderr + active.stdout).lower()
+            for text in ("could not find service", "service not found", "no such process")):
+        raise RuntimeError(f"无法确认 LaunchDaemon 状态，拒绝继续卸载：{label}")
+    if payload is None and active.returncode == 0:
+        raise RuntimeError(f"LaunchDaemon 正在运行但缺少可核验配置，拒绝停止未知服务：{label}")
+    if not apply or payload is None:
         return "removed"
     if active.returncode == 0:
         stopped = run_sudo(["launchctl", "bootout", f"system/{label}"], capture=True, timeout=30)
         need(stopped.returncode == 0, f"无法停止应用服务 {label}")
-    elif not any(text in (active.stderr + active.stdout).lower()
-                 for text in ("could not find service", "service not found", "no such process")):
-        raise RuntimeError(f"无法确认应用服务状态，拒绝删除 LaunchDaemon：{label}")
     # Re-read immediately before the privileged unlink to catch a replaced plist.
     current = _verify_app_plist(path, label, manifest["repository"], app_label)
     need(current == payload, f"LaunchDaemon 在检查期间发生变化：{label}")
@@ -2095,8 +2095,10 @@ def _uninstall_agent(resource, manifest):
     return "removed"
 
 
-def _uninstall_forge_label(resource, manifest, token):
+def _uninstall_forge_label(resource, manifest, token, *, apply=True):
     if resource.get("state") != "present":
+        if not apply:
+            return "preserved"
         sys.path.insert(0, str(APP_INIT_DIR))
         try:
             import application_resources
@@ -2114,34 +2116,52 @@ def _uninstall_forge_label(resource, manifest, token):
     if (label.get("color", "").lstrip("#").lower() != "1f6feb"
             or label.get("description") != "自动开发需求"):
         raise RuntimeError("Gitea 应用标签定义已变化，拒绝删除")
-    forge_api("DELETE", "/repos/" + manifest["repository"] + "/labels/" + str(label["id"]), token)
+    if apply:
+        forge_api("DELETE", "/repos/" + manifest["repository"] + "/labels/" + str(label["id"]), token)
     return "removed"
 
 
-def _uninstall_cloudflare(resource, config):
-    with shared_resource_lock(app_init_resource_root(Path.home()) / "cloudflare-tunnel.lock"):
-        return _uninstall_cloudflare_locked(resource, config)
-
-
-def _uninstall_cloudflare_locked(resource, config):
+def _validate_cloudflare_uninstall_identity(resource, config, registered):
     identity = resource["identity"]
-    if not all(config.get(key) == identity.get(field) for key, field in (
-            ("account_id", "account_id"), ("zone_id", "zone_id"), ("tunnel_id", "tunnel_id"))):
-        raise RuntimeError("Cloudflare 登记身份与当前配置不一致；拒绝修改共享 Tunnel")
+    fields = {"cloudflare_dns": ("zone_id", "tunnel_id"),
+              "cloudflare_ingress": ("account_id", "tunnel_id")}[resource["kind"]]
+    # Schema 1 records the full identity once and only relevant fields per resource.
+    mismatched = [key for key in ("account_id", "zone_id", "tunnel_id")
+                  if not registered.get(key) or registered[key] != config.get(key)
+                  or (key in fields and identity.get(key) != registered[key])]
+    if mismatched:
+        raise RuntimeError("Cloudflare 登记身份与当前配置不一致（"
+                           + ", ".join(mismatched) + "）；拒绝修改共享 Tunnel")
+
+
+def _uninstall_cloudflare(resource, config, registered):
+    with shared_resource_lock(app_init_resource_root(Path.home()) / "cloudflare-tunnel.lock"):
+        return _uninstall_cloudflare_locked(resource, config, registered)
+
+
+def _uninstall_cloudflare_locked(resource, config, registered, *, apply=True):
+    _validate_cloudflare_uninstall_identity(resource, config, registered)
+    identity = resource["identity"]
     domain = identity["hostname"]
     if resource["kind"] == "cloudflare_dns":
         path = f"/zones/{identity['zone_id']}/dns_records?{urlencode({'name': domain})}"
         records = cloudflare(config, "GET", path)
+        need(isinstance(records, list), "Cloudflare DNS 响应格式不正确")
         if not records:
             return "removed"
         if len(records) != 1 or records[0].get("type") != "CNAME" \
                 or records[0].get("content", "").rstrip(".") != identity["target"] or not records[0].get("proxied"):
             raise RuntimeError(f"{domain} DNS 已改变，拒绝删除")
-        cloudflare(config, "DELETE", f"/zones/{identity['zone_id']}/dns_records/{records[0]['id']}")
+        record_id = records[0]["id"]
+        if apply:
+            cloudflare(config, "DELETE", f"/zones/{identity['zone_id']}/dns_records/{record_id}")
         return "removed"
     tunnel_path = f"/accounts/{identity['account_id']}/cfd_tunnel/{identity['tunnel_id']}/configurations"
     remote = cloudflare(config, "GET", tunnel_path)["config"]
-    ingress = remote.get("ingress", [])
+    ingress = remote.get("ingress")
+    need(isinstance(ingress, list) and ingress and all(isinstance(row, dict) for row in ingress)
+         and not ingress[-1].get("hostname") and not ingress[-1].get("path"),
+         "Cloudflare Tunnel 回源或兜底规则无法确认")
     named = [row for row in ingress if row.get("hostname") == domain]
     if not named:
         return "removed"
@@ -2150,7 +2170,8 @@ def _uninstall_cloudflare_locked(resource, config):
     updated = [row for row in ingress if row.get("hostname") != domain]
     need(updated and not updated[-1].get("hostname") and not updated[-1].get("path"),
          "移除映射会破坏 Cloudflare Tunnel 兜底规则")
-    cloudflare(config, "PUT", tunnel_path, {"config": {**remote, "ingress": updated}})
+    if apply:
+        cloudflare(config, "PUT", tunnel_path, {"config": {**remote, "ingress": updated}})
     return "removed"
 
 
@@ -2204,13 +2225,20 @@ def uninstall_application(repo, *, apply=False, purge_data=False, confirmation=N
         return plan
     if expected_plan_sha256 != plan_digest:
         raise RuntimeError("当前资源清单与 dry-run 计划不一致；没有执行卸载，请重新审阅计划")
-    config = load_cloudflare_config(Path.home() / ".config" / "app-init" / "cloudflare.json")
+    cloudflare_kinds = {"cloudflare_dns", "cloudflare_ingress"}
+    config = {}
+    if any(row["kind"] in cloudflare_kinds and row["state"] not in {"removed", "preserved"}
+           for row in plan["delete"]):
+        cf_path = Path.home() / ".config" / "app-init" / "cloudflare.json"
+        need(cf_path.is_file(), "缺少现有 Cloudflare 配置；未执行卸载")
+        config = load_cloudflare_config(cf_path)
+    registered = manifest["app_identity"]["cloudflare"]
     token = configured_gitea_token() if manifest["provider"] == "gitea" else ""
     handlers = {
         "launchd": lambda row, phase: _uninstall_launchd(row, manifest),
         "port": lambda row, phase: _release_app_port(row),
-        "cloudflare_dns": lambda row, phase: _uninstall_cloudflare(row, config),
-        "cloudflare_ingress": lambda row, phase: _uninstall_cloudflare(row, config),
+        "cloudflare_dns": lambda row, phase: _uninstall_cloudflare(row, config, registered),
+        "cloudflare_ingress": lambda row, phase: _uninstall_cloudflare(row, config, registered),
         "agent_application": lambda row, phase: _uninstall_agent(row, manifest),
         "agent_source": lambda row, phase: _uninstall_agent(row, manifest),
         "forge_label": lambda row, phase: _uninstall_forge_label(row, manifest, token),
@@ -2221,6 +2249,20 @@ def uninstall_application(repo, *, apply=False, purge_data=False, confirmation=N
     sys.path.insert(0, str(APP_INIT_DIR))
     try:
         with initialization_lock(application_lock_path(root.parent, repo)):
+            if not registry_path.is_file() and not legacy_inventory:
+                raise RuntimeError("应用资源登记已移除；未执行卸载")
+            current = (application_resources.load_manifest(root, expected_repository=repo)
+                       if registry_path.is_file() else manifest)
+            current_plan = application_resources.uninstall_plan_from_manifest(
+                current, purge_data=purge_data)
+            current_plan["resources"] = current["resources"]
+            _decorate_uninstall_plan(current_plan)
+            current_digest = hashlib.sha256(json.dumps(
+                current_plan, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+            if current_digest != expected_plan_sha256:
+                raise RuntimeError("应用资源在执行前发生变化；没有执行卸载，请重新审阅 dry-run")
+            _preflight_uninstall_resources(current_plan, current, config, token, purge_data)
+            _preflight_lifecycle_uninstall(current)
             if not registry_path.is_file():
                 # Persist legacy ownership only after confirmation and while
                 # holding the same per-app lock used by initialization.
@@ -2233,16 +2275,6 @@ def uninstall_application(repo, *, apply=False, purge_data=False, confirmation=N
                             application_resources.record(
                                 root, resource=row["identity"], kind=row["kind"],
                                 resource_state="blocked", disposition="external")
-            current = application_resources.load_manifest(root, expected_repository=repo)
-            current_plan = application_resources.uninstall_plan_from_manifest(
-                current, purge_data=purge_data)
-            current_plan["resources"] = current["resources"]
-            _decorate_uninstall_plan(current_plan)
-            current_digest = hashlib.sha256(json.dumps(
-                current_plan, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
-            if current_digest != expected_plan_sha256:
-                raise RuntimeError("应用资源在执行前发生变化；没有执行卸载，请重新审阅 dry-run")
-            _preflight_lifecycle_uninstall(current)
             result = application_resources.execute_uninstall(
                 root, current_plan, handlers,
                 lifecycle_gate=lambda current_manifest, _plan: _uninstall_lifecycle_gate(current_manifest))
@@ -2298,13 +2330,47 @@ def _restore_application_lifecycle_locked(repo, root):
                                           for key in active_services}}
 
 
-def _release_app_port(resource):
+def _preflight_uninstall_resources(plan, manifest, config, token, purge_data):
+    """Validate the entire actionable inventory before fencing or removing resources."""
+    check_cloudflare = []
+    for phase in ("stop", "delete"):
+        for row in plan[phase]:
+            kind = row["kind"]
+            if row["state"] == "removed" or (row["state"] == "preserved"
+                    and not (purge_data and kind in {"path", "credential"})):
+                continue
+            if kind == "launchd" and phase == "stop":
+                _uninstall_launchd(row, manifest, apply=False)
+            elif kind == "port":
+                _release_app_port(row, apply=False)
+            elif kind == "forge_label":
+                _uninstall_forge_label(row, manifest, token, apply=False)
+            elif kind in {"cloudflare_dns", "cloudflare_ingress"}:
+                check_cloudflare.append(row)
+            elif kind == "path":
+                _remove_app_path(row, manifest["root"], purge_data, apply=False)
+            elif kind == "credential":
+                _remove_app_credential(row, manifest["root"], purge_data, apply=False)
+    if check_cloudflare:
+        registered = manifest["app_identity"]["cloudflare"]
+        with shared_resource_lock(app_init_resource_root(Path.home()) / "cloudflare-tunnel.lock"):
+            for row in check_cloudflare:
+                _uninstall_cloudflare_locked(row, config, registered, apply=False)
+
+
+def _release_app_port(resource, *, apply=True):
     import port_reservation
     identity = resource["identity"]
-    try:
-        port_reservation.release(app_init_resource_root(Path.home()), identity["port"], identity["label"])
-    except port_reservation.PortError as error:
-        raise RuntimeError("端口预留不属于本应用，拒绝释放") from error
+    root = app_init_resource_root(Path.home())
+    existing = port_reservation.reservation(root, identity["port"])
+    if existing is not None and (existing.get("app"), existing.get("environment")) != (
+            identity["label"], identity["environment"]):
+        raise RuntimeError("端口预留身份与本应用登记不一致，拒绝释放")
+    if apply:
+        try:
+            port_reservation.release(root, identity["port"], identity["label"])
+        except port_reservation.PortError as error:
+            raise RuntimeError("端口预留不属于本应用，拒绝释放") from error
     return "removed"
 
 
@@ -2663,7 +2729,8 @@ _REMOVE_AGENT_RESOURCE = """
 import os, pwd, shutil, stat, sys
 from pathlib import PurePosixPath
 
-path, account, kind = sys.argv[1:]
+path, account, kind, *options = sys.argv[1:]
+apply = not options
 uid = pwd.getpwnam(account).pw_uid
 parts = PurePosixPath(path).parts
 fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
@@ -2681,27 +2748,29 @@ if info.st_uid != uid:
 if kind == "directory" and stat.S_ISDIR(info.st_mode):
     if not shutil.rmtree.avoids_symlink_attacks:
         sys.exit("descriptor-based cleanup unavailable")
-    os.fchdir(fd)
-    shutil.rmtree(name)
+    if apply:
+        os.fchdir(fd)
+        shutil.rmtree(name)
 elif kind in {"file", "credential"} and stat.S_ISREG(info.st_mode):
     if kind == "credential" and info.st_mode & 0o077:
         sys.exit("unsafe credential permissions")
-    os.unlink(name, dir_fd=fd)
+    if apply:
+        os.unlink(name, dir_fd=fd)
 else:
     sys.exit("unexpected application resource type")
 """
 
 
-def _remove_protected_agent_resource(path, account, kind):
+def _remove_protected_agent_resource(path, account, kind, *, apply=True):
     result = run_sudo(
-        ["/usr/bin/python3", "-I", "-c", _REMOVE_AGENT_RESOURCE, str(path), account, kind],
+        ["/usr/bin/python3", "-I", "-c", _REMOVE_AGENT_RESOURCE, str(path), account, kind, *([] if apply else ["--check"])],
         capture=True, timeout=300,
     )
     need(result.returncode == 0, f"无法清除应用专属资源 {path}：{result.stderr.strip()[-240:]}")
     return "removed"
 
 
-def _remove_app_path(resource, root, purge_data):
+def _remove_app_path(resource, root, purge_data, *, apply=True):
     path = Path(resource["identity"].get("path", ""))
     if not purge_data:
         return "preserved"
@@ -2716,7 +2785,7 @@ def _remove_app_path(resource, root, purge_data):
     if role == "agent-workspace":
         if path != Path("/private/var/db/base-agent-workspaces") / project:
             raise RuntimeError("彻底卸载路径不在应用白名单内")
-        return _remove_protected_agent_resource(path, "_basepreview", "directory")
+        return _remove_protected_agent_resource(path, "_basepreview", "directory", apply=apply)
     if role == "agent-runtime":
         allowed.add(Path("/private/var/db/base-agent-app-automation") / project)
     elif role == "agent-log":
@@ -2724,7 +2793,7 @@ def _remove_app_path(resource, root, purge_data):
         private_logs = {agent_logs / "poll-logs" / f"{project}.{stream}.log" for stream in ("out", "err")}
         private_logs.update(agent_logs / f"{project}-project.{stream}.log" for stream in ("out", "err"))
         if path in private_logs:
-            return _remove_protected_agent_resource(path, "_basepreview", "file")
+            return _remove_protected_agent_resource(path, "_basepreview", "file", apply=apply)
         allowed.update(Path("/Users/layho/Library/Logs") / f"{project}-{name}"
                        for name in ("coordinator.log", "coordinator.err.log"))
     if path.resolve(strict=False) not in allowed:
@@ -2745,14 +2814,15 @@ def _remove_app_path(resource, root, purge_data):
                           or path.name in {".postgres", "logs"})
     if expected_directory != stat.S_ISDIR(info.st_mode):
         raise RuntimeError("资源文件类型与登记不一致，拒绝彻底卸载")
-    if path.is_dir():
-        shutil.rmtree(path)
-    else:
-        path.unlink()
+    if apply:
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
     return "removed"
 
 
-def _remove_app_credential(resource, root, purge_data):
+def _remove_app_credential(resource, root, purge_data, *, apply=True):
     if not purge_data:
         return "preserved"
     identity = resource["identity"]
@@ -2769,7 +2839,7 @@ def _remove_app_credential(resource, root, purge_data):
     if path not in expected:
         raise RuntimeError("彻底卸载凭据路径不在应用白名单内")
     if path.parent == Path("/Users/_basepreview/.config/basepreview/apps"):
-        return _remove_protected_agent_resource(path, "_basepreview", "credential")
+        return _remove_protected_agent_resource(path, "_basepreview", "credential", apply=apply)
     if not path.exists() and not path.is_symlink():
         return "removed"
     if path.is_symlink() or any(parent.is_symlink() for parent in path.absolute().parents) \
@@ -2783,6 +2853,8 @@ def _remove_app_credential(resource, root, purge_data):
         pass
     if st.st_uid not in allowed_uids or st.st_mode & 0o077:
         raise RuntimeError("凭据所有者或权限异常，拒绝彻底卸载")
+    if not apply:
+        return "removed"
     if st.st_uid == os.getuid():
         path.unlink()
     else:
