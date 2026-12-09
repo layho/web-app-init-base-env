@@ -17,7 +17,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from .auth import check_password, hash_password
-from .models import AdminSession, AdminUser
+from .models import AdminSession, AdminUser, utcnow
 
 PBKDF2 = re.compile(r"\Apbkdf2_sha256\$\d{6}\$[0-9a-f]{16,128}\$[0-9a-f]{16,256}\Z")
 SLOT = 1
@@ -82,10 +82,18 @@ def diagnose(db: Session) -> dict:
                 "legacy": str(error)}
     same_user = row.username == effective["username"]
     same_hash = row.password_hash == effective["password_hash"]
-    return {"state": "in_sync" if (same_user and same_hash) else "diverged",
-            "blocked": False, "row_count": 1, "username": row.username,
+    if same_user and same_hash:
+        state = "in_sync"
+    elif row.updated_at and row.created_at and row.updated_at > row.created_at:
+        # A password change performed through the authenticated account route
+        # intentionally rotates the database hash while the bootstrap env/file
+        # credential stays untouched. The database is authoritative from then on.
+        state = "rotated"
+    else:
+        state = "diverged"
+    return {"state": state, "blocked": False, "row_count": 1, "username": row.username,
             "legacy_username": effective["username"],
-            "source": "database" if (same_user and same_hash) else "needs_review"}
+            "source": "database" if state in {"in_sync", "rotated"} else "needs_review"}
 
 
 def migrate(db: Session) -> dict:
@@ -99,15 +107,17 @@ def migrate(db: Session) -> dict:
         raise CredentialError(state.get("reason") or "credential state is blocked")
     if state["state"] == "migrated":
         return {"migrated": False, "reason": "database already authoritative"}
-    if state["state"] == "in_sync":
-        return {"migrated": False, "reason": "already in sync"}
+    if state["state"] in {"in_sync", "rotated"}:
+        return {"migrated": False, "reason": "database is authoritative"}
     if state["state"] == "diverged":
         raise CredentialError("database credential diverges from the configured one; review required")
     effective = effective_credentials()
     try:
         with db.begin_nested():
+            now = utcnow()
             db.add(AdminUser(id=1, slot=SLOT, username=effective["username"],
-                             password_hash=effective["password_hash"]))
+                             password_hash=effective["password_hash"],
+                             created_at=now, updated_at=now))
         db.commit()
     except SQLAlchemyError:
         db.rollback()
@@ -157,6 +167,7 @@ def change_password(db: Session, current_password: str, new_password: str,
     try:
         with db.begin_nested():
             row.password_hash = encoded
+            row.updated_at = utcnow()
             if revoke_sessions:
                 db.execute(delete(AdminSession), execution_options={"synchronize_session": False})
         db.commit()
