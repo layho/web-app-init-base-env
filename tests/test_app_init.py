@@ -65,6 +65,84 @@ def test_existing_admin_credentials_rejects_symlink(tmp_path, monkeypatch):
         app_init.existing_admin_credentials()
 
 
+def test_full_purge_reinstall_reuses_registered_domain_and_ports(tmp_path, monkeypatch):
+    registry = SOURCE / "deploy/app-init/application_resources.py"
+    resource_spec = importlib.util.spec_from_file_location("application_resources", registry)
+    resources = importlib.util.module_from_spec(resource_spec)
+    resource_spec.loader.exec_module(resources)
+    root = tmp_path / "owner--sample"
+    root.mkdir()
+    label = "com.appinit." + hashlib.sha256(b"owner/sample").hexdigest()[:12]
+    meta = {"repository": "owner/sample", "label": label, "domain": "sample.example.com",
+            "port": 18123}
+    preview = {**meta, "domain": "pre-sample.example.com", "port": 19123,
+               "label": label + ".preview", "environment": "preview"}
+    resources.create_manifest(root, meta, provider="gitea", preview_meta=preview)
+    resources.record(root, state="uninstalled")
+    root.rmdir()  # Full purge removes app data but deliberately leaves host registry.
+    monkeypatch.setattr(app_init, "APP_INIT_DIR", SOURCE / "deploy/app-init")
+
+    identity = app_init._retained_application_identity(root, "owner/sample")
+
+    assert identity == {"repository": "owner/sample", "label": label,
+                        "domain": "sample.example.com", "port": 18123,
+                        "preview_domain": "pre-sample.example.com", "preview_port": 19123}
+    resources.record(root, state="provisioning")
+    assert app_init._retained_application_identity(root, "owner/sample") == identity
+
+
+def test_uninstall_refuses_active_launchdaemon_without_owned_plist(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_init, "LAUNCH_DAEMONS", tmp_path)
+    calls = []
+    monkeypatch.setattr(app_init.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], 0, "active", ""))
+    monkeypatch.setattr(app_init, "run_sudo", lambda *a, **k: calls.append(a) or subprocess.CompletedProcess(a[0], 0, "", ""))
+    resource = {"identity": {"label": "com.appinit.123456789abc.web"}}
+
+    with pytest.raises(RuntimeError, match="缺少可核验配置"):
+        app_init._uninstall_launchd(resource, {"repository": "owner/sample"})
+
+    assert calls == []
+
+
+def test_uninstall_accepts_absent_launchdaemon_with_absent_plist(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_init, "LAUNCH_DAEMONS", tmp_path)
+    monkeypatch.setattr(app_init.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
+        a[0], 113, "", "Could not find service"))
+    resource = {"identity": {"label": "com.appinit.123456789abc.web"}}
+
+    assert app_init._uninstall_launchd(resource, {"repository": "owner/sample"}) == "removed"
+
+
+def test_uninstall_blocks_before_mutation_when_foundation_merge_grant_cannot_be_revoked(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_init.Path, "home", lambda: tmp_path)
+    grants = tmp_path / ".local/share/macmini-foundation-upgrades/auto-merge-authorization.json"
+    grants.parent.mkdir(parents=True)
+    grants.write_text(json.dumps({"schema": 1, "forges": {"github": [], "gitea": ["owner/sample"]}}))
+    grants.chmod(0o600)
+    manifest = {"repository": "owner/sample", "resources": []}
+
+    with pytest.raises(RuntimeError, match="不可撤销.*任何卸载步骤均未执行"):
+        app_init._preflight_scheduler_uninstall(manifest)
+
+
+def test_purge_refuses_application_path_reached_through_symlink_parent(tmp_path):
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    root = actual / "owner--sample"
+    root.mkdir()
+    marker = root / "keep.txt"
+    marker.write_text("keep")
+    alias = tmp_path / "alias"
+    alias.symlink_to(actual, target_is_directory=True)
+    aliased_root = alias / root.name
+    resource = {"identity": {"path": str(aliased_root), "environment": "main", "role": "checkout"}}
+
+    with pytest.raises(RuntimeError, match="符号链接"):
+        app_init._remove_app_path(resource, aliased_root, True)
+
+    assert marker.read_text() == "keep"
+
+
 def test_cloudflare_first_run_does_not_save_invalid_config(tmp_path, monkeypatch):
     monkeypatch.setattr("builtins.input", lambda prompt: "invalid")
     monkeypatch.setattr(app_init, "getpass", lambda prompt: "sample_token")

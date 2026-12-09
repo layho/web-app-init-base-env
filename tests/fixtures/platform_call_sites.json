@@ -113,11 +113,17 @@
   ],
   "deploy/app-init/app_init.py": [
     "access = subprocess.run([\"git\", \"-C\", root, \"ls-remote\", \"origin\", f\"refs/heads/{track}\"],",
-    "active = subprocess.run([\"launchctl\", \"print\", f\"system/{label}\"], capture_output=True)",
+    "active = subprocess.run([\"/bin/launchctl\", \"print\", \"system/\" + identity[\"label\"]],",
+    "active = subprocess.run([\"/bin/launchctl\", \"print\", f\"system/{label}\"],",
+    "active = subprocess.run([\"/bin/launchctl\", \"print\", f\"system/{label}\"],",
     "answer = subprocess.run([\"/usr/bin/dig\", \"+short\", \"@1.1.1.1\", host],",
     "granted = subprocess.run(",
+    "help_result = subprocess.run([sys.executable, str(source), \"--help\"], cwd=manifest[\"root\"],",
+    "help_result = subprocess.run([sys.executable, str(source), \"--help\"], cwd=manifest[\"root\"],",
     "if not node or not shutil.which(\"npm\", path=SERVICE_PATH) or subprocess.run([node, \"-e\", node_check]).returncode:",
     "listing = subprocess.run([sys.executable, str(source), \"list\"],",
+    "listing = subprocess.run([sys.executable, str(source), \"list\"], cwd=Path(manifest[\"root\"]),",
+    "listing = subprocess.run([sys.executable, str(source), \"list\"], cwd=manifest[\"root\"],",
     "response = subprocess.run([*cmd, url], input=json.dumps(data).encode() if data is not None else b\"\",",
     "result = subprocess.run(command, capture_output=True, text=True, env=github_environment())",
     "return subprocess.check_output([*command, *args], text=True, **({\"env\": env} if env is not None else {})).strip()",
@@ -132,7 +138,9 @@
     "subprocess.run([postgres / \"initdb\", \"-D\", cluster, \"-A\", \"trust\", \"-U\", \"app_owner\"], check=True)",
     "subprocess.run([sys.executable, \"-m\", \"venv\", venv], check=True)",
     "subprocess.run([sys.executable, str(source), \"register\", \"--repo\", meta[\"repository\"], \"--mode\", \"create\"],",
+    "subprocess.run([sys.executable, str(source), \"unregister\", \"--repo\", manifest[\"repository\"]],",
     "subprocess.run(command, check=True)",
+    "verified = subprocess.run([sys.executable, str(source), \"list\"], cwd=manifest[\"root\"],",
     "wait_for(\"数据库启动\", lambda: subprocess.run("
   ],
   "deploy/app-init/credentials.py": [

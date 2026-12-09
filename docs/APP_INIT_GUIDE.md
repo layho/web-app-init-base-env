@@ -96,6 +96,25 @@ bash deploy/app-init/app-init --plan --repo OWNER/REPO --domain hunter.layho.com
 - 检查更新是只读动作，不等于部署。
 - 自动升级调度器只创建草稿 PR，不会跳过测试或直接覆盖业务代码。
 
+## 应用卸载
+
+先只读查看完整资源计划；它按 app-init 持久化登记列出 Main/Preview 服务、端口、域名映射、Agent 注册、调度登记、源码、数据库和凭据：
+
+```bash
+bash deploy/app-init/app-init --gitea --uninstall --repo OWNER/REPO
+```
+
+普通卸载保留本机源码、数据库、应用凭据及远程仓库。查看计划末尾的 `plan_sha256`，核对停止、注销、删除和保留清单后，才可精确确认执行：
+
+```bash
+bash deploy/app-init/app-init --gitea --uninstall --repo OWNER/REPO \
+  --apply-uninstall --confirm-repository OWNER/REPO --confirm-plan <计划SHA256>
+```
+
+彻底卸载另行删除本机源码、数据库及应用配置/凭据，仍保留远程仓库；必须同时输入 `--purge-data --confirm-purge "DELETE OWNER/REPO"` 和当前计划 SHA。服务操作使用交互式 sudo，不保存管理员密码。任何身份、配置或状态与清单不符都会停止并留下可恢复 journal。不要直接 `rm` LaunchDaemon、端口预留或 Cloudflare Tunnel 配置。
+
+如果应用仍登记在基座升级调度器，或持有持久化自动合并授权，而当前共享运行时没有安全注销/撤权命令，卸载会在任何资源变更前中止。不要手工删除调度登记文件或授权文件；需要先通过基座维护流程提供可审计的撤销操作，再重试同一卸载计划。
+
 ## 相关文档
 
 - [技术规范](APP_INIT_SPEC.md)
