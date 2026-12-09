@@ -123,7 +123,14 @@ def timeline(feedback, prs=None):
             events["deployed"] = deployment.get("at") or delivery_at
     steps = []
     stages = (*STAGES, "published") if linked and linked.get("release_acceptance_enabled") else STAGES
-    events["published"] = acceptance.get("published_at") if decision == "accepted" else None
+    published_at = acceptance.get("published_at") if isinstance(acceptance, dict) else None
+    if (decision == "accepted" and linked and linked.get("published_in_main")
+            and not isinstance(published_at, str)):
+        # Main publication is already proven by ancestry; older acceptance
+        # receipts may predate the separate published_at field.
+        published_at = acceptance.get("at") if isinstance(acceptance, dict) else None
+        published_at = published_at or linked.get("merged_at") or linked.get("observed_at")
+    events["published"] = published_at if decision == "accepted" else None
     for code in stages:
         at = events[code]
         state = "complete" if isinstance(at, str) and at else "pending"
