@@ -277,12 +277,16 @@ SHA are required to verify an actual self-update.
 
 A blocked plan is classified before it is recorded.
 
-- `deploy/macmini/manage.sh` auto-merges when the label, port, and origin
-  lines are unchanged and the only line that differs is the exact spelling
-  `TRACK_BRANCH=main` to `TRACK_BRANCH="${TRACK_BRANCH:-main}"`. That safe
-  merge is not a repair issue. Any other live edit of that file opens or
-  reuses one foundation `preview-demand` issue with reason
-  `host_script_conflict`. The upgrade continues after that fix reaches
+- `deploy/macmini/manage.sh` auto-merges when the label, port, and main
+  origin lines are unchanged. The allowed script edits are the exact spelling
+  `TRACK_BRANCH=main` to `TRACK_BRANCH="${TRACK_BRANCH:-main}"`, insertion of
+  the reviewed preview port block whose preview origin is `pre-` plus the
+  application's own host, the origin check that reads that preview value,
+  removal of the retired `APP_PREVIEW_FEEDBACK` export, and replacement of
+  the foundation-only preview fetch check with the rendered application
+  repository check. That safe merge is not a repair issue. Any other live
+  edit of that file opens or reuses one foundation `preview-demand` issue
+  with reason `host_script_conflict`. The upgrade continues after that fix reaches
   official main. The issue is closed when a later recomputed plan no longer
   has that fingerprint. The close replaces the conflict marker, so the same
   files can open one new issue if the conflict returns. Deleting the file

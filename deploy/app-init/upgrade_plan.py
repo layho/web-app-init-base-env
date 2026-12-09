@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 
@@ -176,31 +177,196 @@ def _physical_lines(content):
     return text.split("\n")
 
 
+_OLD_ORIGIN_CHECK = '  test "$APP_PUBLIC_ORIGIN" = "$EXPECTED_ORIGIN" || { log \'Wrong origin\'; exit 1; }'
+_NEW_ORIGIN_CHECK = '  test "$APP_PUBLIC_ORIGIN" = "$expected_origin" || { log \'Wrong origin\'; exit 1; }'
+_FEEDBACK_PREVIEW = (
+    '    if test "${TRACK_BRANCH:-main}" = preview; then',
+    "      export APP_PREVIEW_FEEDBACK=1",
+    "    fi",
+)
+_OLD_APP_FETCH = (
+    "  # Preview auto-deploy accepts the canonical GitHub remote or the one loopback",
+    "  # foundation repository. The display host and the contract fixture stay rejected.",
+    '  if test "${TRACK_BRANCH:-}" = preview; then',
+    '    case "$origin" in',
+    "      git@github.com:layho/web-app-init-base-env.git|https://github.com/layho/web-app-init-base-env.git|http://127.0.0.1:3000/layho/web-app-init-base-env.git) ;;",
+    "      *)",
+    "        UPDATE_DETAIL=repository_access",
+    "        log 'Preview origin is not the canonical repository'",
+    "        return 1",
+    "        ;;",
+    "    esac",
+    "  fi",
+)
+_APP_REPO_PREFIX = '  local app_repo="'
+_APP_REPO_SUFFIX = '" app_base="${APP_FORGE_BASE_URL:-}"'
+_REPO_VALUE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
+_ORIGIN_HOST = re.compile(
+    r'EXPECTED_ORIGIN="https://((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})"\Z')
+
+
+def _replace_span(lines, old, new):
+    """Replace one exact contiguous span. Leave the list unchanged when absent."""
+    if not old:
+        return lines
+    width = len(old)
+    found = None
+    for index in range(len(lines) - width + 1):
+        if tuple(lines[index:index + width]) != old:
+            continue
+        if found is not None:
+            return None
+        found = index
+    if found is None:
+        return lines
+    return lines[:found] + list(new) + lines[found + width:]
+
+
+def _origin_host(lines):
+    found = None
+    for line in lines:
+        match = _ORIGIN_HOST.fullmatch(line)
+        if match is None:
+            continue
+        if found is not None:
+            return None
+        found = match.group(1)
+    return found
+
+
+def _rendered_app_repo(lines):
+    found = None
+    for line in lines:
+        if not (line.startswith(_APP_REPO_PREFIX) and line.endswith(_APP_REPO_SUFFIX)):
+            continue
+        if found is not None:
+            return None
+        found = line[len(_APP_REPO_PREFIX):-len(_APP_REPO_SUFFIX)]
+    if found is None or _REPO_VALUE.fullmatch(found) is None:
+        return None
+    return found
+
+
+def _preview_port_block(host):
+    return [
+        'if test -n "${APP_INIT_PORT:-}"; then',
+        '  test "${TRACK_BRANCH:-main}" = preview && test "${APP_BASE_PREVIEW:-0}" != 1 &&',
+        '    [[ "$APP_INIT_PORT" =~ ^[0-9]{5}$ ]] &&',
+        '    test "$APP_INIT_PORT" -ge 18000 && test "$APP_INIT_PORT" -lt 29000 || {',
+        "      echo 'Unsafe application Preview port' >&2",
+        "      exit 2",
+        "    }",
+        '  PORT="$APP_INIT_PORT"',
+        '  LABEL_PREFIX="$LABEL_PREFIX.preview"',
+        "fi",
+        'expected_origin="$EXPECTED_ORIGIN"',
+        'if test "$TRACK_BRANCH" = preview && test "${APP_BASE_PREVIEW:-0}" != 1; then',
+        f'  expected_origin="https://pre-{host}"',
+        "fi",
+    ]
+
+
+def _app_fetch_block(repo):
+    return [
+        "  # Generated apps use their own repository and existing path-scoped credentials.",
+        f'  local app_repo="{repo}" app_base="${{APP_FORGE_BASE_URL:-}}"',
+        '  if test "${TRACK_BRANCH:-}" = preview && test "${APP_BASE_PREVIEW:-0}" != 1; then',
+        '    case "${APP_FORGE_PROVIDER:-github}" in',
+        "      gitea)",
+        '        if [[ ! "$app_base" =~ ^http://127[.]0[.]0[.]1:[0-9]{1,5}/api/v1$ ]] ||',
+        '           test "$origin" != "${app_base%/api/v1}/$app_repo.git"; then',
+        "          UPDATE_DETAIL=repository_access",
+        "          log 'Application Preview origin mismatch'",
+        "          return 1",
+        "        fi",
+        "        transport+=(-c http.proxy= -c http.followRedirects=false -c credential.useHttpPath=true)",
+        "        bypass='localhost,127.0.0.1,::1'",
+        "        ;;",
+        "      github)",
+        '        if test "$origin" != "https://github.com/$app_repo.git" &&',
+        '           test "$origin" != "git@github.com:$app_repo.git"; then',
+        "          UPDATE_DETAIL=repository_access",
+        "          log 'Application Preview origin mismatch'",
+        "          return 1",
+        "        fi",
+        "        ;;",
+        "      *) UPDATE_DETAIL=repository_access; return 1 ;;",
+        "    esac",
+        '  elif test "${TRACK_BRANCH:-}" = preview; then',
+        '    case "$origin" in',
+        "      git@github.com:layho/web-app-init-base-env.git|https://github.com/layho/web-app-init-base-env.git|http://127.0.0.1:3000/layho/web-app-init-base-env.git) ;;",
+        "      *)",
+        "        UPDATE_DETAIL=repository_access",
+        "        log 'Preview origin is not the canonical repository'",
+        "        return 1",
+        "        ;;",
+        "    esac",
+        "  fi",
+    ]
+
+
+def _upgrade_known_host(lines, result_lines):
+    """Apply only the reviewed manage.sh upgrades. None means the shape is unsafe.
+
+    The application label, port, and origin lines are not rewritten here.
+    A generated app may gain the preview port block, the derived preview
+    origin, the app-repository fetch check, and may drop the retired preview
+    feedback export. Anything else stays review.
+    """
+    host = _origin_host(lines)
+    if host is None or _origin_host(result_lines) != host:
+        return None
+    repo = _rendered_app_repo(result_lines)
+    if repo is None:
+        repo = _rendered_app_repo(lines)
+    upgraded = list(lines)
+    fallback = "TRACK_BRANCH=" + _FALLBACK_BRANCH
+    if fallback in result_lines:
+        upgraded = _replace_span(upgraded, ("TRACK_BRANCH=" + _DEFAULT_BRANCH,), (fallback,))
+        if upgraded is None:
+            return None
+    block = tuple(_preview_port_block(host))
+    if block in _windows(result_lines, len(block)) and block not in _windows(upgraded, len(block)):
+        agent = 'AGENT_DIR="$HOME/Library/LaunchAgents"'
+        indexes = [index for index, line in enumerate(upgraded) if line == agent]
+        if len(indexes) != 1:
+            return None
+        at = indexes[0]
+        upgraded = upgraded[:at] + list(block) + upgraded[at:]
+    if _NEW_ORIGIN_CHECK in result_lines:
+        upgraded = _replace_span(upgraded, (_OLD_ORIGIN_CHECK,), (_NEW_ORIGIN_CHECK,))
+        if upgraded is None:
+            return None
+    if _FEEDBACK_PREVIEW not in _windows(result_lines, len(_FEEDBACK_PREVIEW)):
+        upgraded = _replace_span(upgraded, _FEEDBACK_PREVIEW, ())
+        if upgraded is None:
+            return None
+    if repo is not None and tuple(_app_fetch_block(repo)) in _windows(result_lines, len(_app_fetch_block(repo))):
+        upgraded = _replace_span(upgraded, _OLD_APP_FETCH, tuple(_app_fetch_block(repo)))
+        if upgraded is None:
+            return None
+    return upgraded
+
+
+def _windows(lines, width):
+    return {tuple(lines[index:index + width]) for index in range(len(lines) - width + 1)}
+
+
 def _assignment_preserved(current, result):
-    """Allow only the one branch spelling change. Any other line stays review.
+    """Allow the branch spelling and the reviewed preview-origin script edits.
 
     A blank line, comment, or echo can split a join, an ``&&`` list, or a
-    here-document. Those edits are not safe on a host script.
+    here-document. Those edits are not one of the known foundation upgrades
+    and stay review. The application's label, port, and main origin cannot
+    move, and the preview origin has to be ``pre-`` plus that same host.
     """
-    import difflib
     current_lines = _physical_lines(current)
     result_lines = _physical_lines(result)
     if current_lines is None or result_lines is None:
         return False
-    allowed = "TRACK_BRANCH=" + _DEFAULT_BRANCH
-    fallback = "TRACK_BRANCH=" + _FALLBACK_BRANCH
-    changed = False
-    matcher = difflib.SequenceMatcher(a=current_lines, b=result_lines, autojunk=False)
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag == "equal":
-            continue
-        left = current_lines[i1:i2]
-        right = result_lines[j1:j2]
-        if not changed and left == [allowed] and right == [fallback]:
-            changed = True
-            continue
-        return False
-    return True
+    upgraded = _upgrade_known_host(current_lines, result_lines)
+    return upgraded == result_lines
 
 
 def _exact_branch_line(content):
