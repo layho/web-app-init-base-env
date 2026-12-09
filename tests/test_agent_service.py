@@ -1750,3 +1750,22 @@ def test_concurrent_claims_lease_a_task_once(service):
     assert len(assignments) == 1 and assignments[0]["task"] == event["task"]
     leased = [row for row in call("execution/activity", token=app)["executions"] if row["state"] == "leased"]
     assert len(leased) == 1 and leased[0]["id"] == assignments[0]["id"]
+
+
+def test_application_reads_only_its_own_granted_agents(service):
+    call, provision, _, _, _, _ = service
+    app = provision("a", "preview", "example/a")
+    other = provision("b", "preview", "example/b")
+    call("resources", account="account1", concurrency=2)
+    for agent in ("agent-a", "agent-b"):
+        call("resources", agent=agent, vendor="codex", account="account1",
+             model=None, effort=None, enabled=True)
+    call("execution/grant", project="a", environment="preview", agent="agent-a", enabled=True)
+    call("execution/grant", project="b", environment="preview", agent="agent-b", enabled=True)
+    assert call("grants", token=app) == {
+        "grants": [{"agent": "agent-a", "vendor": "codex", "model": None,
+                    "effort": None, "enabled": 1}]
+    }
+    assert [row["agent"] for row in call("grants", token=other)["grants"]] == ["agent-b"]
+    with pytest.raises(RequestError):
+        call("grants", token="not-a-credential")
