@@ -229,6 +229,38 @@ def test_delivered_check_with_a_current_candidate_is_not_refreshed():
     assert db.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 1
 
 
+def test_delivered_refresh_ignores_a_finished_newer_check():
+    db = _database()
+    job = _completed(db, delivered=1)
+    principal = Principal("base", "preview")
+    sequence = db.execute("SELECT source_sequence FROM executions WHERE id=?", (job,)).fetchone()["source_sequence"]
+    db.execute(
+        """INSERT INTO executions (project, environment, task, source_sequence, trigger, state)
+           VALUES ('base', 'preview', 'task1', ?, 'integration-old', 'completed')""",
+        (sequence,),
+    )
+    newer = db.execute("SELECT id FROM executions WHERE trigger='integration-old'").fetchone()["id"]
+    db.execute(
+        "INSERT INTO execution_checks (execution, head, delivered) VALUES (?, ?, 1)",
+        (newer, "ef" * 20),
+    )
+    created = execution.request_integration(db, principal, job, "ab" * 20)
+    assert created["execution"] not in {job, newer}
+    assert db.execute("SELECT state FROM executions WHERE id=?", (created["execution"],)).fetchone()["state"] == "pending"
+
+
+def test_finished_integration_for_the_same_base_is_queued_again():
+    db = _database()
+    job = _completed(db, delivered=1)
+    principal = Principal("base", "preview")
+    base = "ab" * 20
+    created = execution.request_integration(db, principal, job, base)
+    db.execute("UPDATE executions SET state='completed' WHERE id=?", (created["execution"],))
+    again = execution.request_integration(db, principal, job, base)
+    assert again["execution"] == created["execution"]
+    assert db.execute("SELECT state FROM executions WHERE id=?", (again["execution"],)).fetchone()["state"] == "pending"
+
+
 def test_delivered_check_reuses_an_inflight_execution():
     db = _database()
     job = _completed(db, delivered=1)
