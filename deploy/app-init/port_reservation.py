@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import stat
 from pathlib import Path
 
 PORT_MIN = 1024
@@ -27,6 +28,29 @@ def registry(root):
 
 def _entry(root, port):
     return registry(root) / f"{int(port)}.json"
+
+
+def _private_directory(path):
+    """Create or tighten one owned registry directory without following links."""
+    path = Path(path)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as error:
+        raise PortError("unsafe reservation directory") from error
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise PortError("unsafe reservation directory")
+        if info.st_mode & 0o077:
+            os.fchmod(fd, 0o700)
+        info = os.fstat(fd)
+        if info.st_mode & 0o077:
+            raise PortError("reservation directory permissions are not private")
+    finally:
+        os.close(fd)
+    return path
 
 
 def occupied(port):
@@ -61,8 +85,8 @@ def reserve(root, port, app_label, environment, *, now=None):
         raise PortError("invalid application label")
     if environment not in ("main", "preview"):
         raise PortError("invalid environment")
-    directory = registry(root)
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _private_directory(root)
+    directory = _private_directory(registry(root))
     existing = reservation(root, port)
     if existing is not None:
         if (existing.get("app") == app_label and existing.get("environment") == environment):
