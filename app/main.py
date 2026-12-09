@@ -8,9 +8,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 import subprocess
 from urllib.parse import quote
+from typing import Annotated
 
 from .agent_service_client import RequestError, ServiceUnavailable
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import event, select, update
@@ -1616,10 +1617,16 @@ def request_project_info_refresh(response: Response):
 
 
 @app.get("/api/v1/development-tasks", dependencies=[Depends(authorize)])
-def list_development_tasks(response: Response, refresh: bool = False):
+def list_development_tasks(response: Response, refresh: bool = False,
+                           limit: Annotated[int | None, Query(gt=0, le=500)] = None,
+                           offset: Annotated[int, Query(ge=0, le=100000)] = 0,
+                           generation: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+                           order: Annotated[str, Query(pattern="^(number_desc|number_asc|updated|work)$")] = "number_desc"):
     response.headers["Cache-Control"] = "no-store"
     from scripts.sync_development_tasks import refresh_status, active_refresh_status
     snapshot = current_api_query_snapshot()
+    if snapshot and isinstance(snapshot.get("generation"), str):
+        api_performance.set_generation(snapshot["generation"])
     refresh_state = refresh_status()
     active_state = active_refresh_status()
     task_failed = (refresh_state.get("state") in {"failed", "interrupted"}
@@ -1642,13 +1649,45 @@ def list_development_tasks(response: Response, refresh: bool = False):
     if active_state.get("state") == "failed" or (refresh_state.get("state") in {"failed", "interrupted"}
                                                   and refresh_state.get("phase") in {None, "pulls"}):
         tracking["stale"] = True
-    result = {"tasks": snapshot.get("tasks", []), "synced_at": snapshot.get("synced_at"),
+    tasks = snapshot.get("tasks", [])
+    result = {"tasks": tasks, "synced_at": snapshot.get("synced_at"),
               "stale": stale, "unified": True, "snapshot_state": "ready",
               "generation": snapshot.get("generation"),
               "sync_state": "failed" if task_failed and task_status.get("stale") else task_status.get("state", snapshot.get("sync_state", "unknown")),
               "sanitized_error": task_status.get("sanitized_error"), "sync_status": task_status,
               "refresh_status": refresh_state, "active_refresh_status": active_state,
               "issue_poll": snapshot.get("issue_poll", {}), "pr_tracking": tracking}
+    if limit is not None:
+        current_generation = snapshot.get("generation")
+        if generation is not None and generation != current_generation:
+            raise HTTPException(409, "Task snapshot generation changed; restart pagination")
+        summary = snapshot.get("task_summary")
+        if not isinstance(summary, dict):
+            summary = development_tasks.task_summary(tasks)
+        priority = {"blocked": 0, "review": 1, "testing": 2, "active": 3,
+                    "todo": 4, "done": 5, "closed": 6}
+        def page_key(task):
+            pr_numbers = task.get("pr_numbers") if isinstance(task.get("pr_numbers"), list) else []
+            task_number = task.get("number") if type(task.get("number")) is int else 0
+            number = max([task_number, *(n for n in pr_numbers if type(n) is int)])
+            try:
+                updated = datetime.fromisoformat(str(task.get("updated_at") or "").replace("Z", "+00:00")).timestamp()
+            except (ValueError, OverflowError, OSError):
+                updated = 0
+            category = development_tasks.task_category(task)
+            if order == "number_asc":
+                return task_number
+            if order == "updated":
+                return (-updated, -task_number)
+            if order == "work":
+                return (priority.get(category, 4), -updated, -task_number)
+            return number
+        ordered = sorted(tasks, key=page_key, reverse=order == "number_desc")
+        page = ordered[offset:offset + limit]
+        result.update(tasks=page, total_tasks=len(tasks), offset=offset,
+                      page_limit=limit, next_offset=offset + len(page),
+                      has_more=offset + len(page) < len(tasks), page_order=order,
+                      task_summary=summary)
     retry_at = refresh_state.get("retry_at")
     if isinstance(retry_at, str):
         try:

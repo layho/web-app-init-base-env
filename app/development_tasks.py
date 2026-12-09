@@ -9,6 +9,61 @@ from app.feedback_progress import progress_from_comments
 CACHE_PATH = Path(__file__).resolve().parents[1] / "logs" / "development-tasks.json"
 
 
+def task_category(task: dict) -> str:
+    """Keep API page ordering and summary categories aligned with the task UI."""
+    stage = task.get("delivery_status") or ""
+    if task.get("status") == "已关闭" or (task.get("source") == "pr" and task.get("merge_state") == "closed"):
+        return "closed"
+    if task.get("published_in_main") is True:
+        return "done"
+    if task.get("delivered_preview") is True:
+        return "review"
+    if task.get("status") == "已完成" or (task.get("source") == "pr" and stage == "用户验收通过 · 已正式发布"):
+        return "done"
+    if task.get("test_failures") or task.get("status") == "受阻" or re.search(r"冲突|失败|不通过", stage):
+        return "blocked"
+    if re.search(r"待验收确认|待正式发布", stage) or (
+            task.get("status") == "待验收" and task.get("merge_state") == "merged"
+            and task.get("deployment_state") == "running"):
+        return "review"
+    if stage == "关联代码已正式发布 · 需求待结项" or task.get("merge_state") == "merged":
+        return "review"
+    if task.get("test_state") == "pending" or any(
+            isinstance(pr, dict) and isinstance(pr.get("test"), dict)
+            and pr["test"].get("state") == "pending"
+            and pr.get("merge_state") not in {"closed", "merged"}
+            for pr in task.get("prs", [])):
+        return "testing"
+    if task.get("merge_state") in {"open", "draft"} or task.get("status") == "开发中":
+        return "active"
+    return "todo"
+
+
+def task_summary(tasks: list[dict]) -> dict:
+    """Compact, generation-local summary/facets for paged task responses."""
+    counts = {"tasks": len(tasks), "active": 0, "review": 0, "done": 0, "blocked": 0}
+    versions, owners, urgencies = set(), set(), set()
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        category = task_category(task)
+        if category in {"testing", "active", "todo"}:
+            counts["active"] += 1
+        elif category in {"review", "done", "blocked"}:
+            counts[category] += 1
+        match = re.match(r"^\s*\[V(\d+\.\d+\.\d+)\]", str(task.get("title") or ""), re.I)
+        versions.add("V" + match.group(1) if match else "临时任务")
+        owner = task.get("owner")
+        owners.add(owner if isinstance(owner, str) and owner.strip() not in ("", "未指定") else "未指定")
+        urgency = re.search(r"\bP[0-3]\b", str(task.get("title") or ""), re.I)
+        urgencies.add(urgency.group(0).upper() if urgency else "未标记")
+    def version_key(value):
+        match = re.fullmatch(r"V(\d+)\.(\d+)\.(\d+)", value)
+        return (0, -int(match.group(1)), -int(match.group(2)), -int(match.group(3))) if match else (1, 0, 0, 0)
+    return {"counts": counts, "versions": sorted(versions, key=version_key),
+            "owners": sorted(owners), "urgencies": sorted(urgencies)}
+
+
 def _issue_url(repository, number):
     from .forge_provider import issue_web_url
     return issue_web_url(repository, number)

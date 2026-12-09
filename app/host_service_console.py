@@ -5,6 +5,9 @@ path, credentials, sudo or cross-user mutation.
 """
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from collections import defaultdict, deque
+import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -45,6 +48,12 @@ DUTY = {
     "hostops": "宿主运维代理。",
 }
 MAX_BYTES = 65536
+MAX_API_DIAGNOSTIC_BYTES = 2 * 1024 * 1024
+API_DIAGNOSTIC_MODULES = ("tasks", "pr_tracking", "release_notes", "deployment", "version",
+                          "feedback_issue_states", "capabilities", "notifications")
+API_DIAGNOSTIC_ROUTES = {"/api/v1/development-tasks", "/api/release-notes",
+                         "/api/v1/deploy/status", "/api/hostops/v1/agent-pool/capabilities",
+                         "/api/version", "/api/v1/feedback"}
 
 
 def enabled():
@@ -205,6 +214,8 @@ def logs(service_id):
                             "lines": selected[-80:], "omitted": len(lines) - min(80, len(selected))})
         except (OSError, ValueError):
             continue
+    if service_id == "web":
+        sources.extend(api_query_diagnostic_sources())
     events = []
     if service_id in {"web", "updater", "feedback"}:
         try:
@@ -215,6 +226,128 @@ def logs(service_id):
         except OSError:
             pass
     return {"service_id": service_id, "sources": sources, "events": events}
+
+
+def _bounded_json(path: Path):
+    stream, info = safe_file(path)
+    with stream:
+        if info.st_size > MAX_API_DIAGNOSTIC_BYTES:
+            return None, info
+        value = json.loads(stream.read(MAX_API_DIAGNOSTIC_BYTES + 1).decode("utf-8"))
+    return value, info
+
+
+def _safe_label(value, limit=100):
+    if (not isinstance(value, str)
+            or re.fullmatch(r"[A-Za-z0-9_-]{32,}", value)
+            or re.search(r"(?i)(?:token|secret|password|authorization|credential)\s*[:=]", value)
+            or re.search(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{16,}", value)):
+        return None
+    cleaned = re.sub(r"[^A-Za-z0-9_.:/+-]", "_", value[:limit])
+    return cleaned or None
+
+
+def _safe_identity(value, length):
+    if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{" + str(length) + r"}", value):
+        return value
+    return None
+
+
+def _api_snapshot_diagnostic():
+    path = ROOT / "logs" / "api-query-snapshot.json"
+    try:
+        data, info = _bounded_json(path)
+    except (OSError, ValueError, UnicodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    modules = data.get("module_statuses") if isinstance(data.get("module_statuses"), dict) else {}
+    lines = ["snapshot " + json.dumps({"generation":_safe_identity(data.get("generation"),32),
+        "synced_at":_safe_label(data.get("synced_at")), "running_sha":_safe_identity(data.get("running_sha"),40),
+        "task_count":len(data.get("tasks")) if isinstance(data.get("tasks"),list) else None,
+        "state":_safe_label(data.get("sync_state")), "stale":data.get("stale") is True},separators=(",",":"))]
+    for name in API_DIAGNOSTIC_MODULES:
+        status = modules.get(name)
+        if not isinstance(status, dict):
+            lines.append(name + " " + json.dumps({"state":"unknown","stale":True},separators=(",",":")))
+            continue
+        fields = {"state":_safe_label(status.get("state")), "stale":status.get("stale") is True,
+                  "last_attempt_at":_safe_label(status.get("last_attempt_at")),
+                  "last_success_at":_safe_label(status.get("last_success_at")),
+                  "last_failure_at":_safe_label(status.get("last_failure_at")),
+                  "consecutive_failures":status.get("consecutive_failures") if type(status.get("consecutive_failures")) is int else None,
+                  "next_retry_at":_safe_label(status.get("next_retry_at")),
+                  "sanitized_error":_safe_label(status.get("sanitized_error"))}
+        lines.append(name + " " + json.dumps(fields,separators=(",",":")))
+    return {"name":"api-query-snapshot (allowlisted module status)",
+            "modified_at":stamp(info.st_mtime),"lines":lines,"omitted":0}
+
+
+def _worker_diagnostic():
+    try:
+        data, info = _bounded_json(ROOT / "logs" / "task-sync-status.json")
+    except (OSError, ValueError, UnicodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    fields = {key:_safe_label(data.get(key)) for key in
+              ("state", "phase", "updated_at", "started_at", "finished_at", "last_success_at", "reason")}
+    for key in ("requests", "elapsed_seconds"):
+        value = data.get(key)
+        fields[key] = value if type(value) in (int,float) and math.isfinite(value) and value >= 0 else None
+    return {"name":"task-sync-status (allowlisted worker state)",
+            "modified_at":stamp(info.st_mtime),
+            "lines":["worker " + json.dumps(fields,separators=(",",":"))],"omitted":0}
+
+
+def _api_performance_diagnostic():
+    path = ROOT / "logs" / "api-performance.log"
+    try:
+        stream, info = safe_file(path)
+        with stream:
+            offset = max(0, info.st_size - MAX_API_DIAGNOSTIC_BYTES)
+            stream.seek(offset)
+            raw = stream.read(MAX_API_DIAGNOSTIC_BYTES).decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return None
+    samples = defaultdict(lambda: deque(maxlen=1000))
+    for line in raw.splitlines()[1 if offset else 0:]:
+        try:
+            row = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        route = row.get("route") if isinstance(row, dict) else None
+        if route not in API_DIAGNOSTIC_ROUTES:
+            continue
+        def number(name):
+            value = row.get(name)
+            return float(value) if type(value) in (int,float) and math.isfinite(value) and value >= 0 else 0.0
+        samples[route].append({"total_ms":number("total_ms"),"status":row.get("status") if type(row.get("status")) is int else 0,
+            "forge_requests":int(number("forge_requests")),"forge_ms":number("forge_ms"),
+            "git_subprocesses":int(number("git_subprocesses")),"git_ms":number("git_ms"),
+            "auth_ms":number("auth_ms"),"db_ms":number("db_ms"),"file_ms":number("file_ms"),
+            "aggregation_ms":number("aggregation_ms"),"lock_wait_ms":number("lock_wait_ms"),
+            "cache_hits":int(number("cache_hits"))})
+    lines=[]
+    for route, rows in sorted(samples.items()):
+        times=sorted(row["total_ms"] for row in rows)
+        pct=lambda q: round(times[min(len(times)-1,int((len(times)-1)*q))],3) if times else 0
+        lines.append(json.dumps({"route":route,"sampled":True,"samples":len(rows),"errors":sum(row["status"]>=400 for row in rows),
+            "p50_ms":pct(.5),"p95_ms":pct(.95),"p99_ms":pct(.99),
+            "forge_requests":sum(row["forge_requests"] for row in rows),"forge_ms":round(sum(row["forge_ms"] for row in rows),3),
+            "git_subprocesses":sum(row["git_subprocesses"] for row in rows),"git_ms":round(sum(row["git_ms"] for row in rows),3),
+            "auth_ms":round(sum(row["auth_ms"] for row in rows),3),"db_ms":round(sum(row["db_ms"] for row in rows),3),
+            "file_ms":round(sum(row["file_ms"] for row in rows),3),"aggregation_ms":round(sum(row["aggregation_ms"] for row in rows),3),
+            "lock_wait_ms":round(sum(row["lock_wait_ms"] for row in rows),3),"cache_hits":sum(row["cache_hits"] for row in rows)},separators=(",",":")))
+    return {"name":"api-performance.log (sampled allowlist summary)","modified_at":stamp(info.st_mtime),
+            "lines":lines[-80:],"omitted":0}
+
+
+def api_query_diagnostic_sources():
+    """Expose only fixed API module/worker/timing fields in the existing web log view."""
+    sources = [source for source in (_api_snapshot_diagnostic(),_worker_diagnostic(),_api_performance_diagnostic())
+               if source is not None]
+    return sources
 
 
 def action_for(service_id, row):

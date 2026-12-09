@@ -753,6 +753,7 @@ def _run_refresh(force=False, immediate=False):
                 **query_identity, "main_sha": main_sha,
                 "preview_sha": ref_shas.get("preview"),
                 "running_sha": running_sha, "tasks": tasks,
+                "task_summary": development_tasks.task_summary(tasks),
                 "missing_linked_issue_refs": sorted(missing_linked_refs.values(),
                                                      key=lambda row: row["issue_number"]),
                 "runtime_version": {"version": main.app.version,

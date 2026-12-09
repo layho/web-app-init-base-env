@@ -11,11 +11,11 @@ type NavigationItem<Key extends string> = {key:Key;label:string;icon:ReactNode;h
 type WorkspaceShellProps<Key extends string> = {
   appName:string;brandMark:string;username:string;activePage:Key;
   navigation:readonly NavigationItem<Key>[];onNavigate:(key:Key)=>void;
-  searchTasks:readonly SearchTask[];searchStale:boolean;onTaskSearch:(key:string)=>void;
+  searchTasks:readonly SearchTask[];searchStale:boolean;searchIncomplete:boolean;onTaskSearch:(key:string)=>void;
   onLogout:()=>void;onSettings:()=>void;onProfile:()=>void;onHelp:()=>void;logoutDisabled:boolean;headerActions?:ReactNode;children:ReactNode;
 }
 export function WorkspaceShell<Key extends string>({
-  appName,brandMark,username,activePage,navigation,onNavigate,searchTasks,searchStale,onTaskSearch,onLogout,onSettings,onProfile,onHelp,logoutDisabled,headerActions,children,
+  appName,brandMark,username,activePage,navigation,onNavigate,searchTasks,searchStale,searchIncomplete,onTaskSearch,onLogout,onSettings,onProfile,onHelp,logoutDisabled,headerActions,children,
 }:WorkspaceShellProps<Key>) {
   const [narrow,setNarrow]=useState(()=>typeof window!=='undefined'&&window.matchMedia('(max-width: 900px)').matches)
   const [medium,setMedium]=useState(()=>typeof window!=='undefined'&&window.matchMedia('(max-width: 1200px)').matches)
@@ -72,7 +72,7 @@ export function WorkspaceShell<Key extends string>({
       </Header>
       <Content><main className="workspace-content workspace-content-responsive" aria-label={pageTitle}>{children}</main></Content>
     </Layout>
-    <Modal title="快速搜索" open={quickOpen} footer={null} width="min(460px,100vw)" onCancel={()=>setQuickOpen(false)} afterOpenChange={open=>{if(open)quickInput.current?.focus()}} destroyOnHidden><div className="foundation-quick-search"><Input ref={quickInput} autoFocus prefix={<SearchOutlined/>} aria-label="搜索页面或任务" placeholder="输入页面名称、任务编号或负责人" value={quickQuery} onChange={e=>setQuickQuery(e.target.value)} onPressEnter={()=>{if(searchResults.length===1)chooseSearch(searchResults[0])}}/><div className="foundation-quick-results">{searchStale&&quickQuery.trim()&&<small>任务同步尚未核实，结果仅来自当前缓存。</small>}{searchResults.length?searchResults.map(result=><button type="button" key={result.kind+':'+result.key} onClick={()=>chooseSearch(result)}><span><strong>{result.label}</strong><small>{result.kind==='task'?result.detail:'页面'}</small></span><RightOutlined/></button>):<Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有匹配的页面或任务"/>}</div></div></Modal>
+    <Modal title="快速搜索" open={quickOpen} footer={null} width="min(460px,100vw)" onCancel={()=>setQuickOpen(false)} afterOpenChange={open=>{if(open)quickInput.current?.focus()}} destroyOnHidden><div className="foundation-quick-search"><Input ref={quickInput} autoFocus prefix={<SearchOutlined/>} aria-label="搜索页面或任务" placeholder="输入页面名称、任务编号或负责人" value={quickQuery} onChange={e=>setQuickQuery(e.target.value)} onPressEnter={()=>{if(searchResults.length===1)chooseSearch(searchResults[0])}}/><div className="foundation-quick-results">{searchStale&&quickQuery.trim()&&<small>任务同步尚未核实，结果仅来自当前缓存。</small>}{searchIncomplete&&quickQuery.trim()&&<small>历史任务按需分页；当前结果仅覆盖已加载记录。可先在开发任务页加载更多历史。</small>}{searchResults.length?searchResults.map(result=><button type="button" key={result.kind+':'+result.key} onClick={()=>chooseSearch(result)}><span><strong>{result.label}</strong><small>{result.kind==='task'?result.detail:'页面'}</small></span><RightOutlined/></button>):<Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有匹配的页面或任务"/>}</div></div></Modal>
     <Button className="foundation-help-float" icon={<QuestionCircleOutlined/>} aria-label="使用帮助" onClick={onHelp}/>
     <Drawer title={appName} placement="left" width={220} open={mobileOpen} onClose={()=>setMobileOpen(false)} destroyOnHidden>{nav(false)}</Drawer>
   </Layout>

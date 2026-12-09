@@ -2,7 +2,8 @@
 import json
 from datetime import datetime, timedelta, timezone
 
-from fastapi import Response
+import pytest
+from fastapi import HTTPException, Response
 from fastapi.testclient import TestClient
 
 
@@ -70,6 +71,59 @@ def test_task_and_release_gets_read_one_local_generation_without_forge_or_git(tm
     assert tasks["generation"] == notes["generation"]
     assert notes["acceptance"]["ready"] is True
     assert notes["snapshot_state"] == "ready"
+
+
+def test_paged_task_get_is_generation_bound_sorted_and_preserves_full_count(monkeypatch):
+    from app import main
+    from scripts import sync_development_tasks
+
+    tasks = [{"number": n, "title": f"Task {n}", "status": "open"}
+             for n in range(1, 10_001)]
+    snapshot = {"tasks": tasks, "synced_at": "2026-12-12T00:00:00+00:00",
+                "generation": "page-generation", "module_statuses": {"tasks": {
+                    "state": "success", "stale": False}},
+                "pr_tracking": {"prs": [], "stale": False}}
+    monkeypatch.setattr(main, "current_api_query_snapshot", lambda: snapshot)
+    monkeypatch.setattr(sync_development_tasks, "refresh_status", lambda: {"state": "success"})
+    monkeypatch.setattr(sync_development_tasks, "active_refresh_status", lambda: {"state": "success"})
+
+    first = main.list_development_tasks(Response(), limit=100)
+    second = main.list_development_tasks(Response(), limit=100, offset=100,
+                                         generation="page-generation")
+    assert len(first["tasks"]) == len(second["tasks"]) == 100
+    assert first["tasks"][0]["number"] == 10_000
+    assert first["tasks"][-1]["number"] == 9_901
+    assert second["tasks"][0]["number"] == 9_900
+    assert first["total_tasks"] == 10_000
+    assert first["next_offset"] == 100 and first["has_more"] is True
+    assert second["offset"] == 100 and second["page_order"] == "number_desc"
+
+    monkeypatch.setitem(main.app.dependency_overrides, main.authorize, lambda: None)
+    with TestClient(main.app) as client:
+        response = client.get("/api/v1/development-tasks?limit=100&offset=100&generation=page-generation")
+    assert response.status_code == 200
+    assert response.headers["x-snapshot-generation"] == "page-generation"
+    assert len(response.json()["tasks"]) == 100
+
+    with pytest.raises(HTTPException) as changed:
+        main.list_development_tasks(Response(), limit=100, offset=100, generation="old-generation")
+    assert changed.value.status_code == 409
+
+
+def test_task_summary_counts_global_facets_and_ui_categories():
+    from app.development_tasks import task_summary
+
+    summary = task_summary([
+        {"number": 1, "title": "[V0.8.9] active P1", "status": "开发中", "merge_state": "open", "owner": "alice"},
+        {"number": 2, "title": "closed", "status": "已关闭"},
+        {"number": 3, "title": "[V0.8.8] blocked P0", "status": "受阻", "owner": "bob"},
+        {"number": 4, "title": "temporary", "status": "待验收", "merge_state": "merged", "deployment_state": "running"},
+    ])
+    assert summary == {"counts": {"tasks": 4, "active": 1, "review": 1,
+                                   "done": 0, "blocked": 1},
+                      "versions": ["V0.8.9", "V0.8.8", "临时任务"],
+                      "owners": ["alice", "bob", "未指定"],
+                      "urgencies": ["P0", "P1", "未标记"]}
 
 
 def test_large_task_get_is_compressed_without_changing_snapshot_data(monkeypatch):

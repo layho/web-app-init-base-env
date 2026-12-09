@@ -23,6 +23,7 @@ import { WorkspaceShell } from './WorkspaceShell'
 import { LoginPage } from './LoginPage'
 import { FeedbackDelivery } from './FeedbackDelivery'
 import { deliveryPhaseText } from './delivery-phase'
+import { invalidateApiReads } from './api-read-cache.mjs'
 import { ScreenshotPicker } from './ScreenshotPicker'
 import { DocumentPicker } from './DocumentPicker'
 import type { DevelopmentDocumentInput } from './DocumentPicker'
@@ -176,6 +177,10 @@ function setApiSessionScope(scope: string) {
   apiReadEpoch.clear()
 }
 
+function invalidateApiRead(path: string) {
+  invalidateApiReads(path,apiSessionScope,window.location.origin,apiReadCache,apiReadFlights,apiReadEpoch)
+}
+
 function apiReadTtl(path: string) {
   if (path.startsWith('/api/v1/development-tasks')) return 1000
   if (path === '/api/release-notes') return 3000
@@ -184,6 +189,13 @@ function apiReadTtl(path: string) {
   if (path === '/api/version') return 60000
   if (path === '/api/hostops/v1/agent-pool/capabilities') return 60000
   return 0
+}
+
+const TASK_PAGE_SIZE = 100
+function taskPageUrl(order: string, offset = 0, generation?: string) {
+  const query = new URLSearchParams({limit:String(TASK_PAGE_SIZE),offset:String(offset),order})
+  if (generation) query.set('generation',generation)
+  return '/api/v1/development-tasks?' + query.toString()
 }
 
 async function api<T>(path: string, init: RequestInit = {}, csrf?: string): Promise<T> {
@@ -196,12 +208,7 @@ async function api<T>(path: string, init: RequestInit = {}, csrf?: string): Prom
     const invalidated = path === '/api/v1/project-info/refresh' ? '/api/v1/project-info' :
       path === '/api/v1/releases/accept' || path === '/api/v1/releases/reject' ? '/api/release-notes' :
       path.startsWith('/api/v1/development-tasks/') ? '/api/v1/development-tasks' : null
-    if (invalidated) {
-      const staleKey = `${window.location.origin}\0${apiSessionScope}\0${invalidated}`
-      apiReadEpoch.set(staleKey, (apiReadEpoch.get(staleKey) ?? 0) + 1)
-      apiReadCache.delete(staleKey)
-      apiReadFlights.delete(staleKey)
-    }
+    if (invalidated) invalidateApiRead(invalidated)
   }
   const ttl = method === 'GET' && !init.signal ? apiReadTtl(path) : 0
   const readEpoch = apiReadEpoch.get(key) ?? 0
@@ -279,11 +286,26 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [releaseHistory, setReleaseHistory] = useState<ReleaseHistory | null>(null)
   const [projectInfo, setProjectInfo] = useState<ProjectInfo | null>(null)
   const [developmentTasks, setDevelopmentTasks] = useState<TaskSnapshot | null>(null)
+  const [taskPageOrder, setTaskPageOrder] = useState('number_desc')
   const [taskReadError,setTaskReadError]=useState(false)
   // A failed read must not leave the last snapshot eligible for current-candidate actions.
   const displayedTasks=taskReadError&&developmentTasks?{...developmentTasks,stale:true,pr_tracking:developmentTasks.pr_tracking?{...developmentTasks.pr_tracking,stale:true}:undefined}:developmentTasks
   const taskReadSequence=useRef(0)
   const taskAppliedSequence=useRef(0)
+  function publishTaskPage(result:TaskSnapshot, append=false) {
+    setDevelopmentTasks(previous=>{
+      if(append){
+        if(!previous||previous.generation!==result.generation||previous.page_order!==result.page_order)return previous??result
+        const tasks=[...previous.tasks,...result.tasks]
+        return {...result,tasks,next_offset:tasks.length,has_more:tasks.length<(result.total_tasks??tasks.length)}
+      }
+      if(previous&&previous.generation===result.generation&&previous.page_order===result.page_order&&previous.tasks.length>result.tasks.length){
+        const tasks=[...result.tasks,...previous.tasks.slice(result.tasks.length)]
+        return {...result,tasks,next_offset:tasks.length,has_more:tasks.length<(result.total_tasks??tasks.length)}
+      }
+      return result
+    })
+  }
   const [systemLogs, setSystemLogs] = useState<SystemLogs | null>(null)
   const [notificationUnread, setNotificationUnread] = useState(0)
   const operationRead = useRef<Record<string, number>>({})
@@ -570,10 +592,10 @@ function App({preference,onThemeChange}:AppearanceProps) {
       pending = true
       const sequence=++taskReadSequence.current
       try {
-        const result = await api<TaskSnapshot>('/api/v1/development-tasks')
+        const result = await api<TaskSnapshot>(taskPageUrl(taskPageOrder))
         if (active && sequence>taskAppliedSequence.current) {
           taskAppliedSequence.current=sequence
-          setDevelopmentTasks(result);setTaskReadError(false)
+          publishTaskPage(result);setTaskReadError(false)
         }
       } catch {
         if(active && sequence>taskAppliedSequence.current) setTaskReadError(true)
@@ -584,7 +606,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
     window.addEventListener('focus', readTasks)
     document.addEventListener('visibilitychange', readTasks)
     return () => { active = false; window.clearInterval(timer); window.removeEventListener('focus', readTasks); document.removeEventListener('visibilitychange', readTasks) }
-  }, [signedIn, page])
+  }, [signedIn, page, taskPageOrder])
 
   useEffect(() => {
     if (!signedIn || page !== 'workspace') return
@@ -638,9 +660,9 @@ function App({preference,onThemeChange}:AppearanceProps) {
           await api('/api/v1/development-tasks/refresh', {method:'POST'}, session.csrf_token)
           if (!still() || taskSequence !== taskReadSequence.current) return
         }
-        const result=await api<TaskSnapshot>('/api/v1/development-tasks')
+        const result=await api<TaskSnapshot>(taskPageUrl(taskPageOrder))
         if (!still() || taskSequence !== taskReadSequence.current) return
-        if(taskSequence>taskAppliedSequence.current){taskAppliedSequence.current=taskSequence;setDevelopmentTasks(result);setTaskReadError(false)}
+        if(taskSequence>taskAppliedSequence.current){taskAppliedSequence.current=taskSequence;publishTaskPage(result);setTaskReadError(false)}
       }
       else {
         if (refresh && session) {
@@ -657,6 +679,24 @@ function App({preference,onThemeChange}:AppearanceProps) {
     } finally {
       if (!still()) return
       setLoadingOperations(current => current === key ? null : current)
+    }
+  }
+
+  async function loadMoreTaskPage() {
+    const current=developmentTasks
+    if(!current?.has_more||!current.generation)return
+    try {
+      const offset=current.tasks.length
+      const result=await api<TaskSnapshot>(taskPageUrl(current.page_order??taskPageOrder,offset,current.generation))
+      publishTaskPage(result,true)
+    } catch(error) {
+      if(error instanceof ApiError&&error.status===409){
+        try {
+          const latest=await api<TaskSnapshot>(taskPageUrl(taskPageOrder))
+          publishTaskPage(latest)
+          setNotice({type:'error',text:'后台同步已发布新一代任务快照，列表已重置到最新数据；请继续加载历史页。'})
+        } catch(readError) { showError(readError) }
+      } else showError(error)
     }
   }
 
@@ -740,6 +780,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
       onNavigate={navigate}
       searchTasks={developmentTasks?.tasks??[]}
       searchStale={displayedTasks?.stale??true}
+      searchIncomplete={developmentTasks?.has_more===true}
       onTaskSearch={key=>{navigate('tasks');setTaskJump({key,sequence:Date.now()})}}
       onLogout={logout}
       logoutDisabled={busy}
@@ -831,6 +872,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
       ) : page === 'tasks' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
         <DevelopmentTasksPage data={displayedTasks} loading={loadingOperations === 'tasks'} rememberTree={rememberTree} taskJump={taskJump} onNewRequirement={()=>{navigate('feedback');openFeedbackDraft()}}
+          onLoadMore={loadMoreTaskPage} onPageOrderChange={setTaskPageOrder}
           onRefresh={() => void loadOperations('tasks', true)} failureApi={{
             detail: (number,head,base,signal)=>api('/api/v1/pr-actions/failure-detail?'+new URLSearchParams({number:String(number),head,base}).toString(),{signal}),
             retry: (number,head,base)=>api('/api/v1/pr-actions/retry-receipt',{method:'POST',body:JSON.stringify({number,head,base})},session.csrf_token),
