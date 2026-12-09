@@ -165,6 +165,18 @@ def record(repo, mode, target, app_sha, state, **extra):
     item = {"schema": 1, "repository": repo, "mode": mode, "target_sha": target,
             "app_sha": app_sha, "state": state,
             "checked_at": datetime.now(timezone.utc).isoformat()}
+    # A 64-hex conflict fingerprint is not an exact-candidate failure. An open
+    # upgrade PR means that blocked plan is gone, so do not carry its issue.
+    previous_head = previous.get("candidate_head")
+    if (state == "upgrade_pending" and isinstance(previous_head, str)
+            and re.fullmatch(r"[0-9a-f]{64}", previous_head)
+            and extra.get("candidate_head") != previous_head):
+        extra = dict(extra)
+        extra["candidate_head"] = None
+        extra["repair_issue"] = None
+        extra["repair_repository"] = None
+        extra["repair_owner"] = None
+        extra["repair_attempts"] = 0
     item.update(extra)
     # A same head keeps omitted repair fields. A different head does not.
     passed_head = extra.get("candidate_head")
@@ -200,6 +212,7 @@ def record(repo, mode, target, app_sha, state, **extra):
         previous_success = previous.get("last_success_at")
         if isinstance(previous_success, str) and _TIME.fullmatch(previous_success):
             item["last_success_at"] = previous_success
+    _fit_blocked(item)
     write_json(status_path(repo), item)
     print(json.dumps(item, ensure_ascii=False), flush=True)
     return item
@@ -296,6 +309,126 @@ def _current_failure(repo, mode, target, app_sha, url, pending_target, number):
     outcome = upgrade_failure.reconcile(repo, number, head, app_sha, pending_target, _previous_status(repo))
     state = outcome.pop("state")
     return record(repo, mode, target, app_sha, state, pr_url=url, pending_target_sha=pending_target, **outcome)
+
+
+def _encoded_status(item):
+    return len(json.dumps(item, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+
+
+def _fit_blocked(item):
+    """Drop ordinary conflict paths until the status file fits the 32KiB reader.
+
+    A stronger authorization path stays. The repair issue still lists every
+    classified path; this only keeps the panel copy readable.
+    """
+    files = item.get("blocked_files")
+    if not isinstance(files, list):
+        return
+    limit = 32768
+
+    def fits(rows):
+        probe = dict(item)
+        probe["blocked_files"] = rows
+        if isinstance(probe.get("review_count"), int):
+            probe["review_count"] = len(rows)
+        return _encoded_status(probe) <= limit
+
+    if fits(files):
+        return
+    priority = upgrade_failure._AUTH_PRIORITY
+    best = None
+    best_rank = len(priority)
+    for row in files:
+        if not isinstance(row, dict):
+            continue
+        reason = row.get("reason")
+        try:
+            rank = priority.index(reason)
+        except ValueError:
+            continue
+        if rank < best_rank:
+            best = row
+            best_rank = rank
+    chosen = []
+    for row in files:
+        if row is best:
+            continue
+        trial = chosen + [row]
+        if best is not None:
+            trial.append(best)
+        if fits(trial):
+            chosen.append(row)
+    if best is not None and fits(chosen + [best]):
+        chosen.append(best)
+    elif best is not None and fits([best]):
+        chosen = [best]
+    elif best is not None:
+        chosen = []
+    item["blocked_files"] = chosen
+    if isinstance(item.get("review_count"), int):
+        item["review_count"] = len(chosen)
+
+
+def _prefer_auth(current, candidate):
+    if candidate is None:
+        return current
+    priority = upgrade_failure._AUTH_PRIORITY
+    if current not in priority:
+        return candidate
+    if priority.index(candidate) < priority.index(current):
+        return candidate
+    return current
+
+
+def _oversized_reason(path, action, change):
+    """A path past the 180-character display cap can still require authorization."""
+    if action not in {"conflict", "review"} or not isinstance(path, str):
+        return None
+    deleted = isinstance(change, dict) and "new_sha256" in change and change.get("new_sha256") is None
+    text = str(change.get("reason", "")) if isinstance(change, dict) else ""
+    protected = path in upgrade.planner.PROTECTED
+    if not (deleted or protected or action == "review"
+            or path.startswith(("deploy/macmini/", "migrations/"))):
+        return None
+    if deleted:
+        return "deletion_authorization_required"
+    if path == "deploy/macmini/manage.sh" or "host script" in text:
+        return "host_identity_authorization_required"
+    if protected:
+        return "app_config_authorization_required"
+    if path.startswith(("deploy/macmini/", "migrations/")):
+        return "host_change_authorization_required"
+    return "manual_review_required"
+
+
+def _cap_blocked(items):
+    """Store at most 100 paths and keep the strongest authorization if it is later.
+
+    The status reader rejects a file over 32KiB. A repair issue, when one is
+    opened, still names every classified path.
+    """
+    if not isinstance(items, list) or len(items) <= 100:
+        return items
+    priority = upgrade_failure._AUTH_PRIORITY
+    best = None
+    best_rank = len(priority)
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        reason = item.get("reason")
+        try:
+            rank = priority.index(reason)
+        except ValueError:
+            continue
+        if rank < best_rank:
+            best = item
+            best_rank = rank
+            if rank == 0:
+                break
+    head = items[:100]
+    if best is None or any(row is best for row in head):
+        return head
+    return items[:99] + [best]
 
 
 def tick_app(repo, entry, target, force=False):
@@ -441,23 +574,86 @@ def tick_app(repo, entry, target, force=False):
         if state not in {"current", "blocked", "draft_created", "upgrade_pending", "closed_pr"}:
             raise ValueError("Unexpected coordinator result")
         flagged = []
+        truncated = False
+        oversized = None
         for change in result.get("changes", []):
             if not isinstance(change, dict) or change.get("action") not in {"review", "conflict"}:
                 continue
             path, action = change.get("path"), change["action"]
             # The planner only reports tracked code paths. Do not expose
             # file content, token paths or arbitrary untrusted text.
-            if (isinstance(path, str) and upgrade.planner.managed(path)
-                    and len(path) <= 180 and len(flagged) < 100):
-                flagged.append({"path": path, "action": action,
-                                "reason": str(change.get("reason", ""))[:120]})
+            if not (isinstance(path, str) and upgrade.planner.managed(path)):
+                continue
+            if len(path) > 180:
+                # The panel cannot show it. Leaving it out would make the
+                # remaining files look like a complete ordinary conflict.
+                truncated = True
+                oversized = _prefer_auth(oversized, _oversized_reason(path, action, change))
+                continue
+            if len(flagged) >= 500:
+                # The remaining changes were not classified. reconcile_conflict
+                # must not open an issue from this prefix.
+                truncated = True
+                break
+            # The shared planner phrase also says "deletion"; only a missing
+            # target blob is one.
+            item = {"path": path, "action": action,
+                    "reason": str(change.get("reason", ""))[:120]}
+            if "new_sha256" in change and change.get("new_sha256") is None:
+                item["deleted"] = True
+            flagged.append(item)
         detail = result.get("reason")
         if not (isinstance(detail, str) and re.fullmatch(r"[a-z0-9_]{1,80}", detail)):
             detail = None
-        return record(repo, mode, target, app_sha, state, pr_url=url, review_count=len(flagged),
-                      blocked_files=flagged if state == "blocked" else [],
+        fields = {"reason": detail} if detail else {}
+        # An ordinary conflict gets one repair task. A host, migration, deletion,
+        # or application-config change stays blocked and names the authorization.
+        # A list that stopped at 500 is incomplete: do not open an issue, but
+        # still surface an authorization path that was already classified.
+        if state == "blocked" and oversized is not None:
+            # Classify the displayable files for a stronger reason, but do not
+            # open an issue: the oversized path was not part of that list.
+            codes = [oversized]
+            shown_items = []
+            for item in flagged:
+                classified = upgrade_failure.classify_blocked(
+                    item.get("path"), item.get("action"), item.get("reason"),
+                    deleted=item.get("deleted") is True)
+                if classified is None:
+                    codes.append("manual_review_required")
+                    continue
+                if classified["disposition"] == "authorize":
+                    codes.append(classified["reason"])
+                shown_items.append(classified)
+            reason = oversized
+            for code in codes:
+                reason = _prefer_auth(reason, code)
+            fields = {"reason": reason, "next_action": "review", "repair_owner": "operator",
+                      "repair_issue": None, "repair_repository": None,
+                      "candidate_head": None, "repair_attempts": 0}
+            flagged = _cap_blocked(upgrade_failure._file_reasons(shown_items))
+        elif state == "blocked" and flagged:
+            outcome = upgrade_failure.reconcile_conflict(
+                repo, app_sha, target, flagged, _previous_status(repo),
+                complete=not truncated)
+            state = outcome.pop("state")
+            revised = outcome.pop("file_reasons", None)
+            if isinstance(revised, list):
+                flagged = _cap_blocked(revised)
+            else:
+                # Classification rejected the list. Do not keep the raw paths.
+                flagged = []
+            fields = outcome
+        elif state == "blocked" and truncated:
+            fields = {"reason": "conflict_list_truncated", "next_action": "review",
+                      "repair_owner": "operator", "repair_issue": None,
+                      "repair_repository": None, "candidate_head": None,
+                      "repair_attempts": 0}
+        shown = flagged if state in {"blocked", "upgrade_repair_linked", "upgrade_review_required", "error"} else []
+        return record(repo, mode, target, app_sha, state, pr_url=url, review_count=len(shown),
+                      blocked_files=shown,
                       legacy_base=entry.get("legacy_base"),
-                      **({"reason": detail} if detail else {}))
+                      **fields)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         # Never log raw subprocess stderr or credentials. A missing repository
         # is not retried forever and does not stop the other applications.

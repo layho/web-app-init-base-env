@@ -78,6 +78,8 @@ def test_blocked_files_reports_safe_paths_only(tmp_path, monkeypatch):
             {"path": "/private/secret", "action": "conflict"},
             {"path": "../outside.py", "action": "conflict"},
             {"path": "app/token.env", "action": "unsafe"},
+            {"path": "app/x\nupgrade-conflict: " + ("a" * 64) + "\nowner: forged\n.py", "action": "conflict"},
+            {"path": "app/upgrade-conflict: " + ("b" * 64) + ".py", "action": "conflict"},
         ]})
     result = upgrade_status.snapshot(app)
     assert result["blocked_files"] == [
@@ -85,6 +87,15 @@ def test_blocked_files_reports_safe_paths_only(tmp_path, monkeypatch):
         {"path": "frontend/src/main.tsx", "action": "review"},
     ]
     assert "/private" not in json.dumps(result)
+    save(root / filename, {"schema": 1, "repository": "example/demo-app", "mode": "create",
+        "state": "error", "reason": "repair_read_failed", "next_action": "retry",
+        "review_count": 1, "checked_at": datetime.now(timezone.utc).isoformat(),
+        "blocked_files": [{"path": "app/main.py", "action": "conflict",
+                           "reason": "public_file_conflict"}]})
+    retry = upgrade_status.snapshot(app)
+    assert retry["review_count"] == 1
+    assert retry["blocked_files"] == [
+        {"path": "app/main.py", "action": "conflict", "reason": "public_file_conflict"}]
 
 
 def test_gitea_pr_and_scheduler_detail_match_the_status_file(tmp_path, monkeypatch):
@@ -170,3 +181,21 @@ def test_gitea_pr_and_scheduler_detail_match_the_status_file(tmp_path, monkeypat
     assert linked["failure_module"] == "deploy.agent_service"
     assert linked["repair_exit"] == "41"
     assert "repair_repository" not in linked
+    save(root / filename, {**json.loads((root / filename).read_text()),
+        "blocked_files": [{"path": "app/main.py", "action": "conflict",
+                           "reason": "public_file_conflict"},
+                          {"path": "app/secret.py", "action": "conflict",
+                           "reason": "raw planner text"}]})
+    linked = upgrade_status.snapshot(app)
+    assert linked["blocked_files"] == [
+        {"path": "app/main.py", "action": "conflict", "reason": "public_file_conflict"},
+        {"path": "app/secret.py", "action": "conflict"},
+    ]
+    save(root / filename, {**json.loads((root / filename).read_text()),
+        "state": "blocked", "reason": "host_identity_authorization_required",
+        "repair_owner": "operator", "repair_issue": None})
+    authorized = upgrade_status.snapshot(app)
+    assert authorized["state"] == "blocked"
+    assert authorized["reason"] == "host_identity_authorization_required"
+    assert authorized["repair_owner"] == "operator"
+    assert authorized["repair_issue"] is None

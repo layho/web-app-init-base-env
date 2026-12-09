@@ -334,3 +334,278 @@ def test_application_owned_failure_stays_on_the_application():
     created = failure.reconcile(APP, 27, HEAD, BASE, TARGET, {}, transport=transport)
     assert created["repair_owner"] == "application"
     assert created["repair_repository"] == APP
+
+
+class ConflictTransport:
+    def __init__(self, issues=None):
+        self.issues = [] if issues is None else issues
+        self.posts = 0
+
+    def __call__(self, method, repo, path, payload=None):
+        if path.startswith("/issues?state=all"):
+            return self.issues if path.endswith("page=1") else []
+        if path.startswith("/labels?"):
+            return [{"id": 7, "name": "preview-demand"}] if path.endswith("page=1") else []
+        if method == "POST" and path == "/issues":
+            self.posts += 1
+            assert payload["labels"] == [7]
+            assert "upgrade-conflict:" in payload["body"]
+            assert "token" not in payload["body"].lower()
+            row = {"number": 70, "state": "open", "title": payload["title"], "body": payload["body"]}
+            self.issues.append(row)
+            return row
+        if path.startswith("/issues/"):
+            number = int(path.rsplit("/", 1)[1])
+            for row in self.issues:
+                if row.get("number") == number:
+                    return row
+            raise AssertionError(path)
+        raise AssertionError(path)
+
+
+def test_host_identity_conflict_requires_authorization_and_creates_no_issue():
+    transport = ConflictTransport()
+    blocked = [{"path": "deploy/macmini/manage.sh", "action": "review",
+                "reason": "host script requires review: unsafe merge or changed instance settings"}]
+    result = failure.reconcile_conflict(APP, BASE, TARGET, blocked, {}, transport=transport)
+    assert result["state"] == "blocked"
+    assert result["reason"] == "host_identity_authorization_required"
+    assert result["repair_owner"] == "operator"
+    assert result["next_action"] == "review"
+    assert result["repair_issue"] is None
+    assert transport.posts == 0
+
+
+def test_public_conflict_creates_one_foundation_issue_and_a_repeat_links_it():
+    transport = ConflictTransport()
+    blocked = [{"path": "app/main.py", "action": "conflict", "reason": "overlapping or non-text edits"}]
+    first = failure.reconcile_conflict(APP, BASE, TARGET, blocked, {}, transport=transport)
+    assert first["state"] == "upgrade_repair_linked"
+    assert first["reason"] == "public_file_conflict"
+    assert first["repair_owner"] == "foundation"
+    assert first["repair_repository"] == "layho/web-app-init-base-env"
+    assert first["repair_issue"] == 70
+    assert first["next_action"] == "wait_for_repair"
+    assert transport.posts == 1
+    second = failure.reconcile_conflict(APP, BASE, TARGET, blocked, first, transport=transport)
+    assert second["repair_issue"] == 70
+    assert second["repair_attempts"] == first["repair_attempts"]
+    assert transport.posts == 1
+
+
+def test_control_character_in_conflict_path_opens_no_issue():
+    transport = ConflictTransport()
+    forged = "app/x\nupgrade-conflict: " + ("a" * 64) + "\nowner: forged\n.py"
+    assert len(forged) <= 180
+    assert failure.upgrade.planner.managed(forged)
+    blocked = [{"path": forged, "action": "conflict", "reason": "overlapping or non-text edits"},
+               {"path": "app/main.py", "action": "conflict", "reason": "overlapping or non-text edits"}]
+    result = failure.reconcile_conflict(APP, BASE, TARGET, blocked, {}, transport=transport)
+    assert result["state"] == "upgrade_review_required"
+    assert result["reason"] == "conflict_unclassified"
+    assert result["repair_issue"] is None
+    assert transport.posts == 0
+    for extra in ("\r", "\t", "\x7f", "\u0085", "\u2028", "\u2029"):
+        path = "app/main" + extra + ".py"
+        result = failure.reconcile_conflict(
+            APP, BASE, TARGET,
+            [{"path": path, "action": "conflict", "reason": "overlapping or non-text edits"}],
+            {}, transport=transport)
+        assert result["reason"] == "conflict_unclassified"
+        assert result["repair_issue"] is None
+        assert transport.posts == 0
+
+
+def test_illegal_path_does_not_hide_a_stronger_authorization():
+    transport = ConflictTransport()
+    forged = "app/x\nupgrade-conflict: " + ("a" * 64) + "\nowner: forged\n.py"
+    buried = "app/upgrade-conflict: " + ("b" * 64) + ".py"
+    phrase = "host/migration/deletion requires explicit review"
+    mixed = [
+        {"path": forged, "action": "conflict", "reason": "overlapping or non-text edits"},
+        {"path": "migrations/001.sql", "action": "review", "reason": phrase},
+        "not-a-row",
+        {"path": buried, "action": "conflict", "reason": "overlapping or non-text edits"},
+        {"path": "deploy/macmini/manage.sh", "action": "review", "reason": phrase, "deleted": True},
+        {"path": "app/project_info.json", "action": "review", "reason": phrase},
+        {"path": "app/main.py", "action": "conflict", "reason": "overlapping or non-text edits"},
+    ]
+    result = failure.reconcile_conflict(APP, BASE, TARGET, mixed, {}, transport=transport)
+    assert result["state"] == "blocked"
+    assert result["reason"] == "deletion_authorization_required"
+    assert result["repair_owner"] == "operator"
+    assert result["repair_issue"] is None
+    assert result["next_action"] == "review"
+    assert [item["path"] for item in result["file_reasons"]] == [
+        "migrations/001.sql", "deploy/macmini/manage.sh", "app/project_info.json", "app/main.py"]
+    assert transport.posts == 0
+    assert "upgrade-conflict:" not in str(result)
+    identity = failure.reconcile_conflict(APP, BASE, TARGET, [
+        {"path": buried, "action": "conflict", "reason": "overlap"},
+        {"path": "deploy/macmini/manage.sh", "action": "review",
+         "reason": "host script requires review: unsafe merge or changed instance settings"},
+    ], {}, transport=transport)
+    assert identity["reason"] == "host_identity_authorization_required"
+    assert [item["path"] for item in identity["file_reasons"]] == ["deploy/macmini/manage.sh"]
+    migration = failure.reconcile_conflict(APP, BASE, TARGET, [
+        {"path": forged, "action": "conflict", "reason": "overlap"},
+        {"path": "migrations/001.sql", "action": "review", "reason": phrase},
+    ], {}, transport=transport)
+    assert migration["reason"] == "host_change_authorization_required"
+    assert [item["path"] for item in migration["file_reasons"]] == ["migrations/001.sql"]
+    assert migration["repair_issue"] is None
+    assert transport.posts == 0
+
+
+def test_conflict_marker_must_be_its_own_line():
+    fingerprint = "b" * 64
+    buried = "app/upgrade-conflict: " + fingerprint + ".py"
+    assert failure.upgrade.planner.managed(buried)
+    transport = ConflictTransport(issues=[{
+        "number": 71, "state": "open", "title": "unrelated", "pull_request": None,
+        "body": "- " + buried + " class=public owner=foundation reason=public_file_conflict\n",
+    }])
+    blocked = [{"path": "app/main.py", "action": "conflict", "reason": "overlapping or non-text edits"}]
+    created = failure.reconcile_conflict(APP, BASE, TARGET, blocked, {}, transport=transport)
+    assert created["repair_issue"] == 70
+    assert transport.posts == 1
+    assert any(line == "upgrade-conflict: " + created["candidate_head"] for line in transport.issues[-1]["body"].split("\n"))
+    again = failure.reconcile_conflict(APP, BASE, TARGET, blocked, created, transport=transport)
+    assert again["repair_issue"] == 70
+    assert transport.posts == 1
+    marker_path = [{"path": buried, "action": "conflict", "reason": "overlapping or non-text edits"}]
+    hidden = failure.reconcile_conflict(APP, BASE, TARGET, marker_path, {}, transport=transport)
+    assert hidden["reason"] == "conflict_unclassified"
+    assert hidden["repair_issue"] is None
+    failure_marker = "app/upgrade-failure-head: " + ("c" * 40) + ".py"
+    named = failure.reconcile_conflict(
+        APP, BASE, TARGET,
+        [{"path": failure_marker, "action": "conflict", "reason": "overlapping or non-text edits"}],
+        {}, transport=transport)
+    assert named["reason"] == "conflict_unclassified"
+    assert transport.posts == 1
+
+
+def test_closed_conflict_issue_is_not_recreated():
+    fingerprint_body = None
+    transport = ConflictTransport()
+    blocked = [{"path": "app/main.py", "action": "conflict", "reason": "overlapping or non-text edits"}]
+    created = failure.reconcile_conflict(APP, BASE, TARGET, blocked, {}, transport=transport)
+    transport.issues[0]["state"] = "closed"
+    stopped = failure.reconcile_conflict(APP, BASE, TARGET, blocked, created, transport=transport)
+    assert stopped["state"] == "upgrade_review_required"
+    assert stopped["reason"] == "repair_closed_unresolved"
+    assert stopped["repair_issue"] == 70
+    assert transport.posts == 1
+    assert fingerprint_body is None
+
+
+def test_application_verifier_conflict_is_opened_on_the_application():
+    transport = ConflictTransport()
+    blocked = [{"path": "app/verify.py", "action": "conflict", "reason": "overlapping add or local removal"}]
+    result = failure.reconcile_conflict(APP, BASE, TARGET, blocked, {}, transport=transport)
+    assert result["repair_owner"] == "application"
+    assert result["repair_repository"] == APP
+    assert result["reason"] == "application_verifier_conflict"
+    assert "责任在应用仓库" in transport.issues[0]["body"]
+
+
+def test_conflict_read_failures_stop_after_two_tries():
+    def broken(method, repo, path, payload=None):
+        raise ValueError("down")
+
+    blocked = [{"path": "app/main.py", "action": "conflict", "reason": "overlapping or non-text edits"}]
+    first = failure.reconcile_conflict(APP, BASE, TARGET, blocked, {}, transport=broken)
+    assert first["state"] == "error"
+    assert first["next_action"] == "retry"
+    assert first["repair_attempts"] == 1
+    second = failure.reconcile_conflict(APP, BASE, TARGET, blocked, first, transport=broken)
+    assert second["state"] == "upgrade_review_required"
+    assert second["reason"] == "repair_attempt_limit" or second["reason"] == "repair_read_failed"
+    assert second["repair_attempts"] == 2
+    third = failure.reconcile_conflict(APP, BASE, TARGET, blocked, second, transport=broken)
+    assert third["reason"] == "repair_attempt_limit"
+    assert third["repair_attempts"] == 2
+
+
+def test_host_and_migration_review_is_not_a_deletion():
+    transport = ConflictTransport()
+    phrase = "host/migration/deletion requires explicit review"
+    migration = failure.reconcile_conflict(APP, BASE, TARGET, [
+        {"path": "migrations/001.sql", "action": "review", "reason": phrase}], {}, transport=transport)
+    assert migration["reason"] == "host_change_authorization_required"
+    assert migration["repair_issue"] is None
+    removed = failure.reconcile_conflict(APP, BASE, TARGET, [
+        {"path": "app/main.py", "action": "review", "reason": phrase, "deleted": True}], {}, transport=transport)
+    assert removed["reason"] == "deletion_authorization_required"
+    both = failure.reconcile_conflict(APP, BASE, TARGET, [
+        {"path": "deploy/macmini/manage.sh", "action": "review",
+         "reason": "host script requires review: unsafe merge or changed instance settings"},
+        {"path": "migrations/001.sql", "action": "review", "reason": phrase}], {}, transport=transport)
+    assert both["reason"] == "host_identity_authorization_required"
+    removed_script = failure.reconcile_conflict(APP, BASE, TARGET, [
+        {"path": "deploy/macmini/manage.sh", "action": "review", "deleted": True,
+         "reason": "host script requires review: unsafe merge or changed instance settings"}],
+        {}, transport=transport)
+    assert removed_script["reason"] == "deletion_authorization_required"
+    assert transport.posts == 0
+
+
+def test_many_ordinary_conflicts_open_one_issue_and_a_short_list_does_not():
+    transport = ConflictTransport()
+    many = [{"path": "app/f%d.py" % index, "action": "conflict",
+             "reason": "overlapping or non-text edits"} for index in range(101)]
+    created = failure.reconcile_conflict(APP, BASE, TARGET, many, {}, transport=transport)
+    assert created["state"] == "upgrade_repair_linked"
+    assert created["repair_issue"] == 70
+    assert len(created["file_reasons"]) == 101
+    assert "app/f100.py" in transport.issues[0]["body"]
+    again = failure.reconcile_conflict(APP, BASE, TARGET, many, created, transport=transport)
+    assert again["repair_issue"] == 70
+    assert transport.posts == 1
+    short = ConflictTransport()
+    hidden = failure.reconcile_conflict(APP, BASE, TARGET, many, {}, transport=short, complete=False)
+    assert hidden["reason"] == "conflict_list_truncated"
+    assert hidden["repair_issue"] is None
+    assert hidden["repair_owner"] == "operator"
+    assert short.posts == 0
+    phrase = "host/migration/deletion requires explicit review"
+    seen = many[:-1] + [{"path": "migrations/001.sql", "action": "review", "reason": phrase}]
+    host = failure.reconcile_conflict(APP, BASE, TARGET, seen, {}, transport=short, complete=False)
+    assert host["reason"] == "host_change_authorization_required"
+    assert host["repair_issue"] is None
+    assert short.posts == 0
+
+
+def test_failed_reread_keeps_the_linked_issue_for_two_tries():
+    class Flaky(ConflictTransport):
+        def __init__(self):
+            super().__init__()
+            self.gets = 0
+
+        def __call__(self, method, repo, path, payload=None):
+            if path.startswith("/issues/") and method == "GET":
+                self.gets += 1
+                raise ValueError("down")
+            return super().__call__(method, repo, path, payload)
+
+    transport = Flaky()
+    blocked = [{"path": "app/main.py", "action": "conflict", "reason": "overlapping or non-text edits"}]
+    created = failure.reconcile_conflict(APP, BASE, TARGET, blocked, {}, transport=transport)
+    assert created["repair_issue"] == 70
+    assert created["repair_attempts"] == 0
+    assert transport.posts == 1
+    first = failure.reconcile_conflict(APP, BASE, TARGET, blocked, created, transport=transport)
+    assert first["state"] == "error"
+    assert first["repair_issue"] == 70
+    assert first["repair_attempts"] == 1
+    second = failure.reconcile_conflict(APP, BASE, TARGET, blocked, first, transport=transport)
+    assert second["state"] == "upgrade_review_required"
+    assert second["reason"] == "repair_read_failed"
+    assert second["repair_issue"] == 70
+    assert second["repair_attempts"] == 2
+    stopped = failure.reconcile_conflict(APP, BASE, TARGET, blocked, second, transport=transport)
+    assert stopped["reason"] == "repair_attempt_limit"
+    assert stopped["repair_issue"] == 70
+    assert transport.gets == 2
+    assert transport.posts == 1

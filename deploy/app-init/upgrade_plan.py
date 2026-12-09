@@ -128,6 +128,159 @@ SAFE_HOST_MERGE = frozenset({"deploy/macmini/manage.sh"})
 HOST_IDENTITY_KEYS = ("LABEL_PREFIX", "PORT", "TRACK_BRANCH", "EXPECTED_ORIGIN")
 
 
+_DEFAULT_BRANCH = "main"
+_FALLBACK_BRANCH = '"${TRACK_BRANCH:-main}"'
+
+
+def _exact_assignment(content, key):
+    """Return the one unindented KEY=value line. Do not strip the value.
+
+    Split only on LF. CR and Unicode line separators stay in the line so they
+    cannot compare equal to a value Bash would keep.
+    """
+    import re
+    if not isinstance(content, (bytes, bytearray)):
+        return None
+    try:
+        text = content.decode("utf-8")
+    except UnicodeError:
+        return None
+    found = None
+    # A raw-string \u2028 is the letters u2028, not the line separator.
+    separators = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+    pattern = re.escape(key) + "=[^" + separators + "]+"
+    prefix = key + "="
+    for line in text.split("\n"):
+        if not line.startswith(prefix):
+            continue
+        # Bash still runs this assignment when a separator hides it from fullmatch.
+        if found is not None or re.fullmatch(pattern, line) is None:
+            return None
+        found = line
+    return found
+
+
+def _physical_lines(content):
+    """Split on LF only. Do not join a backslash or decode $'...'.
+
+    Bash keeps the next line when a trailing backslash sits in a comment, and
+    it keeps $'...' inside one word. Joining or decoding those forms lets the
+    next command look like a comment or plain echo.
+    """
+    if not isinstance(content, (bytes, bytearray)):
+        return None
+    try:
+        text = content.decode("utf-8")
+    except UnicodeError:
+        return None
+    return text.split("\n")
+
+
+def _assignment_preserved(current, result):
+    """Allow only the one branch spelling change. Any other line stays review.
+
+    A blank line, comment, or echo can split a join, an ``&&`` list, or a
+    here-document. Those edits are not safe on a host script.
+    """
+    import difflib
+    current_lines = _physical_lines(current)
+    result_lines = _physical_lines(result)
+    if current_lines is None or result_lines is None:
+        return False
+    allowed = "TRACK_BRANCH=" + _DEFAULT_BRANCH
+    fallback = "TRACK_BRANCH=" + _FALLBACK_BRANCH
+    changed = False
+    matcher = difflib.SequenceMatcher(a=current_lines, b=result_lines, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        left = current_lines[i1:i2]
+        right = result_lines[j1:j2]
+        if not changed and left == [allowed] and right == [fallback]:
+            changed = True
+            continue
+        return False
+    return True
+
+
+def _exact_branch_line(content):
+    """Return the one unindented TRACK_BRANCH line, with no whitespace folding."""
+    return _exact_assignment(content, "TRACK_BRANCH")
+
+
+def _stable_identity_lines(content):
+    """Exact label, port, and origin lines. NBSP survives str.strip()."""
+    lines = {key: _exact_assignment(content, key) for key in HOST_IDENTITY_KEYS if key != "TRACK_BRANCH"}
+    if any(value is None for value in lines.values()):
+        return None
+    return lines
+
+
+def _identity_preserved(current, result, original_line, result_line):
+    """Keep the application's exact label, port, and origin lines.
+
+    host_identity() strips the RHS, so an NBSP-prefixed port compares equal
+    while the shell keeps that byte. Only the exact branch fallback is allowed.
+    """
+    current_lines = _stable_identity_lines(current)
+    result_lines = _stable_identity_lines(result)
+    if current_lines is None or result_lines is None or current_lines != result_lines:
+        return False
+    if original_line == result_line:
+        return True
+    return (original_line == "TRACK_BRANCH=" + _DEFAULT_BRANCH
+            and result_line == "TRACK_BRANCH=" + _FALLBACK_BRANCH)
+
+
+def _replace_unindented_branch(content, rhs):
+    """Rewrite the single top-level TRACK_BRANCH assignment.
+
+    Indented preview and acceptance overrides stay byte-for-byte.
+    """
+    import re
+    lines = content.decode("utf-8").splitlines(keepends=True)
+    found = None
+    for index, line in enumerate(lines):
+        bare = line.rstrip("\r\n")
+        if not re.fullmatch(r"TRACK_BRANCH=[^\r\n]+", bare):
+            continue
+        if found is not None:
+            return None
+        found = index
+        lines[index] = "TRACK_BRANCH=" + rhs + line[len(bare):]
+    if found is None:
+        return None
+    return "".join(lines).encode("utf-8")
+
+
+def _align_default_branch_spelling(old, new, current):
+    """Separate a default-main spelling change from adjacent instance lines.
+
+    Generated applications replace the label, port, and origin on the lines
+    next to TRACK_BRANCH. A three-way merge then conflicts the whole block
+    even when the template only changes ``TRACK_BRANCH=main`` into the
+    equivalent ``${TRACK_BRANCH:-main}`` fallback. Align that one line before
+    merging. A custom branch, a retargeted port, label, or origin, or a second
+    top-level assignment is left for the normal conflict path.
+    """
+    old_lines = _stable_identity_lines(old)
+    new_lines = _stable_identity_lines(new)
+    current_lines = _stable_identity_lines(current)
+    old_line, new_line, current_line = (_exact_branch_line(old), _exact_branch_line(new),
+                                        _exact_branch_line(current))
+    if not old_lines or not new_lines or not current_lines or old_lines != new_lines:
+        return old, current
+    if (old_line != "TRACK_BRANCH=" + _DEFAULT_BRANCH
+            or current_line != "TRACK_BRANCH=" + _DEFAULT_BRANCH
+            or new_line != "TRACK_BRANCH=" + _FALLBACK_BRANCH):
+        return old, current
+    aligned_old = _replace_unindented_branch(old, _FALLBACK_BRANCH)
+    aligned_current = _replace_unindented_branch(current, _FALLBACK_BRANCH)
+    if aligned_old is None or aligned_current is None:
+        return old, current
+    return aligned_old, aligned_current
+
+
 def host_identity(content):
     """Protect the real deployed app's instance-specific service settings."""
     import re
@@ -154,11 +307,15 @@ def resolve_host_script(path, old, new, current):
     if any(b"\0" in data for data in (old, new, current)):
         return None
     try:
-        original = host_identity(current)
-        if original is None:
+        original_line = _exact_branch_line(current)
+        if _stable_identity_lines(current) is None or original_line is None:
             return None
-        result = new if current == old else merge_text(old, new, current)
-        if result is None or host_identity(result) != original:
+        old_merge, current_merge = _align_default_branch_spelling(old, new, current)
+        result = new if current_merge == old_merge else merge_text(old_merge, new, current_merge)
+        if result is None or not _identity_preserved(
+                current, result, original_line, _exact_branch_line(result)):
+            return None
+        if not _assignment_preserved(current, result):
             return None
         result.decode("utf-8", "strict")
     except (UnicodeError, ValueError):
