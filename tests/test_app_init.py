@@ -162,6 +162,25 @@ def test_agent_uninstall_requires_exact_registered_repository_identity():
                 lambda *_a, **_k: wrong, Path("/unused"), manifest, identity, "app-scoped-token")
 
 
+def test_purge_refuses_credential_reached_through_symlink_parent(tmp_path):
+    actual = tmp_path / "actual"
+    checkout = actual / "owner--sample-preview"
+    (checkout / ".git").mkdir(parents=True)
+    credential = checkout / ".git" / "app-init-credentials"
+    credential.write_text("secret")
+    credential.chmod(0o600)
+    alias = tmp_path / "alias"
+    alias.symlink_to(actual, target_is_directory=True)
+    root = alias / "owner--sample"
+    path = root.with_name(root.name + "-preview") / ".git" / "app-init-credentials"
+    resource = {"identity": {"path": str(path), "environment": "preview", "purpose": "forge-git"}}
+
+    with pytest.raises(RuntimeError, match="凭据资源类型异常"):
+        app_init._remove_app_credential(resource, root, True)
+
+    assert credential.read_text() == "secret"
+
+
 def test_cloudflare_first_run_does_not_save_invalid_config(tmp_path, monkeypatch):
     monkeypatch.setattr("builtins.input", lambda prompt: "invalid")
     monkeypatch.setattr(app_init, "getpass", lambda prompt: "sample_token")
