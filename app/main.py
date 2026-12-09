@@ -962,6 +962,24 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
             delivery["next_trigger_label"] = "等待合并"
         elif steps.get("pr") == "complete":
             delivery["next_trigger_label"] = "等待 CI"
+        if steps.get("published") == "complete" or (
+                steps.get("accepted") == "complete" and "published" not in steps):
+            delivery["phase_text"] = "已验收并正式发布"
+        elif steps.get("accepted") == "complete":
+            delivery["phase_text"] = "已验收，等待正式发布"
+        elif steps.get("deployed") == "complete":
+            delivery["phase_text"] = "已部署，等待用户验收"
+        elif steps.get("merged") == "complete":
+            delivery["phase_text"] = "已合并，等待部署"
+        elif steps.get("tests") == "complete":
+            delivery["phase_text"] = "测试通过，等待合并"
+        elif steps.get("pr") == "complete":
+            delivery["phase_text"] = "PR 已提交，等待测试"
+        # The feedback table reads the top-level summary fields, not the
+        # nested delivery object. Keep them derived from the same evidence.
+        if "phase_text" in delivery:
+            extra["phase_text"] = delivery["phase_text"]
+        extra["next_trigger_label"] = delivery["next_trigger_label"]
         if extra.get("issue_url", "") is None:
             issue_url = None
         else:
