@@ -127,6 +127,66 @@ def test_feedback_issue_projection_backoff_preserves_last_success(monkeypatch):
     assert recovered["next_retry_at"] is None
 
 
+def test_feedback_issue_projection_persists_confirmed_missing_issue(monkeypatch):
+    from app import feedback_progress, main
+    from app.models import UserFeedback
+
+    rows = [UserFeedback(id=19, github_issue_number=5),
+            UserFeedback(id=23, github_issue_number=5),
+            UserFeedback(id=31, github_issue_number=213)]
+
+    class Result:
+        def all(self):
+            return rows
+
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def scalars(self, _query):
+            return Result()
+
+    import app.db
+    monkeypatch.setattr(app.db, "SessionLocal", Session)
+    monkeypatch.setattr(sync_development_tasks.release_acceptance, "forge_provider", lambda: "gitea")
+    cache = {}
+    monkeypatch.setattr(feedback_progress, "load_cache", lambda: dict(cache))
+    monkeypatch.setattr(feedback_progress, "save_cache", lambda value: cache.update(value))
+    calls = []
+
+    def first_sync(numbers, include_status=False):
+        calls.append(list(numbers))
+        return {"states": {"213": {"state": "open"}}, "stale": True,
+                "missing_numbers": [5], "failed_numbers": {"5": "HTTP404"},
+                "sanitized_error": "GiteaIssueStatusUnavailable (HTTP404)"}
+
+    monkeypatch.setattr(main, "gitea_issue_states", first_sync)
+    previous = {"feedback_issue_states": {
+        "states": {"5": {"state": "open"}},
+        "synced_at": "2020-01-01T00:00:00+00:00",
+        "last_success_at": "2020-01-01T00:00:00+00:00"}}
+    result = sync_development_tasks.feedback_issue_state_projection(main, previous)
+    assert result["stale"] is False
+    assert result["states"]["5"] == {"state": "open"}
+    assert feedback_progress.feedback_details(cache, 19, 5)["legacy"] is True
+    assert feedback_progress.feedback_details(cache, 23, 5)["legacy"] is True
+    assert calls == [[5, 213]]
+
+    def recovered(numbers, include_status=False):
+        calls.append(list(numbers))
+        return {"states": {"213": {"state": "closed"}}, "stale": False}
+
+    monkeypatch.setattr(main, "gitea_issue_states", recovered)
+    result = sync_development_tasks.feedback_issue_state_projection(
+        main, {"feedback_issue_states": {**result, "synced_at": "2020-01-01T00:00:00+00:00"}})
+    assert calls == [[5, 213], [213]]
+    assert result["stale"] is False
+    assert result["states"]["213"] == {"state": "closed"}
+
+
 def test_legacy_feedback_issue_404_is_cached_for_duplicate_rows(monkeypatch):
     from urllib.error import HTTPError
     from scripts import sync_feedback

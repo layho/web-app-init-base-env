@@ -52,12 +52,13 @@ def feedback_issue_state_projection(main, prior):
             rows = db.scalars(select(UserFeedback).order_by(UserFeedback.id.desc()).limit(100)).all()
     except SQLAlchemyError:
         return failed_projection("FeedbackDatabaseUnavailable")
-    numbers = [row.github_issue_number for row in rows
-               if isinstance(row.github_issue_number, int)
-               and not (
-                   (detail := feedback_progress.feedback_details(progress, row.id, row.github_issue_number)).get("legacy")
-                   or detail.get("overall_status") == "legacy_migration_record"
-               )]
+    numbers = list(dict.fromkeys(
+        row.github_issue_number for row in rows
+        if isinstance(row.github_issue_number, int)
+        and not (
+            (detail := feedback_progress.feedback_details(progress, row.id, row.github_issue_number)).get("legacy")
+            or detail.get("overall_status") == "legacy_migration_record"
+        )))
     required = {str(number) for number in numbers}
     now = datetime.now(timezone.utc)
     retry_at = pr_tracking.instant(previous.get("next_retry_at"))
@@ -69,6 +70,32 @@ def feedback_issue_state_projection(main, prior):
     fresh = main.gitea_issue_states(numbers, include_status=True)
     states = {**old_states, **fresh.get("states", {})}
     attempted_at = now.isoformat()
+    missing_numbers = ({value for value in fresh.get("missing_numbers", [])
+                        if type(value) is int and value > 0}
+                       if release_acceptance.forge_provider() == "gitea" else set())
+    if missing_numbers:
+        for row in rows:
+            issue_number = row.github_issue_number
+            if issue_number not in missing_numbers:
+                continue
+            progress[str(issue_number)] = {
+                "feedback_id": row.id,
+                "checked_at": attempted_at,
+                "legacy": True,
+                "overall_status": "legacy_migration_record",
+            }
+        feedback_progress.save_cache(progress)
+    failed_numbers = fresh.get("failed_numbers")
+    only_missing = (isinstance(failed_numbers, dict)
+                   and bool(failed_numbers)
+                   and set(failed_numbers) == {str(value) for value in missing_numbers})
+    if fresh.get("stale") is True and only_missing:
+        # A confirmed 404 in current Gitea is the established migration signal
+        # for an old GitHub Issue number. Keep its previous projected status,
+        # but stop treating it as a live Gitea Issue on subsequent refreshes.
+        fresh = {**fresh, "stale": False, "sanitized_error": None}
+    fresh = {key: value for key, value in fresh.items()
+             if key not in {"failed_numbers", "missing_numbers"}}
     if fresh.get("stale") is True:
         return failed_projection(fresh.get("sanitized_error") or "ForgeIssueStatusUnavailable",
                                  states=states)
