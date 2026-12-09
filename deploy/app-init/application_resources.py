@@ -47,6 +47,8 @@ def _safe_root(root):
 
 def manifest_path(root, *, create=False):
     root = _safe_root(root)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,160}", root.name):
+        raise ResourceError("unsafe application directory identity")
     host_resources = root.parent / ".host-resources"
     if create and not host_resources.exists():
         host_resources.mkdir(mode=0o700)
@@ -67,8 +69,6 @@ def manifest_path(root, *, create=False):
         raise ResourceError("application registry directory is unsafe")
     if stat.S_IMODE(registry.stat().st_mode) & 0o077:
         raise ResourceError("application registry directory is not private")
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,160}", root.name):
-        raise ResourceError("unsafe application directory identity")
     return registry / (root.name + ".json")
 
 
@@ -286,7 +286,10 @@ def load_manifest(root, *, expected_repository=None):
     if (not isinstance(data, dict) or data.get("schema") != SCHEMA or data.get("root") != str(root)
             or not isinstance(data.get("repository"), str) or not REPOSITORY.fullmatch(data["repository"])
             or data.get("app_id") != __import__("hashlib").sha256(data["repository"].lower().encode()).hexdigest()
-            or not isinstance(data.get("resources"), list)):
+            or not isinstance(data.get("resources"), list)
+            or data.get("state") not in {"provisioning", "ready", "uninstalling", "uninstall_failed", "uninstalled"}
+            or not isinstance(data.get("completed"), dict)
+            or data.get("last_error") is not None and not isinstance(data.get("last_error"), str)):
         raise ResourceError("application resource manifest identity is invalid")
     if expected_repository is not None and data["repository"] != expected_repository:
         raise ResourceError("application repository differs from the resource manifest")
