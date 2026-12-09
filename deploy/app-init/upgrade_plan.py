@@ -146,6 +146,16 @@ def plan(old, new, app):
                 reason = "verified host script three-way merge, bash syntax and app identity"
         elif path.startswith(("deploy/macmini/", "migrations/")) or after is None:
             action, reason, result = "review", "host/migration/deletion requires explicit review", None
+        elif path == "app/verify.py" and before is None and current is not None:
+            # Generated applications own their narrow quality-gate adapter.
+            # Preserve it only when it is the reviewed application stub, not an
+            # arbitrary file; upstream changes to the foundation verifier then
+            # remain a normal review/conflict.
+            if (b"R-APP-CI" in current and b"class Snapshot" in current
+                    and b"necessary_failures" in current):
+                action, reason, result = "keep", "application-owned quality gate", None
+            else:
+                action, reason, result = "conflict", "overlapping add or local removal", None
         elif current == before:
             action, reason, result = ("add" if before is None else "replace"), "app matches old template", after
         elif before is None or current is None:
