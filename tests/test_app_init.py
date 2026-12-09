@@ -125,6 +125,49 @@ def test_uninstall_blocks_before_mutation_when_foundation_merge_grant_cannot_be_
         app_init._preflight_scheduler_uninstall(manifest)
 
 
+def test_uninstall_fails_closed_when_registered_scheduler_runtime_is_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_init.Path, "home", lambda: tmp_path)
+    calls = []
+    monkeypatch.setattr(app_init.subprocess, "run", lambda *args, **kwargs: calls.append(args))
+    manifest = {"repository": "owner/sample", "resources": [
+        {"kind": "scheduler_registration", "state": "present"},
+    ]}
+
+    with pytest.raises(RuntimeError, match="调度运行时不可用"):
+        app_init._preflight_scheduler_uninstall(manifest)
+    assert calls == []
+
+
+def test_uninstall_fails_closed_when_scheduler_runtime_is_symlinked(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_init.Path, "home", lambda: tmp_path)
+    runtime = tmp_path / ".local/share/macmini-foundation-upgrades/runtime"
+    runtime.mkdir(parents=True)
+    target = tmp_path / "scheduler.py"
+    target.write_text("pass\n")
+    source = runtime / "upgrade_scheduler.py"
+    source.symlink_to(target)
+    manifest = {"repository": "owner/sample", "resources": [
+        {"kind": "scheduler_registration", "state": "present"},
+    ]}
+    calls = []
+    monkeypatch.setattr(app_init.subprocess, "run", lambda *args, **kwargs: calls.append(args))
+
+    with pytest.raises(RuntimeError, match="调度运行时是符号链接"):
+        app_init._preflight_scheduler_uninstall(manifest)
+    assert calls == []
+
+
+def test_scheduler_uninstall_handler_does_not_report_missing_runtime_as_removed(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_init.Path, "home", lambda: tmp_path)
+    calls = []
+    monkeypatch.setattr(app_init.subprocess, "run", lambda *args, **kwargs: calls.append(args))
+    resource = {"identity": {"repository": "owner/sample"}}
+
+    with pytest.raises(RuntimeError, match="调度运行时不可用"):
+        app_init._unregister_scheduler(resource, {"repository": "owner/sample", "root": str(tmp_path)})
+    assert calls == []
+
+
 def test_purge_refuses_application_path_reached_through_symlink_parent(tmp_path):
     actual = tmp_path / "actual"
     actual.mkdir()
