@@ -200,8 +200,12 @@ def pr_stage(pr: dict) -> tuple[str, str]:
             return "已有部署记录 · 待验收确认", "待验收"
         if deploy == "failed":
             return "部署失败", "受阻"
+        # Preview containing the merge is not a running deployment. The
+        # feedback chain already says the merge is waiting for that deploy.
         if pr.get("delivered_preview"):
-            return "已交付 · 预览已包含", "待验收"
+            if (pr.get("deployment") or {}).get("blocked_reason") == "preview_environment_absent":
+                return "已合并，等待部署 · 预览环境未安装", "待部署"
+            return "已合并，等待部署", "待部署"
         return "已合并 · 部署待核验", "待验收"
     if test.get("state") in {"failure", "error"}:
         return failure_delivery_label(pr), "受阻"
@@ -389,9 +393,7 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | No
                      if all((p.get("acceptance") or {}).get("decision") == "accepted" for p in active)
                      else "关联代码已正式发布 · 需求待结项")
         elif (active and all(p.get("delivered_preview") for p in active)
-              and not (all(p.get("merge_state") == "merged" for p in active)
-                       and all((p.get("deployment") or {}).get("state") in {"running", "deployed"}
-                               for p in active))):
+              and not all(p.get("merge_state") == "merged" for p in active)):
             stage = "已交付 · 预览已包含"
         elif any((p.get("conflict") or {}).get("blocked") for p in active):
             stage = "关联代码存在冲突"
@@ -402,7 +404,16 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | No
         elif any(x == "failed" for x in deploys):
             stage = "部署失败"
         elif any(x not in {"running", "deployed"} for x in deploys):
-            stage = "代码已合并 · 部署待核验"
+            merged_delivery = (all(p.get("merge_state") == "merged" for p in active)
+                               and all(p.get("delivered_preview") for p in active))
+            if merged_delivery and any(
+                    (p.get("deployment") or {}).get("blocked_reason") == "preview_environment_absent"
+                    for p in active):
+                stage = "已合并，等待部署 · 预览环境未安装"
+            elif merged_delivery:
+                stage = "已合并，等待部署"
+            else:
+                stage = "代码已合并 · 部署待核验"
         elif active and all((p.get("acceptance") or {}).get("decision") == "accepted" for p in active):
             stage = ("用户验收通过 · 已正式发布"
                      if all((p.get("published_in_main") or (p.get("acceptance") or {}).get("published_at")) for p in active)

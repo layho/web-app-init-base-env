@@ -905,7 +905,7 @@ def _run_refresh(force=False, immediate=False):
 
                 try:
                     pr_tracking.attach_preview_release(
-                        release_projection, ref_shas.get("preview"), read_preview_note)
+                        release_projection, ref_shas.get("preview"), read_preview_note, main_sha)
                 except (OSError, ValueError, TypeError, KeyError, release_acceptance.AcceptanceError):
                     pass
             state["phase"] = "feedback_states"

@@ -1440,11 +1440,16 @@ def test_merged_preview_delivery_is_not_waiting_for_deploy():
     pr = {"number": 35, "title": "测试", "merge_state": "merged",
           "delivered_preview": True, "deployment": {"state": "unverified"},
           "test": {"state": "success", "delivery_evidence": True}}
-    assert development_tasks.pr_stage(pr) == ("已交付 · 预览已包含", "待验收")
+    assert development_tasks.pr_stage(pr) == ("已合并，等待部署", "待部署")
     issue = {"number": 34, "title": "测试", "status": "开发中", "linked_prs": [35]}
     row = development_tasks.unified_tasks([issue], {"prs": [pr]})[0]
     assert row["pr_numbers"] == [35]
-    assert row["delivery_status"] == "已交付 · 预览已包含"
+    assert row["delivery_status"] == "已合并，等待部署"
+    blocked = {**pr, "deployment": {"state": "unverified", "blocked_reason": "preview_environment_absent"}}
+    assert development_tasks.pr_stage(blocked)[0] == "已合并，等待部署 · 预览环境未安装"
+    blocked_row = development_tasks.unified_tasks(
+        [issue], {"prs": [blocked]})[0]
+    assert blocked_row["delivery_status"] == "已合并，等待部署 · 预览环境未安装"
 
 
 def test_open_running_preview_is_not_still_in_development():

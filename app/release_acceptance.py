@@ -150,10 +150,39 @@ def github_token():
             or os.getenv("APP_GITHUB_FEEDBACK_TOKEN", "").strip())
 
 
+_PREVIEW_HOST = re.compile(
+    r"pre-[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\Z")
+
+
+def _derived_preview_origin(origin):
+    """A derived preview station origin. Production hosts and the foundation station stay out."""
+    if not isinstance(origin, str) or not origin.startswith("https://"):
+        return False
+    host = origin[len("https://"):].split("/")[0].split(":")[0]
+    return _PREVIEW_HOST.fullmatch(host) is not None and not host.startswith("pre-pre-")
+
+
+def _derived_preview_station():
+    """True only for the installer-marked derived preview process.
+
+    Main sites keep acceptance disabled. APP_BASE_PREVIEW remains the foundation
+    station and cannot be reused to open acceptance on a derived checkout.
+    """
+    if os.getenv("APP_BASE_PREVIEW") == "1" or os.getenv("TRACK_BRANCH") != "preview":
+        return False
+    port = os.getenv("APP_INIT_PORT", "")
+    if not port.isdigit() or not 18000 <= int(port) < 29000:
+        return False
+    if not _derived_preview_origin(os.getenv("APP_PUBLIC_ORIGIN", "")):
+        return False
+    return bool(os.getenv("APP_FORGE_TOKEN", "").strip() or github_token())
+
+
 def enabled():
-    return (os.getenv("APP_BASE_PREVIEW") == "1"
-            and os.getenv("APP_PUBLIC_ORIGIN") == "https://base.layho.com"
-            and bool(github_token()))
+    foundation = (os.getenv("APP_BASE_PREVIEW") == "1"
+                  and os.getenv("APP_PUBLIC_ORIGIN") == "https://base.layho.com"
+                  and bool(github_token()))
+    return foundation or _derived_preview_station()
 
 
 def github_http_error(exc):
@@ -944,8 +973,11 @@ def reject(sha, version, reason, images):
         existing=feedback_attachments.listing("rejection",sha)
         attachments=existing or (feedback_attachments.save("rejection",sha,images) if images else [])
         # GitHub gets the reason and authenticated evidence locator, never image bytes.
+        public = os.getenv("APP_PUBLIC_ORIGIN", "")
+        if not (_derived_preview_station() and _derived_preview_origin(public)):
+            public = "https://base.layho.com"
         payload="[BASE_REJECTION] "+json.dumps({"schema":1,"candidate_sha":sha,"version":version,"reason":reason,
-                    "attachments":[{"id":x["id"],"url": "https://base.layho.com"+x["url"]} for x in attachments]},ensure_ascii=False,sort_keys=True)
+                    "attachments":[{"id":x["id"],"url": public+x["url"]} for x in attachments]},ensure_ascii=False,sort_keys=True)
         found=find_issue(title,payload)
         if ref("preview") != sha or contains(sha,ref("main")):
             raise AcceptanceError("候选已变化，拒绝记录未授权任何合并")
