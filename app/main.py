@@ -1170,7 +1170,10 @@ def forge_page_url(number, kind):
         return None
     try:
         from .forge_provider import issue_web_url
-        url = issue_web_url(release_acceptance.REPO, number)
+        repo = release_acceptance.bound_repository()
+        if not isinstance(repo, str):
+            return None
+        url = issue_web_url(repo, number)
     except (ValueError, TypeError, OSError):
         return None
     if kind == "pulls":

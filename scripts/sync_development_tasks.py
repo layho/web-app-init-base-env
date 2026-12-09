@@ -445,7 +445,7 @@ def fetch_task(issue, repository, request):
                 break
             page += 1
     task = development_tasks.parse_issue(issue, repository, comments)
-    if task and repository == release_acceptance.REPO:
+    if task and repository == release_acceptance.bound_repository():
         task["release_evidence"] = release_acceptance.collect_release_evidence(issue, comments)
     if task:
         task["comment_count"] = issue.get("comments")
