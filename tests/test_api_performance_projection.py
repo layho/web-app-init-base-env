@@ -321,10 +321,69 @@ def test_worker_failure_marks_only_its_module_family(tmp_path):
         "release_notes": {"state": "success", "stale": False},
     }}
     degraded = api_query_snapshot._mark_worker_failure(
-        snapshot, {"state": "failed", "phase": "agent_capabilities"})
+        snapshot, {"state": "failed", "phase": "agent_capabilities",
+                   "started_at": "2026-12-11T23:59:00+00:00",
+                   "updated_at": "2026-12-12T00:00:00+00:00"})
     assert api_query_snapshot.module_status(degraded, "capabilities")["stale"] is True
     assert api_query_snapshot.module_status(degraded, "tasks")["stale"] is False
     assert api_query_snapshot.module_status(degraded, "release_notes")["stale"] is False
+    assert api_query_snapshot.module_status(degraded, "capabilities")["consecutive_failures"] == 1
+    assert api_query_snapshot.module_status(degraded, "capabilities")["last_failure_at"] == "2026-12-12T00:00:00+00:00"
+    again = api_query_snapshot._mark_worker_failure(
+        degraded, {"state": "failed", "phase": "agent_capabilities",
+                  "started_at": "2026-12-11T23:59:00+00:00",
+                  "updated_at": "2026-12-12T00:00:00+00:00"})
+    assert api_query_snapshot.module_status(again, "capabilities")["consecutive_failures"] == 1
+
+
+def test_global_projection_health_includes_every_module_without_contaminating_peers():
+    from app.api_query_snapshot import MODULE_NAMES, projection_health
+
+    statuses = {name: {"state": "success", "stale": False} for name in MODULE_NAMES}
+    statuses["capabilities"] = {"state": "degraded", "stale": True,
+                                 "sanitized_error": "AgentCapabilitiesUnavailable"}
+    degraded, error = projection_health(statuses)
+    assert degraded is True
+    assert error == "AgentCapabilitiesUnavailable"
+    assert statuses["tasks"]["state"] == "success" and statuses["tasks"]["stale"] is False
+    assert statuses["release_notes"]["state"] == "success" and statuses["release_notes"]["stale"] is False
+
+    missing, reason = projection_health({"tasks": {"state": "success", "stale": False}})
+    assert missing is True
+    assert reason == "ModuleProjectionDegraded"
+
+    malformed = {name: {"state": "success", "stale": False} for name in MODULE_NAMES}
+    malformed["feedback_issue_states"] = {"state": "success", "stale": "false"}
+    assert projection_health(malformed) == (True, "ModuleProjectionDegraded")
+
+
+def test_module_projection_failure_counters_preserve_last_success_and_recover():
+    from app.api_query_snapshot import module_projection_status
+
+    prior = {"state": "degraded", "stale": True,
+             "last_attempt_at": "2026-12-12T00:00:00+00:00",
+             "last_success_at": "2026-12-11T23:55:00+00:00",
+             "last_failure_at": "2026-12-12T00:00:00+00:00",
+             "consecutive_failures": 2, "next_retry_at": None,
+             "sanitized_error": "AgentCapabilitiesUnavailable"}
+    failed = module_projection_status(stale=True, error=None,
+        attempt_at="2026-12-12T00:01:00+00:00", success_at="2026-12-12T00:01:05+00:00",
+        previous=prior, retry_at="2026-12-12T00:06:00+00:00")
+    assert failed["state"] == "degraded" and failed["stale"] is True
+    assert failed["last_success_at"] == prior["last_success_at"]
+    assert failed["last_failure_at"] == "2026-12-12T00:01:00+00:00"
+    assert failed["consecutive_failures"] == 3
+    assert failed["next_retry_at"] == "2026-12-12T00:06:00+00:00"
+    assert failed["sanitized_error"] == "ModuleProjectionUnavailable"
+
+    recovered = module_projection_status(stale=False, error=None,
+        attempt_at="2026-12-12T00:06:00+00:00", success_at="2026-12-12T00:06:04+00:00",
+        previous=failed)
+    assert recovered["state"] == "success" and recovered["stale"] is False
+    assert recovered["last_success_at"] == "2026-12-12T00:06:04+00:00"
+    assert recovered["last_failure_at"] == failed["last_failure_at"]
+    assert recovered["consecutive_failures"] == 0
+    assert recovered["next_retry_at"] is None
 
 
 def test_version_and_deploy_gets_are_snapshot_only(tmp_path, monkeypatch):

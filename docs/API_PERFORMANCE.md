@@ -22,7 +22,9 @@ Gitea 本地 `merge-base` 缺少对象或执行失败时，后台尝试同一 Gi
 
 API 响应提供 `X-Request-ID`、`Server-Timing` 和（有快照时）`X-Snapshot-Generation`。服务端在 `logs/api-performance.log` 轮转记录采样数据，包括路由、状态码、鉴权/数据库/文件耗时、Forge 请求数及耗时、Git 子进程数及耗时、聚合、锁等待和快照 generation。日志队列有界，满载时丢弃新诊断记录以免阻塞请求。日志不写认证凭据或请求体。
 
-现有 HostOps Web 服务日志页（`GET /api/hostops/v1/local-services/web/logs`，沿用现有管理员/控制器鉴权）同时提供快照模块状态、后台 worker 阶段及允许路由的 API 采样耗时汇总。该视图只返回固定模块名、SHA/generation、状态时间、错误码和计时数字；不会返回任务正文、原始日志、请求 ID、请求体或凭据。HostOps MCP/Agent Service 仍只提供原有宿主健康与服务清单，没有应用快照诊断能力；本次复用 HostOps 既有受控 Web 日志入口，不扩展 Agent 权限或增加服务。
+现有 HostOps Web 服务日志页（`GET /api/hostops/v1/local-services/web/logs`，沿用现有管理员/控制器鉴权）同时提供快照模块状态、后台 worker 阶段及允许路由的 API 采样耗时汇总。模块状态分别记录最近尝试/成功/失败时间、连续失败次数、已知的下次重试时间及错误码；worker的下一次定时调度时间未知时保持 null，不伪造时间。该视图只返回固定模块名、SHA/generation、状态时间、错误码和计时数字；不会返回任务正文、原始日志、请求 ID、请求体或凭据。HostOps MCP/Agent Service 仍只提供原有宿主健康与服务清单，没有应用快照诊断能力；本次复用 HostOps 既有受控 Web 日志入口，不扩展 Agent 权限或增加服务。
+
+全局 worker 同步状态为所有模块 projection 健康状态的汇总：任一模块无效时整体显示 degraded；每个 API 的 `sync_status` 仍读取所属模块，单模块错误不会把其他正常模块标 stale。缺少或格式错误的模块状态按 degraded 处理。
 
 排查慢请求时，先从浏览器 Network 记录接口、状态码、TTFB 和 `X-Request-ID`，再按 request ID 查服务端诊断。对照同步 worker 的 `task-sync-status.json` 中阶段、请求数和耗时，区分页面读取与后台同步耗时。公网浏览器 TTFB 与 Mac mini 本地认证请求分开统计。
 
