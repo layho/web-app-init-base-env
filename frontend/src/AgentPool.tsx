@@ -11,12 +11,12 @@ type Agent = { id: string; vendor: string; account: string; model: string | null
 type SchedulingPolicy = { parallel_enabled: number; max_parallel: number; quota_skip: number; auto_recover: number; reassign_on_recovery_failure: number }
 type Application = { project: string; repository: string; environment: Environment; enrolled: number; suspended?: number }
 type Grant = { project: string; environment: Environment; agent: string }
-type Source = { id: string; kind: string; location: string; scope: string; enabled?: number; project?: string; environment?: Environment }
+type Source = { id: string; kind: string; location: string; scope: string; enabled?: number; project?: string; environment?: Environment; since?: string | null; poll_interval_seconds?: number; next_trigger?: string }
 type Audit = { at: string; project: string; environment: string; subject: string; action: string; detail: string }
 type Pool = { concurrency: number; accounts: Account[]; agents: Agent[]; applications: Application[]; scheduling: SchedulingPolicy;
   grants: Grant[]; sources: Source[]; cooldowns: { account: string; until_epoch: number }[]; registration_audit?: Audit[] }
 type TimelineEvent = { stage: string; timestamp: number; sequence?: number }
-type Execution = { id: number; task: string; title?: string | null; progress?: string | null; progress_summary?: string | null; state: string; agent: string | null; session: string | null; reason: string | null; heartbeat_at?: number | null; quota_retry_at?: number | null; quota_observed_at?: number | null; quota_windows?: {used_percent:number;window_minutes:number;resets_at:number}[]; timeline?: TimelineEvent[] }
+type Execution = { id: number; task: string; title?: string | null; progress?: string | null; progress_summary?: string | null; state: string; agent: string | null; session: string | null; reason: string | null; hold_reason?: string | null; heartbeat_at?: number | null; quota_retry_at?: number | null; quota_observed_at?: number | null; quota_windows?: {used_percent:number;window_minutes:number;resets_at:number}[]; timeline?: TimelineEvent[] }
 type Project = { project: string; repository: string; environment: Environment; sources: Source[]; executions: Execution[]; grants: Grant[];
   delivery: {merge: string; state: string} | null;
   logs: {sequence: number; execution: number; stage: string; timestamp: number}[] }
@@ -53,6 +53,7 @@ const reasons: Record<string, string> = {
   host_identity_required: '缺少宿主身份', fenced_to_other_host: '已围栏给其他宿主',
   reassigned: '任务已转派', session_restored: '原会话已恢复', dependency_wait: '等待前置任务',
   conflict_wait: '等待无冲突的执行顺序', claim_conflict: '重复领取已拒绝',
+  awaiting_claim: '等待执行实例领取', not_queued: '尚未进入领取队列',
 }
 const availability: Record<string, {color: string; text: string}> = {
   available: {color: 'success', text: '可用'}, busy: {color: 'processing', text: '执行中'},
@@ -357,10 +358,12 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
         ]}/>
       </Card>
       <Card title="任务来源" size="small" extra={<Space wrap><Button disabled={saving} onClick={()=>openEditor('github_budget')}>接口凭据绑定</Button><Button disabled={saving} onClick={()=>openEditor('source')}>添加来源</Button></Space>}>
-        <Table<Source> size="small" rowKey={row=>[row.project,row.environment,row.id].join('/')} scroll={{x:980}} dataSource={pool.sources} pagination={false} columns={[
+        <Table<Source> size="small" rowKey={row=>[row.project,row.environment,row.id].join('/')} scroll={{x:1280}} dataSource={pool.sources} pagination={false} columns={[
           {title:'应用 / 环境',render:(_,row)=>[row.project,row.environment].join(' / ')},{title:'来源',dataIndex:'id'},
           {title:'类型',dataIndex:'kind',render:value=>sourceKinds.find(item=>item.value===value)?.label??value},
           {title:'地址',dataIndex:'location'},{title:'领取范围',dataIndex:'scope'},
+          {title:'最近轮询',dataIndex:'since',render:value=>value?new Date(value).toLocaleString('zh-CN',{hour12:false}):'尚未成功'},
+          {title:'下次触发',dataIndex:'next_trigger',render:value=>value??'—'},
           {title:'状态',dataIndex:'enabled',render:value=>value===0?<Tag>已停用</Tag>:<Tag color="success">启用</Tag>},
           {title:'操作',render:(_,row)=>{
             const scope={project:row.project,environment:row.environment,source:row.id}
@@ -434,7 +437,7 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
       <Table<Execution> size="small" rowKey="id" dataSource={project.executions} columns={[
         {title: '任务', render: (_, row) => row.title || row.task}, {title: '状态', dataIndex: 'state', render: value => states[value] || value},
         {title: '实例', dataIndex: 'agent'}, {title: '会话', dataIndex: 'session'},
-        {title: '诊断', dataIndex: 'reason', render: value => reasons[value] || '—'},
+        {title: '诊断', render: (_, row) => reasons[row.hold_reason || ''] || reasons[row.reason || ''] || (row.state === 'pending' ? '等待执行实例领取' : '—')},
         {title: '操作', render: (_, row) => <Space>
           {row.state === 'pending' && <Button disabled={acting} size="small"
             onClick={() => void act({action: 'run', values: {id: row.id}})}>立即执行</Button>}

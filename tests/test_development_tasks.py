@@ -826,6 +826,23 @@ def test_delivered_pr_success_with_stale_receipt_is_not_hidden():
     assert development_tasks.display_test_state(pr) == "success"
 
 
+def test_unclaimed_task_names_the_queue_or_the_existing_hold():
+    issue = {"number": 1, "title": "待领", "owner": "未指定", "status": "待开发", "linked_prs": []}
+    waiting = development_tasks.unified_tasks([issue], {"prs": []})[0]
+    assert waiting["unclaimed_reason"] == "not_queued"
+    plain = {"number": 2, "title": "普通议题", "owner": "未指定", "status": "未记录开发状态", "linked_prs": []}
+    assert development_tasks.unified_tasks([plain], {"prs": []})[0]["unclaimed_reason"] is None
+    held = development_tasks.unified_tasks(
+        [issue], {"prs": []}, {"1": {"state": "pending", "hold_reason": "dependency_wait"}},
+    )[0]
+    assert held["unclaimed_reason"] == "dependency_wait"
+    assert held["delivery_status"] == "待开发"
+    claimed = development_tasks.unified_tasks(
+        [issue], {"prs": []}, {"1": {"agent": "deepseek-main", "state": "leased"}},
+    )[0]
+    assert claimed["unclaimed_reason"] is None
+
+
 def test_unified_tasks_show_agent_execution_before_pr_exists():
     issue = {"number": 122, "title": "[V0.8.3] App-init", "owner": "未指定",
              "status": "未记录开发状态", "linked_prs": []}

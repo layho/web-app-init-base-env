@@ -19,7 +19,7 @@ python3 -m deploy.agent_service.server --state /private/tmp/base-agent-demo/stat
 - 控制实例通过 `POST /v1/source` 绑定 `project, environment, source, kind, location, scope`。GitHub 的 `scope` 为明确允许自动领取的标签。相同仓库与标签的来源只登记一次；预览和正式授权分别管理。明确关联的反馈镜像可用 `POST /v1/source/link` 在读取镜像前登记。
 - 应用调用 `POST /v1/events` 投递 `source, event_id, external_id, payload`。同一 ID 同内容重试返回原任务及序号，内容冲突会拒绝。读取 `GET /v1/events`，在消费者完成持久写入后，以 `POST /v1/events/ack` 提交已消费的 `sequence`。重启后可读到未确认记录。消费端按该序号幂等处理。
 
-GitHub poller 仅读取授权标签下仍开放的 Issue，不读取评论作为授权，无发出 GitHub 写操作的路径。成功完整读取后保存游标，异常保留原游标并去重补读。扫描公开仓库时可省略 GitHub 凭据。常驻服务支持 `--github-sources-file`，文件为服务 UID 所有的 `0600` JSON 数组。每项配置绝对路径 `app_token` 和可选 `github_token`，扫描默认间隔 60 秒，故障独立退避。
+GitHub poller 仅读取授权标签下仍开放的 Issue，不读取评论作为授权，无发出 GitHub 写操作的路径。成功完整读取后保存游标，异常保留原游标并去重补读。扫描公开仓库时可省略 GitHub 凭据。常驻服务支持 `--github-sources-file`，文件为服务 UID 所有的 `0600` JSON 数组。每项配置绝对路径 `app_token` 和可选 `github_token`。GitHub 成功间隔默认 60 秒。Gitea 成功间隔默认 10 秒，可用 `APP_GITEA_POLL_SECONDS` 设为 5 到 300。Gitea 的 launchd 任务留在原进程里按该间隔轮询，不另建调度器。失败从 60 秒加倍退避，最长 900 秒。
 
 ```sh
 python3 -m deploy.agent_service.github --socket /private/tmp/base-agent-demo/service.sock \

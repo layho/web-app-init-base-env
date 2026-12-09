@@ -1185,6 +1185,30 @@ def pending_checks(db, principal):
 
 
 
+def hold_reason(db, execution_id):
+    """Why this pending execution is still unclaimed. Uses the claim waits."""
+    row = db.execute(
+        """SELECT e.id, e.project, e.environment, e.task, e.state, event.document AS document
+           FROM executions e JOIN events event ON event.sequence = e.source_sequence
+           WHERE e.id = ?""",
+        (execution_id,),
+    ).fetchone()
+    if row is None or row["state"] != "pending":
+        return None
+    waiting = _wait_reason(db, row)
+    if waiting:
+        return waiting
+    scheduling = policy(db)
+    leased = db.execute("SELECT COUNT(*) FROM executions WHERE state = 'leased'").fetchone()[0]
+    if not scheduling["parallel_enabled"] and leased >= 1:
+        return "parallel_disabled"
+    if leased >= scheduling["max_parallel"]:
+        return "scheduler_parallel_limit"
+    if leased >= db.execute("SELECT concurrency FROM host").fetchone()[0]:
+        return "host_capacity"
+    return None
+
+
 def activity(db, principal):
     rows = db.execute(
         """SELECT e.id, e.task, e.state, e.agent, e.session, e.reason,
@@ -1228,6 +1252,7 @@ def activity(db, principal):
             (item["id"],),
         ).fetchall()
         item["timeline"] = [{"stage": event["stage"], "timestamp": event["timestamp"]} for event in timeline]
+        item["hold_reason"] = hold_reason(db, item["id"]) if item["state"] == "pending" else None
         executions.append(item)
     return {"executions": executions, "logs": [dict(row) for row in logs]}
 
@@ -1274,7 +1299,15 @@ def feedback_activity(db, principal):
              AND s.kind IN ('github', 'gitea') AND s.scope='preview-demand'
            ORDER BY e.id DESC LIMIT 100""", (principal.project, principal.environment)
     ).fetchall()
-    return {"feedback": [dict(row) for row in rows if row["external_id"].isascii() and row["external_id"].isdigit()]}
+    feedback = []
+    for row in rows:
+        if not row["external_id"].isascii() or not row["external_id"].isdigit():
+            continue
+        item = dict(row)
+        if item.get("state") == "pending" and item.get("execution"):
+            item["hold_reason"] = hold_reason(db, item["execution"])
+        feedback.append(item)
+    return {"feedback": feedback}
 
 
 def record(db, job, stage):

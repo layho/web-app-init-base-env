@@ -8,6 +8,7 @@ import os
 import re
 from pathlib import Path
 import stat
+import time
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener, ProxyHandler
@@ -178,6 +179,31 @@ def poll(socket, application_token, github_token=None, *, fetch=github_page, clo
     return counts
 
 
+def watch(socket, application_token, github_token=None, *, poll_once=poll, sleep=time.sleep, stop=None):
+    """Poll Gitea inside the launchd job that already owns this process.
+
+    The installed job starts the module once per StartInterval. Leaving after
+    one pass waits for that interval. Staying here reuses the job: a second
+    copy is not started while this process is still running.
+    """
+    from .polling import failure_wait, normal_interval
+
+    delay = normal_interval("gitea")
+    while stop is None or not stop():
+        try:
+            counts = poll_once(socket, application_token, github_token)
+        except (OSError, RuntimeError, ValueError) as error:
+            delay, nxt = failure_wait(delay)
+            print(json.dumps({"state": "retrying", "error": type(error).__name__, "next_in": delay},
+                             sort_keys=True), flush=True)
+            sleep(delay)
+            delay = nxt
+            continue
+        delay = normal_interval("gitea")
+        print(json.dumps({"state": "polled", "counts": counts, "next_in": delay}, sort_keys=True), flush=True)
+        sleep(delay)
+
+
 def read_token(path):
     details = path.lstat()
     if (not stat.S_ISREG(details.st_mode) or details.st_uid != os.geteuid()
@@ -195,6 +221,9 @@ def main():
     try:
         application_token = read_token(args.application_token_file)
         github_token = read_token(args.github_token_file) if args.github_token_file else None
+        if os.getenv("APP_FORGE_PROVIDER", "").strip().lower() == "gitea":
+            watch(args.socket, application_token, github_token)
+            return
         print(json.dumps(poll(args.socket, application_token, github_token)))
     except HTTPError as error:
         parser.exit(1, f"GitHub Issues API returned HTTP {error.code}; cursor remains unchanged\n")
