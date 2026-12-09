@@ -325,6 +325,7 @@ def integration_context(checkout, repair, command, home, guard_fd):
 
 
 _NO_CHANGE_NAME = "AGENT_NO_CHANGE.json"
+_VERIFY_DIR = ".verify"
 _TERMINAL_PERMANENT = {400, 403, 404, 409}
 # The model runs under a sandbox that can write the worktree and cannot write
 # .git. This wrapper is installed in the provider home, outside the worktree.
@@ -441,12 +442,21 @@ def _discard_marker(checkout):
         raise TurnError("no-change marker could not be removed", category="no_evidence") from error
 
 
+def _work_status(git):
+    """Porcelain of the task, excluding Quality Guard copies.
+
+    Older runs left those copies inside the checkout. They are not the
+    development result, even when a previous commit already tracked them.
+    """
+    return git("status", "--porcelain", "--", ":!" + _VERIFY_DIR)
+
+
 def check_and_commit(checkout, task, command, home, cancelled, guard_fd=None):
     """Commit only a real change, then run the evidence command.
 
     Every development task uses refs/agent/baseline. A missing baseline or a
     missing evidence command cannot complete. A legal no-change raises NoChange
-    and is not committed.
+    and is not committed. Quality Guard files under .verify are left unstaged.
     """
     env = {"PATH": ENV_PATH, "HOME": str(home), "GIT_TERMINAL_PROMPT": "0"}
     inherited = (guard_fd,) if guard_fd is not None else ()
@@ -467,19 +477,19 @@ def check_and_commit(checkout, task, command, home, cancelled, guard_fd=None):
     if not _sha40(baseline):
         raise TurnError("development baseline is missing", category="no_evidence")
     head = git("rev-parse", "HEAD")
-    status = git("status", "--porcelain")
+    status = _work_status(git)
     legal = _no_change_reason(checkout) if head == baseline and _porcelain_is_only_marker(status) else None
     if legal is not None:
         if not command:
             raise TurnError("development evidence command is missing", category="no_evidence")
         subprocess.run(command, check=True, timeout=600, cwd=checkout, env=env, pass_fds=inherited)
         if (not cancelled.is_set() and git("rev-parse", "HEAD") == head
-                and _porcelain_is_only_marker(git("status", "--porcelain"))):
+                and _porcelain_is_only_marker(_work_status(git))):
             raise NoChange(legal)
     _discard_marker(checkout)
-    git("add", "--all", "--", ":!" + _NO_CHANGE_NAME)
+    git("add", "--all", "--", ":!" + _NO_CHANGE_NAME, ":!" + _VERIFY_DIR)
     git("diff", "--cached", "--check")
-    if git("status", "--porcelain") or (checkout / ".git/MERGE_HEAD").is_file():
+    if _work_status(git) or (checkout / ".git/MERGE_HEAD").is_file():
         git("-c", "user.name=Agent Service", "-c", "user.email=agent@localhost",
             "-c", "commit.gpgsign=false", "commit", "-m", "Implement development task " + task)
     head = git("rev-parse", "HEAD")
@@ -488,7 +498,7 @@ def check_and_commit(checkout, task, command, home, cancelled, guard_fd=None):
     if not command:
         raise TurnError("development evidence command is missing", category="no_evidence")
     subprocess.run(command, check=True, timeout=600, cwd=checkout, env=env, pass_fds=inherited)
-    if cancelled.is_set() or git("rev-parse", "HEAD") != head or git("status", "--porcelain"):
+    if cancelled.is_set() or git("rev-parse", "HEAD") != head or _work_status(git):
         raise TurnError("local test evidence no longer matches the checked branch")
     return head
 

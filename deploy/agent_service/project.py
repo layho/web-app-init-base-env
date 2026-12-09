@@ -259,15 +259,32 @@ print(json.dumps({"blockers": blockers, "record": record}, ensure_ascii=False))
         if payload.get("blockers"):
             raise ProjectError("Quality Guard blocked Ready: " + " | ".join(payload["blockers"]))
         record = payload["record"]
-        # The decision is the blocker list. A private worktree must not turn a
-        # passed guard into a tick failure by refusing the local evidence file.
+        # The decision is the blocker list. The copy sits beside the checkout
+        # so a later git add cannot deliver it as the task result. A refused
+        # copy does not turn a passed guard into a tick failure.
         try:
-            evidence_root = checkout / ".verify"
+            evidence_root = guard_evidence_directory(checkout)
+            evidence_root.parent.mkdir(mode=0o700, exist_ok=True)
             evidence_root.mkdir(mode=0o700, exist_ok=True)
             (evidence_root / f"evidence-{head}.json").write_text(json.dumps(record, indent=1))
-        except PermissionError:
+        except (OSError, ProjectError):
             pass
         return record
+
+
+def guard_evidence_directory(checkout):
+    """Directory for one task's Quality Guard copy, outside its git worktree."""
+    name = checkout.name
+    if name in {"", ".", ".."} or "/" in name or "\\" in name or name.startswith("."):
+        raise ProjectError("evidence directory is unsafe")
+    parent = checkout.parent
+    if parent.is_symlink():
+        raise ProjectError("evidence parent is a symlink")
+    root = parent / ".verify"
+    target = root / name
+    if root.is_symlink() or target.is_symlink():
+        raise ProjectError("evidence directory is a symlink")
+    return target
 
 
 def task_branch(task):

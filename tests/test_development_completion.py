@@ -18,6 +18,7 @@ from deploy.agent_service import execution, hosts
 from deploy.agent_service.client import RequestError, ServiceUnavailable
 from deploy.agent_service.codex import provider_path
 from deploy.agent_service.executor import (
+    NoChange,
     TurnError,
     acknowledge_execution,
     check_and_commit,
@@ -30,7 +31,7 @@ from deploy.agent_service.executor import (
     task_prompt,
     terminal_ack_directory,
 )
-from deploy.agent_service.project import Project, development_is_unproven
+from deploy.agent_service.project import Project, development_is_unproven, guard_evidence_directory
 from deploy.agent_service.store import SCHEMA as STORE_SCHEMA
 from deploy.agent_service.store import Principal, ServiceError, digest
 from deploy.agent_service import macci, sessions
@@ -254,6 +255,57 @@ def test_no_change_marker_with_a_real_diff_is_committed_without_the_marker(tmp_p
     assert head != base
     names = _git(checkout, "show", "--name-only", "--format=", "HEAD").split()
     assert names == ["b.txt"]
+
+
+def test_guard_evidence_in_the_worktree_is_not_the_commit(tmp_path):
+    checkout = tmp_path / "task1"
+    base = _seed(checkout, "task1")
+    (checkout / "b.txt").write_text("work\n")
+    evidence = checkout / ".verify"
+    evidence.mkdir()
+    (evidence / "evidence-abc.json").write_text("{}\n")
+    # An older integration already tracked one copy. A later edit stays out.
+    _git(checkout, "add", "--", ".verify/evidence-abc.json")
+    _git(checkout, "commit", "-m", "tracked guard copy")
+    (evidence / "evidence-abc.json").write_text('{"changed": true}\n')
+    (evidence / "evidence-new.json").write_text("{}\n")
+    head = check_and_commit(checkout, "task1", [sys.executable, "-c", "raise SystemExit(0)"], tmp_path, Event())
+    assert head != base
+    names = _git(checkout, "show", "--name-only", "--format=", "HEAD").split()
+    assert names == ["b.txt"]
+    assert (evidence / "evidence-new.json").is_file()
+
+
+def test_guard_evidence_alone_is_not_a_development_result(tmp_path):
+    checkout = tmp_path / "task1"
+    _seed(checkout, "task1")
+    evidence = checkout / ".verify"
+    evidence.mkdir()
+    (evidence / "evidence-abc.json").write_text("{}\n")
+    with pytest.raises(TurnError, match="no commit") as caught:
+        check_and_commit(checkout, "task1", [sys.executable, "-c", "raise SystemExit(0)"], tmp_path, Event())
+    assert caught.value.category == "no_commit"
+
+
+def test_guard_evidence_does_not_block_a_legal_no_change(tmp_path):
+    checkout = tmp_path / "task1"
+    base = _seed(checkout, "task1")
+    evidence = checkout / ".verify"
+    evidence.mkdir()
+    (evidence / "evidence-abc.json").write_text("{}\n")
+    (checkout / "AGENT_NO_CHANGE.json").write_text(
+        json.dumps({"outcome": "no_change", "reason": "requirement already implemented"}))
+    with pytest.raises(NoChange):
+        check_and_commit(checkout, "task1", [sys.executable, "-c", "raise SystemExit(0)"], tmp_path, Event())
+    assert _git(checkout, "rev-parse", "HEAD") == base
+
+
+def test_guard_evidence_directory_is_outside_the_checkout(tmp_path):
+    checkout = tmp_path / "task1"
+    checkout.mkdir()
+    target = guard_evidence_directory(checkout)
+    assert target == tmp_path / ".verify" / "task1"
+    assert checkout not in target.parents
 
 
 def test_checked_replay_is_idempotent_and_an_old_generation_cannot_write(tmp_path):
