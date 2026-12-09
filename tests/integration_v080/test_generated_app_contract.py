@@ -110,7 +110,15 @@ def test_generated_app_retains_app_contract_tests_and_adapts_base_only_gates(gen
     auth_tests = (root / "tests/test_auth.py").read_text()
     release_tests = (root / "tests/test_release_acceptance.py").read_text()
     task_tests = (root / "tests/test_development_tasks.py").read_text()
-    assert '"api-sync"' in auth_tests
+    project_info = json.loads((root / "app/project_info.json").read_text(encoding="utf-8"))
+    guide = project_info["operating_guide"]
+    assert guide["scope"] == "application"
+    assert {"start", "feedback", "foundation", "restore", "api-sync"} <= {
+        section["id"] for section in guide["sections"]
+    }
+    assert all(section["steps"] for section in guide["sections"])
+    assert "app_development_loop" not in project_info
+    assert "def test_project_info_exposes_versioned_design_to_signed_in_users(" in auth_tests
     assert "test_application_rejects_foundation_release_acceptance" in release_tests
     assert "test_accept_endpoint_persists_exact_sha_before_refresh" not in release_tests
     assert "test_refresh_recovers_despite_fresh_snapshot" in task_tests

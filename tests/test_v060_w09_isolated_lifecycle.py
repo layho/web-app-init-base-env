@@ -68,7 +68,8 @@ RESERVED_SHA256 = {
     # Reviewed W07/W11 host preflight, isolated adapter, and generated helper files.
     # Host service console regression tests stay in generated apps. The host resource sampler is copied because hostops imports it.
     # Includes #512 query paths, #513 app-scoped initialization, and the copied issue poll.
-    "deploy/app-init/app_init.py": "38db44dcc567f9daef65b683ac3167dd5de5a92c15862251af18b253da6df5e1",
+    # #227 makes generated project-info tests compatible with existing application guides.
+    "deploy/app-init/app_init.py": "4cf994098baab8c9ef9c3949784a7e0eb3a7f015edd006f490a78664f7afac35",
     "deploy/app-init/upgrade_plan.py": "b68ec6d46dadd6996e82e7e5dabef9496e36569466e5c69c7d92a410ca949dd5",
     "deploy/app-init/upgrade_pr.py": "8549cd04198a6a99234570154c02f0e77bf140ec6fa98d947c51ed72bb1670c5",
     "deploy/app-init/upgrade_scheduler.py": "4586070c48319754818d86b1f26f41dbb467d61af5cc720ca78001d0c753ed4c",
