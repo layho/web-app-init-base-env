@@ -579,6 +579,45 @@ def test_environment_deployment_targets_main_and_preview_independently(monkeypat
     ]
 
 
+def test_environment_deployment_reuses_only_live_matching_main_checkpoint(monkeypatch, tmp_path, capsys):
+    root = tmp_path / "app"
+    preview_root = tmp_path / "app-preview"
+    sha = "a" * 40
+    app_init.record_init_progress(root, "main_deployment", "complete", sha)
+    calls = []
+
+    def git(path, *args, **_kwargs):
+        if args == ("branch", "--show-current"):
+            return "main"
+        if args == ("status", "--porcelain", "--untracked-files=no"):
+            return ""
+        if args == ("rev-parse", "HEAD"):
+            return sha
+        raise AssertionError(args)
+
+    monkeypatch.setattr(app_init, "git", git)
+    monkeypatch.setattr(app_init, "version_matches", lambda url, observed: url ==
+                        "http://127.0.0.1:19001" and observed == sha)
+    monkeypatch.setattr(app_init, "deploy", lambda path, _meta, *args, **kwargs:
+                        calls.append((path, kwargs["track"])))
+    monkeypatch.setattr(app_init, "prepare_preview_checkout", lambda *_args, **_kwargs: preview_root)
+    monkeypatch.setattr(app_init, "configure_github_transport", lambda *_args: None)
+    monkeypatch.setattr(app_init, "configure_service_git", lambda *_args: None)
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    meta = {"repository": "owner/app", "domain": "app.example.com", "port": 19001,
+            "label": "com.appinit.abc", "environments": {"preview": {
+                "domain": "pre-app.example.com", "port": 20001}}}
+
+    app_init.deploy_application_environments(
+        root, meta, "unchanged-password", "admin", "forge-token", {}, "http://gitea/app.git")
+
+    assert calls == [(preview_root, "preview")]
+    assert f"复用已验证的 Main 检查点 {sha}" in capsys.readouterr().out
+    progress = json.loads((root / "logs/app-init-progress.json").read_text())
+    assert progress["stages"]["main_deployment"]["detail"] == sha
+    assert progress["stages"]["preview_deployment"]["state"] == "complete"
+
+
 def test_launchd_preview_branch_is_explicit_without_changing_main_defaults(tmp_path, monkeypatch):
     import plistlib
     monkeypatch.setattr(app_init, "LAUNCH_DAEMONS", tmp_path)
