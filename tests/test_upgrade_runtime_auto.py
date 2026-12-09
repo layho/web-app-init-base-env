@@ -55,6 +55,119 @@ class RuntimeAutoUpdateTests(unittest.TestCase):
             self.assertEqual(auto.run_once(), "current")
             accepted.assert_not_called()
 
+    def test_installed_main_still_takes_a_newer_tested_preview(self):
+        self.enable()
+        preview = "c" * 40
+        refs = iter([A, preview, preview])
+        invokes = []
+
+        def command(args, **kwargs):
+            invokes.append(args)
+            if args[0] == "git" and "clone" in args:
+                root = Path(args[-1])
+                (root / "deploy/app-init").mkdir(parents=True)
+                (root / "deploy/app-init/install-upgrade-scheduler.py").write_text("# reviewed")
+            return None
+
+        with patch.object(auto.upgrade, "remote_ref", side_effect=lambda *_: next(refs)), \
+             patch.object(auto, "candidate_accepted") as accepted, \
+             patch.object(auto.upgrade, "preview_tip_authorized", return_value=True), \
+             patch.object(auto, "_is_ancestor", return_value=True), \
+             patch.object(auto.upgrade, "line", side_effect=[preview, ""]), \
+             patch.object(auto.subprocess, "run", side_effect=command):
+            self.assertEqual(auto.run_once(), "preview_upgraded")
+        accepted.assert_not_called()
+        self.assertEqual(invokes[1][invokes[1].index("--sha") + 1], preview)
+        self.assertEqual(invokes[1][invokes[1].index("--source-ref") + 1], "preview")
+
+    def test_installed_main_skips_an_untested_preview(self):
+        self.enable()
+        preview = "c" * 40
+
+        def refs(_url, ref):
+            return A if ref.endswith("/main") else preview
+
+        with patch.object(auto.upgrade, "remote_ref", side_effect=refs), \
+             patch.object(auto, "candidate_accepted") as accepted, \
+             patch.object(auto.upgrade, "preview_tip_authorized", return_value=False), \
+             patch.object(auto.subprocess, "run") as run:
+            self.assertEqual(auto.run_once(), "current")
+        accepted.assert_not_called()
+        run.assert_not_called()
+
+    def test_installed_main_skips_a_preview_that_does_not_contain_it(self):
+        self.enable()
+        preview = "c" * 40
+
+        def refs(_url, ref):
+            return A if ref.endswith("/main") else preview
+
+        with patch.object(auto.upgrade, "remote_ref", side_effect=refs), \
+             patch.object(auto, "candidate_accepted") as accepted, \
+             patch.object(auto.upgrade, "preview_tip_authorized", return_value=True), \
+             patch.object(auto, "_is_ancestor", return_value=False), \
+             patch.object(auto.subprocess, "run") as run:
+            self.assertEqual(auto.run_once(), "current")
+        accepted.assert_not_called()
+        run.assert_not_called()
+
+    def test_tested_preview_stays_when_older_main_is_still_accepted(self):
+        self.enable()
+        preview = "c" * 40
+        calls = {"n": 0}
+
+        def command(args, **kwargs):
+            calls["n"] += 1
+            if args[0] == "git" and "clone" in args:
+                root = Path(args[-1])
+                (root / "deploy/app-init").mkdir(parents=True)
+                (root / "deploy/app-init/install-upgrade-scheduler.py").write_text("# reviewed")
+            return None
+
+        def refs(_url, ref):
+            return A if ref.endswith("/main") else preview
+
+        with patch.object(auto.upgrade, "remote_ref", side_effect=refs), \
+             patch.object(auto, "candidate_accepted", return_value=True) as accepted, \
+             patch.object(auto.upgrade, "preview_tip_authorized", return_value=True), \
+             patch.object(auto, "_is_ancestor", return_value=True), \
+             patch.object(auto.upgrade, "line", side_effect=[preview, ""]), \
+             patch.object(auto.subprocess, "run", side_effect=command):
+            self.assertEqual(auto.run_once(), "preview_upgraded")
+            auto.INSTALLED.write_text(preview + "\n")
+            auto.INSTALLED.chmod(0o600)
+            self.assertEqual(auto.run_once(), "current")
+        self.assertEqual(accepted.call_count, 1)
+        self.assertEqual(calls["n"], 2)
+
+    def test_is_ancestor_follows_merge_base(self):
+        work = Path(self.temp.name) / "commits"
+        work.mkdir()
+
+        def git(*args):
+            auto.subprocess.run(["git", "-C", str(work), *args], check=True, capture_output=True)
+
+        git("init", "--quiet")
+        git("config", "user.email", "t@example.com")
+        git("config", "user.name", "t")
+        (work / "f").write_text("a\n")
+        git("add", "f")
+        git("commit", "-m", "a", "--quiet")
+        parent = auto.subprocess.run(
+            ["git", "-C", str(work), "rev-parse", "HEAD"], check=True, capture_output=True,
+        ).stdout.decode().strip()
+        (work / "f").write_text("b\n")
+        git("commit", "-am", "b", "--quiet")
+        child = auto.subprocess.run(
+            ["git", "-C", str(work), "rev-parse", "HEAD"], check=True, capture_output=True,
+        ).stdout.decode().strip()
+        with patch.object(auto, "OFFICIAL", str(work)):
+            self.assertTrue(auto._is_ancestor(parent, child))
+            self.assertFalse(auto._is_ancestor(child, parent))
+            self.assertTrue(auto._is_ancestor(parent, parent))
+            with self.assertRaisesRegex(ValueError, "ancestry unavailable"):
+                auto._is_ancestor(parent, "d" * 40)
+
     def test_missing_acceptance_never_executes_source(self):
         self.enable()
         with patch.object(auto.upgrade, "remote_ref", return_value=B), \
@@ -98,6 +211,7 @@ class RuntimeAutoUpdateTests(unittest.TestCase):
             return None
         with patch.object(auto.upgrade, "remote_ref", side_effect=lambda *_: next(git_refs)), \
              patch.object(auto, "candidate_accepted", return_value=True), \
+             patch.object(auto, "_is_ancestor", return_value=False), \
              patch.object(auto.upgrade, "line", side_effect=[B, ""]), \
              patch.object(auto.subprocess, "run", side_effect=command):
             self.assertEqual(auto.run_once(), "upgraded")
@@ -117,6 +231,7 @@ class RuntimeAutoUpdateTests(unittest.TestCase):
             invoked.append(args)
         with patch.object(auto.upgrade, "remote_ref", return_value=B), \
              patch.object(auto, "candidate_accepted", return_value=True), \
+             patch.object(auto, "_is_ancestor", return_value=False), \
              patch.object(auto.upgrade, "line", return_value=A), \
              patch.object(auto.subprocess, "run", side_effect=clone):
             with self.assertRaisesRegex(ValueError, "advanced"):
@@ -271,6 +386,7 @@ class RuntimeAutoUpdateTests(unittest.TestCase):
         with patch.object(auto.upgrade, "remote_ref", side_effect=lambda *_: next(refs)), \
              patch.object(auto, "candidate_accepted", return_value=False), \
              patch.object(auto.upgrade, "preview_tip_authorized", return_value=True), \
+             patch.object(auto, "_is_ancestor", return_value=True), \
              patch.object(auto.upgrade, "line", side_effect=[preview, ""]), \
              patch.object(auto.subprocess, "run", side_effect=command):
             self.assertEqual(auto.run_once(), "preview_upgraded")

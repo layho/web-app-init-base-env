@@ -138,6 +138,47 @@ def _install(remote, ref):
     return "upgraded" if ref == "main" else "preview_upgraded"
 
 
+def _is_ancestor(ancestor, descendant):
+    """True when merge-base proves ancestor is contained in descendant.
+
+    A fetch that does not complete raises, so the caller retries. A finished
+    merge-base that exits non-zero is a proved non-ancestor. This is the same
+    check the preview installer uses before it replaces the host runtime.
+    """
+    if (not isinstance(ancestor, str) or not isinstance(descendant, str)
+            or not SHA.fullmatch(ancestor) or not SHA.fullmatch(descendant)):
+        return False
+    if ancestor == descendant:
+        return True
+    with TemporaryDirectory(prefix="foundation-runtime-ancestor-") as folder:
+        root = Path(folder)
+        try:
+            upgrade.git(root, "init", "--bare", "--quiet")
+            upgrade.git(root, "fetch", "--quiet", OFFICIAL, descendant)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            raise ValueError("Runtime ancestry unavailable") from None
+        try:
+            upgrade.line(root, "merge-base", "--is-ancestor", ancestor, descendant)
+        except subprocess.CalledProcessError:
+            return False
+    return True
+
+
+def _newer_tested_preview(current, remote):
+    """Authorized preview strictly ahead of both the installed runtime and main."""
+    preview = upgrade.remote_ref(OFFICIAL, "refs/heads/preview")
+    if (not isinstance(preview, str) or not SHA.fullmatch(preview)
+            or preview == remote or preview == current):
+        return None
+    if not upgrade.preview_tip_authorized(preview):
+        return None
+    if not _is_ancestor(remote, preview):
+        return None
+    if current is not None and current != remote and not _is_ancestor(current, preview):
+        return None
+    return preview
+
+
 def run_once():
     os.environ["GIT_TERMINAL_PROMPT"] = "0"
     os.environ["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
@@ -151,16 +192,21 @@ def run_once():
     remote = upgrade.remote_ref(OFFICIAL, "refs/heads/main")
     if not remote or not SHA.fullmatch(remote):
         raise ValueError("No exact official main SHA")
+    # Matching main must not hide a newer tested preview. That is how the
+    # host scheduler follows foundation code before the next main publication.
     if current == remote:
+        preview = _newer_tested_preview(current, remote)
+        if preview is not None:
+            return _install(preview, "preview")
         return "current"
-    if candidate_accepted(remote):
+    # The installed preview already contains this accepted main. Installing
+    # main again would replace that preview on the next tick.
+    accepted = candidate_accepted(remote)
+    if accepted and not _is_ancestor(remote, current):
         return _install(remote, "main")
-    preview = upgrade.remote_ref(OFFICIAL, "refs/heads/preview")
-    if (not isinstance(preview, str) or not SHA.fullmatch(preview)
-            or preview == remote or preview == current):
-        return "unaccepted"
-    if not upgrade.preview_tip_authorized(preview):
-        return "unaccepted"
+    preview = _newer_tested_preview(current, remote)
+    if preview is None:
+        return "current" if accepted else "unaccepted"
     return _install(preview, "preview")
 
 
