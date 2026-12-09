@@ -7,20 +7,108 @@ None, and the caller retests only this exact pair. The cache key is the pair,
 and it expires by time even when the head is unchanged.
 """
 import os
+import json
+import re
 import subprocess
+import tempfile
 import time
 
 NAME = "MacCI"
 EMAIL = "macci@localhost"
 TTL = 60
 _CACHE = {}
+VERSIONED_TITLE = re.compile(r"^\[V((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))\]\s+(.{1,160})\Z")
+MALFORMED_VERSIONED_TITLE = re.compile(r"^\[V[^]]*\]")
 
 
 def _valid(value):
     return isinstance(value, str) and len(value) == 40 and value.islower() and all(c in "0123456789abcdef" for c in value)
 
 
-def deterministic_merge(folder, base, head):
+def release_metadata(title):
+    """Extract an explicit task target version from a Gitea PR title."""
+    if not isinstance(title, str):
+        return None
+    match = VERSIONED_TITLE.fullmatch(title.strip())
+    if match:
+        return {"version": match[1], "title": match[2].strip()}
+    if MALFORMED_VERSIONED_TITLE.match(title.strip()):
+        raise ValueError("malformed versioned PR title")
+    return None
+
+
+def _version_tuple(value):
+    if not isinstance(value, str) or not re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", value):
+        return None
+    return tuple(int(part) for part in value.split("."))
+
+
+def _candidate_release_tree(folder, tree, metadata):
+    if metadata is None:
+        return tree
+    if (not isinstance(metadata, dict) or _version_tuple(metadata.get("version")) is None
+            or not isinstance(metadata.get("title"), str) or not metadata["title"].strip()):
+        return None
+    try:
+        raw = subprocess.check_output(
+            ["git", "-C", str(folder), "show", f"{tree}:app/release_notes.json"],
+            stderr=subprocess.DEVNULL, timeout=15)
+        notes = json.loads(raw)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        return None
+    if not isinstance(notes, list) or not notes or not isinstance(notes[0], dict):
+        return None
+    current = _version_tuple(notes[0].get("version"))
+    target = _version_tuple(metadata["version"])
+    if current is None or target < current:
+        return None
+    if target == current:
+        existing = notes[0].get("changes")
+        if not isinstance(existing, list):
+            return None
+        title = metadata["title"].strip()
+        if title in existing:
+            return tree
+        notes[0]["changes"] = [*existing, title]
+    else:
+        expected = (current[0], current[1], current[2] + 1)
+        if target != expected:
+            return None
+        title = metadata["title"].strip()
+        notes.insert(0, {
+            "version": metadata["version"], "title": title, "summary": title,
+            "changes": [title], "acceptance_required": True,
+            "acceptance_status": "pending", "validation_steps": [],
+        })
+    if target < current:
+        return None
+    payload = (json.dumps(notes, ensure_ascii=False, indent=2) + "\n").encode()
+    fd, index_path = tempfile.mkstemp(prefix="macci-release-index-")
+    os.close(fd)
+    try:
+        env = {**os.environ, "GIT_INDEX_FILE": index_path}
+        subprocess.run(["git", "-C", str(folder), "read-tree", tree], env=env,
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        blob = subprocess.check_output(["git", "-C", str(folder), "hash-object", "-w", "--stdin"],
+                                       input=payload, stderr=subprocess.DEVNULL, timeout=15).decode().strip()
+        if not _valid(blob):
+            return None
+        subprocess.run(["git", "-C", str(folder), "update-index", "--add", "--cacheinfo",
+                        f"100644,{blob},app/release_notes.json"], env=env, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        result = subprocess.check_output(["git", "-C", str(folder), "write-tree"], env=env,
+                                         stderr=subprocess.DEVNULL, timeout=15).decode().strip()
+        return result if _valid(result) else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        try:
+            os.unlink(index_path)
+        except FileNotFoundError:
+            pass
+
+
+def deterministic_merge(folder, base, head, *, release=None):
     """Return the merge commit SHA, or None when the pair does not merge cleanly."""
     if not _valid(base) or not _valid(head) or base == head:
         return None
@@ -30,6 +118,9 @@ def deterministic_merge(folder, base, head):
             text=True, stderr=subprocess.DEVNULL, timeout=60).strip()
     except (OSError, subprocess.SubprocessError):
         return None
+    if not _valid(tree):
+        return None
+    tree = _candidate_release_tree(folder, tree, release)
     if not _valid(tree):
         return None
     try:

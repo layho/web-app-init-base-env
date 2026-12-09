@@ -121,12 +121,17 @@ def test_browser_shows_cumulative_features_and_confirms_them(browser, tmp_path):
                                            "projection_refresh": {"state": "queued"}}))
         page.route("**/api/v1/releases/accept", accept)
         page.get_by_role("button", name=re.compile(r"验收通过，提交发布")).click()
-        page.get_by_text("发布状态正在主动刷新").wait_for(timeout=10000)
+        page.get_by_text("验收已通过，正式发布处理中").wait_for(timeout=10000)
         assert post_payloads == [{"sha": RUNNING, "version": "0.8.0"}]
         assert len(release_reads) == 1  # The post-submit read must bypass the previous 3-second GET cache.
-        submitted = page.get_by_role("button", name="验收已提交")
+        submitted = page.get_by_role("button", name="验收通过 · 发布处理中")
         assert submitted.is_disabled()
-        assert page.get_by_text("验收已提交", exact=False).count() >= 1
+        assert page.get_by_role("button", name="验收不通过").is_disabled()
+        assert page.get_by_text("验收已通过，正式发布处理中", exact=False).count() >= 1
+        page.reload(wait_until="domcontentloaded")
+        open_releases(page, payload(state="queued", issue=91), "验收通过 · 发布处理中", replace=True)
+        assert page.get_by_role("button", name="验收通过 · 发布处理中").is_disabled()
+        assert page.get_by_role("button", name="验收不通过").is_disabled()
         page.set_viewport_size({"width": 390, "height": 844})
         assert page.get_by_text("累计验收功能聚合").count() >= 1
     finally:
@@ -170,9 +175,47 @@ def test_browser_queued_acceptance_renders_a_disabled_gray_button(browser, tmp_p
     try:
         queued = payload(state="queued")
         open_releases(page, queued, "累计验收功能聚合")
-        submitted = page.get_by_role("button", name="验收已提交")
+        submitted = page.get_by_role("button", name="验收通过 · 发布处理中")
         assert submitted.is_disabled()
     finally:
+        stop(process)
+
+
+def test_real_backend_acceptance_persists_across_refresh_and_service_restart(browser, tmp_path):
+    """Drive the real FastAPI endpoint and SQLite instance; only Forge is isolated."""
+    origin, process = boot_instance(tmp_path, acceptance_fixture=True)
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    posts = []
+    page.on("request", lambda request: posts.append(request.post_data_json)
+            if request.url.endswith("/api/v1/releases/accept") and request.method == "POST" else None)
+    try:
+        page.goto(origin + "/", wait_until="domcontentloaded", timeout=30000)
+        page.fill("#login-password", ADMIN_PASSWORD)
+        page.click("button.login-submit")
+        page.get_by_role("banner").get_by_text("工作台").wait_for(timeout=20000)
+        page.get_by_role("navigation", name="主导航").get_by_text("更新记录", exact=True).click()
+        page.get_by_text("isolated acceptance").wait_for(timeout=10000)
+        page.get_by_role("button", name="验收通过", exact=True).click()
+        page.get_by_role("dialog").get_by_role("button", name="验收通过，提交发布").click()
+        page.get_by_text("验收已通过，正式发布处理中", exact=False).wait_for(timeout=10000)
+        assert posts == [{"sha": RUNNING, "version": "0.8.8"}]
+        assert page.get_by_role("button", name="验收通过 · 发布处理中").is_disabled()
+        assert page.get_by_role("button", name="验收不通过").is_disabled()
+        state = page.evaluate("""async () => (await fetch('/api/release-notes')).json()""")
+        assert state["acceptance"]["state"] == "queued"
+        assert state["acceptance"]["authorization_recorded"] is True
+
+        stop(process)
+        origin, process = boot_instance(tmp_path, acceptance_fixture=True)
+        page.goto(origin + "/", wait_until="domcontentloaded", timeout=30000)
+        page.get_by_role("banner").get_by_text("工作台").wait_for(timeout=20000)
+        page.get_by_role("navigation", name="主导航").get_by_text("更新记录", exact=True).click()
+        page.get_by_role("button", name="验收通过 · 发布处理中").wait_for(timeout=10000)
+        assert page.get_by_role("button", name="验收通过 · 发布处理中").is_disabled()
+        assert page.get_by_role("button", name="验收不通过").is_disabled()
+        assert posts == [{"sha": RUNNING, "version": "0.8.8"}]
+    finally:
+        page.close()
         stop(process)
 
 

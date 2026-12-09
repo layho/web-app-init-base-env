@@ -30,7 +30,7 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def boot_instance(tmp_path):
+def boot_instance(tmp_path, *, acceptance_fixture=False):
     """Isolated real instance; returns (origin, process, cleanup)."""
     from app.auth import hash_password
     from app.db import Base, serialize_sqlite
@@ -51,6 +51,52 @@ def boot_instance(tmp_path):
            "APP_BASE_PREVIEW": "1", "TMPDIR": "/private/tmp"}
     env.pop("APP_GITHUB_TOKEN", None)
     env.pop("APP_GITHUB_PR_TOKEN", None)
+    if acceptance_fixture:
+        env.update(APP_RUNNING_SHA="a" * 40, APP_GITHUB_TOKEN="isolated-e2e-token",
+                   PYTEST_CURRENT_TEST="isolated-acceptance-e2e")
+        patch_dir = tmp_path / "startup-patch"
+        patch_dir.mkdir(exist_ok=True)
+        (patch_dir / "sitecustomize.py").write_text('''
+import os
+from pathlib import Path
+from app import main, operations, release_acceptance
+running, main_sha = "a" * 40, "b" * 40
+release_acceptance.enabled = lambda: True
+release_acceptance.RECEIPTS = Path(os.environ["E2E_RECEIPTS"])
+release_acceptance.ref = lambda name: {"preview": running, "main": main_sha}.get(name)
+release_acceptance.contains = lambda ancestor, descendant: ancestor == main_sha and descendant == running
+release_acceptance.test_evidence = lambda _sha: {
+    "test_head": "c" * 40, "test_base": main_sha,
+    "tested_merge": "d" * 40, "tree": "e" * 40,
+}
+release_acceptance.features = lambda _main, _candidate: {
+    "features": [], "features_unavailable": False,
+}
+release_acceptance.find_issue = lambda _title, _body: None
+release_acceptance.api = lambda path, _body=None: ({"number": 91} if path == "/issues"
+    else (_ for _ in ()).throw(RuntimeError("unexpected Forge request")))
+operations.recent_operations = lambda *_args, **_kwargs: [{"code": "update_ok", "sha": running}]
+main.deployment_block_reason = lambda _sha: ""
+main.current_api_query_snapshot = lambda: {
+    "running_sha": running,
+    "release_notes": {
+        "version": "0.8.8", "running_sha": running,
+        "releases": [{"version": "0.8.8", "title": "E2E", "acceptance_required": True,
+                      "changes": ["isolated acceptance"]}],
+        "deployments": [{"code": "update_ok", "sha": running}],
+        "acceptance": {"enabled": True, "state": "not_requested", "ready": True,
+                        "is_published": False, "main_sha": main_sha, "preview_sha": running,
+                        "features": [], "features_unavailable": False},
+        "versions_by_sha": {},
+    },
+    "module_statuses": {"release_notes": {"state": "success", "stale": False,
+                         "last_success_at": "2026-12-11T00:00:00+00:00"}},
+}
+from scripts import sync_development_tasks
+sync_development_tasks.enqueue_refresh = lambda **_kwargs: {"state": "queued", "task_id": "e2e-refresh"}
+''', encoding="utf-8")
+        env["E2E_RECEIPTS"] = str(tmp_path / "acceptance-receipts")
+        env["PYTHONPATH"] = os.pathsep.join((str(patch_dir), str(ROOT), env.get("PYTHONPATH", "")))
     stderr_log = open(tmp_path / "uvicorn.err", "w")
     process = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",

@@ -846,6 +846,15 @@ def submit(sha, version, deployed):
         existing = load_receipt(sha)
         if existing:
             current = state(sha)
+            # A replay of the owner's already persisted confirmation is
+            # idempotent even if the status lookup is temporarily unavailable.
+            # The exact-SHA receipt is the durable fact; Forge publication
+            # state remains unknown until its normal projection recovers.
+            if current.get("state") == "unknown":
+                saved = local_submission(sha)
+                if saved:
+                    return {"enabled": True, "state": "queued", "issue": saved.get("issue"),
+                            "authorization_recorded": True}
             # A publisher-superseded baseline record permits one fresh
             # authorization for the same running candidate; everything else
             # keeps the original single-release semantics.
@@ -876,7 +885,12 @@ def submit(sha, version, deployed):
         issue = found.get("number")
         if type(issue) is not int or issue <= 0:
             raise AcceptanceError("GitHub 未返回有效验收单号")
-        save_receipt(sha, {"issue": issue, "decision": "accepted", "at": found.get("created_at") or datetime.now(timezone.utc).isoformat(), "test_head": evidence["test_head"]})
+        # Record when this owner actually confirmed, not when a previously
+        # discovered/reused issue was originally created. Snapshot freshness
+        # is compared against this durable authorization timestamp.
+        save_receipt(sha, {"issue": issue, "decision": "accepted",
+                           "at": datetime.now(timezone.utc).isoformat(),
+                           "test_head": evidence["test_head"]})
         return {"enabled": True, "state": "queued", "issue": issue}
 
 def reject(sha, version, reason, images):
@@ -935,6 +949,39 @@ def local_decision(sha, head):
     except (AcceptanceError, OSError, ValueError, TypeError):
         pass
     return None
+
+
+def local_submission(sha):
+    """Return the durable owner submission for one exact running SHA.
+
+    This is deliberately local-only: ordinary GETs may reconcile the persisted
+    authorization receipt, but must never call Forge to reconstruct acceptance
+    state.  The receipt is written only after the authenticated submit path has
+    created/reused the exact trusted acceptance issue.
+    """
+    if not enabled() or not valid_sha(sha):
+        return None
+    try:
+        receipt = load_receipt(sha)
+    except (AcceptanceError, OSError, ValueError, TypeError):
+        return None
+    if not isinstance(receipt, dict) or receipt.get("decision") != "accepted":
+        return None
+    issue = receipt.get("issue")
+    if issue is not None and (type(issue) is not int or issue <= 0):
+        return None
+    at = receipt.get("at")
+    if not isinstance(at, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(at.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        return None
+    return {"state": "published" if issue is None else "queued",
+            "issue": issue, "accepted_at": stamp.astimezone(timezone.utc).isoformat(),
+            "authorization_recorded": True}
 
 
 def collect_release_evidence(issue, comments):
