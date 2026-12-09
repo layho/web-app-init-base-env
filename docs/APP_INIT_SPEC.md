@@ -24,6 +24,24 @@ CLI 参数（`app-init`）：
 
 应用安装/恢复/卸载使用同一 `.host-resources/applications/<owner--repo>.json` 持久资源清单和原子状态 journal。服务及外部资源只有在清单身份、实际 plist/API 内容和所有权核验匹配时才可清理；普通卸载保留应用数据和凭据。公共服务及本机 Cloudflare 凭据属于共享资源，永不由应用卸载删除。当前公共升级调度器无注销命令，持久化自动合并授权也无撤权命令；若仍登记或授权该应用，执行卸载会在任何停服或删除前明确阻止。先 dry-run，不能手改调度器 registry 或授权文件。
 
+## 1.1 公共及宿主资源生命周期对应关系
+
+本表区分“当前可用接口”和“完整卸载依赖”。安装/恢复/卸载必须继续共用同一应用资源清单及 journal。公共 registry、授权文件和 Agent 数据库只允许其所属服务通过受控接口写入。
+
+| 资源 | 注册/创建入口 | 查询及身份核验 | 注销/排空/恢复 | 当前缺口 |
+|---|---|---|---|---|
+| 基座升级调度 | `enroll_foundation_scheduler` → `upgrade_scheduler.py register` | `upgrade_scheduler.py list`；当前身份只有 repository | 需要同一公共 scheduler 提供 quiesce/status/unregister/resume；恢复须使用新 registration generation | registry 以 repository 为键，无 environment/generation；无排空 fence、注销、操作查询接口 |
+| 自动合并授权 | scheduler `register --authorize-merge` → `upgrade_pr.grant_auto_merge` | `persisted_auto_merge_repos`；身份只有 forge/repository | 必须由公共升级核心原子 revoke 并查询结果，撤销与正在执行的 tick/merge 串行化 | 没有撤权命令；GitHub/Gitea 静态 seed 也不能通过应用身份撤销；app-init 不得改授权文件 |
+| Agent 应用 | `/v1/register`、`/v1/credential`、`/v1/enroll` | 应用 token `/v1/identity`，核对 project/environment/repository；controller 可查 pool | `/v1/application/control` 支持 disable/remove；remove 对 pending/leased 或 delivery slot 返回 409；`/v1/execution/automatic` 可关闭自动 admission | 接口按 project/environment/repository，无生命周期 generation；当前 app-init 尚未做 quiesce 阶段，需先关闭自动 admission 与来源、再排空，不能直接先 remove |
+| Agent 任务来源 | `/v1/source` | 应用 token `/v1/sources`；核对 project/source/environment | `/v1/source/control` 支持 disable/remove；移除前检查该来源关联的 pending/leased 任务；可通过同一 source 重新 enable 恢复 | 注册没有 generation/operation id；当前 app-init 直接 remove；需先 disable 阻止新任务，再排空后 remove |
+| 应用自动化服务 | `app_automation_install.py` 安装 poll/project/coordinator LaunchDaemon | `launchctl print` 加核验 plist 的 label、程序路径、repository、project、environment | 停止与删除精确 label/plist；恢复从同一已核验 plist/bootstrap；任务排空后才停止可能持有执行工作的协调器 | 没有与 Agent 源登记联合的 quiesce 状态；由 app-init journal 编排 |
+| Gitea 需求标签 | `register_app_source` 创建 `preview-demand` | 精确 repository/name 查询并比较颜色与 description | 仅删除由本应用清单确认创建且内容未改变的标签；已有外部标签保留 | Gitea 标签本身无应用代次；共享或外部标签不能被删除 |
+| Cloudflare DNS/Tunnel | `map_domain` 创建精确 hostname、zone、tunnel、service 映射 | 按账户/zone/tunnel/hostname 与目标值读取；不按模糊名称匹配 | 仅当登记值和当前远端值仍一致时删除；按原值恢复 | 未知所有权、默认 ingress、共享 Tunnel 与 DNS 凭据必须保留 |
+| Main/Preview 服务、数据库、端口 | `deploy`、`install_job`、`port_reservation` | 精确 LaunchDaemon label/plist、port reservation 的 app label/environment、实际进程及 health check | 交互式 sudo 停止并移除登记服务；精确释放端口；普通卸载保留数据库/源码 | 服务资源由 manifest/journal；不能只按 launchd 名称或端口占用推断所有权 |
+| 应用目录及凭据 | 初始化创建并写入同一资源清单 | 对路径逐级校验 owner/type/mode/no-symlink，凭据单独验证用途与身份 | 普通卸载保留；彻底卸载仅删除清单明确授权的应用专属路径和凭据；远程仓库始终保留 | 公共 Cloudflare、Gitea、Agent Controller、HostOps 凭据绝不属于单应用清理范围 |
+
+卸载编排顺序：先通过公共接口设置拒绝新任务/候选/自动合并的 fence；禁用 Agent 自动来源并停止新增 admission；等待或按已批准策略取消本应用在途工作；查询所有公共操作到达 terminal 状态；再注销 Agent/source/scheduler/grants，停止并删除应用服务，最后按普通/彻底模式处理本地资源。任一步异常须保留 fence 和 journal，查询操作状态后续跑；重新初始化使用新的 generation，不继承旧注册与授权。当前 scheduler/auto-merge 缺口由 Grok 在公共升级核心中补齐，Codex 只接入公开接口，不直接写共享登记。
+
 ## 2. 标准初始化流程（13 阶段）
 
 每阶段给出实现状态。状态取值：**已实现**（有运行代码）、**部分**（有代码但未完整接通）、**待接线**（规划目标，未交付）。
