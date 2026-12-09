@@ -45,9 +45,18 @@ def target():
         if (not isinstance(obj, dict) or not isinstance(repo, str)
                 or not valid_repository(repo) or not isinstance(domain, str)
                 or not re.fullmatch(r"[a-z0-9.-]{3,253}", domain)
-                or os.getenv("APP_PUBLIC_ORIGIN") != "https://" + domain):
+                or not isinstance(obj.get("environments", {}), dict)):
             return None
-        return repo, "main"
+        branch = os.getenv("TRACK_BRANCH", "main")
+        if branch == "preview":
+            preview = obj.get("environments", {}).get("preview", {})
+            domain = "pre-" + domain
+            if (not isinstance(preview, dict) or preview.get("domain") != domain
+                    or preview.get("public_origin") != "https://" + domain):
+                return None
+        elif branch != "main":
+            return None
+        return (repo, branch) if os.getenv("APP_PUBLIC_ORIGIN") == "https://" + domain else None
     except (OSError, ValueError, TypeError, KeyError):
         return None
 

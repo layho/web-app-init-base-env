@@ -1092,7 +1092,7 @@ def test_public_sha_failure_reports_expected_and_observed(tmp_path, monkeypatch)
     monkeypatch.setattr(app_init.time, "monotonic", lambda: next(clock))
     monkeypatch.setattr(app_init.time, "sleep", lambda _: None)
     with pytest.raises(RuntimeError, match=f"期望 {expected}，公网返回 {observed}"):
-        app_init.verify_public(tmp_path, "app.example.com", expected, "user", "secret", "example/app")
+        app_init.verify_public(tmp_path, "app.example.com", expected, "user", "secret", "example/app", "test-token")
 
 
 def test_public_login_handles_extra_edge_cookie(monkeypatch):
@@ -1960,3 +1960,29 @@ def test_agent_env_values_are_appended_without_overwriting(tmp_path):
     assert text.count("APP_PUBLIC_ORIGIN=") == 1
     assert "BASE_AGENT_SOCKET=/private/var/db/base-agent/socket/service.sock" in text
     assert env.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("provider", ["gitea", "github"])
+def test_feedback_receipt_checks_actual_issue_identity(tmp_path, monkeypatch, provider):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", provider)
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs/init-feedback-id").write_text("1")
+    monkeypatch.setattr(app_init, "public_request", lambda *a, **kw:
+                        ([{"id": 1, "status": "synced", "github_issue_number": 239}], {}))
+    issue = {"number": 239, "body": "Source: pre-app.test admin feedback\nInternal feedback ID: 1\nCategory: acceptance"}
+    paths = []
+    def get(method, path, token):
+        paths.append(path)
+        return issue if provider == "gitea" else (issue, {})
+    monkeypatch.setattr(app_init, "forge_api", get)
+    monkeypatch.setattr(app_init, "request", get)
+    args = (tmp_path, "https://pre-app.test", {}, "owner/app", "test")
+    assert app_init.verify_feedback(*args).endswith("/owner/app/issues/239")
+    assert paths[0].endswith("/repos/owner/app/issues/239")
+    for change in [{"number": 1}, {"pull_request": {"id": 1}}, {"body": issue["body"].replace("pre-app.test", "base.layho.com")}]:
+        with monkeypatch.context() as patch:
+            for key, value in change.items():
+                patch.setitem(issue, key, value)
+            with pytest.raises(RuntimeError, match="目标仓库"):
+                app_init.verify_feedback(*args)

@@ -150,3 +150,24 @@ def test_upgrade_job_is_a_fixed_root_interval():
     ]
     assert plist["StartInterval"] == 120
     assert "UserName" not in plist
+
+
+def test_pre_lifecycle_generation_still_requires_exact_digest(tmp_path):
+    import pytest
+    from deploy.agent_service.release_upgrade import _artifact, _verify_generation
+    old = "deploy/agent_service/store.py"
+    added = "deploy/agent_service/application_lifecycle.py"
+    path = tmp_path / old
+    path.parent.mkdir(parents=True)
+    path.write_text("version = 1")
+    digest = _artifact(tmp_path, [old])
+    _verify_generation(tmp_path, digest, [old, added])
+    with pytest.raises(UpgradeRefused):
+        _verify_generation(tmp_path, digest, [old, added, "missing.py"])
+    (tmp_path / added).write_text("unexpected = True")
+    with pytest.raises(UpgradeRefused):
+        _verify_generation(tmp_path, digest, [old, added])
+    (tmp_path / added).unlink()
+    path.write_text("version = 2")
+    with pytest.raises(UpgradeRefused):
+        _verify_generation(tmp_path, digest, [old, added])

@@ -10,7 +10,19 @@ from app.models import UserFeedback, utcnow
 from app.release_acceptance import NoRedirect
 from app import release_acceptance
 
-REPO = "layho/web-app-init-base-env" if os.getenv("APP_PREVIEW_FEEDBACK") == "1" else "example/web-app"
+from app import pr_tracking
+
+
+def feedback_repository():
+    if os.getenv("TRACK_BRANCH") == "preview" and os.getenv("APP_BASE_PREVIEW") != "1":
+        target = pr_tracking.target()
+        if target != ("example/web-app", "preview"):
+            raise ValueError("Unverified application Preview feedback repository")
+        return target[0]
+    return "layho/web-app-init-base-env" if os.getenv("APP_BASE_PREVIEW") == "1" else "example/web-app"
+
+
+REPO = feedback_repository()
 API = "https://api.github.com"
 TOKEN = os.getenv("APP_GITHUB_FEEDBACK_TOKEN", "")
 MAX_RESPONSE = 2_000_000
@@ -74,7 +86,10 @@ def read_progress(path):
         return github("GET", path, diagnostic=True)
     return github("GET", path)
 def feedback_source():
-    return "base.layho.com" if os.getenv("APP_PREVIEW_FEEDBACK") == "1" else "app.example.com"
+    if os.getenv("TRACK_BRANCH") == "preview" and os.getenv("APP_BASE_PREVIEW") != "1":
+        feedback_repository()
+        return os.environ["APP_PUBLIC_ORIGIN"].removeprefix("https://")
+    return "base.layho.com" if os.getenv("APP_BASE_PREVIEW") == "1" else "app.example.com"
 
 
 def issue_body(entry, source="app.example.com"):

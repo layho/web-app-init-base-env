@@ -495,3 +495,31 @@ def test_issue_state_sync_without_application_binding_does_not_query_forge(monke
     assert result["states"] == {}
     assert result["stale"] is True
     assert result["sanitized_error"] == "ForgeUnavailable"
+
+
+@pytest.mark.parametrize("provider", ["github", "gitea"])
+def test_application_feedback_isolation(tmp_path, monkeypatch, provider):
+    import json
+    from app import pr_tracking, api_query_snapshot
+    path = tmp_path / ".app-init.json"
+    origin = "https://pre-app.example.com"
+    path.write_text(json.dumps({"repository": "example/web-app", "domain": "app.example.com",
+        "environments": {"preview": {"domain": "pre-app.example.com", "public_origin": origin}}}))
+    monkeypatch.setattr(pr_tracking, "METADATA", path)
+    monkeypatch.setenv("APP_FORGE_PROVIDER", provider)
+    monkeypatch.delenv("APP_BASE_PREVIEW", raising=False)
+    monkeypatch.setenv("APP_PREVIEW_FEEDBACK", "1")
+    for track, source in [("main", "app.example.com"), ("preview", "pre-app.example.com")]:
+        monkeypatch.setenv("TRACK_BRANCH", track)
+        monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://" + source)
+        assert pr_tracking.target() == ("example/web-app", track)
+        assert api_query_snapshot.identity()["environment"] == track
+        assert sync_feedback.feedback_repository() == "example/web-app"
+        assert sync_feedback.feedback_source() == source
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://base.layho.com")
+    assert pr_tracking.target() is None
+    with pytest.raises(ValueError, match="Unverified"):
+        sync_feedback.feedback_repository()
+    monkeypatch.setenv("APP_BASE_PREVIEW", "1")
+    assert sync_feedback.feedback_repository() == feedback_queue.FOUNDATION_REPOSITORY
+    assert sync_feedback.feedback_source() == "base.layho.com"
