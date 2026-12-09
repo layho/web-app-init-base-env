@@ -135,6 +135,32 @@ class ApplicationResourceManifestTests(unittest.TestCase):
         self.assertEqual(next(row["state"] for row in restarted["resources"]
                               if row["identity"] == env["identity"]), "preserved")
 
+    def test_resume_retains_private_credential_state_when_other_account_directory_is_inaccessible(self):
+        data = resources.create_manifest(
+            self.root, self.meta, provider="gitea", preview_meta=self.preview)
+        credential = next(row for row in data["resources"]
+                          if row["kind"] == "credential"
+                          and row["identity"].get("purpose") == "agent-runtime")
+        resources.record(self.root, resource=credential["identity"], kind="credential",
+                         resource_state="present")
+        protected_path = Path(credential["identity"]["path"])
+        original_exists = Path.exists
+
+        def exists(path):
+            if path == protected_path:
+                raise PermissionError("private service account directory")
+            return original_exists(path)
+
+        resources.Path.exists = exists
+        try:
+            resumed = resources.create_manifest(
+                self.root, self.meta, provider="gitea", preview_meta=self.preview)
+        finally:
+            resources.Path.exists = original_exists
+        restored = next(row for row in resumed["resources"]
+                        if row["identity"] == credential["identity"])
+        self.assertEqual(restored["state"], "present")
+
     def test_manifest_refuses_an_unregistered_system_resource(self):
         resources.create_manifest(self.root, self.meta, provider="gitea")
         path = resources.manifest_path(self.root)
