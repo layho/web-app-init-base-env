@@ -545,7 +545,8 @@ def test_refresh_recovers_despite_fresh_snapshot(tmp_path, monkeypatch, prior):
     # instead of treating the status record alone as proof of a complete view.
     assert calls == [True]
     status = sync_development_tasks.refresh_status()
-    assert status["state"] == "success"
+    assert status["state"] == "degraded"
+    assert status["reason"] in {"PublicationEvidenceUnknown", "ReleaseEvidenceUnknown"}
     if prior != "success":
         assert status["recovery_from"] == prior
         assert status["previous_failure"] == "previous failure"
@@ -605,12 +606,16 @@ def test_force_request_survives_cooldown_and_recovery(tmp_path, monkeypatch, ori
         ref_shas["preview"] = "a" * 40
         return []
     monkeypatch.setattr(pr_tracking, "collect", collect_no_prs)
+    monkeypatch.setattr(pr_tracking, "list_updated_prs", lambda *_args, **_kwargs: [])
     _stub_api_projection(monkeypatch)
     assert sync_development_tasks.run_refresh() == 0
     assert calls == ["health", False]
     assert sync_development_tasks.refresh_status()["force_requested"] is False
-    assert sync_development_tasks.run_refresh() == 0
-    assert calls == ["health", False]
+    second_result = sync_development_tasks.run_refresh()
+    assert second_result == 0, sync_development_tasks.refresh_status()
+    # A recovered forced refresh consumes the queued force exactly once;
+    # the following scheduled retry uses the incremental path.
+    assert calls == ["health", False, True]
 
 
 def test_unverified_receipt_success_is_not_a_passed_active_task():

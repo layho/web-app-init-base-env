@@ -49,7 +49,7 @@ const deployLabels: Record<string, string> = { request_waiting: "已登记请求
 type AppBranding = { workspace_name: string; reference_name: string }
 type RunningVersion = { version: string; running_sha: string; manual_update_available: boolean }
 type Session = { username: string; csrf_token: string }
-type AgentCapabilities = { host_management: boolean; application_agent: boolean; host_diagnostics: boolean; available?: boolean; stale?: boolean; snapshot_state?: string }
+type AgentCapabilities = { host_management: boolean; application_agent: boolean; host_diagnostics: boolean; available?: boolean; stale?: boolean; snapshot_state?: string; sync_status?: {state:string;stale:boolean;last_attempt_at?:string|null;last_success_at?:string|null;sanitized_error?:string|null} }
 type FeedbackInput = { category: string; message: string; task_name?: string; version_enabled?: boolean; screenshots?: string[]; documents?: DevelopmentDocumentInput[] }
 type Feedback = Omit<FeedbackInput, 'documents'> & {
   id: number; status: string; github_issue_number: number | null
@@ -823,7 +823,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
           <header className="foundation-page-head"><span className="foundation-eyebrow">AGENT POOL / 执行资源</span><h1>Agent 管理</h1><p>会话、任务、能力与额度统一展示。</p></header>
           <Tabs activeKey={activeAgentTab} onChange={setAgentTab} items={[
             {key:'overview', label:'运行概览', children:activeAgentTab === 'overview' ? <Space direction="vertical" size="middle" style={{width:'100%'}}>
-          {!capabilities || capabilities.stale || capabilities.available === false ? <Alert type="warning" message="Agent 权限状态暂不可用" description="保留最近一次快照；后台同步恢复后会自动更新。"/> : <Descriptions column={1} size="small">
+          {!capabilities || capabilities.stale || capabilities.available === false ? <Alert type="warning" message="Agent 权限状态暂不可用" description={<>{capabilities?.sync_status?.sanitized_error ? `原因：${capabilities.sync_status.sanitized_error}。` : ''}保留最近有效快照；后台同步恢复后会自动更新。{capabilities?.sync_status?.last_success_at ? ` 最近成功同步：${new Date(capabilities.sync_status.last_success_at).toLocaleString('zh-CN',{hour12:false})}。` : ''}</>}/> : <Descriptions column={1} size="small">
             <Descriptions.Item label="当前应用 Agent 访问权限">{capabilities.application_agent ? '已配置 · 实际连接见下方' : '未获确认或不可用'}</Descriptions.Item>
             <Descriptions.Item label="宿主管理权限">{capabilities.host_management ? '已配置' : '未获确认或不可用'}</Descriptions.Item>
           </Descriptions>}

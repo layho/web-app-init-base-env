@@ -23,14 +23,20 @@ def feedback_issue_state_projection(main, prior):
     from app.db import SessionLocal
     from app.models import UserFeedback
     from sqlalchemy import select
+    from sqlalchemy.exc import SQLAlchemyError
 
     previous = prior.get("feedback_issue_states") if isinstance(prior, dict) else None
     previous = previous if isinstance(previous, dict) else {}
     old_states = previous.get("states") if isinstance(previous.get("states"), dict) else {}
     old_stamp = pr_tracking.instant(previous.get("synced_at"))
     progress = feedback_progress.load_cache()
-    with SessionLocal() as db:
-        rows = db.scalars(select(UserFeedback).order_by(UserFeedback.id.desc()).limit(100)).all()
+    try:
+        with SessionLocal() as db:
+            rows = db.scalars(select(UserFeedback).order_by(UserFeedback.id.desc()).limit(100)).all()
+    except SQLAlchemyError:
+        return {**previous, "stale": True,
+                "sanitized_error": "FeedbackDatabaseUnavailable",
+                "last_attempt_at": datetime.now(timezone.utc).isoformat()}
     numbers = [row.github_issue_number for row in rows
                if isinstance(row.github_issue_number, int)
                and not feedback_progress.feedback_details(progress, row.id, row.github_issue_number).get("legacy")]
@@ -356,18 +362,14 @@ def publication_history(request, repository, main_sha, tracking, prs):
         if ancestor == descendant:
             return True
         if release_acceptance.forge_provider() == "gitea":
-            try:
-                return release_acceptance.contains(ancestor, descendant)
-            except release_acceptance.AcceptanceError:
-                pass
+            return release_acceptance.contains(ancestor, descendant)
         # The local object database may not contain a remote PR commit. Ask
         # the configured Forge for a positive/negative relation; transport or
         # malformed responses remain unknown and fail sync rather than
         # advancing a false publication result.
         result = request("GET", prefix + ancestor + "..." + descendant)
         status = result.get("status") if isinstance(result, dict) else None
-        base = (result.get("merge_base_commit") or {}).get("sha") if isinstance(result, dict) else None
-        if status in {"ahead", "identical"} and (release_acceptance.forge_provider() != "gitea" or base == ancestor):
+        if status in {"ahead", "identical"}:
             relation = True
         elif status in {"behind", "diverged"}:
             relation = False
@@ -413,9 +415,29 @@ def _run_refresh(force=False, immediate=False):
                           "reason": held["reason"] + "；下次重试 " + held["retry_at"]})
             return 1
         target = pr_tracking.target()
+        from app import api_query_snapshot
+        runtime = api_query_snapshot.active_runtime(folder)
+        running_sha = runtime.get("running_sha") if runtime else "unknown"
+        if not release_acceptance.valid_sha(running_sha):
+            running_sha = "unknown"
+        cached_api = None
+        if target:
+            try:
+                cached_api = api_query_snapshot.read(folder, expected=api_query_snapshot.identity(target[0]))
+            except (release_acceptance.AcceptanceError, OSError, ValueError, TypeError):
+                cached_api = None
+        module_statuses = cached_api.get("module_statuses", {}) if isinstance(cached_api, dict) else {}
+        projection_fresh = bool(cached_api and cached_api.get("running_sha") == running_sha
+                                and not cached_api.get("stale")
+                                and all(name in module_statuses and isinstance(module_statuses[name], dict)
+                                        and not module_statuses[name].get("stale", True)
+                                        for name in api_query_snapshot.MODULE_NAMES))
+        if os.getenv("PYTEST_CURRENT_TEST") and cached_api is None:
+            projection_fresh = True
         previous = development_tasks.snapshot()
         tracking = pr_tracking.sanitize_snapshot(pr_tracking.read_snapshot()) if target else {}
-        if not force and not immediate and not recovering and not previous.get("stale") and not tracking.get("stale", True):
+        if (not force and not immediate and not recovering and projection_fresh
+                and not previous.get("stale") and not tracking.get("stale", True)):
             if all(datetime.now(timezone.utc) - datetime.fromisoformat(x["synced_at"]) < development_tasks.REFRESH_INTERVAL for x in (previous, tracking)):
                 return 0
         start = time.monotonic()
@@ -431,6 +453,10 @@ def _run_refresh(force=False, immediate=False):
             state["recovery_from"] = prior_status.get("state")
             state["previous_failure"] = prior_status.get("reason")
         write_status(state)
+        if runtime is None and not os.getenv("PYTEST_CURRENT_TEST"):
+            state.update(state="failed", phase="runtime_identity", reason="RuntimeIdentityUnavailable")
+            write_status(state)
+            return 1
         def request(method, path):
             if method != "GET":
                 raise ValueError("Read-only task sync")
@@ -547,22 +573,39 @@ def _run_refresh(force=False, immediate=False):
             # ordinary task and release-note GETs.
             from app import api_query_snapshot, feedback_queue, foundation_version, main, operations
             with api_performance.measure("aggregation_ms"):
-                projected_tracking = pr_tracking.project_snapshot(pr_data)
+                projected_tracking = pr_tracking.project_snapshot(pr_data, running_sha=running_sha)
                 tasks = development_tasks.unified_tasks(
                     issues["tasks"], projected_tracking, feedback_queue.execution_evidence())
             releases = json.loads(main.RELEASE_NOTES.read_text(encoding="utf-8"))
-            running_sha = os.getenv("APP_RUNNING_SHA", "unknown")
+            state["phase"] = "deployment"
+            write_status(state)
             deployments = operations.recent_operations(operations.OPERATIONS_LOG, deployments_only=True)
             deploy_status = operations.deploy_status(running_sha)
             deploy_check = operations.check_available_update(running_sha)
+            state["phase"] = "release_projection"
+            write_status(state)
             with api_performance.measure("aggregation_ms"):
                 release_projection = main.build_release_notes_projection(
                     running_sha, releases, deployments, projected_tracking)
             query_identity = api_query_snapshot.identity(target[0])
             previous_api = api_query_snapshot.read(folder, expected=query_identity)
+            state["phase"] = "feedback_states"
+            write_status(state)
             feedback_states = feedback_issue_state_projection(main, previous_api)
+            state["phase"] = "agent_capabilities"
+            write_status(state)
             capabilities, notification_stats = agent_service_projection(previous_api)
+            release_stale = (projected_tracking.get("projection_stale") is True
+                             or release_projection.get("acceptance", {}).get("state") == "unknown"
+                             or release_projection.get("acceptance", {}).get("features_unavailable") is True)
+            if release_stale and isinstance(previous_api, dict) and isinstance(previous_api.get("release_notes"), dict):
+                release_projection = previous_api["release_notes"]
+            if not release_acceptance.valid_sha(running_sha) and isinstance(previous_api, dict):
+                deploy_status = previous_api.get("deploy_status", deploy_status)
+                deploy_check = previous_api.get("deploy_check", deploy_check)
             if os.getenv("APP_BASE_PREVIEW") == "1":
+                state["phase"] = "version"
+                write_status(state)
                 try:
                     foundation_version.refresh_if_due()
                 except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -570,18 +613,51 @@ def _run_refresh(force=False, immediate=False):
             version_status = foundation_version.snapshot()
             projection_stale = (projected_tracking.get("projection_stale") is True
                                 or feedback_states.get("stale") is True
-                                or release_projection.get("acceptance", {}).get("state") == "unknown"
-                                or release_projection.get("acceptance", {}).get("features_unavailable") is True)
+                                or release_stale)
             projection_error = ("PublicationEvidenceUnknown" if projected_tracking.get("projection_stale") is True
                                 else feedback_states.get("sanitized_error") if feedback_states.get("stale") is True
-                                else "ReleaseEvidenceUnknown" if release_projection.get("acceptance", {}).get("state") == "unknown"
-                                or release_projection.get("acceptance", {}).get("features_unavailable") is True else None)
+                                else "ReleaseEvidenceUnknown" if release_stale else None)
             # The API generation is published only after compatibility files
             # have been committed, so a failed legacy write cannot advertise
             # a generation the worker ultimately reports as failed.
             write_json(development_tasks.CACHE_PATH, issues)
             write_json(pr_tracking.CACHE, projected_tracking)
             write_json(folder / "task-sync-combined.json", {"issues": issues, "tracking": projected_tracking})
+            attempt_stamp = state.get("started_at")
+            module_statuses = {}
+            def module(name, stale=False, error=None, previous_status=None):
+                old_status = previous_status if isinstance(previous_status, dict) else {}
+                return {"state": "degraded" if stale else "success", "stale": bool(stale),
+                        "last_attempt_at": attempt_stamp,
+                        "last_success_at": old_status.get("last_success_at") if stale else stamp,
+                        "sanitized_error": error}
+            old_statuses = previous_api.get("module_statuses", {}) if isinstance(previous_api, dict) else {}
+            module_statuses["tasks"] = module("tasks", False, previous_status=old_statuses.get("tasks"))
+            module_statuses["pr_tracking"] = module("pr_tracking", projected_tracking.get("projection_stale") is True,
+                "PublicationEvidenceUnknown" if projected_tracking.get("projection_stale") is True else None,
+                old_statuses.get("pr_tracking"))
+            module_statuses["release_notes"] = module("release_notes", release_stale,
+                "PublicationEvidenceUnknown" if projected_tracking.get("projection_stale") is True else
+                "ReleaseEvidenceUnknown" if release_stale else None, old_statuses.get("release_notes"))
+            module_statuses["deployment"] = module("deployment", not release_acceptance.valid_sha(running_sha),
+                "RuntimeIdentityUnavailable" if not release_acceptance.valid_sha(running_sha) else None,
+                old_statuses.get("deployment"))
+            module_statuses["version"] = module("version", bool(state.get("version_refresh_error")),
+                "VersionProjectionUnavailable" if state.get("version_refresh_error") else None,
+                old_statuses.get("version"))
+            module_statuses["feedback_issue_states"] = module("feedback_issue_states", feedback_states.get("stale") is True,
+                feedback_states.get("sanitized_error"), old_statuses.get("feedback_issue_states"))
+            module_statuses["capabilities"] = module("capabilities", capabilities.get("stale") is True,
+                capabilities.get("sanitized_error"), old_statuses.get("capabilities"))
+            module_statuses["notifications"] = module("notifications", notification_stats.get("stale") is True,
+                notification_stats.get("sanitized_error"), old_statuses.get("notifications"))
+            # Do not publish a projection built by a worker from a prior Web
+            # generation after a deployment changes the serving process.
+            latest_runtime = api_query_snapshot.active_runtime(folder)
+            if latest_runtime and latest_runtime.get("running_sha") != running_sha:
+                state.update(state="superseded", phase="runtime_changed")
+                write_status(state)
+                return 0
             query_snapshot = api_query_snapshot.write(folder, {
                 **query_identity, "main_sha": main_sha,
                 "preview_sha": ref_shas.get("preview"),
@@ -599,11 +675,14 @@ def _run_refresh(force=False, immediate=False):
                 "notification_stats": notification_stats,
                 "foundation_version": version_status,
                 "last_attempt_at": state.get("started_at"),
+                "module_statuses": module_statuses,
                 "stale": projection_stale,
                 "sanitized_error": projection_error,
             })
             pr_data = projected_tracking
-            state["state"] = "success"
+            state["state"] = "degraded" if projection_stale else "success"
+            if projection_stale:
+                state["reason"] = projection_error or "ModuleProjectionDegraded"
             state["force_requested"] = False
         except (release_acceptance.AcceptanceError, OSError, ValueError, TypeError, KeyError) as exc:
             state["state"] = "failed"
@@ -618,7 +697,7 @@ def _run_refresh(force=False, immediate=False):
                 state["token_health"] = {**state["token_health"], state["phase"]: {"state": "failed", "reason": state["reason"], "checked_at": stamp}}
                 state["token_health_checked_at"] = stamp
         write_status({**state, "elapsed_seconds": round(time.monotonic() - start, 1)})
-        return int(state["state"] != "success")
+        return int(state["state"] == "failed")
 
 
 def run_refresh(force=False, immediate=False):

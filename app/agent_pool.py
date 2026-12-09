@@ -107,8 +107,9 @@ def capabilities(request: Request, response: Response, db: Session = Depends(get
                   "host_diagnostics": False, "available": False, "stale": True,
                   "sanitized_error": "CapabilitiesProjectionMissing"}
     result = dict(stored)
-    result.update(snapshot_state="ready", generation=snapshot.get("generation"))
-    if snapshot.get("stale"):
+    status = api_query_snapshot.module_status(snapshot, "capabilities")
+    result.update(snapshot_state="ready", generation=snapshot.get("generation"), sync_status=status)
+    if status.get("stale", True):
         result.update(available=False, stale=True, sanitized_error="BackgroundSyncFailed")
     return result
 
