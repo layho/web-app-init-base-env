@@ -367,7 +367,8 @@ def test_scheduler_restore_replay_is_durable_and_next_quiesce_gets_fresh_id(tmp_
     assert next_entry["operation_sets"][-1]["operation_ids"]["quiesce"] != first["operation_ids"]["quiesce"]
 
 
-def test_agent_restore_confirms_unfenced_state_and_rotates_next_quiesce_id(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_agent_restore_confirms_unfenced_state_and_rotates_next_quiesce_id(tmp_path, monkeypatch, scoped):
     import application_resources
     from deploy.agent_service import client as agent_client
     root = tmp_path / "owner--sample"
@@ -388,6 +389,25 @@ def test_agent_restore_confirms_unfenced_state_and_rotates_next_quiesce_id(tmp_p
     actions = []
 
     def request(_socket, route, *, token, data):
+        if route == "/v1/hostops/application-lifecycle":
+            assert scoped and token == "d" * 43
+            assert data["operation"] == "agent.restore"
+            assert data["target"] == {"repository": "owner/sample", "environment": "preview",
+                                      "generation": 2, "provider": "gitea",
+                                      "forge_instance": "http://127.0.0.1:3000/api/v1"}
+            if data.get("plan"):
+                assert "restore" not in application_resources.load_manifest(root)["lifecycle"]["agent/preview"][
+                    "operation_ids"]
+                return {"schema": 2, "accepted": True, "request_id": data["request_id"],
+                        "correlation_id": data["correlation_id"]}
+            assert application_resources.load_manifest(root)["lifecycle"]["agent/preview"]["operation_ids"][
+                "restore"] == data["request_id"]
+            actions.append((route, data["request_id"]))
+            return {"schema": 2, "accepted": True, "request_id": data["request_id"],
+                    "correlation_id": data["correlation_id"],
+                    "registration": {"schema": 1, "identity": identity, "registration_generation": 2,
+                                     "state": "active", "code": "ok",
+                                     "fence": {"source_ingestion": False, "executor_claims": False}}}
         actions.append((route, data["operation_id"]))
         if route.endswith("/restore"):
             return {"schema": 1, "identity": identity, "registration_generation": 2,
@@ -399,13 +419,23 @@ def test_agent_restore_confirms_unfenced_state_and_rotates_next_quiesce_id(tmp_p
 
     monkeypatch.setattr(agent_client, "request", request)
     manifest = application_resources.load_manifest(root)
-    assert app_init._agent_lifecycle_request(manifest, "restore", "controller-token")["state"] == "active"
+    if scoped:
+        delegation = tmp_path / "delegation"
+        delegation.write_text("d" * 43)
+        delegation.chmod(0o600)
+        operation_id = str(app_init.uuid.uuid4())
+        result = app_init._agent_lifecycle_request(
+            manifest, "restore", None, delegation_file=delegation, operation_id=operation_id)
+        assert actions[0] == ("/v1/hostops/application-lifecycle", operation_id)
+    else:
+        result = app_init._agent_lifecycle_request(manifest, "restore", "controller-token")
+        assert actions[0][0] == "/v1/application/lifecycle/restore"
+    assert result["state"] == "active"
     restored = application_resources.load_manifest(root)["lifecycle"]["agent/preview"]
     assert restored["operation_sets"][-1]["state"] == "restored"
     assert app_init._agent_lifecycle_request(application_resources.load_manifest(root),
                                              "quiesce", "controller-token")["state"] == "quiescing"
     current = application_resources.load_manifest(root)["lifecycle"]["agent/preview"]
-    assert actions[0][0] == "/v1/application/lifecycle/restore"
     assert actions[1][0] == "/v1/application/lifecycle/quiesce"
     assert actions[0][1] != actions[1][1]
     assert current["operation_sets"][-2]["state"] == "restored"
@@ -488,7 +518,8 @@ def test_restore_lifecycle_requires_exact_repo_and_restores_agent_before_schedul
                for key in ("agent/preview", "scheduler/main"))
 
 
-def test_uninstall_fences_scheduler_and_agent_before_drain_and_unregister(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_uninstall_fences_scheduler_and_agent_before_drain_and_unregister(tmp_path, monkeypatch, scoped):
     import application_resources
     root = tmp_path / "owner--sample"
     root.mkdir()
@@ -509,24 +540,37 @@ def test_uninstall_fences_scheduler_and_agent_before_drain_and_unregister(tmp_pa
         row = next(item for item in manifest["resources"] if item["kind"] == kind)
         application_resources.record(root, resource=row["identity"], kind=kind, resource_state="present")
     manifest = application_resources.load_manifest(root)
-    monkeypatch.setattr(app_init, "run_sudo", lambda args, **kwargs: subprocess.CompletedProcess(
-        args, 0, stdout="a" * 43 + "\n", stderr=""))
+    if scoped:
+        monkeypatch.setattr(app_init, "run_sudo", lambda *args, **kwargs: pytest.fail("unexpected sudo"))
+    else:
+        monkeypatch.setattr(app_init, "run_sudo", lambda args, **kwargs: subprocess.CompletedProcess(
+            args, 0, stdout="a" * 43 + "\n", stderr=""))
     monkeypatch.setattr(app_init, "_scheduler_lifecycle_status", lambda _manifest: {"state": "active"})
     monkeypatch.setattr(app_init, "_agent_lifecycle_status", lambda _manifest, _token: {"state": "active"})
     calls = []
 
-    def record(service, current_manifest, action):
+    def record(service, current_manifest, action, operation_id=None):
         calls.append((service, action))
         phase_state = {"quiesce": "quiescing", "drain": "drained", "unregister": "removed"}[action]
         application_resources.record_lifecycle(
-            root, service, state=phase_state, operation=action)
+            root, service, state=phase_state, operation=action, operation_id=operation_id)
         return {"state": phase_state}
 
     monkeypatch.setattr(app_init, "_scheduler_lifecycle_request",
                         lambda current, action: record("scheduler/main", current, action))
-    monkeypatch.setattr(app_init, "_agent_lifecycle_request",
-                        lambda current, action, _token: record("agent/preview", current, action))
-    assert app_init._uninstall_lifecycle_gate(manifest)
+    if scoped:
+        ids = {action: str(app_init.uuid.uuid4()) for action in ("quiesce", "drain", "unregister")}
+        scope = {"delegation_file": tmp_path / "preview", "generation": 1, "removal_ids": ids}
+        monkeypatch.setattr(app_init, "_scoped_agent_removal_status", lambda *_: {"state": "active"})
+        def agent(current, action, controller, *, delegation_file, operation_id):
+            assert controller is None and delegation_file == scope["delegation_file"] and operation_id == ids[action]
+            return record("agent/preview", current, action, operation_id)
+        monkeypatch.setattr(app_init, "_agent_lifecycle_request", agent)
+        assert app_init._uninstall_lifecycle_gate(manifest, hostops=scope)
+    else:
+        monkeypatch.setattr(app_init, "_agent_lifecycle_request",
+                            lambda current, action, _token: record("agent/preview", current, action))
+        assert app_init._uninstall_lifecycle_gate(manifest)
     assert calls == [("scheduler/main", "quiesce"), ("agent/preview", "quiesce"),
                      ("scheduler/main", "drain"), ("agent/preview", "drain"),
                      ("scheduler/main", "unregister"), ("agent/preview", "unregister")]
@@ -848,7 +892,8 @@ def test_gitea_seed_only_records_a_local_port_without_host_enrollment(tmp_path, 
     assert meta["port"] == 18971
 
 
-def test_existing_gitea_application_resume_defines_transport_mode_before_deploy(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_existing_gitea_application_resume_defines_transport_mode_before_deploy(tmp_path, monkeypatch, scoped):
     root = tmp_path / "existing-app"
     root.mkdir()
     repository = "example/lifecycle-resume"
@@ -869,6 +914,7 @@ def test_existing_gitea_application_resume_defines_transport_mode_before_deploy(
 
     def deploy_environments(*_args, **kwargs):
         observed["github_login"] = kwargs["github_login"]
+        observed["deployment"] = kwargs.get("hostops")
         return tmp_path / "existing-app-preview", app_init.preview_metadata(meta)
 
     monkeypatch.setattr(app_init, "application_directory", lambda *_args: root)
@@ -885,7 +931,8 @@ def test_existing_gitea_application_resume_defines_transport_mode_before_deploy(
     monkeypatch.setattr(app_init, "configure_service_git", lambda *_args: None)
     monkeypatch.setattr(app_init, "sync_rollback_test_fix", lambda *_args: None)
     monkeypatch.setattr(app_init, "deploy_application_environments", deploy_environments)
-    monkeypatch.setattr(app_init, "connect_application_automation", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app_init, "connect_application_automation", lambda *_args, **kwargs:
+                        observed.update(automation=kwargs.get("hostops")))
     monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
     monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
     monkeypatch.setenv("APP_INIT_REPO", repository)
@@ -893,12 +940,30 @@ def test_existing_gitea_application_resume_defines_transport_mode_before_deploy(
     monkeypatch.setenv("APP_INIT_TITLE", "Lifecycle Resume")
     monkeypatch.setenv("APP_INIT_USERNAME", "probe-admin")
     monkeypatch.setenv("APP_INIT_PASSWORD", "not-a-real-password")
-    monkeypatch.setattr(sys, "argv", ["app_init.py", "--gitea"])
+    args = ["app_init.py", "--gitea"]
+    profile = tmp_path / "profile"
+    scopes = None
+    if scoped:
+        args += ["--hostops-init-profile", str(profile)]
+        scopes = {"main": {"generation": 2, "delegation_file": tmp_path / "main"},
+                  "preview": {"generation": 2, "delegation_file": tmp_path / "preview",
+                              "registration_ids": {"prepare": "prepared"}}}
+        monkeypatch.setattr(app_init, "_read_hostops_deployment_profile", lambda *_: scopes)
+        monkeypatch.setattr(app_init, "_approved_hostops_port", lambda repo, service, env, scope:
+                            {"main": 18971, "preview": 19971}[env])
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        config_path = tmp_path / ".config/app-init/cloudflare.json"
+        config_path.parent.mkdir(parents=True)
+        config_path.touch()
+        monkeypatch.setattr(app_init, "run_sudo", lambda *args, **kwargs: pytest.fail("unexpected sudo"))
+    monkeypatch.setattr(sys, "argv", args)
     monkeypatch.setattr(app_init.sys, "platform", "darwin")
     monkeypatch.setattr(app_init.os, "getuid", lambda: 501)
 
     assert app_init.main() == 0
     assert observed["github_login"] is False
+    assert observed["deployment"] == scopes
+    assert observed["automation"] == (scopes["preview"] if scoped else None)
 
 
 def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch):
@@ -1700,7 +1765,8 @@ def test_scheduler_registration_rejects_wrong_identity_generation_or_missing_aut
     assert len(calls) == 1
 
 
-def test_agent_lifecycle_enrollment_persists_retry_ids_and_checks_identity(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_agent_lifecycle_enrollment_persists_retry_ids_and_checks_identity(tmp_path, monkeypatch, scoped):
     import application_resources
     from deploy.agent_service import client
 
@@ -1721,8 +1787,17 @@ def test_agent_lifecycle_enrollment_persists_retry_ids_and_checks_identity(tmp_p
     service_socket = tmp_path / "agent-service.sock"
     service_socket.touch()
     monkeypatch.setattr(app_init, "_agent_service_socket_path", lambda: service_socket)
-    monkeypatch.setattr(app_init, "run_sudo", lambda args, **kwargs: subprocess.CompletedProcess(
-        args, 0, stdout="controller-token\n" if args[-1].endswith("controller-token") else "", stderr=""))
+    hostops = {}
+    if scoped:
+        delegation = tmp_path / "preview-delegation"
+        delegation.write_text("d" * 43)
+        delegation.chmod(0o600)
+        registered_ids = {key: str(app_init.uuid.uuid4()) for key in ("register", "credential", "source")}
+        hostops = {"hostops": {"generation": 4, "registration_ids": registered_ids, "delegation_file": delegation}}
+        monkeypatch.setattr(app_init, "run_sudo", lambda *args, **kwargs: pytest.fail("unexpected sudo"))
+    else:
+        monkeypatch.setattr(app_init, "run_sudo", lambda args, **kwargs: subprocess.CompletedProcess(
+            args, 0, stdout="controller-token\n" if args[-1].endswith("controller-token") else "", stderr=""))
     calls = []
 
     def fake_request(_socket, endpoint, *, token, data=None, **kwargs):
@@ -1731,6 +1806,23 @@ def test_agent_lifecycle_enrollment_persists_retry_ids_and_checks_identity(tmp_p
             "example/demo", "preview", provider="gitea", forge_instance="http://127.0.0.1:3000/api/v1")
         envelope = {"schema": 1, "identity": identity, "registration_generation": 4,
                     "registration_request_id": data.get("registration_request_id", "request"), "state": "active"}
+        if endpoint == "/v1/hostops/application-lifecycle":
+            assert scoped and token == "d" * 43
+            operation = data["operation"]
+            response = {"schema": 2, "accepted": True, "request_id": data["request_id"],
+                        "correlation_id": data["correlation_id"]}
+            assert data["target"]["generation"] == 4
+            if operation == "agent.register":
+                assert data["request_id"] == registered_ids["register"]
+                response["registration"] = {**envelope, "registration_request_id": data["request_id"]}
+            elif operation == "agent.credential":
+                assert data["request_id"] == registered_ids["credential"]
+                assert len(data["application_token"]) == 43
+                response["registration"] = {**envelope, "credential_request_id": data["request_id"]}
+            else:
+                assert operation == "service.restart" and data["resource_id"] == "web"
+                response["observation"] = {"label": preview_meta["label"] + ".web", "state": "loaded"}
+            return response
         if endpoint.endswith("/register"):
             return envelope
         if endpoint.endswith("/credential"):
@@ -1743,18 +1835,19 @@ def test_agent_lifecycle_enrollment_persists_retry_ids_and_checks_identity(tmp_p
         raise AssertionError(endpoint)
 
     monkeypatch.setattr(client, "request", fake_request)
-    result = app_init.enroll_agent_service(preview, preview_meta)
-    assert result == "registered"
-    first_registration = next(data["registration_request_id"] for route, _token, data in calls
-                             if route.endswith("/register"))
-    first_credential = next(data["credential_request_id"] for route, _token, data in calls
-                            if route.endswith("/credential"))
-    assert app_init.enroll_agent_service(preview, preview_meta) == "registered"
-    second_registration = next(data["registration_request_id"] for route, _token, data in calls
-                               if route.endswith("/register") and data["registration_request_id"] != "request")
-    assert first_registration == second_registration
-    assert first_credential == application_resources.load_manifest(main)["lifecycle"][
-        "agent/preview"]["operation_ids"]["credential"]
+    for _ in range(2):
+        assert app_init.enroll_agent_service(preview, preview_meta, **hostops) == "registered"
+    journal = application_resources.load_manifest(main)["lifecycle"]["agent/preview"]
+    if scoped:
+        assert journal["registration_request_id"] == registered_ids["register"]
+        assert journal["operation_ids"]["credential"] == registered_ids["credential"]
+        actual = [data for _, _, data in calls if data.get("operation") == "agent.credential"]
+        assert len(actual) == 2 and actual[0]["application_token"] == actual[1]["application_token"]
+    else:
+        registrations = [data["registration_request_id"] for route, _, data in calls if route.endswith("/register")]
+        credentials = [data["credential_request_id"] for route, _, data in calls if route.endswith("/credential")]
+        assert registrations == [journal["registration_request_id"]] * 2
+        assert credentials == [journal["operation_ids"]["credential"]] * 2
 
 
 def test_agent_registration_lost_reply_is_journaled_for_uninstall_recovery(tmp_path, monkeypatch):
@@ -2147,7 +2240,7 @@ def test_uninstall_dry_run_distinguishes_inaccessible_from_absent(monkeypatch, t
 
 
 def test_interactive_privileged_read_honors_capture_and_timeout(monkeypatch):
-    monkeypatch.delenv("APP_INIT_SUDO_PASSWORD", raising=False)
+    monkeypatch.setenv("APP_INIT_SUDO_PASSWORD", "ignored-test-value")
     calls = []
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append((cmd, kw)))
     app_init.run_sudo(["cat", "/fixture"], capture=True, timeout=15)
@@ -2167,7 +2260,8 @@ def test_cloudflare_requires_full_application_identity(changed_field):
             app_init._validate_cloudflare_uninstall_identity(row, config, stored)
 
 
-def test_cloudflare_uninstall_preflights_all_legacy_rows_and_resumes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_cloudflare_uninstall_preflights_all_legacy_rows_and_resumes(tmp_path, monkeypatch, scoped):
     monkeypatch.syspath_prepend(str(app_init.APP_INIT_DIR))
     import application_resources as resources
 
@@ -2193,9 +2287,14 @@ def test_cloudflare_uninstall_preflights_all_legacy_rows_and_resumes(tmp_path, m
     monkeypatch.setattr(app_init, "_uninstall_forge_label", lambda *_, **kw: "removed")
 
     mutations = []
-    monkeypatch.setattr(app_init, "_uninstall_lifecycle_gate", lambda _: mutations.append("fence"))
-    monkeypatch.setattr(app_init, "_uninstall_launchd", lambda *_, apply=True:
-                        (mutations.append("stop") if apply else None) or "removed")
+    monkeypatch.setattr(app_init, "_uninstall_lifecycle_gate", lambda *_, **kw: mutations.append("fence"))
+    if scoped:
+        monkeypatch.setattr(app_init, "_uninstall_launchd", lambda *args, **kw: pytest.fail("unexpected sudo path"))
+        monkeypatch.setattr(app_init, "_uninstall_hostops_job", lambda *_, apply=True:
+                            (mutations.append("stop") if apply else None) or "removed")
+    else:
+        monkeypatch.setattr(app_init, "_uninstall_launchd", lambda *_, apply=True:
+                            (mutations.append("stop") if apply else None) or "removed")
     monkeypatch.setattr(app_init, "_release_app_port", lambda *_, apply=True:
                         (mutations.append("port") if apply else None) or "removed")
 
@@ -2230,9 +2329,17 @@ def test_cloudflare_uninstall_preflights_all_legacy_rows_and_resumes(tmp_path, m
     monkeypatch.setattr(app_init, "cloudflare", cloudflare)
 
     def uninstall():
-        plan = app_init.uninstall_application(repository)
+        profile = None
+        if scoped:
+            profile = tmp_path / "hostops.json"
+            profile.write_text(json.dumps({"schema": 1, "repository": repository, "environments": {
+                environment: {"generation": 1, "delegation_file": str(tmp_path / environment)}
+                for environment in ("main", "preview")}}))
+            profile.chmod(0o600)
+        plan = app_init.uninstall_application(repository, hostops_profile=profile)
+        assert ("privileged_transport" in plan) == scoped
         return app_init.uninstall_application(repository, apply=True, confirmation=repository,
-                                              expected_plan_sha256=plan["plan_sha256"])
+                                              expected_plan_sha256=plan["plan_sha256"], hostops_profile=profile)
 
     journal = resources.manifest_path(root).read_bytes()
     with pytest.raises(RuntimeError, match="Tunnel 回源已改变"):
@@ -2299,3 +2406,356 @@ def test_preview_reinstall_journals_application_port_owner(tmp_path, monkeypatch
     assert port_reservation.reservation(host, preview["port"]) == entry
     assert app_init._release_app_port(row) == "removed"
     assert port_reservation.reservation(host, preview["port"]) is None
+
+
+def test_hostops_status_only_passes_fixed_operation_and_separate_delegation(tmp_path, monkeypatch):
+    from deploy.agent_service import client
+
+    path = tmp_path / "delegation"
+    path.write_text("d" * 43)
+    path.chmod(0o600)
+    calls = []
+    def request(socket, route, *, token, data):
+        calls.append((route, token, data))
+        return {"schema": 2, "accepted": True, "observation": {"state": "loaded"},
+                "request_id": data["request_id"], "correlation_id": data["correlation_id"]}
+    monkeypatch.setattr(client, "request", request)
+    assert app_init.hostops_service_status("web", path)["accepted"] is True
+    [call] = calls
+    assert call[0] == "/v1/hostops/application-lifecycle"
+    assert call[1] == "d" * 43
+    assert set(call[2]) == {"operation", "resource_id", "request_id", "correlation_id"}
+    assert call[2]["operation"] == "service.status"
+    path.chmod(0o644)
+    assert app_init.hostops_service_status("web", path)["code"] == "HOSTOPS_DELEGATION_UNSAFE"
+    assert len(calls) == 1
+
+
+def test_hostops_write_receipt_cannot_turn_a_lost_or_mismatched_response_into_success(tmp_path, monkeypatch):
+    from deploy.agent_service import client
+
+    path = tmp_path / "delegation"
+    path.write_text("d" * 43)
+    path.chmod(0o600)
+    target = {"repository": "owner/sample", "environment": "main", "generation": 2}
+    operation_id, correlation_id = (str(app_init.uuid.uuid4()) for _ in range(2))
+    observed = []
+
+    def request(socket, route, *, token, data):
+        observed.append(data)
+        if len(observed) == 1:
+            raise client.ServiceUnavailable("connection interrupted after request")
+        return {"schema": 2, "accepted": True, "request_id": str(app_init.uuid.uuid4()),
+                "correlation_id": correlation_id}
+
+    monkeypatch.setattr(client, "request", request)
+    assert app_init.hostops_application_request(
+        "service.install", "web", path, operation_id, correlation_id)["code"] == "HOSTOPS_TARGET_REQUIRED"
+    for _ in range(2):
+        assert app_init.hostops_application_request(
+            "service.install", "web", path, operation_id, correlation_id, target=target
+        ) == {"accepted": False, "code": "HOSTOPS_UNKNOWN_OUTCOME"}
+    assert observed == [{"operation": "service.install", "resource_id": "web", "target": target,
+                         "request_id": operation_id, "correlation_id": correlation_id}] * 2
+
+
+def test_hostops_environment_plan_checks_every_service_and_keeps_conflicts(tmp_path, monkeypatch):
+    from deploy.agent_service import client
+
+    delegation = tmp_path / "delegation"
+    delegation.write_text("d" * 43)
+    delegation.chmod(0o600)
+    calls = []
+
+    def request(socket, route, *, token, data):
+        calls.append(data["resource_id"])
+        assert data["operation"] == "service.plan"
+        assert data["target"] == {"repository": "owner/sample", "environment": "preview", "generation": 2}
+        accepted = data["resource_id"] != "db"
+        return {"schema": 2, "accepted": accepted, "code": "OK" if accepted else "RESOURCE_MISMATCH",
+                "request_id": data["request_id"], "correlation_id": data["correlation_id"]}
+
+    monkeypatch.setattr(client, "request", request)
+    plan = app_init.hostops_service_plan("owner/sample", "preview", 2, delegation)
+    assert calls == ["db", "web", "updater", "feedback"]
+    assert not plan["accepted"]
+    assert plan["services"]["db"]["code"] == "RESOURCE_MISMATCH"
+
+
+@pytest.mark.parametrize(("action", "operation"), [("restart", "service.restart"), ("receipt", "request.status")])
+def test_hostops_service_cli_uses_the_same_scoped_handle_for_action_and_receipt(
+        tmp_path, monkeypatch, capsys, action, operation):
+    from deploy.agent_service import client
+
+    delegation = tmp_path / "delegation"
+    delegation.write_text("d" * 43)
+    delegation.chmod(0o600)
+    operation_id = str(app_init.uuid.uuid4())
+    monkeypatch.setattr(app_init.sys, "argv", [
+        "app-init", "--hostops-service-action", action, "--hostops-environment", "preview",
+        "--hostops-resource", "web", "--repo", "owner/sample", "--hostops-generation", "2",
+        "--hostops-delegation-file", str(delegation), "--hostops-operation-id", operation_id,
+    ])
+    monkeypatch.setattr(app_init, "run_sudo", lambda *args, **kwargs: pytest.fail("unexpected sudo"))
+
+    def request(socket, route, *, token, data):
+        assert route == "/v1/hostops/application-lifecycle"
+        assert token == "d" * 43
+        assert data == {"operation": operation, "resource_id": "web", "request_id": operation_id,
+                        "correlation_id": operation_id,
+                        "target": {"repository": "owner/sample", "environment": "preview", "generation": 2}}
+        return {"schema": 2, "accepted": True, "request_id": operation_id, "correlation_id": operation_id}
+
+    monkeypatch.setattr(client, "request", request)
+    assert app_init.main() == 0
+    assert json.loads(capsys.readouterr().out)["request_id"] == operation_id
+
+
+def test_scoped_agent_status_matches_a_registration_with_a_lost_reply(tmp_path, monkeypatch):
+    import application_resources
+    from deploy.agent_service import client
+
+    root = tmp_path / "owner--sample"
+    root.mkdir()
+    monkeypatch.setattr(app_init, "application_directory", lambda *args: root)
+    label = "com.appinit." + hashlib.sha256(b"owner/sample").hexdigest()[:12]
+    meta = {"repository": "owner/sample", "label": label, "domain": "sample.example.test", "port": 18321}
+    preview = {**meta, "label": label + ".preview", "domain": "pre-sample.example.test", "port": 19321,
+               "environment": "preview"}
+    application_resources.create_manifest(root, meta, provider="gitea", preview_meta=preview)
+    identity = app_init._lifecycle_identity("owner/sample", "preview", provider="gitea",
+                                            forge_instance="http://127.0.0.1:3000/api/v1")
+    entry = application_resources.lifecycle_registration(root, "agent/preview", identity)
+    application_resources.record_lifecycle(root, "agent/preview", state="registering")
+    request_id = entry["registration_request_id"]
+    delegation = tmp_path / "delegation"
+    delegation.write_text("d" * 43)
+    delegation.chmod(0o600)
+
+    def request(socket, route, *, token, data):
+        assert data["operation"] == "agent.status" and data["request_id"] == request_id
+        assert data["target"]["generation"] == 2
+        return {"schema": 2, "accepted": True, "request_id": request_id, "correlation_id": data["correlation_id"],
+                "registration": {"schema": 1, "identity": identity, "registration_generation": 2,
+                                 "registration_request_id": request_id, "state": "active", "code": "ok"}}
+
+    monkeypatch.setattr(client, "request", request)
+    status = app_init.hostops_agent_status("owner/sample", 2, delegation)
+    assert status["registration"]["state"] == "active"
+    assert application_resources.load_manifest(root)["lifecycle"]["agent/preview"]["registration_generation"] is None
+
+
+def test_hostops_install_checks_the_original_receipt_after_transport_failure(tmp_path, monkeypatch):
+    scope = {"generation": 2, "delegation_file": tmp_path / "preview"}
+    meta = {"repository": "owner/sample", "label": "com.appinit.0123456789ab.preview"}
+    calls = []
+
+    def request(operation, resource, credential, request_id, correlation_id, *, target):
+        assert resource == "web" and credential == scope["delegation_file"]
+        assert target == {"repository": "owner/sample", "environment": "preview", "generation": 2}
+        assert request_id == correlation_id
+        calls.append((operation, request_id))
+        if operation == "service.install":
+            return {"accepted": False, "code": "HOSTOPS_UNKNOWN_OUTCOME"}
+        return {"accepted": True, "receipt": {"accepted": True, "code": "OK", "request_id": request_id,
+                                               "observation": {"label": meta["label"] + ".web", "state": "loaded"}}}
+
+    monkeypatch.setattr(app_init, "hostops_application_request", request)
+    app_init._install_hostops_service(meta, "preview", scope, "web")
+    app_init._install_hostops_service(meta, "preview", scope, "web")
+    assert [operation for operation, _ in calls] == ["service.install", "request.status"] * 2
+    assert len({request_id for _, request_id in calls}) == 1
+
+
+def test_prepared_deployment_rejects_an_hostops_port_mismatch_before_installing(tmp_path, monkeypatch):
+    meta = {"repository": "owner/sample", "label": "com.appinit.0123456789ab", "port": 18123,
+            "domain": "sample.example.test"}
+    answers = iter(("main", ""))
+    monkeypatch.setattr(app_init, "git", lambda *args, **kwargs: next(answers))
+    monkeypatch.setattr(app_init, "hostops_service_plan", lambda *args: {
+        "services": {"db": {"accepted": True, "observation": {
+            "label": meta["label"] + ".db", "port": 18124, "uid": os.getuid()}}}})
+    monkeypatch.setattr(app_init, "install_job", lambda *args, **kwargs: pytest.fail("unexpected sudo path"))
+    scope = {"generation": 2, "delegation_file": tmp_path / "main"}
+    with pytest.raises(RuntimeError, match="HostOps 未批准"):
+        app_init.deploy(tmp_path, meta, "", "", "", {}, hostops=scope)
+
+
+def test_hostops_deployment_profile_requires_separate_private_files_and_full_scope(tmp_path):
+    profile = tmp_path / "profile.json"
+    data = {"schema": 1, "repository": "owner/sample", "environments": {
+        "main": {"generation": 1, "delegation_file": str(tmp_path / "main")},
+        "preview": {"generation": 2, "delegation_file": str(tmp_path / "preview")},
+    }}
+    profile.write_text(json.dumps(data))
+    profile.chmod(0o600)
+    assert app_init._read_hostops_deployment_profile(profile, "owner/sample") == {
+        "main": {"generation": 1, "delegation_file": tmp_path / "main"},
+        "preview": {"generation": 2, "delegation_file": tmp_path / "preview"},
+    }
+    with pytest.raises(RuntimeError, match="与目标仓库不匹配"):
+        app_init._read_hostops_deployment_profile(profile, "owner/other")
+    data["environments"]["preview"]["delegation_file"] = data["environments"]["main"]["delegation_file"]
+    profile.write_text(json.dumps(data))
+    with pytest.raises(RuntimeError, match="必须使用独立委托"):
+        app_init._read_hostops_deployment_profile(profile, "owner/sample")
+    profile.chmod(0o644)
+    with pytest.raises(RuntimeError, match="权限或类型不安全"):
+        app_init._read_hostops_deployment_profile(profile, "owner/sample")
+
+
+def test_hostops_cli_does_not_remove_a_job_after_rejected_preflight(tmp_path, monkeypatch, capsys):
+    operation_id = str(app_init.uuid.uuid4())
+    monkeypatch.setattr(app_init.sys, "argv", [
+        "app-init", "--hostops-service-action", "uninstall", "--hostops-environment", "preview",
+        "--hostops-resource", "feedback", "--repo", "owner/sample", "--hostops-generation", "2",
+        "--hostops-delegation-file", str(tmp_path / "preview"), "--hostops-operation-id", operation_id,
+    ])
+    calls = []
+
+    def request(operation, resource, credential, *ids, target):
+        calls.append(operation)
+        return {"accepted": False, "code": "RESOURCE_MISMATCH"}
+
+    monkeypatch.setattr(app_init, "hostops_application_request", request)
+    assert app_init.main() == 1
+    assert calls == ["service.uninstall.plan"]
+    assert json.loads(capsys.readouterr().out)["code"] == "RESOURCE_MISMATCH"
+
+
+def test_hostops_purge_stops_before_mutation_until_ordinary_uninstall_is_complete(tmp_path, monkeypatch):
+    import application_resources
+    from maintenance import LIFECYCLE_AGENT_PURGE_ROLES
+
+    repository = "owner/purge-fixture"
+    root = tmp_path / "owner--purge-fixture"
+    root.mkdir()
+    label = "com.appinit." + hashlib.sha256(repository.encode()).hexdigest()[:12]
+    meta = {"repository": repository, "label": label, "port": 18321, "domain": "sample.example.test"}
+    pre = {**meta, "label": label + ".preview", "domain": "pre-sample.example.test", "port": 19321,
+           "environment": "preview"}
+    manifest = application_resources.create_manifest(root, meta, provider="gitea", preview_meta=pre)
+    purge_ids = {role: str(app_init.uuid.uuid4()) for role in LIFECYCLE_AGENT_PURGE_ROLES}
+    profile = tmp_path / "hostops.json"
+    profile.write_text(json.dumps({"schema": 1, "repository": repository, "environments": {
+        "main": {"generation": 3, "delegation_file": str(tmp_path / "main")},
+        "preview": {"generation": 2, "delegation_file": str(tmp_path / "preview"), "purge_ids": purge_ids},
+    }}))
+    profile.chmod(0o600)
+    monkeypatch.setattr(app_init, "application_directory", lambda *_: root)
+    monkeypatch.setattr(app_init, "run_sudo", lambda *args, **kw: pytest.fail("unexpected sudo"))
+    monkeypatch.setattr(app_init, "_decorate_uninstall_plan", lambda *_: None)
+    monkeypatch.setattr(app_init, "configured_gitea_token", lambda: "")
+    calls = []
+    def request(operation, resource, delegation, request_id, correlation_id, *, target):
+        assert target == {"repository": repository, "environment": "preview", "generation": 2}
+        assert request_id == correlation_id == purge_ids[resource]
+        calls.append((operation, resource))
+        return {"accepted": True, "observation": {"resource": resource,
+                "state": "removed" if operation == "resource.cleanup" else "present"}}
+    monkeypatch.setattr(app_init, "hostops_application_request", request)
+    monkeypatch.setattr(app_init, "_remove_app_path", lambda *args, **kwargs: "removed")
+    monkeypatch.setattr(app_init, "_remove_app_credential", lambda *args, **kwargs: "removed")
+    options = {"purge_data": True, "confirmation": "DELETE " + repository, "hostops_profile": profile}
+    with pytest.raises(RuntimeError, match="需完成普通卸载"):
+        app_init.uninstall_application(repository, **options)
+    assert not calls
+    for row in manifest["resources"]:
+        if row["kind"] not in {"path", "credential"} and row["disposition"] == "remove":
+            application_resources.record(root, resource=row["identity"], kind=row["kind"], resource_state="removed")
+    application_resources.record(root, state="uninstalled")
+    plan = app_init.uninstall_application(repository, **options)
+    assert not calls and plan["mode"] == "purge"
+    result = app_init.uninstall_application(repository, apply=True, expected_plan_sha256=plan["plan_sha256"], **options)
+    assert result["state"] == "uninstalled"
+    assert {role for op, role in calls if op == "resource.cleanup.plan"} == LIFECYCLE_AGENT_PURGE_ROLES
+    assert {role for op, role in calls if op == "resource.cleanup"} == LIFECYCLE_AGENT_PURGE_ROLES
+    first_write = next(i for i, (op, _) in enumerate(calls) if op == "resource.cleanup")
+    assert all(op == "resource.cleanup.plan" for op, _ in calls[:first_write])
+
+
+def test_reinstall_resumes_the_preapproved_successor_without_repeating_an_advance(tmp_path, monkeypatch):
+    import application_resources
+
+    repository = "owner/successor-fixture"
+    root = tmp_path / "owner--successor-fixture"
+    root.mkdir()
+    label = "com.appinit." + hashlib.sha256(repository.encode()).hexdigest()[:12]
+    meta = {"repository": repository, "label": label, "port": 18321, "domain": "sample.example.test"}
+    pre = {**meta, "label": label + ".preview", "domain": "pre-sample.example.test", "port": 19321,
+           "environment": "preview"}
+    manifest = application_resources.create_manifest(root, meta, provider="gitea", preview_meta=pre)
+    for row in manifest["resources"]:
+        if row["kind"] not in {"path", "credential"} and row["disposition"] == "remove":
+            application_resources.record(root, resource=row["identity"], kind=row["kind"], resource_state="removed")
+    application_resources.record(root, state="uninstalled")
+    previous = {env: {"generation": 2, "delegation_file": tmp_path / (env + "-old"),
+                      "advance_id": str(app_init.uuid.uuid4())} for env in ("main", "preview")}
+    next_scope = {env: {"generation": 3, "delegation_file": tmp_path / (env + "-new")} for env in previous}
+    active = {"main"}
+    updates = []
+    def request(operation, resource, delegation, request_id, correlation_id, *, target):
+        env = target["environment"]
+        assert resource == "generation"
+        if operation == "generation.plan":
+            assert delegation == next_scope[env]["delegation_file"]
+            return {"accepted": True, "observation": {"resource": resource, "generation": 3,
+                    "state": "active" if env in active else "planned"}}
+        assert delegation == previous[env]["delegation_file"]
+        assert request_id == previous[env]["advance_id"]
+        updates.append(env)
+        active.add(env)
+        return {"accepted": False, "code": "HOSTOPS_UNKNOWN_OUTCOME"}
+    monkeypatch.setattr(app_init, "hostops_application_request", request)
+    app_init._activate_hostops_successor(root, repository, previous, next_scope)
+    app_init._activate_hostops_successor(root, repository, previous, next_scope)
+    assert updates == ["preview"]
+
+
+def test_hostops_uninstall_continues_after_confirming_bootout_reached_not_loaded(tmp_path, monkeypatch):
+    label = "com.appinit.493c94a38aa0.web"
+    repo = "layho/issue513-lifecycle-probe"
+    resource = {"identity": {"environment": "main", "label": label}}
+    manifest = {"repository": repo, "app_identity": {"label": "com.appinit.493c94a38aa0"}}
+    scopes = {"main": {"generation": 3, "delegation_file": tmp_path / "main.token"}}
+    calls = []
+
+    def operation(op, role, token, request_id, target):
+        calls.append((op, role, request_id))
+        assert target == {"repository": repo, "environment": "main", "generation": 3}
+        if len([x for x in calls if x[0] == "service.uninstall"]) % 2:
+            return {"accepted": False, "code": "UNKNOWN_OUTCOME",
+                    "observation": {"label": label, "state": "unknown", "exit_code": 0}}
+        return {"accepted": True, "code": "OK", "observation": {"label": label, "state": "not_loaded"}}
+
+    def plan(op, role, token, request_id, correlation_id, *, target):
+        calls.append((op, role, request_id))
+        return {"accepted": True, "observation": {"label": label, "state": "not_loaded"}}
+
+    monkeypatch.setattr(app_init, "_hostops_job_receipt", operation)
+    monkeypatch.setattr(app_init, "hostops_application_request", plan)
+    for _ in range(2):
+        assert app_init._uninstall_hostops_job(resource, manifest, scopes) == "removed"
+    assert [c[0] for c in calls[:3]] == ["service.uninstall", "service.uninstall.plan", "service.uninstall"]
+    assert calls[0][2] != calls[2][2]
+    assert calls[0][2] == calls[3][2] and calls[2][2] == calls[5][2]
+
+
+def test_hostops_uninstall_never_continues_without_a_matching_stopped_plan(tmp_path, monkeypatch):
+    label = "com.appinit.493c94a38aa0.web"
+    resource = {"identity": {"environment": "main", "label": label}}
+    manifest = {"repository": "layho/issue513-lifecycle-probe", "app_identity": {"label": "com.appinit.493c94a38aa0"}}
+    scopes = {"main": {"generation": 3, "delegation_file": tmp_path / "main.token"}}
+    calls = []
+
+    def operation(*args):
+        calls.append(args)
+        return {"accepted": False, "code": "UNKNOWN_OUTCOME",
+                "observation": {"label": label, "state": "unknown", "exit_code": 0}}
+
+    monkeypatch.setattr(app_init, "_hostops_job_receipt", operation)
+    monkeypatch.setattr(app_init, "hostops_application_request", lambda *a, **kw: {
+        "accepted": True, "observation": {"label": "different-job", "state": "not_loaded"}})
+    with pytest.raises(RuntimeError, match="UNKNOWN_OUTCOME"):
+        app_init._uninstall_hostops_job(resource, manifest, scopes)
+    assert len(calls) == 1

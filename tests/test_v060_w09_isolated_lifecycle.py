@@ -74,12 +74,13 @@ RESERVED_SHA256 = {
     # honor confirmed tombstones, and serialize restore with init/uninstall per app.
     # #513: observe uninstall actions and validate the fetched app base on upgrade retries.
     # 2026-12-21: generated apps copy application_root.py with the page modules.
+    # #515: prepared service deployment uses the scoped HostOps bridge.
     # 2026-12-21: a new derived app records runtime_mode single and does not provision Preview.
     # 2026-12-29: generated apps copy agent_branch_link.py with those page modules.
     # 2026-12-29: generated apps copy the page-overlay contract used by /api/health.
-    "deploy/app-init/app_init.py": "e381c855e694a25d9ac52c7b854f99ea22ffefc62111eb74540b5acc6c4b2da4",
+    "deploy/app-init/app_init.py": "26474c13ddf9473be1e652546bfee773d4f18d83e4dc4534874b8265eff40825",
     # 2026-12-13: persist generation-scoped lifecycle operation sets and restore history.
-    "deploy/app-init/application_resources.py": "616d24fb759c2c579af554bb0352394cba46170a47f16e4a1be9cf49b5c06b28",
+    "deploy/app-init/application_resources.py": "14d5592d108b6227de3a7c52f9eaf48abde3d2431d5538f13643012cb5d4ba7e",
     # 2026-12-14: adopt manage.sh when the app only kept its own label, port, and origin.
     "deploy/app-init/upgrade_plan.py": "c162ffa9e286d45f4c710741642af0afe1300a0ea0d08f759d032404d1a15b65",
     # #513 generation-bound scheduler lifecycle and auto-merge revocation.
@@ -90,8 +91,7 @@ RESERVED_SHA256 = {
     "deploy/app-init/upgrade_runtime_auto.py": "8d0a4685bcd2416dc93c719d8af6169d5f063de486069f82bf81f29158238911",
     # Reviewed W09-A protected maintenance service entry point.
     # 2026-12-10: the three delivery labels are com.layho.delivery.*.
-    # 2026-12-22: maintenance pin follows the single-runtime agent artifact.
-    "deploy/app-init/maintenance.py": "a118a908f76afa88ce51f96e67bc92e69d9579778b6e22439b7ddb4324144602",
+    "deploy/app-init/maintenance.py": "074a845402d00043d55cd0bcade7b4de98f6b47fa1e70b3bde43e5721d1ea734",
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
     # #512 moves version refresh I/O to the existing worker and persists status for GET reads.
     "app/foundation_version.py": "1b5f9dea7c2d03d3a3ed7e43dcf1cf3354d555cf2a84f105b285166d1e2d3266",

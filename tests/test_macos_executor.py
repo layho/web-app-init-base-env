@@ -85,10 +85,10 @@ def test_launcher_pins_release_and_does_not_replay_socket_acl():
     assert "use_group = False" in source
     assert DIGEST in source
     assert "runtime changed; operator review required" in source
+    # Both checked-in review pins must match their complete release bytes.
     root = Path(__file__).resolve().parents[1]
-    assert artifact(root)[0] == DIGEST
-    installer = hashlib.sha256((root / "deploy/agent_service/install.py").read_bytes()).hexdigest()
-    assert installer == INSTALLER_DIGEST
+    assert DIGEST == artifact(root)[0]
+    assert INSTALLER_DIGEST == hashlib.sha256((root / "deploy/agent_service/install.py").read_bytes()).hexdigest()
     user_search = inspect.getsource(macos_executor.add_user_search)
     assert "allow search" in user_search
     assert "allow write" not in user_search

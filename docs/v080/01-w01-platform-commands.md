@@ -26,7 +26,7 @@ tests/test_platform_registry.py 强制：新增未登记的 subprocess/os 调用
 
 | 命令 | 生产调用点 | 结论 |
 |---|---|---|
-| ps | `deploy/hostops/preview_observer.py` | 已收敛到适配器（BSD 形式）；无其它生产 ps 调用点 |
+| ps | `deploy/hostops/preview_observer.py`、`deploy/hostops/activate_probe_hostops.py` | BSD 形式。首次启用只读取现有 Agent Service 主进程的暂停状态 |
 | pgrep | 无 | 不新增；需要时走适配器 |
 | stat | 无外部调用（均用 `os.stat/lstat/fstat`） | 维持标准库 |
 | sed/grep/find/date/timeout | 无外部调用（标准库/正则实现） | 不引入 |
@@ -40,6 +40,7 @@ tests/test_platform_registry.py 强制：新增未登记的 subprocess/os 调用
 | dig +short @1.1.1.1 | `deploy/app-init/app_init.py` | 新建域名首次验收时绕过本机负缓存；仅解析 hostname，curl 仍固定 argv 且使用 HTTPS，不关闭证书校验 |
 | launchctl bootstrap/bootout/kickstart | `deploy/app-init/app_automation_install.py` | 每应用轮询器、project 桥、精确候选协调器的固定 LaunchDaemon 安装；root-only，输入不是浏览器参数 |
 | chmod +a / `chmod -R +a` | `deploy/app-init/app_automation_install.py` | 仅对应用工作区授予 `_basepreview` 与 `_basecodex` 最小 ACL；路径来自固定 project id |
+| chmod +a / chmod -N | `deploy/app-init/maintenance.py` | 私有维护 IPC、委托文件及身份已校验的应用工作区；仅新工作区添加项目桥的继承读取权限 |
 | git fetch / push / merge-base | `deploy/app-init/app_coordinator.py` | 只推进已在 exact-candidate 回执中绑定 head/base/merge 的候选；固定仓库与 token 文件，不使用浏览器输入。源码变更后 `os.execv` 以同一解释器和原 argv 重新进入协调器，不引入新的命令参数。页面模块另用同一 `git` 入口读取已安装的基座 preview，不新增 git 参数 |
 | ps -p | `deploy/app-init/app_coordinator.py` | 只核对 `logs/web.pid` 中的一个 pid：`/bin/ps -p PID -o uid=,command=`，超时 5 秒。uid、检出路径和 `uvicorn app.main:app` 三者都匹配才发送 SIGTERM。过期 pid 不发信号，不扫描全部进程 |
 | chmod +a / ls -lde | `deploy/app-init/app_coordinator.py` | 仅当 Main 检出或其 `app-init` 父目录、`.app-init.json` 对项目桥不可读时，给 `_basepreview` 增加一条非递归 search 或 read。不改 mode，不跟随符号链接，不授予写入。应用初始化在启动项目桥之前调用同一函数 |
@@ -114,16 +115,28 @@ test_platform_registry.py 失败。
 
 ## App-init Gitea installation (W09 app-init)
 
-`deploy/app-init/app_init.py` keeps two narrowly scoped elevated command
-sites because it installs root-owned launchd jobs for a new macOS application:
+The legacy app-init installer uses terminal administrator authentication for
+elevated resource operations. Read-only checks for an existing authorization
+use the fixed noninteractive sudo form. Captured output and caller timeouts
+apply to both modes. The #515 lifecycle protocol replaces these call sites as
+fixed operations become available.
 
-- Interactive app-init lifecycle reads capture the command output privately and honor the caller’s timeout. Administrator authentication uses the terminal.
-- `run_sudo([...])` calls `/usr/bin/sudo -S` when `APP_INIT_SUDO_PASSWORD` is
-  supplied for non-interactive verification, and otherwise uses the normal
-  interactive `sudo` path.
-- Both forms are limited to `launchctl bootout/bootstrap` and `install` of the
-  generated app's `com.appinit.*.plist`; the app-init process never runs the
-  whole installer as root and never writes application secrets to system logs.
+The HostOps application lifecycle start, stop and restart operations use the fixed system
+launchd domain and a registered, derived app service label. It rechecks the
+policy, verified plist, and loaded non-root service identity before invoking
+launchctl and verifies the resulting service state afterward.
+
+HostOps purges approved app resources with a fixed isolated system Python
+program running as the registered non-root resource owner. The executable
+and program are fixed. It receives a checked directory descriptor and a
+resource identity derived from the host policy. Workspace traversal is
+bounded and rejects filesystem boundary changes. Root removes only an
+empty verified top-level directory from the application partition.
+
+The host-owner maintenance entry upgrade invokes only the fixed existing
+maintenance LaunchDaemon. The candidate bytes must match an independently
+approved digest. It checks the running entry identity and restores the
+previous trusted entry and policy on a failed activation.
 
 The public HTTPS verification path uses `/usr/bin/curl` with `--noproxy '*'`
 because newly mapped Cloudflare hostnames can fail TLS through a host proxy.
@@ -147,3 +160,9 @@ application LaunchDaemon with a fixed `launchctl print system/<label>` call;
 it only skips rewriting/restarting an identical plist when that app-scoped
 service is active. A missing/inactive service follows the existing bootstrap
 recovery path. No shared service label is queried or restarted by this check.
+
+The #515 first HostOps activation wrapper runs fixed macOS launchd operations on the
+existing Agent, executor, upgrade timer and maintenance labels. It invokes the system
+Python with digest-verified Agent/maintenance installers. The other Python invocations
+drop to the Agent Service or Probe operator account for a read-only lease query or
+private profile publication. No request data can select a command or a launchd target.
