@@ -115,18 +115,26 @@ def open_upgrades(repo):
 
 
 def safe_url(repo, value):
-    if not isinstance(value, str):
+    """Keep this app's GitHub or Gitea upgrade URL. Drop every other host."""
+    if not isinstance(value, str) or len(value) > 300 or not upgrade.REPO.fullmatch(repo):
         return None
-    gitea = upgrade.forge_web_root() + "/" + repo + "/pulls/"
-    if value.startswith(gitea) and re.fullmatch(r"[1-9]\d*", value[len(gitea):]):
-        return value
     if re.fullmatch(r"https://github\.com/" + re.escape(repo) + r"/pull/[1-9]\d*", value):
         return value
+    roots = ["http://127.0.0.1:3000", "https://git.layho.com"]
+    configured = upgrade.forge_web_root().strip().rstrip("/")
+    if configured and configured not in roots:
+        roots.append(configured)
+    for root in roots:
+        prefix = root.rstrip("/") + "/" + repo + "/pulls/"
+        if value.startswith(prefix) and re.fullmatch(r"[1-9]\d*", value[len(prefix):]):
+            return value
     return None
 
 
 _SUCCESS = {"current", "upgrade_merged", "merged"}
 _DROP_REPAIR = _SUCCESS | {"upgrade_replaced", "draft_created", "closed_pr", "waiting_adoption"}
+_CLEAR_PR = {"upgrade_replaced", "closed_pr", "current", "waiting_adoption", "no_main"}
+_OPEN_PR = {"draft_created", "upgrade_pending"}
 _REPAIR_FIELDS = (
     "repair_owner", "repair_issue", "repair_repository", "candidate_head",
     "repair_attempts", "failure_module", "repair_exit", "receipt_reason",
@@ -171,6 +179,21 @@ def record(repo, mode, target, app_sha, state, **extra):
             item["reason"] = state
     if item.get("next_action") not in _ACTIONS:
         item["next_action"] = _NEXT.get(state, "review")
+    # A created or pending upgrade must keep a real link. Closing an expired
+    # candidate drops that link. An error keeps the previous real link so a
+    # restart does not forget the open association.
+    accepted = safe_url(repo, item.get("pr_url"))
+    if state in _CLEAR_PR:
+        item["pr_url"] = None
+    elif state in _OPEN_PR and accepted is None:
+        item["state"] = "upgrade_review_required"
+        item["reason"] = "invalid_pr_url"
+        item["next_action"] = "review"
+        item["pr_url"] = None
+    elif state == "error" and accepted is None:
+        item["pr_url"] = safe_url(repo, previous.get("pr_url"))
+    else:
+        item["pr_url"] = accepted
     if state in _SUCCESS:
         item["last_success_at"] = item["checked_at"]
     else:
@@ -428,9 +451,13 @@ def tick_app(repo, entry, target, force=False):
                     and len(path) <= 180 and len(flagged) < 100):
                 flagged.append({"path": path, "action": action,
                                 "reason": str(change.get("reason", ""))[:120]})
+        detail = result.get("reason")
+        if not (isinstance(detail, str) and re.fullmatch(r"[a-z0-9_]{1,80}", detail)):
+            detail = None
         return record(repo, mode, target, app_sha, state, pr_url=url, review_count=len(flagged),
                       blocked_files=flagged if state == "blocked" else [],
-                      legacy_base=entry.get("legacy_base"))
+                      legacy_base=entry.get("legacy_base"),
+                      **({"reason": detail} if detail else {}))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         # Never log raw subprocess stderr or credentials. A missing repository
         # is not retried forever and does not stop the other applications.

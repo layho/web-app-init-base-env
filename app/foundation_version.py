@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 API = f"https://api.github.com/repos/{REPOSITORY}"
 GIT_URL = f"https://github.com/{REPOSITORY}.git"
 RAW = f"https://raw.githubusercontent.com/{REPOSITORY}"
+LEGAL_SOURCES = {"git_raw", "gitea_api", "github_api"}
 _cache = {"latest": None, "checked_at": None, "stale": True, "expires": 0.0,
           "attempted_at": None, "source": None, "error": None, "last_attempt": None}
 _lock = threading.Lock()
@@ -35,14 +36,15 @@ def _saved_status():
         if latest is not None and (not isinstance(latest, dict)
                                    or version_info(latest.get("version"), latest.get("sha")) != latest):
             return None
-        checked_value = data.get("checked_at")
+        source = data.get("source") if data.get("source") in LEGAL_SOURCES else None
+        checked_value = data.get("checked_at") if source else None
         checked = datetime.fromisoformat(checked_value) if checked_value else None
         if checked and checked.tzinfo is None:
             return None
         age = max(0, (datetime.now(timezone.utc) - checked.astimezone(timezone.utc)).total_seconds()) if checked else 0
         return {"latest": latest, "checked_at": checked_value,
-                "stale": bool(data.get("stale") or not checked or age > 300),
-                "attempted_at": data.get("attempted_at"), "source": data.get("source"),
+                "stale": bool(data.get("stale") or not checked or age > 300 or source is None),
+                "attempted_at": data.get("attempted_at"), "source": source,
                 "error": data.get("error")}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {"latest": None, "checked_at": None, "stale": True,
@@ -70,7 +72,9 @@ def _persist_status():
 def refresh_if_due():
     """Refresh official version metadata from the existing background worker."""
     saved = _saved_status()
-    if saved is None:
+    # A check without a legal source has not succeeded, so the worker queries
+    # again instead of waiting out the failure backoff.
+    if saved is None or saved.get("source") not in LEGAL_SOURCES:
         return latest_status(force=True)
     attempted = saved.get("attempted_at")
     if saved["stale"] and attempted:
@@ -244,16 +248,23 @@ def latest_status(force=False):
                     _cache.update(stale=True, expires=time.monotonic() + 30,
                                   error=failure_code(primary) + "/" + failure_code(secondary))
                     latest = None
-            if latest is not None:
+            if latest is not None and source in LEGAL_SOURCES:
                 _cache.update(latest=latest, checked_at=datetime.now(timezone.utc).isoformat(),
                               source=source, error=None, stale=False, expires=time.monotonic() + 300)
+            elif latest is not None:
+                _cache.update(stale=True, error="invalid_response")
+                latest = None
             _cache["attempted_at"] = datetime.now(timezone.utc).isoformat()
             _persist_status()
         return {k: _cache.get(k) for k in ("latest", "checked_at", "stale", "attempted_at", "source", "error")}
 
 
 def snapshot():
-    """Read persisted version status only; network/Git refresh is worker-only."""
+    """Return persisted version status for the worker that publishes the API snapshot.
+
+    A stale or unsourced record is refreshed through the existing query. A
+    successful check is stored only together with git_raw, gitea_api, or github_api.
+    """
     root_role = os.getenv("APP_BASE_PREVIEW") == "1"
     current = registered_version()
     if root_role:
@@ -262,8 +273,21 @@ def snapshot():
             current = version_info(version, os.getenv("APP_RUNNING_SHA", ""))
         except (OSError, ValueError, KeyError, TypeError, IndexError):
             current = None
-    remote = _saved_status() if current is not None or root_role else {
-        "latest": None, "checked_at": None, "stale": True}
+    if current is not None or root_role:
+        remote = _saved_status()
+        if (remote is None or remote.get("source") not in LEGAL_SOURCES or remote.get("stale")):
+            try:
+                refresh_if_due()
+            except FAILURES:
+                pass
+            remote = _saved_status()
+        if remote is None or remote.get("source") not in LEGAL_SOURCES:
+            remote = {"latest": None if remote is None else remote.get("latest"),
+                      "checked_at": None, "stale": True, "source": None,
+                      "attempted_at": None if remote is None else remote.get("attempted_at"),
+                      "error": None if remote is None else remote.get("error")}
+    else:
+        remote = {"latest": None, "checked_at": None, "stale": True, "source": None}
     latest = remote["latest"]
     status = ("unregistered" if current is None else "unknown" if remote["stale"] or latest is None
               else "current" if current == latest else "different")

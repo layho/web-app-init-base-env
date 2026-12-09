@@ -349,7 +349,260 @@ def legacy_check(app, app_sha, old_generated, repository, params):
     return root
 
 
-def create_commit(app, app_sha, decisions, meta, target):
+_AUTH_GUIDE_TEST = "test_project_info_exposes_versioned_design_to_signed_in_users"
+_GUIDE_SUBSCRIPT_KEYS = {"development_loop", "operating_guide", "app_development_loop"}
+_SCOPE_ASSERT = re.compile(r'^assert guide\["scope"\] == "(application|foundation)"$')
+_SECTION_LEN_EQ = re.compile(r'^assert len\(guide\["sections"\]\) == (\d+)$')
+_SECTION_LEN_GE = re.compile(r'^assert len\(guide\["sections"\]\) >= (\d+)$')
+_SECTION_IDS_EQ = re.compile(r'^assert \{([^{}]*)\} == \{row\["id"\] for row in guide\["sections"\]\}$')
+_SECTION_IDS_SUB = re.compile(r'^assert \{([^{}]*)\} <= \{row\["id"\] for row in guide\["sections"\]\}$')
+_LOOP_IDS_SUB = re.compile(r'^assert \{([^{}]*)\} <= \{row\["id"\] for row in data\["development_loop"\]\}$')
+_NO_PUBLISH_MAIN = ('assert data["development_loop"] and all(row["id"] != "publish-main" '
+                    'for row in data["development_loop"])')
+_SECTION_STEPS = 'assert all(section["steps"] for section in guide["sections"])'
+_HOST_PORT_STEP = ('assert any("8018" in step["detail"] for section in guide["sections"] '
+                   'for step in section["steps"])')
+
+
+def _compact_assert(source, node):
+    text = ast.get_source_segment(source, node)
+    if text is None:
+        return None
+    return " ".join(text.split())
+
+
+def _assertion_checks_guide(node):
+    """Ignore a title string that merely contains the word guide.
+
+    app_init substitutes the application title into assert data["name"].
+    Only a real guide, development-loop, or project_info read is a contract.
+    """
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name) and child.id == "guide":
+            return True
+        if isinstance(child, ast.Subscript):
+            key = child.slice
+            if isinstance(key, ast.Constant) and key.value in _GUIDE_SUBSCRIPT_KEYS:
+                return True
+        if _reads_project_info(child):
+            return True
+    return False
+
+
+def _reads_project_info(node):
+    """The path is a guide contract only as the file joined onto Path, not as a title."""
+    if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Div):
+        return False
+    right = node.right
+    return isinstance(right, ast.Constant) and right.value == "app/project_info.json"
+
+
+def _string_set(body):
+    found = re.findall(r'"([^"\\]*)"', body)
+    leftover = re.sub(r'"[^"\\]*"', "", body)
+    if re.sub(r"[\s,]", "", leftover):
+        return None
+    return set(found)
+
+
+def _guide_sections(document):
+    guide = document.get("operating_guide")
+    if not isinstance(guide, dict):
+        return None, None
+    sections = guide.get("sections")
+    if not isinstance(sections, list) or not all(isinstance(row, dict) for row in sections):
+        return guide, None
+    return guide, sections
+
+
+def _section_ids(sections):
+    if sections is None or any(not isinstance(row.get("id"), str) for row in sections):
+        return None
+    return {row["id"] for row in sections}
+
+
+def _loop_rows(document):
+    loop = document.get("development_loop")
+    if not isinstance(loop, list) or not all(isinstance(row, dict) for row in loop):
+        return None
+    return loop
+
+
+def _guide_assert_holds(text, document):
+    """True or False for a known guide assertion. None when it is not one of them."""
+    guide, sections = _guide_sections(document)
+    scope = _SCOPE_ASSERT.fullmatch(text)
+    if scope:
+        return isinstance(guide, dict) and guide.get("scope") == scope.group(1)
+    length_eq = _SECTION_LEN_EQ.fullmatch(text)
+    if length_eq:
+        return sections is not None and len(sections) == int(length_eq.group(1))
+    length_ge = _SECTION_LEN_GE.fullmatch(text)
+    if length_ge:
+        return sections is not None and len(sections) >= int(length_ge.group(1))
+    for pattern, exact in ((_SECTION_IDS_EQ, True), (_SECTION_IDS_SUB, False)):
+        matched = pattern.fullmatch(text)
+        if not matched:
+            continue
+        expected = _string_set(matched.group(1))
+        actual = _section_ids(sections)
+        if expected is None:
+            return None
+        if actual is None:
+            return False
+        return actual == expected if exact else expected <= actual
+    loop_ids = _LOOP_IDS_SUB.fullmatch(text)
+    if loop_ids:
+        expected = _string_set(loop_ids.group(1))
+        rows = _loop_rows(document)
+        if expected is None:
+            return None
+        if rows is None or any(not isinstance(row.get("id"), str) for row in rows):
+            return False
+        return expected <= {row["id"] for row in rows}
+    if text == _NO_PUBLISH_MAIN:
+        rows = _loop_rows(document)
+        if not rows:
+            return False
+        return all(isinstance(row.get("id"), str) and row["id"] != "publish-main" for row in rows)
+    if text == _SECTION_STEPS:
+        return sections is not None and all(row.get("steps") for row in sections)
+    if text == _HOST_PORT_STEP:
+        if sections is None:
+            return False
+        for section in sections:
+            steps = section.get("steps")
+            if not isinstance(steps, list):
+                continue
+            for step in steps:
+                detail = step.get("detail") if isinstance(step, dict) else None
+                if isinstance(detail, str) and "8018" in detail:
+                    return True
+        return False
+    if text.startswith('assert "app_development_loop" not in json.loads('):
+        return "app_development_loop" not in document
+    if text.startswith('assert "app_development_loop" in json.loads('):
+        return "app_development_loop" in document
+    return None
+
+
+def auth_test_accepts_guide(test_source, project_info):
+    """Whether the committed auth test accepts this project_info document.
+
+    True means every recognized guide assertion holds. False means one fails.
+    None means the test or document cannot be checked, so the guide is not safe
+    to add to the commit.
+    """
+    if not isinstance(test_source, (bytes, bytearray)) or not isinstance(project_info, (bytes, bytearray)):
+        return None
+    try:
+        source = bytes(test_source).decode("utf-8")
+        tree = ast.parse(source)
+        document = json.loads(project_info)
+    except (UnicodeError, SyntaxError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    function = next((node for node in ast.walk(tree)
+                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                     and node.name == _AUTH_GUIDE_TEST), None)
+    if function is None:
+        return True
+    for child in function.body:
+        if not isinstance(child, ast.Assert):
+            continue
+        if not _assertion_checks_guide(child):
+            continue
+        text = _compact_assert(source, child)
+        if text is None:
+            return None
+        verdict = _guide_assert_holds(text, document)
+        if verdict is None:
+            return None
+        if not verdict:
+            return False
+    return True
+
+
+def _committed_auth_test(app, app_sha, decisions):
+    """Return the auth test this commit will contain, and whether it changes."""
+    path = "tests/test_auth.py"
+    for decision in decisions or ():
+        if (getattr(decision, "path", None) == path
+                and decision.action in ("add", "replace", "merge")
+                and isinstance(decision.result, (bytes, bytearray))):
+            proposed = bytes(decision.result)
+            try:
+                current = blob(app, app_sha, path)
+            except ValueError:
+                current = None
+            return proposed, proposed != current
+    try:
+        return blob(app, app_sha, path), False
+    except ValueError:
+        return None, False
+
+
+def _forced_guide(current, old_rendered, new_rendered):
+    """Apply changed foundation guide keys even when the app edited them.
+
+    Used only to ask whether the committed test would pass. Never published.
+    """
+    try:
+        app = json.loads(current)
+        old = json.loads(old_rendered)
+        new = json.loads(new_rendered)
+    except (UnicodeError, json.JSONDecodeError, TypeError):
+        return None
+    if not all(isinstance(doc, dict) for doc in (app, old, new)):
+        return None
+    for key in planner.GUIDE_KEYS:
+        if key not in new:
+            continue
+        if key in old and old[key] == new[key]:
+            continue
+        app[key] = new[key]
+    return (json.dumps(app, ensure_ascii=False, indent=2) + "\n").encode()
+
+
+def foundation_guide(app, app_sha, old_dir, new_dir, decisions=()):
+    """Return guide bytes to add, None to leave the file untouched, or False.
+
+    False is only a guide the application no longer matches when the auth test
+    changed in this same commit and that test requires the new guide. A document
+    that cannot be rewritten, a key the foundation did not change, and a new
+    guide the committed test would reject are left untouched.
+    """
+    old_path = Path(old_dir) / "app/project_info.json"
+    new_path = Path(new_dir) / "app/project_info.json"
+    if not old_path.is_file() or not new_path.is_file():
+        return None
+    try:
+        current = blob(app, app_sha, "app/project_info.json")
+    except ValueError:
+        return None
+    old_bytes = old_path.read_bytes()
+    new_bytes = new_path.read_bytes()
+    refreshed = planner.refresh_project_guide(current, old_bytes, new_bytes)
+    test_bytes, test_updated = _committed_auth_test(app, app_sha, decisions)
+    if refreshed is None:
+        if not test_updated or test_bytes is None:
+            return None
+        forced = _forced_guide(current, old_bytes, new_bytes)
+        if forced is None:
+            return None
+        if (auth_test_accepts_guide(test_bytes, current) is False
+                and auth_test_accepts_guide(test_bytes, forced) is True):
+            return False
+        return None
+    if refreshed == current:
+        return None
+    if test_bytes is None or auth_test_accepts_guide(test_bytes, refreshed) is not True:
+        return None
+    return refreshed
+
+
+def create_commit(app, app_sha, decisions, meta, target, project_info=None):
     for d in decisions:
         if d.action == "keep":
             if d.result is not None:
@@ -367,6 +620,10 @@ def create_commit(app, app_sha, decisions, meta, target):
         files = {d.path: d.result for d in decisions if d.action != "keep"}
         updated = dict(meta, foundation=target)
         files[".app-init.json"] = (json.dumps(updated, ensure_ascii=False, indent=2) + "\n").encode()
+        if project_info is not None:
+            if not isinstance(project_info, bytes) or not project_info or len(project_info) > planner.MAX_FILE:
+                raise ValueError("Unsafe project guide")
+            files["app/project_info.json"] = project_info
         for path, content in files.items():
             oid = git(app, "hash-object", "-w", "--stdin", data=content).decode().strip()
             current = git(app, "ls-tree", app_sha, "--", path).decode()
@@ -997,9 +1254,14 @@ def coordinate(repository, legacy_base=None, create_pr=False, *, expected_target
                    "changes": [d.summary() for d in decisions],
                    "ownership_preflight": inventory,
                    "blocked": not inventory["ok"] or any(d.action in ("conflict", "review") for d in decisions)}
+        guide = foundation_guide(app, app_sha, old_dir, new_dir, decisions)
+        if guide is False:
+            summary["blocked"] = True
+            summary["reason"] = "customized_foundation_guide"
         if summary["blocked"] or not create_pr:
             return {"state": "blocked" if summary["blocked"] else "planned", **summary}
-        commit = create_commit(app, app_sha, decisions, meta, target)
+        commit = create_commit(app, app_sha, decisions, meta, target,
+                               project_info=guide if isinstance(guide, bytes) else None)
         result = reuse_or_publish(app, repository, app_url, app_sha, target, commit, summary)
         return {**summary, **result}
 

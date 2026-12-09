@@ -139,3 +139,71 @@ def test_forge_gitea_reads_through_shared_client(monkeypatch):
     monkeypatch.setattr(release_acceptance, "github", fake)
     assert fv.fetch_latest() == {"version": "0.8.0", "sha": "e" * 40}
     assert calls[0].startswith("/repos/layho/web-app-init-base-env/branches/main")
+
+
+def _registered_app(monkeypatch, tmp_path):
+    monkeypatch.setattr(fv, "ROOT", tmp_path)
+    monkeypatch.setattr(fv, "CACHE_PATH", tmp_path / "logs" / "foundation-version.json")
+    monkeypatch.setattr(fv, "_cache", {"latest": None, "checked_at": None, "stale": True, "expires": 0.0,
+        "attempted_at": None, "source": None, "error": None, "last_attempt": None})
+    monkeypatch.setattr(fv, "_cache_loaded", False)
+    monkeypatch.delenv("APP_BASE_PREVIEW", raising=False)
+    (tmp_path / ".app-init.json").write_text(json.dumps({
+        "foundation": {"schema": 1, "repository": fv.REPOSITORY, "version": "0.8.8", "sha": "a" * 40}}))
+
+
+def test_successful_gitea_query_records_source_across_restart(tmp_path, monkeypatch):
+    _registered_app(monkeypatch, tmp_path)
+    calls = []
+    monkeypatch.setattr(fv, "_forge_aware", lambda: True)
+    monkeypatch.setattr(fv, "fetch_latest", lambda: calls.append("gitea") or {"version": "0.8.9", "sha": "b" * 40})
+    monkeypatch.setattr(fv, "fetch_latest_via_git", lambda: (_ for _ in ()).throw(OSError("git unused")))
+    first = fv.snapshot()
+    assert first["source"] == "gitea_api"
+    assert first["checked_at"]
+    assert first["latest"] == {"version": "0.8.9", "sha": "b" * 40}
+    assert first["stale"] is False
+    monkeypatch.setattr(fv, "_cache_loaded", False)
+    monkeypatch.setattr(fv, "_cache", {"latest": None, "checked_at": None, "stale": True, "expires": 0.0,
+        "attempted_at": None, "source": None, "error": None, "last_attempt": None})
+    second = fv.snapshot()
+    assert second["source"] == "gitea_api"
+    assert second["checked_at"] == first["checked_at"]
+    assert calls == ["gitea"]
+
+
+def test_successful_github_query_records_github_api(tmp_path, monkeypatch):
+    _registered_app(monkeypatch, tmp_path)
+    monkeypatch.setattr(fv, "_forge_aware", lambda: False)
+    monkeypatch.setattr(fv, "fetch_latest", lambda: {"version": "0.8.9", "sha": "c" * 40})
+    monkeypatch.setattr(fv, "fetch_latest_via_git", lambda: (_ for _ in ()).throw(OSError("git unused")))
+    result = fv.snapshot()
+    assert result["source"] == "github_api"
+    assert result["checked_at"]
+    saved = json.loads((tmp_path / "logs" / "foundation-version.json").read_text())
+    assert saved["source"] == "github_api"
+    assert saved["checked_at"] == result["checked_at"]
+
+
+def test_checked_time_without_legal_source_is_not_a_successful_query(tmp_path, monkeypatch):
+    _registered_app(monkeypatch, tmp_path)
+    cache = tmp_path / "logs" / "foundation-version.json"
+    cache.parent.mkdir()
+    cache.write_text(json.dumps({
+        "latest": {"version": "0.8.9", "sha": "d" * 40},
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "stale": False, "source": "manual"}))
+    monkeypatch.setattr(fv, "fetch_latest", lambda: (_ for _ in ()).throw(OSError("offline")))
+    monkeypatch.setattr(fv, "fetch_latest_via_git", lambda: (_ for _ in ()).throw(OSError("offline")))
+    denied = fv.snapshot()
+    assert denied["checked_at"] is None
+    assert denied["source"] not in {"git_raw", "gitea_api", "github_api"}
+    assert denied["stale"] is True
+    monkeypatch.setattr(fv, "_cache_loaded", False)
+    monkeypatch.setattr(fv, "_cache", {"latest": None, "checked_at": None, "stale": True, "expires": 0.0,
+        "attempted_at": None, "source": None, "error": None, "last_attempt": None})
+    monkeypatch.setattr(fv, "_forge_aware", lambda: True)
+    monkeypatch.setattr(fv, "fetch_latest", lambda: {"version": "0.8.9", "sha": "e" * 40})
+    recovered = fv.snapshot()
+    assert recovered["source"] == "gitea_api"
+    assert recovered["checked_at"]

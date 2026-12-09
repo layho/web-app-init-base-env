@@ -1,4 +1,5 @@
 import importlib.util
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -44,6 +45,68 @@ def test_protected_and_nonmanaged():
     for path in [".env", ".app-init.json", "README.md", "../app/main.py", "app/project_info.json", "app/release_notes.json", "app/credentials.pem", "app/data/business.db", "frontend/node_modules/a.js", "secrets/token.json"]:
         assert not p.managed(path)
     assert p.managed("app/main.py") and p.managed(".gitignore")
+
+
+def _guide(operating, loop, **extra):
+    body = {"name": "Hunter", "summary": "business summary", "tasks": ["keep-me"],
+            "architecture": "app", "workflow": "local",
+            "operating_guide": operating, "development_loop": loop, **extra}
+    return (json.dumps(body, ensure_ascii=False, indent=2) + "\n").encode()
+
+
+def test_refresh_project_guide_updates_only_foundation_keys():
+    old = _guide(["start", "feedback"], {"steps": ["old"]})
+    new = _guide(["start", "feedback", "api-sync"], {"steps": ["new"]})
+    current = _guide(["start", "feedback"], {"steps": ["old"]}, owner="app-team")
+    refreshed = p.refresh_project_guide(current, old, new)
+    assert refreshed is not None and refreshed != current
+    document = json.loads(refreshed)
+    assert document["operating_guide"] == ["start", "feedback", "api-sync"]
+    assert document["development_loop"] == {"steps": ["new"]}
+    assert document["name"] == "Hunter"
+    assert document["summary"] == "business summary"
+    assert document["tasks"] == ["keep-me"]
+    assert document["architecture"] == "app"
+    assert document["workflow"] == "local"
+    assert document["owner"] == "app-team"
+    assert p.refresh_project_guide(refreshed, old, new) == refreshed
+
+
+def test_refresh_project_guide_rejects_customized_and_invalid_documents():
+    old = _guide(["start"], {"steps": ["old"]})
+    new = _guide(["start", "api-sync"], {"steps": ["new"]})
+    custom = _guide(["start", "app-added"], {"steps": ["old"]})
+    assert p.refresh_project_guide(custom, old, new) is None
+    already = _guide(["start", "api-sync"], {"steps": ["new"]})
+    assert p.refresh_project_guide(already, old, new) == already
+    assert p.refresh_project_guide(b"not-json", old, new) is None
+    assert p.refresh_project_guide(old, b"[]", new) is None
+    assert not p.managed("app/project_info.json")
+
+
+def test_refresh_project_guide_keeps_unchanged_custom_text_and_omitted_keys():
+    old = _guide(["start"], {"steps": ["same"]})
+    new = _guide(["start", "api-sync"], {"steps": ["same"]})
+    custom_loop = _guide(["start"], {"steps": ["edited by the app"]})
+    refreshed = p.refresh_project_guide(custom_loop, old, new)
+    document = json.loads(refreshed)
+    assert document["operating_guide"] == ["start", "api-sync"]
+    assert document["development_loop"] == {"steps": ["edited by the app"]}
+    assert document["name"] == "Hunter"
+    assert document["tasks"] == ["keep-me"]
+
+    same = _guide(["start"], {"steps": ["same"]})
+    untouched = _guide(["app-only"], {"steps": ["same"]})
+    assert p.refresh_project_guide(untouched, same, same) == untouched
+
+    omitted = json.loads(old)
+    del omitted["operating_guide"]
+    omitted["development_loop"] = {"steps": ["new"]}
+    omitted_bytes = (json.dumps(omitted, ensure_ascii=False, indent=2) + "\n").encode()
+    kept = json.loads(p.refresh_project_guide(old, old, omitted_bytes))
+    assert kept["operating_guide"] == ["start"]
+    assert kept["development_loop"] == {"steps": ["new"]}
+    assert kept["summary"] == "business summary"
 
 
 def test_reads_committed_app_not_live_worktree(tmp_path):

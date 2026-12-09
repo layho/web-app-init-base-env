@@ -65,7 +65,8 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(first["state"],"error")
             self.assertNotIn("secret",json.dumps(first))
             second=s.tick_app(REPO,{"mode":"create"},B)
-            self.assertEqual(second["state"],"draft_created")
+            self.assertEqual(second["state"],"upgrade_review_required")
+            self.assertEqual(second["reason"],"invalid_pr_url")
             self.assertIsNone(second["pr_url"])
             self.assertEqual(create.call_count,2)
 
@@ -451,7 +452,70 @@ class SchedulerTests(unittest.TestCase):
                  "state": "draft_created", "url": "http://127.0.0.1:3000/" + repo + "/pulls/27"}) as create:
             result = s.tick_app(repo, {"mode": "create"}, B)
         self.assertEqual(result["state"], "draft_created")
+        self.assertEqual(result["pr_url"], "http://127.0.0.1:3000/" + repo + "/pulls/27")
         create.assert_called_once()
+
+    def test_upgrade_association_survives_restart_and_tracks_the_real_pr(self):
+        repo = "layho/xz-ti-hunter"
+        created = "http://127.0.0.1:3000/" + repo + "/pulls/28"
+        replacement = "http://127.0.0.1:3000/" + repo + "/pulls/29"
+        github = "https://github.com/layho/macmini-office-app-panel/pull/19"
+        business = {"number": 2, "headRefName": "feature/billing",
+                    "url": "http://127.0.0.1:3000/" + repo + "/pulls/2"}
+        upgrade_row = {"number": 28, "headRefName": "base-upgrade/" + "c" * 40, "url": created}
+        with patch.object(s.upgrade, "pull_rows", return_value=[business, upgrade_row]):
+            self.assertEqual([row["number"] for row in s.open_upgrades(repo)], [28])
+
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value={"state": "draft_created", "url": created}):
+            draft = s.tick_app(repo, {"mode": "create"}, B)
+        self.assertEqual(draft["state"], "draft_created")
+        self.assertEqual(draft["pr_url"], created)
+        self.assertEqual(s.read_json(s.status_path(repo), {})["pr_url"], created)
+
+        def interrupted(*_args, **_kwargs):
+            raise OSError("temporary scheduler restart")
+
+        with patch.object(s.upgrade, "remote_ref", side_effect=interrupted):
+            failed = s.tick_app(repo, {"mode": "create"}, B)
+        self.assertEqual(failed["state"], "error")
+        self.assertEqual(failed["pr_url"], created)
+        self.assertEqual(s.read_json(s.status_path(repo), {})["pr_url"], created)
+
+        def failed(*_args):
+            s.gitea_merge.deny("exact_candidate_not_success")
+            return False
+
+        with patch.object(s.upgrade, "is_gitea", return_value=True), \
+             patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[upgrade_row]), \
+             patch.object(s.gitea_merge, "official_foundation_target", return_value=True), \
+             patch.object(s.gitea_merge, "promote", side_effect=failed), \
+             patch.object(s.gitea_merge, "safe_replace", return_value=True), \
+             patch.object(s.upgrade, "coordinate") as create:
+            replaced = s.tick_app(repo, {"mode": "create"}, B)
+        self.assertEqual(replaced["state"], "upgrade_replaced")
+        self.assertIsNone(replaced["pr_url"])
+        create.assert_not_called()
+
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value={"state": "draft_created", "url": replacement}):
+            nxt = s.tick_app(repo, {"mode": "create"}, B)
+        self.assertEqual(nxt["state"], "draft_created")
+        self.assertEqual(nxt["pr_url"], replacement)
+
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value={"state": "draft_created", "url": github}):
+            panel = s.tick_app("layho/macmini-office-app-panel", {"mode": "create"}, B)
+        self.assertEqual(panel["state"], "draft_created")
+        self.assertEqual(panel["pr_url"], github)
+
+        closed = s.record(repo, "create", B, A, "closed_pr", pr_url=replacement)
+        self.assertIsNone(closed["pr_url"])
+
 
 if __name__ == "__main__":
     unittest.main()
