@@ -12,17 +12,26 @@ from __future__ import annotations
 import os
 import re
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from .auth import check_password, hash_password
-from .models import AdminUser
+from .models import AdminSession, AdminUser, utcnow
 
 PBKDF2 = re.compile(r"\Apbkdf2_sha256\$\d{6}\$[0-9a-f]{16,128}\$[0-9a-f]{16,256}\Z")
 SLOT = 1
 MIN_PASSWORD = 12
 MAX_PASSWORD = 256
+
+
+def db_auth_enabled() -> bool:
+    """Return whether database-only administrator authentication is active.
+
+    The switch defaults to off until the one-time credential migration is
+    authorized and verified; while off, the legacy file/environment path keeps
+    working unchanged."""
+    return os.getenv("APP_ADMIN_DB_AUTH", "").strip() == "1"
 
 
 class CredentialError(RuntimeError):
@@ -73,10 +82,18 @@ def diagnose(db: Session) -> dict:
                 "legacy": str(error)}
     same_user = row.username == effective["username"]
     same_hash = row.password_hash == effective["password_hash"]
-    return {"state": "in_sync" if (same_user and same_hash) else "diverged",
-            "blocked": False, "row_count": 1, "username": row.username,
+    if same_user and same_hash:
+        state = "in_sync"
+    elif row.updated_at and row.created_at and row.updated_at > row.created_at:
+        # A password change performed through the authenticated account route
+        # intentionally rotates the database hash while the bootstrap env/file
+        # credential stays untouched. The database is authoritative from then on.
+        state = "rotated"
+    else:
+        state = "diverged"
+    return {"state": state, "blocked": False, "row_count": 1, "username": row.username,
             "legacy_username": effective["username"],
-            "source": "database" if (same_user and same_hash) else "needs_review"}
+            "source": "database" if state in {"in_sync", "rotated"} else "needs_review"}
 
 
 def migrate(db: Session) -> dict:
@@ -90,15 +107,17 @@ def migrate(db: Session) -> dict:
         raise CredentialError(state.get("reason") or "credential state is blocked")
     if state["state"] == "migrated":
         return {"migrated": False, "reason": "database already authoritative"}
-    if state["state"] == "in_sync":
-        return {"migrated": False, "reason": "already in sync"}
+    if state["state"] in {"in_sync", "rotated"}:
+        return {"migrated": False, "reason": "database is authoritative"}
     if state["state"] == "diverged":
         raise CredentialError("database credential diverges from the configured one; review required")
     effective = effective_credentials()
     try:
         with db.begin_nested():
+            now = utcnow()
             db.add(AdminUser(id=1, slot=SLOT, username=effective["username"],
-                             password_hash=effective["password_hash"]))
+                             password_hash=effective["password_hash"],
+                             created_at=now, updated_at=now))
         db.commit()
     except SQLAlchemyError:
         db.rollback()
@@ -134,7 +153,8 @@ def authenticate(db: Session, username: str, password: str) -> bool:
     return bool(user_ok and password_ok)
 
 
-def change_password(db: Session, current_password: str, new_password: str) -> dict:
+def change_password(db: Session, current_password: str, new_password: str,
+                    *, revoke_sessions: bool = False) -> dict:
     """Verify the current password and rotate the hash in one transaction."""
     if not isinstance(new_password, str) or not MIN_PASSWORD <= len(new_password) <= MAX_PASSWORD:
         raise CredentialError("new password length is invalid")
@@ -147,8 +167,11 @@ def change_password(db: Session, current_password: str, new_password: str) -> di
     try:
         with db.begin_nested():
             row.password_hash = encoded
+            row.updated_at = utcnow()
+            if revoke_sessions:
+                db.execute(delete(AdminSession), execution_options={"synchronize_session": False})
         db.commit()
     except SQLAlchemyError:
         db.rollback()
         raise CredentialError("password rotation failed") from None
-    return {"rotated": True, "username": row.username}
+    return {"rotated": True, "username": row.username, "sessions_revoked": revoke_sessions}

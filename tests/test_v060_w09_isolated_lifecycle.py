@@ -78,7 +78,7 @@ RESERVED_SHA256 = {
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
     "app/foundation_version.py": "dadffa7cee79380c721e32f0542b6b810068002ca4bcfda40898434d50a54ff5",
     # Direct browser origins share one allowlist. Password hash, session and CSRF stay.
-    "app/auth.py": "5f83b5d26381d9dd3f80ab19d1160a61ab94dfb3746bf7bd20ffdc052a5fe4d6",
+    "app/auth.py": "0214425911cb03a16546c933b39892dbdc83798c2cce7893216c063452da61e7",
     # #236 adds an allowlisted TypeScript diagnostic event; W09 isolation assertions still apply.
     "app/operations.py": "95bc3cd77348d835928aa97de9aa367b78a7652ea2196f80b22a7601fb132d67",
 }

@@ -158,12 +158,43 @@ def cookie_secure(request: Request):
             return False
     return True
 
-def login(request: Request, response: Response, db: Session, username: str, password: str):
-    require_origin(request)
+
+def _check_login_credentials(db: Session, username: str, password: str) -> str:
+    """Resolve and verify one login attempt against the configured store.
+
+    When database auth is enabled the database is the only source: a missing
+    row is migrated once from the effective legacy credential, and any database
+    failure is an explicit error instead of a silent fallback. Otherwise the
+    legacy file/environment resolution is preserved unchanged.
+    """
+    from . import admin_credentials
+
+    if admin_credentials.db_auth_enabled():
+        try:
+            admin_credentials.migrate(db)
+            authenticated = admin_credentials.authenticate(db, username, password)
+        except admin_credentials.CredentialError:
+            raise HTTPException(503, "管理员凭据数据库暂不可用") from None
+        if not authenticated:
+            raise HTTPException(401, "Incorrect credentials")
+        try:
+            verified = admin_credentials.verify(db)
+        except admin_credentials.CredentialError:
+            raise HTTPException(503, "管理员凭据数据库暂不可用") from None
+        return verified["username"]
+
     expected_user = os.getenv("APP_ADMIN_USERNAME", "admin")
     encoded = admin_settings.effective_password_hash() or os.getenv("APP_ADMIN_PASSWORD_HASH", "")
     if not encoded:
         raise HTTPException(503, "Admin password hash not configured")
+    user_ok = hmac.compare_digest(username.encode(), expected_user.encode())
+    password_ok = check_password(password, encoded)
+    if not (user_ok and password_ok):
+        raise HTTPException(401, "Incorrect credentials")
+    return expected_user
+
+def login(request: Request, response: Response, db: Session, username: str, password: str):
+    require_origin(request)
     # The ASGI server determines the client using its trusted proxy settings.
     client = request.client.host if request.client else None
     attempt = object()
@@ -179,9 +210,12 @@ def login(request: Request, response: Response, db: Session, username: str, pass
 
     failed = False
     try:
-        user_ok = hmac.compare_digest(username.encode(), expected_user.encode())
-        password_ok = check_password(password, encoded)
-        failed = not (user_ok and password_ok)
+        expected_user = _check_login_credentials(db, username, password)
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            failed = True
+        else:
+            raise
     finally:
         with _login_lock:
             if failed:
@@ -270,6 +304,22 @@ def change_password(request: Request, db: Session, old_password: str, new_passwo
     authorize_session(request, db)
     if len(new_password) < 12 or len(new_password) > 256:
         raise HTTPException(422, "新密码长度须为 12–256 个字符")
+    from . import admin_credentials
+
+    if admin_credentials.db_auth_enabled():
+        if hmac.compare_digest(old_password, new_password):
+            raise HTTPException(422, "新密码不能与当前密码相同")
+        try:
+            admin_credentials.migrate(db)
+            admin_credentials.change_password(db, old_password, new_password, revoke_sessions=True)
+        except admin_credentials.CredentialError as error:
+            message = str(error)
+            if "current password does not match" in message:
+                raise HTTPException(403, "当前密码错误") from None
+            if "new password length is invalid" in message:
+                raise HTTPException(422, "新密码长度须为 12–256 个字符") from None
+            raise HTTPException(503, "密码保存失败，旧密码保持有效") from None
+        return {"changed": True, "sessions_revoked": True}
     current = admin_settings.read()
     encoded = current["password_hash"] or os.getenv("APP_ADMIN_PASSWORD_HASH", "")
     if not encoded or not check_password(old_password, encoded):
