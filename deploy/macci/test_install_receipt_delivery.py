@@ -40,7 +40,8 @@ def test_runner_digest_validation_executes_without_launchctl(tmp_path):
     runner = root / "runner.py"
     runner.write_bytes(b"# reviewed runner\n")
     runner.chmod(0o600)
-    token = root / "github-token"
+    token = tmp_path / ".config/v080-gitea/token"
+    token.parent.mkdir(parents=True)
     token.write_text("fixture")
     token.chmod(0o600)
     env = dict(os.environ, HOME=str(tmp_path))
