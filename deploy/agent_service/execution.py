@@ -695,15 +695,34 @@ def request_integration(db, principal, job, base):
     ).fetchone()
     if existing:
         return {"execution": existing["id"]}
-    if row["delivered"] or superseded_check(db, principal, row["task"], job):
+    if superseded_check(db, principal, row["task"], job):
         raise ServiceError(409, "checked execution has already been delivered or superseded")
+    if row["delivered"]:
+        # The original commit stays. A newer Preview base can be integrated once
+        # when no candidate is current and no execution for this task is active.
+        inflight = db.execute(
+            """SELECT id FROM executions
+               WHERE project=? AND environment=? AND task=? AND state IN ('pending', 'leased')
+               ORDER BY id LIMIT 1""",
+            (row["project"], row["environment"], row["task"]),
+        ).fetchone()
+        if inflight is not None:
+            return {"execution": inflight["id"]}
+        current = db.execute(
+            """SELECT 1 FROM macci_candidates
+               WHERE project=? AND environment=? AND task=? AND current=1""",
+            (row["project"], row["environment"], row["task"]),
+        ).fetchone()
+        if current is not None:
+            raise ServiceError(409, "checked execution has already been delivered or superseded")
     detail = json.dumps({"kind": "integration", "head": row["head"], "base": base})
     created = db.execute(
         """INSERT INTO executions (project, environment, task, source_sequence, trigger, repair, preferred_agent)
            VALUES (?, ?, ?, ?, ?, ?, ?)""",
         (row["project"], row["environment"], row["task"], row["source_sequence"], trigger, detail, row["agent"]),
     )
-    db.execute("UPDATE execution_checks SET delivered=1 WHERE execution=?", (job,))
+    if not row["delivered"]:
+        db.execute("UPDATE execution_checks SET delivered=1 WHERE execution=?", (job,))
     return {"execution": created.lastrowid}
 
 

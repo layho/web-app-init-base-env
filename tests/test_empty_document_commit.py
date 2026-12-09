@@ -196,6 +196,55 @@ def test_reopen_leaves_a_real_candidate_and_requeues_a_task_without_documents():
     assert [item["stage"] for item in activity["executions"][0]["timeline"]] == ["claimed", "completed"]
 
 
+def test_delivered_check_refreshes_onto_a_new_preview_base():
+    db = _database()
+    job = _completed(db, delivered=1)
+    principal = Principal("base", "preview")
+    base = "ab" * 20
+    created = execution.request_integration(db, principal, job, base)
+    integration = created["execution"]
+    assert integration != job
+    row = db.execute("SELECT delivered FROM execution_checks WHERE execution=?", (job,)).fetchone()
+    assert row["delivered"] == 1
+    assert db.execute("SELECT head FROM execution_checks WHERE execution=?", (job,)).fetchone()["head"] == "cd" * 20
+    trigger = db.execute("SELECT trigger, state FROM executions WHERE id=?", (integration,)).fetchone()
+    assert trigger["trigger"] == "integration-" + base
+    assert trigger["state"] == "pending"
+    again = execution.request_integration(db, principal, job, base)
+    assert again["execution"] == integration
+
+
+def test_delivered_check_with_a_current_candidate_is_not_refreshed():
+    db = _database()
+    job = _completed(db, delivered=1)
+    principal = Principal("base", "preview")
+    db.execute(
+        """INSERT INTO macci_candidates
+           (project, environment, task, pr, head, base, merge, tree, current)
+           VALUES ('base', 'preview', 'task1', 9, ?, ?, ?, ?, 1)""",
+        ("b" * 40, "c" * 40, "d" * 40, "e" * 40),
+    )
+    with pytest.raises(execution.ServiceError, match="already been delivered"):
+        execution.request_integration(db, principal, job, "ab" * 20)
+    assert db.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 1
+
+
+def test_delivered_check_reuses_an_inflight_execution():
+    db = _database()
+    job = _completed(db, delivered=1)
+    principal = Principal("base", "preview")
+    sequence = db.execute("SELECT source_sequence FROM executions WHERE id=?", (job,)).fetchone()["source_sequence"]
+    db.execute(
+        """INSERT INTO executions (project, environment, task, source_sequence, trigger, state)
+           VALUES ('base', 'preview', 'task1', ?, 'development-again', 'pending')""",
+        (sequence,),
+    )
+    inflight = db.execute("SELECT id FROM executions WHERE state='pending'").fetchone()["id"]
+    again = execution.request_integration(db, principal, job, "ab" * 20)
+    assert again["execution"] == inflight
+    assert db.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 2
+
+
 def test_publish_reopens_the_clone_and_keeps_a_real_commit(tmp_path):
     task = "task1"
     checkout = tmp_path / task
