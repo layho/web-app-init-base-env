@@ -1665,6 +1665,24 @@ def watch_project(cycle, diagnostics, *, sleep=time.sleep, repository=None):
         publish_runtime_status("project", {"watch": watch}, repository=repository)
         sleep(delay)
 
+def run_delivery_cycle(project, release, *, accept_sha=None):
+    """Advance an isolated release, then let the bridge record the checked delivery.
+
+    ``absorbed`` means Preview already contains the tested merge and the
+    Actions receipt still has to be stored. That pass must not be skipped.
+    A following pass stores the receipt, and the release then deploys it.
+    """
+    delivery = release.tick(accept_sha=accept_sha) if release else None
+    candidate = None
+    if not accept_sha:
+        block = delivery is not None and delivery.get("state") not in {"complete", "absorbed"}
+        candidate = project.tick(admit_only=block)
+        if isinstance(delivery, dict) and delivery.get("state") == "absorbed":
+            project.tick(admit_only=False)
+            delivery = release.tick()
+    return {"candidate": candidate, "delivery": delivery}
+
+
 def main():
     import argparse
 
@@ -1714,11 +1732,7 @@ def main():
         if args.release_state and release is None:
             release = IsolatedRelease(project, args.release_state, deploy, observe)
         try:
-            delivery = release.tick(accept_sha=args.accept_sha) if release else None
-            candidate = None
-            if not args.accept_sha:
-                candidate = project.tick(admit_only=delivery is not None and delivery["state"] != "complete")
-            return {"candidate": candidate, "delivery": delivery}
+            return run_delivery_cycle(project, release, accept_sha=args.accept_sha)
         finally:
             publish_project_activity(project)
 

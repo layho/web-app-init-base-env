@@ -135,6 +135,247 @@ def test_isolated_release_recovers_after_push_and_accepts_exact_sha(tmp_path, mo
     assert attempts == [("preview", merge), ("preview", merge), ("preview", merge), ("main", merge)]
 
 
+def test_deterministic_merge_pins_utc_on_a_non_utc_host(tmp_path, monkeypatch):
+    from deploy.macci.merge_refresh import deterministic_merge
+
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+    origin, work = tmp_path / "origin", tmp_path / "work"
+    origin.mkdir()
+    work.mkdir()
+    git(origin, "init", "--bare")
+    git(work, "init", "-b", "preview")
+    for key, value in {"user.name": "W03", "user.email": "w03@localhost", "commit.gpgsign": "false"}.items():
+        git(work, "config", key, value)
+    marker = work / "feature.txt"
+    marker.write_text("base")
+    git(work, "add", "feature.txt")
+    git(work, "commit", "-m", "base")
+    base = git(work, "rev-parse", "HEAD")
+    git(work, "push", str(origin), "HEAD:refs/heads/preview")
+    git(work, "switch", "-c", "agent/task")
+    marker.write_text("tested")
+    git(work, "commit", "-am", "feature")
+    head = git(work, "rev-parse", "HEAD")
+    git(work, "push", str(origin), "HEAD:refs/heads/agent/task")
+    merge = deterministic_merge(origin, base, head)
+    text = git(origin, "cat-file", "-p", merge)
+    assert " +0000\n" in text
+    assert " +0800" not in text
+    assert git(origin, "rev-parse", merge + "^1") == base
+    assert git(origin, "rev-parse", merge + "^2") == head
+
+
+def test_gitea_advance_rebuilds_the_merge_without_a_pull_ref(tmp_path, monkeypatch):
+    """Gitea does not publish refs/pull/N/merge. The same deterministic commit is pushed."""
+    from deploy.agent_service.release import IsolatedRelease
+    from deploy.macci.merge_refresh import deterministic_merge
+
+    origin, work = tmp_path / "origin", tmp_path / "work"
+    origin.mkdir()
+    work.mkdir()
+    git(origin, "init", "--bare")
+    git(work, "init", "-b", "preview")
+    for key, value in {"user.name": "W03", "user.email": "w03@localhost", "commit.gpgsign": "false"}.items():
+        git(work, "config", key, value)
+    marker = work / "feature.txt"
+    marker.write_text("base")
+    git(work, "add", "feature.txt")
+    git(work, "commit", "-m", "base")
+    base = git(work, "rev-parse", "HEAD")
+    git(work, "push", str(origin), "HEAD:refs/heads/preview")
+    git(work, "switch", "-c", "agent/task")
+    marker.write_text("tested")
+    git(work, "commit", "-am", "feature")
+    head = git(work, "rev-parse", "HEAD")
+    git(work, "push", str(origin), f"HEAD:refs/heads/agent/task")
+    merge = deterministic_merge(origin, base, head)
+    tree = git(origin, "rev-parse", merge + "^{tree}")
+    apps = tmp_path / "apps"
+    apps.mkdir()
+    helper = apps / "fixture-git-credential"
+    helper.write_text("#!/bin/sh\nTOKEN_FILE=/srv/apps/fixture-forge.token\nprintf 'username=layho\\n'\n")
+    helper.chmod(0o700)
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("BASE_PROJECT_GIT_CREDENTIAL_HELPER", str(helper))
+    row = {"pr": 4, "head": head, "base": base, "merge": merge, "tree": tree, "task": "task"}
+
+    def api(path):
+        if "/branches/" in path:
+            branch = path.rsplit("/", 1)[1]
+            return {"commit": {"sha": git(origin, "rev-parse", f"refs/heads/{branch}")}}
+        return {"private": True, "full_name": "fixture/w03"}
+
+    forge = SimpleNamespace(
+        api=api, remote=str(origin), repo="fixture/w03",
+        pull=lambda _pr: {"draft": False, "head": {"sha": head, "ref": "agent/task"}},
+        check_pull=lambda pr, branch, expected: pr if (branch, expected) == ("agent/task", head) else None,
+        candidate=lambda _pr: {key: row[key] for key in ("pr", "head", "base", "merge", "tree")},
+    )
+    project = SimpleNamespace(
+        forge=forge, repo="fixture/w03", tick_lock=nullcontext,
+        identity={"project": "fixture", "environment": "preview"},
+        credential_args=lambda: ("-c", "credential.helper=", "-c", "credential.helper=!" + str(helper)),
+    )
+    # credential_args() on the real project also checks the helper file. Use that gate.
+    from deploy.agent_service.project import git_credential_args
+    project.credential_args = lambda: git_credential_args("fixture", "preview")
+    release = IsolatedRelease(project, tmp_path / "delivery.sqlite", lambda *_args: None, lambda *_args: None)
+    release.advance(row, "preview")
+    assert git(origin, "rev-parse", "refs/heads/preview") == merge
+    assert not (origin / "refs" / "pull").exists()
+
+
+def _gitea_release(tmp_path, monkeypatch, *, candidate_for):
+    """Local bare origin and a Gitea release whose candidate comes from candidate_for."""
+    from deploy.agent_service.project import git_credential_args
+    from deploy.macci.merge_refresh import deterministic_merge
+
+    origin, work = tmp_path / "origin", tmp_path / "work"
+    origin.mkdir()
+    work.mkdir()
+    git(origin, "init", "--bare")
+    git(work, "init", "-b", "preview")
+    for key, value in {"user.name": "W03", "user.email": "w03@localhost", "commit.gpgsign": "false"}.items():
+        git(work, "config", key, value)
+    marker = work / "feature.txt"
+    marker.write_text("base")
+    git(work, "add", "feature.txt")
+    git(work, "commit", "-m", "base")
+    base = git(work, "rev-parse", "HEAD")
+    git(work, "push", str(origin), "HEAD:refs/heads/preview")
+    git(work, "switch", "-c", "agent/task")
+    marker.write_text("tested")
+    git(work, "commit", "-am", "feature")
+    head = git(work, "rev-parse", "HEAD")
+    git(work, "push", str(origin), "HEAD:refs/heads/agent/task")
+    merge = deterministic_merge(origin, base, head)
+    tree = git(origin, "rev-parse", merge + "^{tree}")
+    apps = tmp_path / "apps"
+    apps.mkdir()
+    helper = apps / "fixture-git-credential"
+    helper.write_text("#!/bin/sh\nTOKEN_FILE=/srv/apps/fixture-forge.token\nprintf 'username=layho\\n'\n")
+    helper.chmod(0o700)
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("BASE_PROJECT_GIT_CREDENTIAL_HELPER", str(helper))
+    description = f"run=9 job=exact-candidate head={head} base={base} merge={merge} tree={tree}"
+
+    def api(path):
+        if path.endswith("/statuses"):
+            return [{"id": 3, "context": "delivery-ci/exact-candidate", "status": "success",
+                     "description": description}]
+        if "/branches/" in path:
+            branch = path.rsplit("/", 1)[1]
+            return {"commit": {"id": git(origin, "rev-parse", f"refs/heads/{branch}")}}
+        return {"private": True, "full_name": "fixture/w03"}
+
+    calls = []
+
+    def call(endpoint, data=None):
+        calls.append((endpoint, data))
+        if endpoint == "delivery/status":
+            return {"delivery": None}
+        if endpoint == "macci/results":
+            return {"results": []}
+        if endpoint == "execution/checked":
+            return {"jobs": [{"id": 3, "task": "task", "checked_head": head}]}
+        if endpoint == "delivery/report":
+            return {"delivery": {"state": data["state"], "merge": data["merge"]}}
+        raise AssertionError(endpoint)
+
+    row = {"pr": 4, "head": head, "base": base, "merge": merge, "tree": tree, "task": "task"}
+    forge = SimpleNamespace(
+        api=api, remote=str(origin),
+        find=lambda branch: {"number": 4, "draft": False, "head": {"sha": head, "ref": branch}},
+        pull=lambda _pr: {"draft": False, "head": {"sha": head, "ref": "agent/task"}},
+        check_pull=lambda pr, branch, expected: pr if (branch, expected) == ("agent/task", head) else None,
+        candidate=lambda _pr: candidate_for(row),
+    )
+    project = SimpleNamespace(
+        forge=forge, repo="fixture/w03", tick_lock=nullcontext, call=call,
+        identity={"project": "fixture", "environment": "preview"},
+        credential_args=lambda: git_credential_args("fixture", "preview"),
+    )
+    deployed = []
+    observed = {}
+
+    def deploy(branch, sha):
+        deployed.append((branch, sha))
+        observed[branch] = {"healthy": True, "sha": sha}
+
+    release = IsolatedRelease(project, tmp_path / "delivery.sqlite", deploy, observed.get)
+    return release, origin, merge, calls, deployed
+
+
+def test_gitea_release_absorbs_a_success_receipt_without_a_pull_ref(tmp_path, monkeypatch):
+    release, origin, merge, calls, deployed = _gitea_release(
+        tmp_path, monkeypatch, candidate_for=lambda row: {key: row[key] for key in ("pr", "head", "base", "merge", "tree")},
+    )
+    assert release.tick() == {"state": "absorbed", "sha": merge}
+    assert git(origin, "rev-parse", "refs/heads/preview") == merge
+    assert not (origin / "refs" / "pull").exists()
+    assert deployed == []
+    assert [name for name, _data in calls] == ["delivery/status", "macci/results", "execution/checked"]
+    # The receipt is stored by the bridge before the next tick deploys.
+    assert release.tick() == {"state": "preview", "sha": merge}
+    assert deployed == [("preview", merge)]
+
+
+def test_gitea_release_does_not_absorb_a_failed_receipt(tmp_path, monkeypatch):
+    release, origin, _merge, calls, deployed = _gitea_release(
+        tmp_path, monkeypatch, candidate_for=lambda _row: None,
+    )
+    base = git(origin, "rev-parse", "refs/heads/preview")
+    assert release.tick() is None
+    assert git(origin, "rev-parse", "refs/heads/preview") == base
+    assert deployed == []
+    assert "execution/checked" in [name for name, _data in calls]
+
+
+def test_github_release_does_not_read_checked_jobs_without_a_result(tmp_path, monkeypatch):
+    release, origin, _merge, calls, deployed = _gitea_release(
+        tmp_path, monkeypatch, candidate_for=lambda row: {key: row[key] for key in ("pr", "head", "base", "merge", "tree")},
+    )
+    monkeypatch.delenv("APP_FORGE_PROVIDER")
+    base = git(origin, "rev-parse", "refs/heads/preview")
+    assert release.tick() is None
+    assert git(origin, "rev-parse", "refs/heads/preview") == base
+    assert deployed == []
+    assert "execution/checked" not in [name for name, _data in calls]
+
+
+def test_absorbed_preview_still_records_the_checked_delivery():
+    from deploy.agent_service.project import run_delivery_cycle
+
+    class Release:
+        def __init__(self):
+            self.calls = 0
+
+        def tick(self, accept_sha=None):
+            assert accept_sha is None
+            self.calls += 1
+            if self.calls == 1:
+                return {"state": "absorbed", "sha": "a" * 40}
+            return {"state": "preview", "sha": "a" * 40}
+
+    class Bridge:
+        def __init__(self):
+            self.modes = []
+
+        def tick(self, *, admit_only=False):
+            self.modes.append(admit_only)
+            return {"pr": 2} if len(self.modes) == 1 else None
+
+    release, bridge = Release(), Bridge()
+    result = run_delivery_cycle(bridge, release)
+    assert result == {"candidate": {"pr": 2}, "delivery": {"state": "preview", "sha": "a" * 40}}
+    assert bridge.modes == [False, False]
+    assert release.calls == 2
+    waiting = Bridge()
+    blocked = run_delivery_cycle(waiting, SimpleNamespace(tick=lambda accept_sha=None: {"state": "preview", "sha": "b" * 40}))
+    assert waiting.modes == [True]
+    assert blocked["candidate"] == {"pr": 2}
+
+
 def test_published_repair_waits_for_pr_projection_without_repush(tmp_path, monkeypatch):
     from deploy.agent_service import project as module
 
