@@ -948,6 +948,20 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
         # Accepted/closed state is observed after the first projection; rerun
         # the evidence-only timeline so the acceptance stage is not stale.
         delivery = {**feedback_delivery.timeline(feedback, prs), **extra}
+        steps = {row["key"]: row["state"] for row in delivery.get("steps", [])}
+        if steps.get("published") == "complete" or (
+                steps.get("accepted") == "complete" and "published" not in steps):
+            delivery["next_trigger_label"] = "—（已完成）"
+        elif steps.get("accepted") == "complete":
+            delivery["next_trigger_label"] = "等待正式发布"
+        elif steps.get("deployed") == "complete":
+            delivery["next_trigger_label"] = "等待用户验收"
+        elif steps.get("merged") == "complete":
+            delivery["next_trigger_label"] = "等待部署"
+        elif steps.get("tests") == "complete":
+            delivery["next_trigger_label"] = "等待合并"
+        elif steps.get("pr") == "complete":
+            delivery["next_trigger_label"] = "等待 CI"
         if extra.get("issue_url", "") is None:
             issue_url = None
         else:
