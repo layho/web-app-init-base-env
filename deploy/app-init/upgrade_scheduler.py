@@ -116,9 +116,9 @@ def open_upgrades(repo):
 def safe_url(repo, value):
     if not isinstance(value, str):
         return None
-    if upgrade.is_gitea():
-        expected = upgrade.forge_web_root() + "/" + repo + "/pulls/"
-        return value if value.startswith(expected) and re.fullmatch(r"[1-9]\d*", value[len(expected):]) else None
+    gitea = upgrade.forge_web_root() + "/" + repo + "/pulls/"
+    if value.startswith(gitea) and re.fullmatch(r"[1-9]\d*", value[len(gitea):]):
+        return value
     if re.fullmatch(r"https://github\.com/" + re.escape(repo) + r"/pull/[1-9]\d*", value):
         return value
     return None
