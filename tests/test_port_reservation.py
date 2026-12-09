@@ -75,7 +75,7 @@ def test_reserve_refuses_root_user_ownership_mismatch(tmp_path, monkeypatch):
     root = tmp_path / "resources"
     root.mkdir(mode=0o700)
     owner = root.stat().st_uid
-    foreign_uid = owner + 1000
+    foreign_uid = 0 if owner != 0 else owner + 1000
     monkeypatch.setattr(p.os, "getuid", lambda: foreign_uid)
 
     with pytest.raises(p.PortError, match="unsafe reservation directory"):
