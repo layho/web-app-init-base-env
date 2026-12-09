@@ -138,8 +138,13 @@ def write_page_overlay(checkout, sources, *, overlay_dir, sitecustomize):
         if not isinstance(raw, (bytes, bytearray)) or not raw or len(raw) > 1_000_000 or b"\x00" in raw:
             raise ValueError("page overlay")
     checkout = Path(checkout)
-    venv = checkout / ".venv"
-    if checkout.is_symlink() or not checkout.is_dir() or venv.is_symlink() or not venv.is_dir():
+    venv_path = checkout / ".venv"
+    if checkout.is_symlink() or not checkout.is_dir() or not venv_path.is_dir():
+        raise ValueError("page overlay")
+    # Derived checkouts point .venv at a directory inside the same checkout.
+    venv = venv_path.resolve()
+    checkout_root = checkout.resolve()
+    if venv.is_symlink() or (checkout_root != venv and checkout_root not in venv.parents):
         raise ValueError("page overlay")
     overlay_dir = _inside(overlay_dir, venv)
     sitecustomize = _inside(sitecustomize, venv)
