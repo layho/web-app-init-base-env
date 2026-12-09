@@ -61,7 +61,11 @@ def timeline(feedback, prs=None):
                    and row.get("head") == feedback["delivered_sha"]
                    and (not feedback.get("managed_merge")
                         or row.get("merge_state") == "merged"
-                        or row.get("merge_sha") == feedback["managed_merge"])), None)
+                        or row.get("merge_sha") == feedback["managed_merge"]
+                        # A direct Preview delivery leaves the forge PR open;
+                        # the checked merge is already in Preview/Main.
+                        or row.get("delivered_preview") is True
+                        or row.get("published_in_main") is True)), None)
     direct_delivery = False
     if linked is None:
         # Preview is advanced by an exact tested direct push, not by a forge
