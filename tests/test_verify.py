@@ -48,6 +48,23 @@ def test_unknown_check_is_invalid():
     assert result.state == "invalid"
 
 
+def test_observation_noop_is_not_a_pass():
+    snapshot = Snapshot.load()
+    rule = next(item for item in snapshot.rules if item.id == "R-QG-E2E")
+    assert rule.check == "noop" and rule.necessity == "observation"
+    result = run_check(rule)
+    assert result.state == "skip"
+    assert result.executed is False
+    assert "not a pass" in result.detail
+    assert necessary_failures([result], snapshot) == []
+    for item in snapshot.rules:
+        if item.check != "noop":
+            continue
+        observed = run_check(item)
+        assert observed.state == "skip" and observed.executed is False
+        assert necessary_failures([observed], snapshot) == []
+
+
 def test_necessary_failures_blocks_only_required_rules():
     snapshot = Snapshot.load()
     failed_required = RuleResult(rule="R-QG-PS", state="fail", detail="x")
