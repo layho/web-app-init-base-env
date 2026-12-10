@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 import json
+import os
 import subprocess
 from types import SimpleNamespace
 
@@ -152,6 +153,11 @@ def test_published_repair_waits_for_pr_projection_without_repush(tmp_path, monke
     bridge.root = tmp_path
     bridge.forge = forge
     bridge.identity = {"project": "demo", "environment": "preview"}
+    helper = tmp_path / "apps" / "demo-git-credential"
+    helper.parent.mkdir()
+    helper.write_text("#!/bin/sh\nTOKEN_FILE=/srv/apps/demo-forge.token\ncat \"$TOKEN_FILE\"\n")
+    os.chmod(helper, 0o700)
+    monkeypatch.setenv("BASE_PROJECT_GIT_CREDENTIAL_HELPER", str(helper))
 
     def exact_remote(_path, *args):
         if args[:2] == ("init", "--bare"):
