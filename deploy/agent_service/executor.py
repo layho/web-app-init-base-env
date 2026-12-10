@@ -1,12 +1,14 @@
 """Run leased provider turns under a separately provisioned task user."""
 
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from tempfile import TemporaryFile
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
+import pwd
 import subprocess
 import sys
 from threading import Event, Thread
@@ -27,6 +29,121 @@ from .github import read_token
 from .grok import invoke as invoke_grok
 from .project import ancestor, integration_ref, task_branch
 from .store import identifier
+
+
+_FENCE_KEYS = ("id", "generation", "lease")
+
+
+def account_home():
+    """Home directory of this uid.
+
+    Provider homes differ per agent. The spool stays on the account home so a
+    restarted executor or another agent of the same uid can replay one execution.
+    """
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def session_spool(root):
+    """Buffer for session events the service did not accept.
+
+    The directory must be a real child of root, never a symlink.
+    """
+    base = Path(root)
+    if base.is_symlink():
+        raise TurnError("executor spool root is a symlink")
+    directory = base / "session-spool"
+    if directory.is_symlink():
+        raise TurnError("session spool is a symlink")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(directory, 0o700)
+    return directory
+
+
+def executor_session_spool():
+    return session_spool(account_home())
+
+
+@contextmanager
+def _spool_lock(directory):
+    fd = os.open(directory / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _payload_without_fence(payload):
+    return {key: value for key, value in payload.items() if key not in _FENCE_KEYS}
+
+
+def _spool_send(call, fence, event):
+    """Return sent, drop, or retry. A stored fence never overrides the caller."""
+    endpoint = event.get("endpoint") if isinstance(event, dict) else None
+    payload = event.get("payload") if isinstance(event, dict) else None
+    if not isinstance(endpoint, str) or not isinstance(payload, dict):
+        return "drop"
+    try:
+        call(endpoint, {**fence, **_payload_without_fence(payload)})
+    except ServiceUnavailable:
+        return "retry"
+    except RequestError as error:
+        # 409 and 5xx can succeed on a later lease. Other rejections never will.
+        if error.status == 409 or error.status >= 500:
+            return "retry"
+        return "drop"
+    return "sent"
+
+
+def replay_spooled_events(call, fence, directory, execution):
+    """Send spooled events in order. A failed send keeps that event and the rest."""
+    try:
+        lock = _spool_lock(directory)
+        lock.__enter__()
+    except OSError:
+        return False
+    try:
+        pending = take_spooled_events(directory, execution)
+        for index, event in enumerate(pending):
+            if _spool_send(call, fence, event) != "retry":
+                continue
+            for item in pending[index:]:
+                spool_event(directory, execution, item)
+            return False
+        return True
+    finally:
+        lock.__exit__(None, None, None)
+
+
+def spool_new_event(directory, execution, event):
+    """Append one event. Repeating the newest unsent event does not grow the spool."""
+    with _spool_lock(directory):
+        pending = take_spooled_events(directory, execution)
+        if not (pending and pending[-1] == event):
+            pending.append(event)
+        for item in pending:
+            spool_event(directory, execution, item)
+
+
+def remember_session_event(call, fence, directory, execution, endpoint, payload):
+    """Record one session event. An IPC failure is spooled instead of discarded."""
+    event = {"endpoint": endpoint, "payload": _payload_without_fence(payload)}
+    if not replay_spooled_events(call, fence, directory, execution):
+        try:
+            spool_new_event(directory, execution, event)
+        except OSError:
+            pass
+        return False
+    try:
+        call(endpoint, {**fence, **event["payload"]})
+    except ServiceUnavailable:
+        spool_new_event(directory, execution, event)
+        return False
+    except RequestError as error:
+        if error.status == 409 or error.status >= 500:
+            spool_new_event(directory, execution, event)
+        return False
+    return True
 
 
 def ipc_failure_label(error):
@@ -209,10 +326,42 @@ def run_once(socket, token, *, workspace_root, binary, home, codex_home=None, gr
                            run_turn, check_command, guard_fd)
 
 
+def acknowledge_execution(call, fence, directory, execution, *, deferral, checked_head, outcome, workspace):
+    """Confirm defer, checked, or finish. A lost IPC reply does not kill the executor."""
+    for attempt in range(2):
+        try:
+            if deferral:
+                remember_session_event(
+                    call, fence, directory, execution, "sessions/checkpoint",
+                    {"stage": "repair", "summary": "本轮失败进入回派：" + str(deferral)[:400],
+                     "workspace": workspace, "next_action": "requeue for repair",
+                     "external_wait": "", "side_effects": "", "acceptance": ""})
+                deferred = call("defer", {**fence, "reason": deferral})["state"]
+                outcome = "deferred" if deferred == "pending" else deferred
+            elif checked_head:
+                call("checked", {**fence, "head": checked_head})
+            else:
+                call("finish", {**fence, "outcome": outcome})
+            return outcome, True
+        except ServiceUnavailable:
+            if attempt:
+                return outcome, False
+            time.sleep(0.2)
+        except RequestError:
+            if attempt:
+                return outcome, False
+            time.sleep(0.2)
+    return outcome, False
+
+
 def execute_job(call, job, workspace_root, binary, home, vendor, provider_home, provider_proxy,
                 run_turn, check_command, guard_fd):
     fence = {key: job[key] for key in ("id", "generation", "lease")}
-    call("sessions/record", {**fence, "session": job.get("session") or ""})
+    spool = executor_session_spool()
+    replay_spooled_events(call, fence, spool, job["id"])
+    remember_session_event(
+        call, fence, spool, job["id"], "sessions/record",
+        {"session": job.get("session") or ""})
     stopped = Event()
     lost = Event()
     completed = False
@@ -262,12 +411,9 @@ def execute_job(call, job, workspace_root, binary, home, vendor, provider_home, 
                 raise TurnError("integration requires a project regression command")
             integration = integration_context(checkout, job["repair"], check_command, home, guard_fd)
         prompt = task_prompt(job, integration)
-        try:
-            call("sessions/message", {**fence, "role": "system", "kind": "prompt",
-                                      "summary": prompt})
-        except (RequestError, ServiceUnavailable):
-            spool_event(spool_directory, job["id"],
-                        {"role": "system", "kind": "prompt", "summary": prompt})
+        remember_session_event(
+            call, fence, spool, job["id"], "sessions/message",
+            {"role": "system", "kind": "prompt", "summary": prompt})
         turn = run_turn(binary, checkout, home, provider_home, prompt,
                         model=job["model"], effort=job["effort"], session=job["session"],
                         # Requirements can span large UI/back-end changes. Keep one
@@ -275,10 +421,11 @@ def execute_job(call, job, workspace_root, binary, home, vendor, provider_home, 
                         # does not force an unnecessary cross-agent retry.
                         timeout=3600,
                         provider_proxy=provider_proxy, cancelled=lost, on_session=renew_now, **guard_options)
-        call("sessions/checkpoint", {
-            **fence, "stage": "turn_started", "summary": "模型回合完成，进入提交核对",
-            "workspace": str(checkout), "next_action": "run the project regression and commit",
-            "external_wait": "", "side_effects": "workspace changes", "acceptance": ""})
+        remember_session_event(
+            call, fence, spool, job["id"], "sessions/checkpoint",
+            {"stage": "turn_started", "summary": "模型回合完成，进入提交核对",
+             "workspace": str(checkout), "next_action": "run the project regression and commit",
+             "external_wait": "", "side_effects": "workspace changes", "acceptance": ""})
         if lost.is_set():
             raise TurnError("completed turn could not be fenced", turn.session)
         if check_command:
@@ -297,26 +444,13 @@ def execute_job(call, job, workspace_root, binary, home, vendor, provider_home, 
         stopped.set()
         keeper.join()
     outcome = "completed" if completed else "failed"
-    # The exact same fence can safely repeat a terminal acknowledgement.
+    workspace = str(checkout) if "checkout" in locals() else ""
+    # The same execution can repeat a terminal acknowledgement. RequestError must
+    # stay here: escaping it exits the watch loop.
     if not lost.is_set():
-        for attempt in range(2):
-            try:
-                if deferral:
-                    call("sessions/checkpoint", {
-                        **fence, "stage": "repair", "summary": "本轮失败进入回派：" + str(deferral)[:400],
-                        "workspace": str(checkout), "next_action": "requeue for repair",
-                        "external_wait": "", "side_effects": "", "acceptance": ""})
-                    deferred = call("defer", {**fence, "reason": deferral})["state"]
-                    outcome = "deferred" if deferred == "pending" else deferred
-                elif checked_head:
-                    call("checked", {**fence, "head": checked_head})
-                else:
-                    call("finish", {**fence, "outcome": outcome})
-                break
-            except ServiceUnavailable:
-                if attempt:
-                    raise
-                time.sleep(0.2)
+        outcome, _confirmed = acknowledge_execution(
+            call, fence, spool, job["id"], deferral=deferral, checked_head=checked_head,
+            outcome=outcome, workspace=workspace)
     else:
         try:
             call("stop", fence)
@@ -325,6 +459,9 @@ def execute_job(call, job, workspace_root, binary, home, vendor, provider_home, 
             outcome = "unverified"
         else:
             outcome = "stopped"
+    # Do not spool this call. A later attempt would otherwise close the new
+    # session with the previous attempt's outcome. The lease ack above is the
+    # terminal confirmation; this index update is best-effort.
     try:
         call("sessions/finish", {**fence, "outcome": outcome, "summary": "任务终结：" + outcome})
     except (RequestError, ServiceUnavailable):
