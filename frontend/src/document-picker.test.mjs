@@ -9,13 +9,14 @@ const server = await createServer({ server: { middlewareMode: true, hmr: false }
 after(() => server.close())
 const { DocumentPicker, readDocument } = await server.ssrLoadModule('/src/DocumentPicker.tsx')
 
-test('document picker explains PDF and HTML prototypes are read before development', () => {
+test('document picker says the full file is stored and the prompt shares 12KB', () => {
   const html = renderToStaticMarkup(createElement(DocumentPicker, {
     value: [{ name: '架构.pdf', content: 'JVBERg==' }, { name: '原型.html', content: 'PGh0bWw+' }],
     onChange: () => undefined,
   }))
   assert.match(html, /PDF 架构文稿、原型 HTML/)
-  assert.match(html, /先阅读这些文档，再开始开发/)
+  assert.match(html, /全文会保存/)
+  assert.match(html, /共享 12KB/)
   assert.match(html, /架构\.pdf/)
   assert.match(html, /原型\.html/)
   assert.match(html, />PDF</)
@@ -26,7 +27,9 @@ test('requirement form keeps the development document field', () => {
   const source = readFileSync(new URL('./main.tsx', import.meta.url), 'utf8')
   assert.match(source, /name="documents"/)
   assert.match(source, /PDF 架构设计或原型 HTML/)
-  assert.match(source, /Agent 领取后会先阅读这些文档，再开始开发/)
+  assert.match(source, /全文已保存，提取出的文本可以放进提示词/)
+  assert.match(source, /提示词只有共享 12KB 摘录，不是全文/)
+  assert.match(source, /没有可提取的文本层，提示词里没有正文/)
 })
 
 function uploaded(contents, name) {
