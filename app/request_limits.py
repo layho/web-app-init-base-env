@@ -3,10 +3,24 @@ import asyncio
 from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
 
-from .feedback_attachments import MAX_FILES, MAX_TOTAL
+from .feedback_attachments import DOC_MAX_FILES, DOC_MAX_TOTAL, MAX_FILES, MAX_TOTAL
 
 SCREENSHOT_ROUTES = {"/api/v1/feedback", "/api/v1/releases/reject"}
-SCREENSHOT_LIMIT = 4 * ((MAX_TOTAL + 2) // 3) + 4 * MAX_FILES + 64 * 1024
+SCREENSHOT_LIMIT = (4 * ((MAX_TOTAL + 2) // 3) + 4 * MAX_FILES
+                    + 4 * ((DOC_MAX_TOTAL + 2) // 3) + 4 * DOC_MAX_FILES
+                    + 64 * 1024)
+
+
+def upload_route(path):
+    """Feedback create and draft submit carry screenshots and development documents."""
+    if path in SCREENSHOT_ROUTES:
+        return True
+    prefix = "/api/v1/feedback/drafts/"
+    suffix = "/submit"
+    if not (path.startswith(prefix) and path.endswith(suffix)):
+        return False
+    ident = path[len(prefix):-len(suffix)]
+    return ident.isascii() and ident.isdigit() and 1 <= len(ident) <= 18
 JSON_LIMIT = 64 * 1024
 MAX_SCREENSHOT_REQUESTS = 2
 BODY_TIMEOUT_SECONDS = 30
@@ -32,7 +46,7 @@ class RequestBodyLimits:
             await self.app(scope, receive, send)
             return
 
-        upload = path in SCREENSHOT_ROUTES
+        upload = upload_route(path)
         limit = SCREENSHOT_LIMIT if upload else JSON_LIMIT
         ceiling = str(limit).encode("ascii")
         for key, value in scope["headers"]:

@@ -1,237 +1,259 @@
 {
- "app/foundation_version.py": [
-  "result = subprocess.run("
- ],
- "app/github_budget.py": [
-  "process = subprocess.run([*command, \"--include\", path, *fields], capture_output=True, timeout=60,"
- ],
- "app/host_resources.py": [
-  "completed = subprocess.run(argv, check=False, capture_output=True, text=True, timeout=2)"
- ],
- "app/host_service_console.py": [
-  "return subprocess.run([\"/bin/launchctl\", *args], stdin=subprocess.DEVNULL,"
- ],
- "app/main.py": [
-  "entry = subprocess.run(",
-  "raw = subprocess.run("
- ],
- "app/manual_pr_actions.py": [
-  "subprocess.Popen(command + [\"--lock-fd\", str(lock.fileno())],",
-  "subprocess.Popen(command, stdout=out, stderr=out, **spawn_options)",
-  "subprocess.run([\"/bin/launchctl\", \"kickstart\","
- ],
- "app/network_center.py": [
-  "result = subprocess.run(",
-  "result = subprocess.run("
- ],
- "app/operations.py": [
-  "result = subprocess.run(",
-  "subprocess.run("
- ],
- "app/platform_adapter.py": [
-  "completed = subprocess.run("
- ],
- "app/release_acceptance.py": [
-  "result = subprocess.run(",
-  "subprocess.run([\"/bin/chmod\", \"+a\", f\"user:{name} allow read\", str(path)],"
- ],
- "app/verify.py": [
-  "completed = subprocess.run("
- ],
- "deploy/agent_service/codex.py": [
-  "with subprocess.Popen(args, cwd=worktree, env=env, stdin=stdin,"
- ],
- "deploy/agent_service/codex_quota.py": [
-  "with subprocess.Popen([str(binary), \"app-server\"], cwd=home, env=env,"
- ],
- "deploy/agent_service/executor.py": [
-  "result = subprocess.run(command, cwd=checkout, env=env, timeout=600,",
-  "return subprocess.check_output(",
-  "return subprocess.run([\"/usr/bin/git\", \"-c\", \"core.hooksPath=/dev/null\", *args],",
-  "subprocess.run(command, check=True, timeout=600, cwd=checkout, env=env, pass_fds=inherited)"
- ],
- "deploy/agent_service/grok.py": [
-  "with subprocess.Popen([*args, \"--prompt-file\", prompt_file.name], cwd=worktree, env=env,"
- ],
- "deploy/agent_service/install.py": [
-  "completed = subprocess.run(",
-  "completed = subprocess.run(",
-  "listing = subprocess.check_output([\"/bin/ls\", \"-lde\", str(entry)], text=True,",
-  "result = subprocess.run([\"/bin/launchctl\", \"print\", CODEX_JOB], text=True,",
-  "subprocess.run([\"/bin/chmod\", \"+a\", ace, str(directory)], check=True, timeout=10)",
-  "subprocess.run([\"/bin/launchctl\", \"bootout\", domain], timeout=10)",
-  "subprocess.run([\"/usr/bin/codesign\", \"--verify\", \"--strict\", \"-R=anchor apple\", str(resolved)],",
-  "subprocess.run([\"/usr/bin/systemctl\", \"disable\", \"--now\", \"base-agent.service\"], timeout=30)",
-  "subprocess.run(args, check=True, timeout=60)"
- ],
- "deploy/agent_service/macos_executor.py": [
-  "completed = subprocess.run(",
-  "os.execve(binary, argv, {\"HOME\": user.pw_dir, \"PATH\": \"/opt/homebrew/bin:/usr/bin:/bin\", \"LANG\": \"en_US.UTF-8\"})",
-  "return subprocess.run(args, check=check, capture_output=True, text=True, timeout=20)"
- ],
- "deploy/agent_service/macos_ipc_probe.py": [
-  "completed = subprocess.run([\"/bin/ls\", \"-led\", str(path)], check=False, capture_output=True, text=True, timeout=10)",
-  "completed = subprocess.run([\"/usr/bin/id\", \"-G\", name], check=True, capture_output=True, text=True, timeout=10)",
-  "result = subprocess.run(",
-  "result = subprocess.run(",
-  "result = subprocess.run(",
-  "result = subprocess.run([\"/bin/chmod\", \"-N\", str(path)], check=False, capture_output=True, text=True, timeout=10)"
- ],
- "deploy/agent_service/project.py": [
-  "proc = subprocess.run(",
-  "raw = subprocess.check_output([str(adapter), \"observe\", environment], text=True, timeout=20)",
-  "result = subprocess.run([\"/usr/bin/git\", \"-C\", str(checkout), \"merge-base\", \"--is-ancestor\", older, newer],",
-  "return subprocess.check_output(",
-  "subprocess.run([str(adapter), \"deploy\", environment, sha], check=True, timeout=300)"
- ],
- "deploy/agent_service/server.py": [
-  "completed = subprocess.run(",
-  "result = subprocess.run(",
-  "result = subprocess.run("
- ],
- "deploy/app-init/app_init.py": [
-  "access = subprocess.run([\"git\", \"-C\", root, \"ls-remote\", \"origin\", f\"refs/heads/{track}\"],",
-  "active = subprocess.run([\"launchctl\", \"print\", f\"system/{label}\"], capture_output=True)",
-  "if not node or not shutil.which(\"npm\", path=SERVICE_PATH) or subprocess.run([node, \"-e\", node_check]).returncode:",
-  "listing = subprocess.run([sys.executable, str(source), \"list\"],",
-  "response = subprocess.run([*cmd, url], input=json.dumps(data).encode() if data is not None else b\"\",",
-  "result = subprocess.run(command, capture_output=True, text=True, env=github_environment())",
-  "return subprocess.check_output([*command, *args], text=True, **({\"env\": env} if env is not None else {})).strip()",
-  "subprocess.run(",
-  "subprocess.run([\"bash\", manager, \"prepare\"], env=env, check=True)",
-  "subprocess.run([\"bash\", manager, \"verify\"], env=env, check=True)",
-  "subprocess.run([\"brew\", \"install\", \"gh\"], check=True)",
-  "subprocess.run([\"gh\", \"auth\", \"login\", \"--hostname\", \"github.com\",",
-  "subprocess.run([\"sudo\", \"install\", \"-o\", \"root\", \"-g\", \"wheel\", \"-m\", \"644\",",
-  "subprocess.run([\"sudo\", \"launchctl\", \"bootout\", f\"system/{label}\"], check=True)",
-  "subprocess.run([\"sudo\", \"launchctl\", \"bootstrap\", \"system\", plist], check=True)",
-  "subprocess.run([postgres / \"initdb\", \"-D\", cluster, \"-A\", \"trust\", \"-U\", \"app_owner\"], check=True)",
-  "subprocess.run([sys.executable, \"-m\", \"venv\", venv], check=True)",
-  "subprocess.run([sys.executable, str(source), \"register\", \"--repo\", meta[\"repository\"], \"--mode\", \"create\"],",
-  "subprocess.run(command, check=True)",
-  "wait_for(\"\u6570\u636e\u5e93\u542f\u52a8\", lambda: subprocess.run("
- ],
- "deploy/app-init/credentials.py": [
-  "result = subprocess.run(item[\"restart_command\"].split(), capture_output=True,"
- ],
- "deploy/app-init/install-upgrade-scheduler.py": [
-  "probe = subprocess.run([\"launchctl\",\"print\",domain+\"/\"+scheduler.LABEL],capture_output=True,timeout=15)",
-  "subprocess.run(args, check=True, timeout=120)"
- ],
- "deploy/app-init/maintenance.py": [
-  "bootstrapped = subprocess.run([\"/bin/launchctl\", \"bootstrap\", \"system\", str(target)],",
-  "result = subprocess.run([\"/bin/launchctl\", \"kickstart\", \"-k\", f\"{domain}/{label}\"],",
-  "result = subprocess.run([\"/bin/launchctl\", \"print\", f\"{domain}/{label}\"],",
-  "subprocess.run([\"/bin/launchctl\", \"kickstart\", f\"system/{SERVICE_LABEL}\"],"
- ],
- "deploy/app-init/upgrade_plan.py": [
-  "check = subprocess.run([\"bash\", \"-n\"], input=result, capture_output=True, timeout=10)",
-  "proc = subprocess.run([\"git\", \"merge-file\", \"-p\", *map(str, paths)],",
-  "return subprocess.check_output([\"git\", \"-C\", str(root), *args], timeout=30)"
- ],
- "deploy/app-init/upgrade_pr.py": [
-  "proc = subprocess.run(args, input=data, capture_output=True, timeout=timeout,"
- ],
- "deploy/app-init/upgrade_runtime_auto.py": [
-  "subprocess.run([\"git\", *upgrade.github_git_config(), \"clone\", \"--quiet\", \"--single-branch\",",
-  "subprocess.run([sys.executable, \"-B\", str(installer),"
- ],
- "deploy/app-init/upgrade_scheduler.py": [
-  "update_result = subprocess.run([sys.executable, \"-B\", str(updater)],"
- ],
- "deploy/hostops/diagnostics.py": [
-  "result = subprocess.run("
- ],
- "deploy/hostops/install.py": [
-  "return subprocess.run([\"/bin/launchctl\",*args],stdin=subprocess.DEVNULL,",
-  "return subprocess.run([*spec[\"ProgramArguments\"],\"--once\"],env=env,"
- ],
- "deploy/hostops/preview_observer.py": [
-  "cwd = subprocess.check_output(",
-  "job = subprocess.check_output(",
-  "listener = subprocess.check_output(",
-  "listening = subprocess.check_output(",
-  "os.execve(\"/bin/bash\", [\"/bin/bash\", str(root / \"deploy/macmini/manage.sh\"), \"serve\"],",
-  "raw = subprocess.check_output(",
-  "response = subprocess.check_output("
- ],
- "deploy/hostops/preview_preflight.py": [
-  "process = subprocess.run(",
-  "result = subprocess.run("
- ],
- "deploy/hostops/preview_transaction.py": [
-  "result = subprocess.run(",
-  "result = subprocess.run("
- ],
- "deploy/hostops/service_recovery.py": [
-  "result=subprocess.run([\"/bin/launchctl\",\"kickstart\",target],"
- ],
- "deploy/macci/install-application-main.py": [
-  "results = [subprocess.check_output(",
-  "subprocess.run([\"/bin/launchctl\", \"bootstrap\", domain, str(PLIST)], check=True)",
-  "subprocess.run([\"/bin/launchctl\", \"print\", domain], check=True,",
-  "subprocess.run([\"/usr/bin/plutil\", \"-lint\", str(PLIST)], check=True)",
-  "subprocess.run([sys.executable, \"-B\", \"-m\", \"unittest\", \"-v\","
- ],
- "deploy/macci/isolated_build.py": [
-  "def _reap_process_tree(proc: subprocess.Popen) -> bool:",
-  "os.execve(\"/bin/sh\", [\"sh\", \"/work/candidate.sh\"], clean)",
-  "proc = subprocess.Popen(",
-  "proc = subprocess.Popen(",
-  "proc = subprocess.Popen(",
-  "shell = subprocess.run("
- ],
- "deploy/macci/merge_preview.py": [
-  "proc = subprocess.Popen("
- ],
- "deploy/macci/merge_refresh.py": [
-  "parents = subprocess.check_output(",
-  "sha = subprocess.check_output(",
-  "tree = subprocess.check_output(",
-  "when = subprocess.check_output("
- ],
- "deploy/macci/runner.py": [
-  "endpoint = os.getenv('DOCKER_HOST') or subprocess.check_output(",
-  "parents = subprocess.check_output(",
-  "proc = subprocess.Popen(args, start_new_session=True, **popen_kwargs)",
-  "proc = subprocess.Popen(args, stdout=log, stderr=log, start_new_session=own_session, **kwargs)",
-  "subprocess.run(['docker', 'info', '--format', '{{.ServerVersion}}'], check=True, timeout=30)",
-  "subprocess.run(['git', '-C', str(gitdir), 'archive', '--format=tar', merge], stdout=out, check=True, timeout=120)",
-  "subprocess.run(docker + cmd, stdout=log, stderr=log, timeout=30, env=docker_env)",
-  "tips = subprocess.check_output(",
-  "tips = subprocess.check_output("
- ],
- "deploy/macci/upgrade-runtime.py": [
-  "return subprocess.check_output("
- ],
- "deploy/macmini/acceptance.py": [
-  "password_hash = subprocess.check_output(",
-  "return subprocess.check_output([\"git\", \"-C\", repo, *args], text=True).strip()",
-  "return subprocess.check_output([\"git\", \"-c\", \"http.proxy=\" + proxy, \"-c\", \"http.version=HTTP/1.1\",",
-  "return subprocess.run(args, check=True, **kwargs)",
-  "state = subprocess.run([\"launchctl\", \"print\", f\"{domain}/{label}\"], capture_output=True, text=True)",
-  "subprocess.run([\"launchctl\", \"bootout\", f\"{domain}/{prefix}.{role}\"], stdout=log, stderr=log)",
-  "subprocess.run([*pgctl, \"-m\", \"fast\", \"-w\", \"stop\"], stdout=log, stderr=log)"
- ],
- "deploy/macmini/release.py": [
-  "info = subprocess.check_output([\"/bin/launchctl\", \"print\", domain], text=True)",
-  "proxy = subprocess.run([\"git\", \"-C\", production, \"config\", \"--local\", \"--get\", \"http.proxy\"],",
-  "result = subprocess.check_output(",
-  "result = subprocess.check_output([\"gh\", *args], text=True, env=github_environment())"
- ],
- "scripts/activate_gitea.py": [
-  "result = subprocess.run(argv, input=data, capture_output=True, timeout=30,",
-  "return subprocess.run(argv, cwd=cwd, env={\"PATH\": \"/usr/bin:/bin:/usr/sbin:/sbin\",",
-  "subprocess.run((\"/bin/cp\", \"-p\", str(destination), str(staged)), check=True, timeout=10)"
- ],
- "scripts/forge_switch.py": [
-  "completed = subprocess.run("
- ],
- "scripts/recover_context.py": [
-  "return subprocess.check_output("
- ],
- "scripts/sync_development_tasks.py": [
-  "subprocess.Popen([sys.executable, \"-m\", \"scripts.sync_development_tasks\", \"--active\", str(fd)],",
-  "subprocess.Popen([sys.executable, \"-m\", \"scripts.sync_development_tasks\", \"--force\" if full else \"--now\"],"
- ]
+  "app/foundation_version.py": [
+    "result = subprocess.run("
+  ],
+  "app/github_budget.py": [
+    "process = subprocess.run([*command, \"--include\", path, *fields], capture_output=True, timeout=60,"
+  ],
+  "app/host_resources.py": [
+    "completed = subprocess.run(argv, check=False, capture_output=True, text=True, timeout=2)"
+  ],
+  "app/host_service_console.py": [
+    "return subprocess.run([\"/bin/launchctl\", *args], stdin=subprocess.DEVNULL,"
+  ],
+  "app/main.py": [
+    "entry = subprocess.run(",
+    "raw = subprocess.run("
+  ],
+  "app/manual_pr_actions.py": [
+    "subprocess.Popen(command + [\"--lock-fd\", str(lock.fileno())],",
+    "subprocess.Popen(command, stdout=out, stderr=out, **spawn_options)",
+    "subprocess.run([\"/bin/launchctl\", \"kickstart\","
+  ],
+  "app/network_center.py": [
+    "result = subprocess.run(",
+    "result = subprocess.run("
+  ],
+  "app/operations.py": [
+    "result = subprocess.run(",
+    "subprocess.run("
+  ],
+  "app/platform_adapter.py": [
+    "completed = subprocess.run("
+  ],
+  "app/release_acceptance.py": [
+    "result = subprocess.run(",
+    "subprocess.run([\"/bin/chmod\", \"+a\", f\"user:{name} allow read\", str(path)],"
+  ],
+  "app/verify.py": [
+    "completed = subprocess.run("
+  ],
+  "deploy/agent_service/codex.py": [
+    "with subprocess.Popen(args, cwd=worktree, env=env, stdin=stdin,"
+  ],
+  "deploy/agent_service/codex_quota.py": [
+    "with subprocess.Popen([str(binary), \"app-server\"], cwd=home, env=env,"
+  ],
+  "deploy/agent_service/executor.py": [
+    "result = subprocess.run(command, cwd=checkout, env=env, timeout=600,",
+    "return subprocess.check_output(",
+    "return subprocess.run([\"/usr/bin/git\", \"-c\", \"core.hooksPath=/dev/null\", \"-c\", \"safe.directory=\" + str(checkout), *args],",
+    "subprocess.run(command, check=True, timeout=600, cwd=checkout, env=env, pass_fds=inherited)"
+  ],
+  "deploy/agent_service/executors.py": [
+    "os.execve(binary, argv, env)",
+    "result = subprocess.run([\"/bin/launchctl\", \"bootstrap\", \"system\", str(unit)],",
+    "return subprocess.check_output(",
+    "subprocess.run([\"/bin/launchctl\", \"bootout\", \"system/\" + spec[\"label\"]],"
+  ],
+  "deploy/agent_service/grok.py": [
+    "with subprocess.Popen([*args, \"--prompt-file\", prompt_file.name], cwd=worktree, env=env,"
+  ],
+  "deploy/agent_service/install.py": [
+    "completed = subprocess.run(",
+    "completed = subprocess.run(",
+    "listing = subprocess.check_output([\"/bin/ls\", \"-lde\", str(entry)], text=True,",
+    "result = subprocess.run([\"/bin/launchctl\", \"print\", CODEX_JOB], text=True,",
+    "subprocess.run([\"/bin/chmod\", \"+a\", ace, str(directory)], check=True, timeout=10)",
+    "subprocess.run([\"/bin/launchctl\", \"bootout\", domain], timeout=10)",
+    "subprocess.run([\"/usr/bin/codesign\", \"--verify\", \"--strict\", \"-R=anchor apple\", str(resolved)],",
+    "subprocess.run([\"/usr/bin/systemctl\", \"disable\", \"--now\", \"base-agent.service\"], timeout=30)",
+    "subprocess.run(args, check=True, timeout=60)"
+  ],
+  "deploy/agent_service/macos_executor.py": [
+    "completed = subprocess.run(",
+    "os.execve(binary, argv, {\"HOME\": user.pw_dir, \"PATH\": \"/opt/homebrew/bin:/usr/bin:/bin\", \"LANG\": \"en_US.UTF-8\"})",
+    "return subprocess.run(args, check=check, capture_output=True, text=True, timeout=20)"
+  ],
+  "deploy/agent_service/macos_ipc_probe.py": [
+    "completed = subprocess.run([\"/bin/ls\", \"-led\", str(path)], check=False, capture_output=True, text=True, timeout=10)",
+    "completed = subprocess.run([\"/usr/bin/id\", \"-G\", name], check=True, capture_output=True, text=True, timeout=10)",
+    "result = subprocess.run(",
+    "result = subprocess.run(",
+    "result = subprocess.run(",
+    "result = subprocess.run([\"/bin/chmod\", \"-N\", str(path)], check=False, capture_output=True, text=True, timeout=10)"
+  ],
+  "deploy/agent_service/project.py": [
+    "proc = subprocess.run(",
+    "raw = subprocess.check_output([str(adapter), \"observe\", environment], text=True, timeout=20)",
+    "result = subprocess.run([\"/usr/bin/git\", \"-C\", str(checkout), \"-c\", \"safe.directory=\" + str(checkout), \"merge-base\", \"--is-ancestor\", older, newer],",
+    "return subprocess.check_output(",
+    "return subprocess.check_output(",
+    "subprocess.run([str(adapter), \"deploy\", environment, sha], check=True, timeout=300)"
+  ],
+  "deploy/agent_service/release_upgrade.py": [
+    "completed = subprocess.run(args, check=False, text=True, capture_output=True, timeout=timeout)"
+  ],
+  "deploy/agent_service/server.py": [
+    "completed = subprocess.run(",
+    "result = subprocess.run(",
+    "result = subprocess.run("
+  ],
+  "deploy/app-init/app_automation_install.py": [
+    "boot = subprocess.run([\"launchctl\", \"bootstrap\", \"system\", str(path)],",
+    "result = subprocess.run(command, text=True, capture_output=True)",
+    "subprocess.run([\"chmod\", \"+a\", \"user:_basecodex allow list,add_file,search,delete,\"",
+    "subprocess.run([\"chmod\", \"+a\", \"user:_basepreview allow list,add_file,search,delete,\"",
+    "subprocess.run([\"launchctl\", \"bootout\", \"system/\" + label],",
+    "subprocess.run([\"launchctl\", \"kickstart\", \"-k\", \"system/\" + label], check=True)"
+  ],
+  "deploy/app-init/app_coordinator.py": [
+    "return subprocess.run([\"git\", *args], cwd=cwd, text=True, capture_output=True,"
+  ],
+  "deploy/app-init/app_init.py": [
+    "access = subprocess.run([\"git\", \"-C\", root, \"ls-remote\", \"origin\", f\"refs/heads/{track}\"],",
+    "active = subprocess.run([\"launchctl\", \"print\", f\"system/{label}\"], capture_output=True)",
+    "answer = subprocess.run([\"/usr/bin/dig\", \"+short\", \"@1.1.1.1\", host],",
+    "if not node or not shutil.which(\"npm\", path=SERVICE_PATH) or subprocess.run([node, \"-e\", node_check]).returncode:",
+    "listing = subprocess.run([sys.executable, str(source), \"list\"],",
+    "response = subprocess.run([*cmd, url], input=json.dumps(data).encode() if data is not None else b\"\",",
+    "result = subprocess.run(command, capture_output=True, text=True, env=github_environment())",
+    "return subprocess.check_output([*command, *args], text=True, **({\"env\": env} if env is not None else {})).strip()",
+    "return subprocess.run([\"/usr/bin/sudo\", \"-S\", \"-p\", \"\", *args],",
+    "return subprocess.run([\"/usr/bin/sudo\", \"-n\", *args], text=True,",
+    "return subprocess.run([\"sudo\", *args], check=False)",
+    "subprocess.run(",
+    "subprocess.run([\"bash\", manager, \"prepare\"], env=env, check=True)",
+    "subprocess.run([\"bash\", manager, \"verify\"], env=env, check=True)",
+    "subprocess.run([\"brew\", \"install\", \"gh\"], check=True)",
+    "subprocess.run([\"gh\", \"auth\", \"login\", \"--hostname\", \"github.com\",",
+    "subprocess.run([postgres / \"initdb\", \"-D\", cluster, \"-A\", \"trust\", \"-U\", \"app_owner\"], check=True)",
+    "subprocess.run([sys.executable, \"-m\", \"venv\", venv], check=True)",
+    "subprocess.run([sys.executable, str(source), \"register\", \"--repo\", meta[\"repository\"], \"--mode\", \"create\"],",
+    "subprocess.run(command, check=True)",
+    "wait_for(\"\u6570\u636e\u5e93\u542f\u52a8\", lambda: subprocess.run("
+  ],
+  "deploy/app-init/credentials.py": [
+    "result = subprocess.run(item[\"restart_command\"].split(), capture_output=True,"
+  ],
+  "deploy/app-init/install-upgrade-scheduler.py": [
+    "probe = subprocess.run([\"launchctl\",\"print\",domain+\"/\"+scheduler.LABEL],capture_output=True,timeout=15)",
+    "subprocess.run(args, check=True, timeout=120, env=env)"
+  ],
+  "deploy/app-init/maintenance.py": [
+    "bootstrapped = subprocess.run([\"/bin/launchctl\", \"bootstrap\", \"system\", str(target)],",
+    "result = subprocess.run([\"/bin/launchctl\", \"kickstart\", \"-k\", f\"{domain}/{label}\"],",
+    "result = subprocess.run([\"/bin/launchctl\", \"print\", f\"{domain}/{label}\"],",
+    "subprocess.run([\"/bin/launchctl\", \"kickstart\", f\"system/{SERVICE_LABEL}\"],"
+  ],
+  "deploy/app-init/upgrade_plan.py": [
+    "check = subprocess.run([\"bash\", \"-n\"], input=result, capture_output=True, timeout=10)",
+    "proc = subprocess.run([\"git\", \"merge-file\", \"-p\", *map(str, paths)],",
+    "return subprocess.check_output([\"git\", \"-C\", str(root), *args], timeout=30)"
+  ],
+  "deploy/app-init/upgrade_pr.py": [
+    "proc = subprocess.run(args, input=data, capture_output=True, timeout=timeout,"
+  ],
+  "deploy/app-init/upgrade_runtime_auto.py": [
+    "subprocess.run([\"git\", *upgrade.git_network_config(), \"clone\", \"--quiet\", \"--single-branch\",",
+    "subprocess.run([sys.executable, \"-B\", str(installer),"
+  ],
+  "deploy/app-init/upgrade_scheduler.py": [
+    "update_result = subprocess.run([sys.executable, \"-B\", str(updater)],"
+  ],
+  "deploy/hostops/diagnostics.py": [
+    "result = subprocess.run("
+  ],
+  "deploy/hostops/install.py": [
+    "return subprocess.run([\"/bin/launchctl\",*args],stdin=subprocess.DEVNULL,",
+    "return subprocess.run([*spec[\"ProgramArguments\"],\"--once\"],env=env,"
+  ],
+  "deploy/hostops/preview_observer.py": [
+    "cwd = subprocess.check_output(",
+    "job = subprocess.check_output(",
+    "listener = subprocess.check_output(",
+    "listening = subprocess.check_output(",
+    "os.execve(\"/bin/bash\", [\"/bin/bash\", str(root / \"deploy/macmini/manage.sh\"), \"serve\"],",
+    "raw = subprocess.check_output(",
+    "response = subprocess.check_output("
+  ],
+  "deploy/hostops/preview_preflight.py": [
+    "process = subprocess.run(",
+    "result = subprocess.run("
+  ],
+  "deploy/hostops/preview_transaction.py": [
+    "result = subprocess.run(",
+    "result = subprocess.run("
+  ],
+  "deploy/hostops/service_recovery.py": [
+    "result=subprocess.run([\"/bin/launchctl\",\"kickstart\",target],"
+  ],
+  "deploy/macci/install-application-main.py": [
+    "results = [subprocess.check_output(",
+    "subprocess.run([\"/bin/launchctl\", \"bootstrap\", domain, str(PLIST)], check=True)",
+    "subprocess.run([\"/bin/launchctl\", \"print\", domain], check=True,",
+    "subprocess.run([\"/usr/bin/plutil\", \"-lint\", str(PLIST)], check=True)",
+    "subprocess.run([sys.executable, \"-B\", \"-m\", \"unittest\", \"-v\","
+  ],
+  "deploy/macci/isolated_build.py": [
+    "def _reap_process_tree(proc: subprocess.Popen) -> bool:",
+    "os.execve(\"/bin/sh\", [\"sh\", \"/work/candidate.sh\"], clean)",
+    "proc = subprocess.Popen(",
+    "proc = subprocess.Popen(",
+    "proc = subprocess.Popen(",
+    "shell = subprocess.run("
+  ],
+  "deploy/macci/merge_preview.py": [
+    "proc = subprocess.Popen("
+  ],
+  "deploy/macci/merge_refresh.py": [
+    "parents = subprocess.check_output(",
+    "sha = subprocess.check_output(",
+    "tree = subprocess.check_output(",
+    "when = subprocess.check_output("
+  ],
+  "deploy/macci/runner.py": [
+    "endpoint = os.getenv('DOCKER_HOST') or subprocess.check_output(",
+    "parents = subprocess.check_output(",
+    "proc = subprocess.Popen(args, start_new_session=True, **popen_kwargs)",
+    "proc = subprocess.Popen(args, stdout=log, stderr=log, start_new_session=own_session, **kwargs)",
+    "subprocess.run(['docker', 'info', '--format', '{{.ServerVersion}}'], check=True, timeout=30)",
+    "subprocess.run(['git', '-C', str(gitdir), 'archive', '--format=tar', merge], stdout=out, check=True, timeout=120)",
+    "subprocess.run(docker + cmd, stdout=log, stderr=log, timeout=30, env=docker_env)",
+    "tips = subprocess.check_output(",
+    "tips = subprocess.check_output("
+  ],
+  "deploy/macci/upgrade-runtime.py": [
+    "return subprocess.check_output("
+  ],
+  "deploy/macmini/acceptance.py": [
+    "password_hash = subprocess.check_output(",
+    "return subprocess.check_output([\"git\", \"-C\", repo, *args], text=True).strip()",
+    "return subprocess.check_output([\"git\", \"-c\", \"http.proxy=\" + proxy, \"-c\", \"http.version=HTTP/1.1\",",
+    "return subprocess.run(args, check=True, **kwargs)",
+    "state = subprocess.run([\"launchctl\", \"print\", f\"{domain}/{label}\"], capture_output=True, text=True)",
+    "subprocess.run([\"launchctl\", \"bootout\", f\"{domain}/{prefix}.{role}\"], stdout=log, stderr=log)",
+    "subprocess.run([*pgctl, \"-m\", \"fast\", \"-w\", \"stop\"], stdout=log, stderr=log)"
+  ],
+  "deploy/macmini/release.py": [
+    "info = subprocess.check_output([\"/bin/launchctl\", \"print\", domain], text=True)",
+    "proxy = subprocess.run([\"git\", \"-C\", production, \"config\", \"--local\", \"--get\", \"http.proxy\"],",
+    "result = subprocess.check_output(",
+    "result = subprocess.check_output([\"gh\", *args], text=True, env=github_environment())"
+  ],
+  "scripts/activate_gitea.py": [
+    "result = subprocess.run(argv, input=data, capture_output=True, timeout=30,",
+    "return subprocess.run(argv, cwd=cwd, env={\"PATH\": \"/usr/bin:/bin:/usr/sbin:/sbin\",",
+    "subprocess.run((\"/bin/cp\", \"-p\", str(destination), str(staged)), check=True, timeout=10)"
+  ],
+  "scripts/forge_switch.py": [
+    "completed = subprocess.run("
+  ],
+  "scripts/recover_context.py": [
+    "return subprocess.check_output("
+  ],
+  "scripts/sync_development_tasks.py": [
+    "subprocess.Popen([sys.executable, \"-m\", \"scripts.sync_development_tasks\", \"--active\", str(fd)],",
+    "subprocess.Popen([sys.executable, \"-m\", \"scripts.sync_development_tasks\", \"--force\" if full else \"--now\"],"
+  ]
 }

@@ -24,19 +24,44 @@ import ownership_preflight
 FOUNDATION = "layho/web-app-init-base-env"
 
 
-def _source_url():
+def forge_settings():
+    """Provider/base URL; GitHub remains the default for historical installs."""
+    provider = os.getenv("APP_FORGE_PROVIDER", "").strip().lower()
+    base = os.getenv("APP_FORGE_BASE_URL", "https://api.github.com").strip().rstrip("/")
+    if provider not in {"github", "gitea"}:
+        provider = "gitea" if "gitea" in base.lower() else "github"
+    return provider, base
+
+
+def is_gitea():
+    return forge_settings()[0] == "gitea"
+
+
+def forge_web_root():
+    _, base = forge_settings()
+    return base[:-len("/api/v1")] if base.endswith("/api/v1") else base
+
+
+def source_url():
     """Foundation git URL on the configured trusted forge (GitHub default)."""
+    if is_gitea():
+        return forge_web_root() + "/" + FOUNDATION + ".git"
     try:
-        import sys as _sys
-        if str(_sys.path[0]) not in ("", "."):
-            pass
         from app.forge_provider import git_remote_url
         return git_remote_url(FOUNDATION)
     except Exception:
         return "https://github.com/" + FOUNDATION + ".git"
 
 
-SOURCE_URL = _source_url()
+def app_git_url(repository):
+    if not REPO.fullmatch(repository):
+        raise ValueError("Invalid downstream repository")
+    if is_gitea():
+        return forge_web_root() + "/" + repository + ".git"
+    return "git@github.com:" + repository + ".git"
+
+
+SOURCE_URL = source_url()
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
 DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z")
@@ -78,10 +103,26 @@ def github_git_env(env=None):
     return result
 
 
+def git_network_config():
+    if is_gitea():
+        return ["-c", "http.proxy=", "-c", "http.version=HTTP/1.1"]
+    return github_git_config()
+
+
+def git_network_env(env=None):
+    if not is_gitea():
+        return github_git_env(env)
+    result = dict(os.environ if env is None else env)
+    result.update(NO_PROXY="", no_proxy="", GIT_TERMINAL_PROMPT="0")
+    result.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.extraHeader",
+                  GIT_CONFIG_VALUE_0="Authorization: token " + read_token())
+    return result
+
+
 def git(root, *args, data=None, env=None):
     network = args[0] in {"clone", "fetch", "ls-remote", "push"}
-    return run(["git", "-c", "core.hooksPath=/dev/null", *(github_git_config() if network else []),
-                "-C", str(root), *args], data=data, env=github_git_env(env) if network else env)
+    return run(["git", "-c", "core.hooksPath=/dev/null", *(git_network_config() if network else []),
+                "-C", str(root), *args], data=data, env=git_network_env(env) if network else env)
 
 
 def line(root, *args):
@@ -89,8 +130,8 @@ def line(root, *args):
 
 
 def remote_ref(url, ref):
-    output = run(["git", *github_git_config(), "ls-remote", "--refs", url, ref],
-                 env=github_git_env()).decode().splitlines()
+    output = run(["git", *git_network_config(), "ls-remote", "--refs", url, ref],
+                 env=git_network_env()).decode().splitlines()
     if not output:
         return None
     if len(output) != 1:
@@ -309,8 +350,13 @@ def legacy_check(app, app_sha, old_generated, repository, params):
 
 
 def create_commit(app, app_sha, decisions, meta, target):
-    if any(d.action not in ("add", "replace", "merge") or d.result is None for d in decisions):
-        raise ValueError("Unresolved plan; refusing to create commit")
+    for d in decisions:
+        if d.action == "keep":
+            if d.result is not None:
+                raise ValueError("Unresolved plan; refusing to create commit")
+            continue
+        if d.action not in ("add", "replace", "merge") or d.result is None:
+            raise ValueError("Unresolved plan; refusing to create commit")
     for d in decisions:
         if planner.app_owned(d.path) and not (d.path in planner.MODULE_SEEDS and d.action == "add" and d.local is None and not git(app, "ls-tree", app_sha, "--", d.path)):
             raise ValueError("Refusing to overwrite application-owned module: " + d.path)
@@ -318,7 +364,7 @@ def create_commit(app, app_sha, decisions, meta, target):
     with TemporaryDirectory(prefix="base-upgrade-index-") as tmp:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
         git(app, "read-tree", app_sha, env=env)
-        files = {d.path: d.result for d in decisions}
+        files = {d.path: d.result for d in decisions if d.action != "keep"}
         updated = dict(meta, foundation=target)
         files[".app-init.json"] = (json.dumps(updated, ensure_ascii=False, indent=2) + "\n").encode()
         for path, content in files.items():
@@ -363,8 +409,16 @@ def shared_token_path():
     return path
 
 
+def token_path():
+    if is_gitea():
+        configured = os.getenv("APP_FORGE_TOKEN_FILE", "").strip()
+        if configured:
+            return Path(configured)
+    return shared_token_path() or TOKEN_FILE
+
+
 def read_token():
-    fd = os.open(shared_token_path() or TOKEN_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    fd = os.open(token_path(), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "r", encoding="ascii") as f:
         info = os.fstat(f.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
@@ -382,10 +436,7 @@ def github(path, *, query=None, payload=None, token=None):
     token = read_token() if token is None else token
     if not valid_token(token):
         raise ValueError("Invalid scheduler token")
-    provider = os.getenv("APP_FORGE_PROVIDER", "").strip().lower()
-    base = os.getenv("APP_FORGE_BASE_URL", "https://api.github.com").strip().rstrip("/")
-    if provider not in {"github", "gitea"}:
-        provider = "gitea" if "gitea" in base.lower() else "github"
+    provider, base = forge_settings()
     url = base + path
     if query:
         url += "?" + urlencode(query)
@@ -404,7 +455,8 @@ def github(path, *, query=None, payload=None, token=None):
 
 
 def github_open(outbound, opener, *, critical=False):
-    outbound.set_proxy(urlsplit(github_proxy()).netloc, "http")
+    if not is_gitea():
+        outbound.set_proxy(urlsplit(github_proxy()).netloc, "http")
     outbound.add_unredirected_header("Host", urlsplit(outbound.full_url).netloc)
     if os.getenv("BASE_GITHUB_BUDGET_ENABLED") != "true":
         return opener(outbound)
@@ -490,12 +542,17 @@ def reuse_or_publish(app, repository, app_url, app_sha, target, commit, report):
         git(app, "push", app_url, commit + ":" + full_ref)
     body = ("Foundation upgrade from verified official main. Draft only; requires app review and regression.\n\n"
             + json.dumps(report, ensure_ascii=False, indent=2))
+    # Gitea encodes draft state in the WIP title and uses /pulls/ URLs.
+    title = "chore: upgrade foundation v" + target["version"]
+    if is_gitea():
+        title = "WIP: " + title
     result = github("/repos/" + repository + "/pulls", payload={
-        "title": "chore: upgrade foundation v" + target["version"],
-        "head": branch, "base": "main", "draft": True, "body": body,
+        "title": title, "head": branch, "base": "main", "draft": True, "body": body,
     })
     url = result["html_url"]
-    if not re.fullmatch(r"https://github\.com/" + re.escape(repository) + r"/pull/[1-9]\d*", url):
+    expected = forge_web_root() + "/" + repository + ("/pulls/" if is_gitea() else "/pull/")
+    if not (isinstance(url, str) and url.startswith(expected)
+            and re.fullmatch(r"[1-9]\d*", url[len(expected):])):
         raise ValueError("Invalid created PR URL")
     return {"state": "draft_created", "url": url}
 
@@ -563,15 +620,7 @@ def coordinate(repository, legacy_base=None, create_pr=False, *, expected_target
     approved against; every other review decision still blocks the plan."""
     if not REPO.fullmatch(repository) or repository.lower() == FOUNDATION.lower():
         raise ValueError("Invalid downstream repository")
-    provider = os.getenv("APP_FORGE_PROVIDER", "").strip().lower()
-    base = os.getenv("APP_FORGE_BASE_URL", "https://api.github.com").strip().rstrip("/")
-    if provider not in {"github", "gitea"}:
-        provider = "gitea" if "gitea" in base.lower() else "github"
-    if provider == "gitea":
-        root = base[:-len("/api/v1")] if base.endswith("/api/v1") else base
-        app_url = f"{root}/{repository}.git"
-    else:
-        app_url = "git@github.com:" + repository + ".git"
+    app_url = app_git_url(repository)
     with TemporaryDirectory(prefix="foundation-upgrade-") as tmp:
         folder = Path(tmp)
         source, app = folder / "foundation", folder / "app"

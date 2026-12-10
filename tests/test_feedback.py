@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
-from app import feedback_progress
+from app import feedback_progress, feedback_queue
 from app.db import Base, get_db
 from app.main import app
 from app.auth import hash_password
@@ -26,6 +26,9 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setenv("APP_PUBLIC_ORIGIN","https://app.example.com")
     monkeypatch.setenv("APP_COOKIE_SECURE","true")
     monkeypatch.delenv("APP_API_TOKEN",raising=False)
+    # A generated-app TestClient resolves its own signed repository; tests that
+    # exercise the default unconfigured path must start detached from it.
+    monkeypatch.setattr(feedback_queue.pr_tracking, "target", lambda: None)
     with TestClient(app,base_url="https://app.example.com") as c:
         yield c
     app.dependency_overrides.clear()
@@ -244,6 +247,47 @@ def test_feedback_worker_retries_and_reuses_existing_issue(client, monkeypatch):
     assert calls == ["GET", "POST", "GET", "GET"]
 
 
+def test_closed_issue_does_not_hide_a_failed_delivery_chain(client, monkeypatch):
+    """Issue close is not acceptance, and a failed test stays on the list."""
+    from app import pr_tracking, release_acceptance
+    from app.models import UserFeedback, utcnow
+
+    sha = "a" * 40
+    with sync_feedback.SessionLocal() as db:
+        row = UserFeedback(category="suggestion", message="链路状态应反映失败测试", status="synced",
+                           github_issue_number=167, synced_at=utcnow())
+        db.add(row)
+        db.commit()
+        feedback_id = row.id
+    feedback_progress.save_cache({
+        "167": {"feedback_id": feedback_id, "checked_at": utcnow().isoformat(),
+                "overall_status": "submitted", "developer_pr": 19, "delivered_sha": sha},
+    })
+    monkeypatch.setattr(feedback_queue, "execution_evidence", lambda: {})
+    monkeypatch.setattr(pr_tracking, "enabled", lambda: True)
+    monkeypatch.setattr(pr_tracking, "snapshot", lambda: {"stale": False, "synced_at": "2026-12-09T00:00:00+00:00", "prs": [{
+        "number": 19, "head": sha, "linked_issues": [167],
+        "test": {"state": "failure", "phase": "pytest-failed", "finished_at": "2026-12-09T01:10:00+00:00"},
+        "merge_state": "open", "deployment": {"state": "not_merged"},
+    }]})
+    monkeypatch.setattr(release_acceptance, "forge_provider", lambda: "gitea")
+    monkeypatch.setattr("app.main.gitea_issue_states", lambda numbers: {
+        167: {"state": "closed", "closed_at": "2026-12-09T02:00:00+00:00"},
+    })
+    login = client.post("/api/login", headers={"Origin": "https://app.example.com"}, json={
+        "username": "admin", "password": "secure-password-for-tests-123",
+    })
+    assert login.status_code == 200
+    record = client.get("/api/v1/feedback").json()[0]
+    assert record["overall_status"] == "submitted"
+    assert record["phase_text"] == "测试失败 · 等待修复"
+    assert record["next_trigger_label"] == "等待修复后重新测试"
+    assert record["delivery"]["current_stage"] == "failed"
+    assert record["delivery"]["phase_text"] == record["phase_text"]
+    accepted = next(step for step in record["delivery"]["steps"] if step["key"] == "accepted")
+    assert accepted["state"] == "pending"
+
+
 def test_feedback_developer_reply_refresh_preserves_last_good_state(client, monkeypatch):
     from datetime import timedelta
     from urllib.error import URLError
@@ -369,3 +413,35 @@ def test_draft_is_editable_and_never_synced_until_submit(client, monkeypatch):
     assert sync_feedback.main() == 0
     assert calls == ["GET","POST"]
     assert client.get("/api/v1/feedback").json()[0]["github_issue_number"] == 99
+
+
+def test_feedback_task_name_version_and_markdown_are_persisted(client):
+    from app import feedback_tasks
+    origin = {"Origin": "https://app.example.com"}
+    login = client.post("/api/login", json={"username": "admin", "password": "secure-password-for-tests-123"}, headers=origin)
+    headers = {**origin, "X-CSRF-Token": login.json()["csrf_token"]}
+    payload = {"category": "suggestion", "message": "# 标题\n\n**加粗** 与 - 列表",
+               "task_name": "可识别的任务名称", "version_enabled": True}
+    created = client.post("/api/v1/feedback", json=payload, headers=headers)
+    assert created.status_code == 200
+    rows = client.get("/api/v1/feedback").json()
+    row = next(item for item in rows if item["id"] == created.json()["id"])
+    assert row["task_name"] == "可识别的任务名称"
+    assert row["version"] == feedback_tasks.next_version()
+    assert row["version_enabled"] is True
+    assert row["message"].startswith("# 标题")
+
+    draft = client.post("/api/v1/feedback/drafts", headers=headers,
+                        json={"category": "suggestion", "message": "", "task_name": "草稿任务", "version_enabled": False})
+    assert draft.status_code == 200
+    draft_id = draft.json()["id"]
+    edited = client.put(f"/api/v1/feedback/drafts/{draft_id}", headers=headers,
+                        json={"category": "suggestion", "message": "草稿正文", "task_name": "草稿任务改名", "version_enabled": True})
+    assert edited.status_code == 200
+    submitted = client.post(f"/api/v1/feedback/drafts/{draft_id}/submit", headers=headers,
+                            json={"category": "suggestion", "message": "草稿正文最终内容", "task_name": "草稿任务改名", "version_enabled": True})
+    assert submitted.status_code == 200
+    rows = client.get("/api/v1/feedback").json()
+    row = next(item for item in rows if item["id"] == draft_id)
+    assert row["task_name"] == "草稿任务改名"
+    assert row["version"] == feedback_tasks.next_version()

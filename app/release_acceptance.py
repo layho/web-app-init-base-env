@@ -21,6 +21,9 @@ from .github_budget import BudgetDeferred, TrustStoreUnavailable, describe_trans
 
 REPO = "layho/web-app-init-base-env"
 OWNER = REPO.split("/", 1)[0]
+# Preview web opens acceptance issues as basepreview-web. The publisher comments
+# as the repository owner. publish_main already trusts this pair on Gitea.
+GITEA_ISSUE_LOGINS = frozenset({OWNER, "basepreview-web"})
 CONTEXT = "macmini/isolated-tests-v1"
 ACTIONS_CONTEXT = "delivery-ci/exact-candidate"
 ACTIONS_DESCRIPTION = re.compile(
@@ -282,16 +285,23 @@ def _status_time(status):
 
 
 def _latest_actions_status(statuses):
-    """Newest exact-candidate row. An older success never replaces it."""
+    """Newest exact-candidate row. A higher numeric id beats a later clock.
+
+    Rows without an id keep timestamp order, so an older success still cannot
+    hide a newer failure. Display contexts are not this context and are ignored.
+    """
     floor = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+    def rank(item):
+        ident = item.get("id")
+        return (ident if type(ident) is int else -1, _status_time(item) or floor)
+
     chosen = None
-    chosen_at = floor
     for item in statuses:
         if not isinstance(item, dict) or item.get("context") != ACTIONS_CONTEXT:
             continue
-        stamp = _status_time(item) or floor
-        if chosen is None or stamp > chosen_at:
-            chosen, chosen_at = item, stamp
+        if chosen is None or rank(item) > rank(chosen):
+            chosen = item
     return chosen
 
 
@@ -526,8 +536,7 @@ def superseded(issue_number):
         if current.get("state") != "closed":
             return False
         comments = api(f"/issues/{issue_number}/comments")
-        return any(c.get("author_association") == "OWNER"
-                   and (c.get("user") or {}).get("login") == OWNER
+        return any(_trusted_comment(c)
                    and (c.get("body") or "").startswith(SUPERSEDED_MARKER)
                    for c in comments if isinstance(c, dict))
     except (AcceptanceError, KeyError, TypeError, OSError):
@@ -632,21 +641,77 @@ def acceptance_readiness(running_sha, version, latest_version, deployments):
     try:
         candidate = ref("preview")
     except (AcceptanceError, KeyError, TypeError, OSError):
-        return {**result, "reason": "无法确认 GitHub 最新 preview，验收已锁定，请刷新重试"}
+        forge = "Gitea" if forge_provider() == "gitea" else "GitHub"
+        return {**result, "reason": f"无法确认 {forge} 最新 preview，验收已锁定，请刷新重试"}
     if candidate != running_sha:
         return {**result, "reason": "preview 已更新，当前页面仍是旧版，请等待自动部署后刷新", "preview_sha": candidate}
+    try:
+        test_evidence(running_sha)
+    except AcceptanceError as exc:
+        text = str(exc).strip() or "当前版本的测试回执未通过"
+        return {**result, "reason": text, "preview_sha": candidate}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {**result, "reason": "无法核对当前版本的测试回执，验收已锁定，请刷新重试", "preview_sha": candidate}
     return {"ready": True, "reason": "", "preview_sha": candidate}
 
 
+def _record_login(record):
+    if not isinstance(record, dict):
+        return None
+    user = record.get("user")
+    if not isinstance(user, dict):
+        return None
+    login = user.get("login")
+    return login if isinstance(login, str) and login else None
+
+
+def _is_pull_request(issue):
+    """GitHub omits pull_request on issues. Gitea sends null; a dict is a PR."""
+    if not isinstance(issue, dict):
+        return True
+    if forge_provider() == "gitea":
+        return isinstance(issue.get("pull_request"), dict)
+    return "pull_request" in issue
+
+
+def _trusted_issue(issue):
+    """GitHub keeps the OWNER association. Gitea trusts the web and owner logins.
+
+    A null association is not a GitHub grant. A missing login is not a Gitea grant.
+    """
+    if _is_pull_request(issue):
+        return False
+    if forge_provider() == "gitea":
+        return _record_login(issue) in GITEA_ISSUE_LOGINS
+    return issue.get("author_association") == "OWNER"
+
+
+def _trusted_comment(comment):
+    """Publisher comments. Gitea has no association, so the owner login is enough."""
+    if not isinstance(comment, dict):
+        return False
+    if forge_provider() == "gitea":
+        return _record_login(comment) == OWNER
+    return (comment.get("author_association") == "OWNER"
+            and _record_login(comment) == OWNER)
+
+
+def _trusted_evidence_issue(issue):
+    """Collected evidence stays owner-authored on GitHub, including the login."""
+    if not _trusted_issue(issue):
+        return False
+    if forge_provider() == "gitea":
+        return True
+    return _record_login(issue) == OWNER
+
+
 def find_issue(title, payload):
-    # On a lost POST response, reuse the exact owner-created issue instead of
+    # On a lost POST response, reuse the exact trusted issue instead of
     # emitting a second release authorization for the same running candidate.
     for page in range(1, 6):
         items = api(f"/issues?state=all&sort=created&direction=desc&per_page=100&page={page}")
         for issue in items:
-            if issue.get("title") == title and "pull_request" not in issue:
-                if issue.get("author_association") != "OWNER":
-                    continue
+            if issue.get("title") == title and _trusted_issue(issue):
                 if issue.get("body") != payload:
                     # A publisher-superseded baseline record no longer holds the
                     # candidate; a fresh authorization for the new baseline is
@@ -720,7 +785,7 @@ def reject(sha, version, reason, images):
         # if an earlier HTTP response or local receipt was lost.
         for page in range(1,6):
             issues=api(f"/issues?state=open&per_page=100&page={page}")
-            if any(i.get("title")==f"[BASE-ACCEPTANCE {sha}]" and i.get("author_association")=="OWNER" for i in issues):
+            if any(i.get("title")==f"[BASE-ACCEPTANCE {sha}]" and _trusted_issue(i) for i in issues):
                 raise AcceptanceError("当前候选已有正式发布授权，拒绝并发变更")
             if len(issues)<100:
                 break
@@ -764,7 +829,7 @@ def local_decision(sha, head):
 
 def collect_release_evidence(issue, comments):
     """Validate an owner-authored exact-candidate acceptance/rejection issue."""
-    if issue.get("author_association") != "OWNER" or (issue.get("user") or {}).get("login") != "layho":
+    if not _trusted_evidence_issue(issue):
         return None
     title = re.fullmatch(r"\[BASE-(ACCEPTANCE|REJECTION) ([0-9a-f]{40})\]", issue.get("title") or "")
     if not title:
@@ -793,7 +858,7 @@ def collect_release_evidence(issue, comments):
         out["test_head"]=data["test_head"]
         # Publication has a separate trusted receipt and must match the candidate.
         for c in comments:
-            if c.get("author_association")!="OWNER" or (c.get("user") or {}).get("login")!="layho":
+            if not _trusted_comment(c):
                 continue
             if c.get("updated_at")!=c.get("created_at"):
                 continue

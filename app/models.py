@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import BigInteger, DateTime, Integer, String
+from sqlalchemy import BigInteger, Boolean, DateTime, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 from .db import Base
 
@@ -34,7 +34,10 @@ class UserFeedback(Base):
     __tablename__ = "user_feedback"
     id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True)
     category: Mapped[str] = mapped_column(String(32), nullable=False)
-    message: Mapped[str] = mapped_column(String(2000), nullable=False)
+    message: Mapped[str] = mapped_column(String(12000), nullable=False)
+    task_name: Mapped[str | None] = mapped_column(String(160))
+    version: Mapped[str | None] = mapped_column(String(32))
+    version_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
     github_issue_number: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

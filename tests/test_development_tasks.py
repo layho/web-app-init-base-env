@@ -157,6 +157,15 @@ def test_unified_tasks_disambiguate_same_number_for_issue_and_pr():
     assert len(result) == 2
 
 
+def test_delivered_open_pr_no_longer_waits_for_test_receipt():
+    prs = [{"number": 93, "title": "Delivered", "url": "url",
+            "test": {"state": "unknown"}, "merge_state": "open",
+            "delivered_preview": True, "deployment": {"state": "not_merged"}}]
+    task = development_tasks.unified_tasks([], {"prs": prs})[0]
+    assert task["delivery_status"] == "已交付 · 预览已包含"
+    assert task["status"] == "待验收"
+
+
 def test_unified_tasks_handles_missing_or_partial_tracking():
     issue = development_tasks.parse_issue(ISSUE, "owner/repo")
     assert len(development_tasks.unified_tasks([issue], {})) == 1
@@ -318,6 +327,16 @@ def test_missing_issue_is_visible_and_not_misrepresented_as_independent_pr():
     assert rows[0]["owner"] == "待同步"
     assert rows[0]["pr_numbers"] == [129]
     assert rows[0]["delivery_status"] == "关联 Issue 待同步"
+
+
+def test_removed_issue_referenced_only_by_closed_history_leaves_no_phantom_task():
+    rows = development_tasks.unified_tasks([], {"repository": "owner/repo", "prs": [
+        {"number": 33, "linked_issues": [5], "merge_state": "closed"}]})
+    assert not any(row.get("issue_missing") for row in rows)
+    rows = development_tasks.unified_tasks([], {"repository": "owner/repo", "prs": [
+        {"number": 33, "linked_issues": [5], "merge_state": "closed"},
+        {"number": 34, "linked_issues": [5], "merge_state": "open"}]})
+    assert [row["issue_missing"] for row in rows if row.get("issue_missing")] == [True]
 
 
 def test_token_health_uses_read_queries_and_sanitized_results(monkeypatch):
@@ -571,7 +590,7 @@ def test_unverified_receipt_success_is_not_a_passed_active_task():
                                  "reason": "test_receipt_creator_missing"}}}
     row = development_tasks.unified_tasks([], {"prs": [pr]})[0]
     assert row["test_state"] == "unknown"
-    assert row["delivery_status"] == "MacCI 回执待核实"
+    assert row["delivery_status"] == "历史测试回执待核实"
     assert row["prs"][0]["test"]["state"] == "success"
     issue = development_tasks.parse_issue(ISSUE, "owner/repo")
     linked = development_tasks.unified_tasks([issue], {"prs": [{**pr, "linked_issues": [42]}]})[0]
@@ -579,6 +598,22 @@ def test_unverified_receipt_success_is_not_a_passed_active_task():
     assert development_tasks.display_test_state({**pr, "merge_state": "merged"}) == "success"
     pr["test"]["receipt_diagnostic"] = {"source": "github_raw_statuses", "matches": True, "reason": None}
     assert development_tasks.unified_tasks([], {"prs": [pr]})[0]["test_state"] == "success"
+    verified = {"number": 183, "merge_state": "open", "test": {"state": "success",
+        "receipt_diagnostic": {"source": "gitea_exact_candidate", "matches": True, "reason": None}}}
+    row = development_tasks.unified_tasks([], {"prs": [verified]})[0]
+    assert row["test_state"] == "success"
+    assert row["delivery_status"] == "测试通过 · 待合并"
+    assert row["status"] == "待验收"
+    stale = {"number": 184, "merge_state": "open", "test": {"state": "success",
+        "receipt_diagnostic": {"source": "gitea_exact_candidate", "matches": False,
+                               "reason": "test_receipt_candidate_mismatch"}}}
+    row = development_tasks.unified_tasks([], {"prs": [stale]})[0]
+    assert row["test_state"] == "unknown"
+    assert row["delivery_status"] == "精确候选回执待核实"
+    foreign = {"merge_state": "open", "test": {"state": "success",
+        "receipt_diagnostic": {"source": "other", "matches": True, "reason": None}}}
+    assert development_tasks.display_test_state(foreign) == "unknown"
+    assert development_tasks.display_test_state({"merge_state": "open", "test": {"state": "success"}}) == "success"
 
 
 def test_current_failure_report_marks_waiting_repair_without_claiming_agent_received():
@@ -756,3 +791,68 @@ def test_upgrade_source_url_is_provider_aware(monkeypatch):
     monkeypatch.delenv("APP_FORGE_BASE_URL")
     importlib.reload(upgrade_pr)
     assert upgrade_pr.SOURCE_URL == "https://github.com/layho/web-app-init-base-env.git"
+
+
+def test_published_open_pr_is_done_not_active():
+    pr = {"number": 93, "merge_state": "open", "published_in_main": True,
+          "delivered_preview": True, "test": {"state": "unknown"},
+          "delivery_state": "published"}
+    assert development_tasks.pr_stage(pr) == ("代码已正式发布 · 历史 PR 记录", "已完成")
+    assert development_tasks.delivery_state(pr) == "published"
+    row = development_tasks.unified_tasks([], {"prs": [pr]})[0]
+    assert row["status"] == "已完成"
+    assert row["published_in_main"] is True
+    assert row["delivery_state"] == "published"
+
+
+def test_delivered_but_not_published_open_pr_is_review_not_active():
+    pr = {"number": 94, "merge_state": "open", "delivered_preview": True,
+          "test": {"state": "unknown"}}
+    assert development_tasks.pr_stage(pr) == ("已交付 · 预览已包含", "待验收")
+    assert development_tasks.delivery_state(pr) == "delivered_preview"
+    row = development_tasks.unified_tasks([], {"prs": [pr]})[0]
+    assert row["delivered_preview"] is True
+    assert row["delivery_state"] == "delivered_preview"
+
+
+def test_delivered_pr_success_with_stale_receipt_is_not_hidden():
+    pr = {"number": 114, "head": "a" * 40, "merge_state": "open",
+          "delivered_preview": True, "published_in_main": False,
+          "test": {"state": "success", "delivery_evidence": True,
+                   "receipt_diagnostic": {"source": "gitea_exact_candidate",
+                                          "reason": "test_candidate_invalid",
+                                          "matches": False}}}
+    from app import development_tasks
+    assert development_tasks.display_test_state(pr) == "success"
+
+
+def test_unclaimed_task_names_the_queue_or_the_existing_hold():
+    issue = {"number": 1, "title": "待领", "owner": "未指定", "status": "待开发", "linked_prs": []}
+    waiting = development_tasks.unified_tasks([issue], {"prs": []})[0]
+    assert waiting["unclaimed_reason"] == "not_queued"
+    plain = {"number": 2, "title": "普通议题", "owner": "未指定", "status": "未记录开发状态", "linked_prs": []}
+    assert development_tasks.unified_tasks([plain], {"prs": []})[0]["unclaimed_reason"] is None
+    held = development_tasks.unified_tasks(
+        [issue], {"prs": []}, {"1": {"state": "pending", "hold_reason": "dependency_wait"}},
+    )[0]
+    assert held["unclaimed_reason"] == "dependency_wait"
+    assert held["delivery_status"] == "待开发"
+    claimed = development_tasks.unified_tasks(
+        [issue], {"prs": []}, {"1": {"agent": "deepseek-main", "state": "leased"}},
+    )[0]
+    assert claimed["unclaimed_reason"] is None
+
+
+def test_unified_tasks_show_agent_execution_before_pr_exists():
+    issue = {"number": 122, "title": "[V0.8.3] App-init", "owner": "未指定",
+             "status": "未记录开发状态", "linked_prs": []}
+    completed = development_tasks.unified_tasks([issue], {"prs": []},
+                                                {"122": {"agent": "deepseek-main", "state": "completed"}})[0]
+    assert completed["owner"] == "deepseek-main"
+    assert completed["executor_state"] == "completed"
+    assert completed["status"] == "开发完成"
+    assert completed["delivery_status"] == "Agent 已完成开发 · 等待提交 PR"
+    started = development_tasks.unified_tasks([issue], {"prs": []},
+                                              {"122": {"agent": "deepseek-main", "state": "started"}})[0]
+    assert started["status"] == "开发中"
+    assert started["delivery_status"] == "Agent 正在执行"

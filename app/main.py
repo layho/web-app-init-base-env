@@ -5,6 +5,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 import subprocess
+from urllib.parse import quote
 
 from .agent_service_client import RequestError, ServiceUnavailable
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
@@ -16,7 +17,7 @@ from sqlalchemy.orm import Session
 from . import admin_settings, auth, development_tasks, feedback_progress, feedback_delivery, foundation_version, operations, pr_tracking, pr_conflict_controls, manual_pr_actions, release_acceptance, pr_draft_controls
 from .github_budget import core_retry_at
 from .db import get_db
-from . import feedback_attachments, feedback_queue
+from . import feedback_attachments, feedback_queue, feedback_tasks
 from .models import UserFeedback
 from .request_limits import RequestBodyLimits
 
@@ -295,6 +296,63 @@ class ChannelUpsert(BaseModel):
     config: dict = Field(default_factory=dict)
 
 
+class ChannelInstanceIn(BaseModel):
+    channel: str
+    name: str = ""
+    enabled: bool = True
+    config: dict = Field(default_factory=dict)
+    instance_id: int | None = None
+
+
+class NotificationQuery(BaseModel):
+    before: int | None = None
+    after: int | None = None
+    created_after: int | None = None
+    limit: int = 50
+    event: str | None = None
+    severity: str | None = None
+    read: bool | None = None
+    archived: bool | None = None
+
+
+class NotificationBulk(BaseModel):
+    sequences: list[int] = Field(default_factory=list)
+    all: bool = False
+
+
+class SubscriptionRule(BaseModel):
+    event: str
+    enabled: bool = True
+    quiet_start: int = 0
+    quiet_end: int = 0
+    digest: bool = False
+    digest_hour: int = 9
+    channels: list[str] = Field(default_factory=lambda: ["inapp"])
+    recipients: list[str] = Field(default_factory=list)
+
+
+class NotificationSettingsIn(BaseModel):
+    default_recipients: list[str] | None = None
+    recipient_groups: list[str] | None = None
+    timezone: str | None = None
+    quiet_start: int | None = None
+    quiet_end: int | None = None
+    weekday_enabled: bool | None = None
+    weekend_enabled: bool | None = None
+    severity_normal: bool | None = None
+    severity_important: bool | None = None
+    severity_urgent: bool | None = None
+    urgent_break_quiet: bool | None = None
+
+
+class DeliveryQuery(BaseModel):
+    limit: int = 100
+    channel: str | None = None
+    state: str | None = None
+    event: str | None = None
+    after: int | None = None
+
+
 @app.put("/api/notifications/channels", dependencies=[Depends(authorize)])
 def notifications_channel_upsert(body: ChannelUpsert, response: Response):
     """Register or edit one delivery channel; secrets are never part of config."""
@@ -337,6 +395,20 @@ def notifications_read(sequence: int, response: Response):
         raise HTTPException(503, "Agent 服务暂不可用：" + type(error).__name__) from None
 
 
+@app.get("/api/notifications/subscriptions", dependencies=[Depends(authorize)])
+def notifications_subscriptions(response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        return {"available": False, "subscriptions": [], "reason": "当前实例未配置 Agent 服务权限"}
+    try:
+        return {"available": True,
+                "subscriptions": agent_pool.call("application", "notifications/subscriptions",
+                                                 allow_list=True)}
+    except (RequestError, ServiceUnavailable, HTTPException) as error:
+        return {"available": False, "subscriptions": [], "reason": type(error).__name__}
+
+
 @app.put("/api/notifications/subscriptions", dependencies=[Depends(authorize)])
 def notifications_subscription(event: str, enabled: bool, quiet_start: int = 0, quiet_end: int = 0,
                                digest: bool = False, digest_hour: int = 9, response: Response = None):
@@ -357,6 +429,279 @@ def notifications_subscription(event: str, enabled: bool, quiet_start: int = 0, 
         raise HTTPException(503, "Agent 服务暂不可用：" + type(error).__name__) from None
 
 
+
+
+@app.post("/api/notifications/query", dependencies=[Depends(authorize)])
+def notifications_query(body: NotificationQuery, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    payload = body.model_dump(exclude_none=True)
+    try:
+        return agent_pool.call("application", "notifications/query", payload, allow_list=True)
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "通知查询失败：" + type(error).__name__) from None
+
+
+@app.get("/api/notifications/stats", dependencies=[Depends(authorize)])
+def notifications_stats(response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        return {"today": 0, "delivered": 0, "abnormal": 0, "unread": 0, "available": False}
+    try:
+        return {**agent_pool.call("application", "notifications/stats"), "available": True}
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        return {"today": 0, "delivered": 0, "abnormal": 0, "unread": 0,
+                "available": False, "reason": type(error).__name__}
+
+
+@app.post("/api/notifications/detail", dependencies=[Depends(authorize)])
+def notifications_detail(sequence: int, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/detail", {"sequence": sequence})
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "通知详情读取失败：" + type(error).__name__) from None
+
+
+@app.post("/api/notifications/read-all", dependencies=[Depends(authorize)])
+def notifications_read_all(response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/read-all", {})
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "全部标记已读失败：" + type(error).__name__) from None
+
+
+@app.post("/api/notifications/archive", dependencies=[Depends(authorize)])
+def notifications_archive(body: NotificationBulk, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/archive",
+                               {"sequences": body.sequences, "all": body.all})
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "归档失败：" + type(error).__name__) from None
+
+
+@app.post("/api/notifications/clear", dependencies=[Depends(authorize)])
+def notifications_clear(body: NotificationBulk, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/clear",
+                               {"sequences": body.sequences, "all": body.all})
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "清理失败：" + type(error).__name__) from None
+
+
+@app.put("/api/notifications/subscriptions/rule", dependencies=[Depends(authorize)])
+def notifications_subscription_rule(body: SubscriptionRule, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/subscriptions/rule",
+                               body.model_dump(), method="PUT")
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "订阅规则保存失败：" + type(error).__name__) from None
+
+
+@app.post("/api/notifications/subscriptions/delete", dependencies=[Depends(authorize)])
+def notifications_subscription_delete(event: str, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/subscriptions/delete", {"event": event})
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "订阅规则删除失败：" + type(error).__name__) from None
+
+
+@app.post("/api/notifications/subscriptions/reset", dependencies=[Depends(authorize)])
+def notifications_subscription_reset(response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/subscriptions/reset", {})
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "恢复默认订阅失败：" + type(error).__name__) from None
+
+
+@app.get("/api/notifications/settings", dependencies=[Depends(authorize)])
+def notifications_settings(response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        return {"available": False, "default_recipients": [], "recipient_groups": [],
+                "timezone": "Asia/Shanghai", "quiet_start": 0, "quiet_end": 0,
+                "weekday_enabled": True, "weekend_enabled": True,
+                "severity_normal": True, "severity_important": True,
+                "severity_urgent": True, "urgent_break_quiet": True}
+    try:
+        return {**agent_pool.call("application", "notifications/settings"), "available": True}
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        return {"available": False, "default_recipients": [], "recipient_groups": [],
+                "timezone": "Asia/Shanghai", "quiet_start": 0, "quiet_end": 0,
+                "weekday_enabled": True, "weekend_enabled": True,
+                "severity_normal": True, "severity_important": True,
+                "severity_urgent": True, "urgent_break_quiet": True,
+                "reason": type(error).__name__}
+
+
+@app.put("/api/notifications/settings", dependencies=[Depends(authorize)])
+def notifications_settings_update(body: NotificationSettingsIn, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/settings",
+                               body.model_dump(exclude_none=True), method="PUT")
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "通知设置保存失败：" + type(error).__name__) from None
+
+
+@app.get("/api/notifications/channels/list", dependencies=[Depends(authorize)])
+def notifications_channels_list(response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        return {"available": False, "channels": []}
+    try:
+        return {"available": True,
+                "channels": agent_pool.call("application", "notifications/channels/list", allow_list=True)}
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        return {"available": False, "channels": [], "reason": type(error).__name__}
+
+
+@app.put("/api/notifications/channels/instance", dependencies=[Depends(authorize)])
+def notifications_channel_instance(body: ChannelInstanceIn, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/channels/instance", body.model_dump(),
+                               method="PUT")
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "渠道实例保存失败：" + type(error).__name__) from None
+
+
+@app.post("/api/notifications/channels/test-instance", dependencies=[Depends(authorize)])
+def notifications_channel_test_instance(channel: str, instance_id: int | None = None,
+                                        response: Response = None):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/channels/test-instance",
+                               {"channel": channel, "instance_id": instance_id})
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "渠道测试失败：" + type(error).__name__) from None
+
+
+@app.post("/api/notifications/channels/delete", dependencies=[Depends(authorize)])
+def notifications_channel_delete(instance_id: int, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/channels/delete", {"id": instance_id})
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "渠道删除失败：" + type(error).__name__) from None
+
+
+@app.post("/api/notifications/channels/references", dependencies=[Depends(authorize)])
+def notifications_channel_references(instance_id: int, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/channels/references", {"id": instance_id})
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "关联关系读取失败：" + type(error).__name__) from None
+
+
+@app.post("/api/notifications/deliveries", dependencies=[Depends(authorize)])
+def notifications_deliveries(body: DeliveryQuery, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        return {"available": False, "deliveries": []}
+    try:
+        return {"available": True,
+                "deliveries": agent_pool.call("application", "notifications/deliveries",
+                                              body.model_dump(exclude_none=True), allow_list=True)}
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        return {"available": False, "deliveries": [], "reason": type(error).__name__}
+
+
+@app.post("/api/notifications/deliveries/retry", dependencies=[Depends(authorize)])
+def notifications_delivery_retry(sequence: int, response: Response):
+    from . import agent_pool
+    response.headers["Cache-Control"] = "no-store"
+    if not agent_pool.scope_available("application"):
+        raise HTTPException(503, "当前实例未配置 Agent 服务权限")
+    try:
+        return agent_pool.call("application", "notifications/deliveries/retry", {"sequence": sequence})
+    except HTTPException:
+        raise
+    except (RequestError, ServiceUnavailable) as error:
+        raise HTTPException(503, "投递重试失败：" + type(error).__name__) from None
 
 
 
@@ -393,40 +738,95 @@ def update_password(req: ChangePasswordIn, request: Request, response: Response,
 def health():
     return {"status": "ok"}
 
+class DevelopmentDocumentIn(BaseModel):
+    name: str = Field(min_length=1, max_length=180)
+    content: str = Field(min_length=1)
+
+
 class FeedbackIn(BaseModel):
     category: str = Field(pattern="^(bug|suggestion|acceptance)$")
-    message: str = Field(min_length=5, max_length=2000)
+    message: str = Field(min_length=5, max_length=12000)
+    task_name: str | None = Field(default=None, max_length=160)
+    version_enabled: bool = True
     screenshots: list[str] = Field(default_factory=list, max_length=9)
+    documents: list[DevelopmentDocumentIn] = Field(default_factory=list, max_length=3)
+
+
+def feedback_identity(req):
+    """Validate the optional human task identity and return stored fields."""
+    try:
+        name, version, enabled = feedback_tasks.task_identity(req.task_name, req.version_enabled)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return name, version, enabled
+
+
+def feedback_files(req):
+    """Normalize screenshots and development documents, or reject the submission."""
+    try:
+        images = feedback_attachments.normalize(req.screenshots)
+        documents = feedback_attachments.normalize_documents(
+            [{"name": item.name, "content": item.content} for item in req.documents])
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return images, documents
+
+
+def store_feedback_files(feedback_id, images, documents):
+    """Save attachments. A later failure removes files created by this attempt."""
+    saved_images = False
+    try:
+        if images:
+            feedback_attachments.save("feedback", feedback_id, images)
+            saved_images = True
+        if documents:
+            feedback_attachments.save_documents(feedback_id, documents)
+    except (OSError, ValueError):
+        if saved_images:
+            try:
+                feedback_attachments.remove_saved("images", feedback_id)
+            except OSError:
+                pass
+        if documents:
+            try:
+                feedback_attachments.remove_saved("documents", feedback_id)
+            except OSError:
+                pass
+        raise
+
 
 @app.post("/api/v1/feedback", dependencies=[Depends(authorize)])
 def submit_feedback(req: FeedbackIn, db: Session = Depends(get_db)):
+    task_name, version, enabled = feedback_identity(req)
     row = UserFeedback(category=req.category, message=req.message.strip(),
+                       task_name=task_name, version=version, version_enabled=enabled,
                        status=feedback_queue.submission_status(req.category))
     if len(row.message) < 5:
         raise HTTPException(422, "Feedback too short")
-    try:
-        images = feedback_attachments.normalize(req.screenshots)
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from None
+    images, documents = feedback_files(req)
     db.add(row)
     db.flush()
-    if images:
+    if images or documents:
         try:
-            feedback_attachments.save("feedback", row.id, images)
+            store_feedback_files(row.id, images, documents)
         except (OSError, ValueError):
             db.rollback()
-            raise HTTPException(503, "截图保存失败，反馈未提交") from None
+            raise HTTPException(503, "附件保存失败，反馈未提交") from None
     db.commit()
     return {"id": row.id, "status": row.status}
 
 class FeedbackDraftIn(BaseModel):
     category: str = Field(pattern="^(bug|suggestion|acceptance)$")
-    message: str = Field(default="", max_length=2000)
+    message: str = Field(default="", max_length=12000)
+    task_name: str | None = Field(default=None, max_length=160)
+    version_enabled: bool = True
 
 
 @app.post("/api/v1/feedback/drafts", dependencies=[Depends(authorize)])
 def create_feedback_draft(req: FeedbackDraftIn, db: Session = Depends(get_db)):
-    row = UserFeedback(category=req.category, message=req.message.strip(), status="draft")
+    task_name, version, enabled = feedback_identity(req)
+    row = UserFeedback(category=req.category, message=req.message.strip(),
+                       task_name=task_name, version=version, version_enabled=enabled, status="draft")
     db.add(row)
     db.commit()
     return {"id": row.id, "status": row.status}
@@ -434,9 +834,11 @@ def create_feedback_draft(req: FeedbackDraftIn, db: Session = Depends(get_db)):
 
 @app.put("/api/v1/feedback/drafts/{feedback_id}", dependencies=[Depends(authorize)])
 def edit_feedback_draft(feedback_id: int, req: FeedbackDraftIn, db: Session = Depends(get_db)):
+    task_name, version, enabled = feedback_identity(req)
     result = db.execute(update(UserFeedback).where(UserFeedback.id == feedback_id,
         UserFeedback.status == "draft", UserFeedback.github_issue_number.is_(None))
-        .values(category=req.category, message=req.message.strip()))
+        .values(category=req.category, message=req.message.strip(),
+                task_name=task_name, version=version, version_enabled=enabled))
     if result.rowcount != 1:
         raise HTTPException(409, "Only unsent drafts can be edited")
     db.commit()
@@ -444,16 +846,25 @@ def edit_feedback_draft(feedback_id: int, req: FeedbackDraftIn, db: Session = De
 
 
 @app.post("/api/v1/feedback/drafts/{feedback_id}/submit", dependencies=[Depends(authorize)])
-def submit_feedback_draft(feedback_id: int, req: FeedbackDraftIn, db: Session = Depends(get_db)):
+def submit_feedback_draft(feedback_id: int, req: FeedbackIn, db: Session = Depends(get_db)):
     message = req.message.strip()
     if len(message) < 5:
         raise HTTPException(422, "Feedback too short")
+    task_name, version, enabled = feedback_identity(req)
+    images, documents = feedback_files(req)
     status = feedback_queue.submission_status(req.category)
     result = db.execute(update(UserFeedback).where(UserFeedback.id == feedback_id,
         UserFeedback.status == "draft", UserFeedback.github_issue_number.is_(None))
-        .values(category=req.category, message=message, status=status))
+        .values(category=req.category, message=message, task_name=task_name,
+                version=version, version_enabled=enabled, status=status))
     if result.rowcount != 1:
         raise HTTPException(409, "Draft already submitted or unavailable")
+    if images or documents:
+        try:
+            store_feedback_files(feedback_id, images, documents)
+        except (OSError, ValueError):
+            db.rollback()
+            raise HTTPException(503, "附件保存失败，反馈未提交") from None
     db.commit()
     return {"id": feedback_id, "status": status}
 
@@ -465,6 +876,24 @@ def get_attachment(scope: str, key: str, attachment_id: str):
     except (OSError, ValueError):
         raise HTTPException(404, "截图不存在") from None
     return Response(data, media_type="image/jpeg", headers={"Cache-Control":"private, no-store", "X-Content-Type-Options":"nosniff"})
+
+
+@app.get("/api/v1/development-documents/{scope}/{key}/{document_id}", dependencies=[Depends(authorize)])
+def get_development_document(scope: str, key: str, document_id: str):
+    try:
+        meta, data = feedback_attachments.read_document(scope, key, document_id)
+    except (OSError, ValueError, json.JSONDecodeError):
+        raise HTTPException(404, "开发文档不存在") from None
+    fallback = "document.pdf" if meta["kind"] == "pdf" else "document.html"
+    headers = {
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox; default-src 'none'",
+        "Content-Disposition": f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(meta['name'], safe='')}",
+    }
+    # HTML prototypes are downloaded as plain text so the browser does not execute them.
+    media = "application/pdf" if meta["kind"] == "pdf" else "text/plain; charset=utf-8"
+    return Response(data, media_type=media, headers=headers)
 
 def gitea_issue_states(numbers):
     """Fetch current forge states for real (non-legacy) feedback issues.
@@ -519,7 +948,6 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
         if x.status == "draft":
             feedback["overall_status"] = "draft"
         feedback = feedback_delivery.with_execution(feedback, activity)
-        delivery = feedback_delivery.timeline(feedback, prs)
         extra = {}
         if x.status == "draft":
             extra = {"phase_text": "草稿", "executor_label": "尚未提交",
@@ -533,22 +961,23 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
             extra = {}
         elif legacy:
             extra = {"legacy": True,
-                     "issue_label": f"GitHub #{x.github_issue_number}（历史记录）",
+                     "issue_label": f"历史 Issue #{x.github_issue_number}（已迁移）",
                      "issue_url": None,
-                     "phase_text": "已迁移的 GitHub 历史记录，不参与当前 Gitea 执行",
+                     "phase_text": "已迁移的历史记录，不参与当前 Gitea 执行",
                      "executor_label": "历史记录，不再调度",
                      "next_trigger_label": "—（历史记录）"}
         else:
             observed = issue_states.get(x.github_issue_number) or {}
             state = (activity or {}).get("state")
             agent = (activity or {}).get("agent")
-            if observed.get("state") == "closed":
-                feedback["overall_status"] = "accepted"
-                if isinstance(observed.get("closed_at"), str):
-                    feedback["accepted_at"] = observed["closed_at"]
-                extra = {"phase_text": "已交付，Issue 已关闭",
-                         "executor_label": (f"{agent} · 执行完成" if agent else "已交付"),
-                         "next_trigger_label": "—（已结束）"}
+            if observed.get("state") == "closed" and state not in {"leased", "started", "pending", "claimed"}:
+                # A closed forge issue is not user acceptance. Do not copy
+                # closed_at into accepted_at; that made the list say 已验收.
+                if feedback.get("overall_status") in {None, "", "awaiting_claim", "pending_sync"}:
+                    feedback["overall_status"] = "issue_closed"
+                extra = {"phase_text": "Issue 已关闭 · 尚无验收证据",
+                         "executor_label": (f"{agent} · Issue 已关闭" if agent else "Issue 已关闭"),
+                         "next_trigger_label": "—（Issue 已关闭，不代表已验收）"}
             elif state in ("leased", "started"):
                 feedback["overall_status"] = "in_progress"
                 extra = {"phase_text": "Agent 正在执行",
@@ -569,7 +998,19 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
                 extra = {"phase_text": "待 Agent 领取",
                          "executor_label": "等待 Agent 领取",
                          "next_trigger_label": "Agent poller 约每 60 秒轮询"}
-        delivery = {**delivery, **extra}
+        delivery = {**feedback_delivery.timeline(feedback, prs), **extra}
+        # Chain evidence replaces the coarse execution hint. Failures win
+        # over "waiting for the next stage", including when the issue is closed.
+        delivery.update(feedback_delivery.chain_surface(delivery))
+        steps = {row["key"]: row["state"] for row in delivery.get("steps", [])}
+        # The feedback table reads the top-level summary fields, not the
+        # nested delivery object. Keep them derived from the same evidence.
+        if "phase_text" in delivery:
+            extra["phase_text"] = delivery["phase_text"]
+        if "next_trigger_label" in delivery:
+            extra["next_trigger_label"] = delivery["next_trigger_label"]
+        if x.status != "draft" and steps.get("accepted") == "complete":
+            feedback["overall_status"] = "accepted"
         if extra.get("issue_url", "") is None:
             issue_url = None
         else:
@@ -577,7 +1018,9 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
         result.append({
             "delivery": delivery,
             "id": x.id, "category": x.category, "message": x.message, "status": x.status,
+            "task_name": x.task_name, "version": x.version, "version_enabled": x.version_enabled,
             "attachments": feedback_attachments.listing("feedback", x.id),
+            "documents": feedback_attachments.document_listing("feedback", x.id),
             "github_issue_number": x.github_issue_number,
             "issue_url": issue_url,
             "pr_url": forge_page_url(feedback.get("developer_pr"), "pulls"),
@@ -675,23 +1118,54 @@ def acceptance_feature_list(acceptance, running_sha):
 
 
 def candidate_update_details(running_sha):
-    """Immutable merge-SHA metadata; version notes must not masquerade as PR changes."""
+    """Immutable merge-SHA metadata; version notes must not masquerade as PR changes.
+
+    Gitea delivery leaves the PR open and merge_commit_sha empty. The running
+    SHA is the Actions tested merge already recorded on a delivered row.
+    """
     if os.getenv("APP_BASE_PREVIEW") != "1" or not pr_tracking.valid_sha(running_sha):
         return {}
+    gitea = release_acceptance.forge_provider() == "gitea"
     result = {}
     data = pr_tracking.active_snapshot(pr_tracking.snapshot())
     for row in data.get("prs", []):
-        sha = row.get("merge_sha")
         number = row.get("number")
-        if row.get("merge_state") != "merged" or not pr_tracking.valid_sha(sha) or type(number) is not int or number <= 0:
+        if type(number) is not int or number <= 0:
             continue
+        if gitea:
+            tested = (row.get("test") or {}).get("tested_merge")
+            if row.get("delivered_preview") is True and pr_tracking.valid_sha(tested):
+                sha = tested
+            elif row.get("merge_state") == "merged" and pr_tracking.valid_sha(row.get("merge_sha")):
+                sha = row["merge_sha"]
+            else:
+                continue
+            url = forge_page_url(number, "pulls") or ""
+        else:
+            sha = row.get("merge_sha")
+            if row.get("merge_state") != "merged" or not pr_tracking.valid_sha(sha):
+                continue
+            url = f"https://github.com/layho/web-app-init-base-env/pull/{number}"
         result[sha] = {"number": number, "title": str(row.get("title") or "")[:300],
-                       "url": f"https://github.com/layho/web-app-init-base-env/pull/{number}",
+                       "url": url,
                        "test_state": (row.get("test") or {}).get("state"),
                        "published_in_main": row.get("published_in_main") is True,
                        "acceptance_decision": (row.get("acceptance") or {}).get("decision")}
     if release_acceptance.enabled():
         try:
+            if gitea:
+                # Do not adopt a PR merely because /commits/{sha}/pulls lists it.
+                # Fill the body only for the number already chosen by tested_merge.
+                selected = result.get(running_sha)
+                number = selected.get("number") if isinstance(selected, dict) else None
+                if type(number) is not int:
+                    return result
+                pr = release_acceptance.api(f"/pulls/{number}")
+                if isinstance(pr, dict) and pr.get("number") == number:
+                    result[running_sha] = {**selected,
+                        "title": str(pr.get("title") or selected.get("title") or "")[:300],
+                        "body": str(pr.get("body") or "")[:4000]}
+                return result
             # The association endpoint may also list unrelated containing PRs.
             # Require the exact merged commit and the repository's Preview base.
             rows = release_acceptance.api(f"/commits/{running_sha}/pulls?per_page=100")
@@ -882,7 +1356,9 @@ def list_development_tasks(response: Response, refresh: bool = False):
         # MacCI toolbar is available to explicitly allowlisted app workers.
         result["pr_tracking"]["manual_actions_available"] = manual_pr_actions.configured()
         result["tasks"] = development_tasks.unified_tasks(
-            result.get("tasks", []), result["pr_tracking"])
+            result.get("tasks", []), result["pr_tracking"],
+            feedback_queue.execution_evidence())
+        result["issue_poll"] = development_tasks.issue_poll_status()
         result["unified"] = True
         result["stale"] = result["stale"] or result["pr_tracking"].get("stale", True) or result["active_refresh_status"].get("state") == "failed"
     return result

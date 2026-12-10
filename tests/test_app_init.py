@@ -119,6 +119,11 @@ def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch)
         assert files, name
         for source_file in files:
             assert (repo / source_file.relative_to(SOURCE)).is_file(), source_file
+    workflow = (repo / ".gitea/workflows/delivery-ci.yml").read_text(encoding="utf-8")
+    assert workflow.count("V080_DEP_LOCK_SHA") == 0
+    assert "application dependency manifests present" in workflow
+    assert "R-APP-CI" in (repo / "app/verify.py").read_text(encoding="utf-8")
+    assert (repo / "deploy/macci/merge_refresh.py").is_file()
     assert (repo / "deploy/macci/preview_journal.py").is_file()
     assert (repo / "tests/test_hostops_gateway.py").is_file()
     assert (repo / "app/host_service_console.py").is_file()
@@ -423,6 +428,67 @@ def test_generated_application_validates_test_journal_dependency(tmp_path):
     app_init.validate_generated_application(root)
 
 
+def test_preview_domain_projects_and_rejects_prefixed_domain():
+    assert app_init.preview_domain("panel.layho.com") == "pre-panel.layho.com"
+    with pytest.raises(RuntimeError, match="不能以 pre- 开头"):
+        app_init.preview_domain("pre-panel.layho.com")
+
+
+def test_plan_initialization_projects_dual_environments(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_init, "probe_port", lambda port: "free")
+    plan = app_init.plan_initialization(tmp_path, "Example/Demo-App", "Demo App", "demo.example.com")
+    assert plan["repository"] == "example/demo-app"
+    assert plan["title"] == "Demo App"
+    assert plan["domain"] == "demo.example.com"
+    assert plan["preview_domain"] == "pre-demo.example.com"
+    assert plan["forge_provider"] in {"github", "gitea"}
+    assert plan["install_directory"] == str(tmp_path / "Projects" / "app-init" / "example--demo-app")
+    assert plan["reuse_existing"] is False
+    main_env = plan["environments"]["main"]
+    preview_env = plan["environments"]["preview"]
+    assert main_env["domain"] == "demo.example.com"
+    assert preview_env["domain"] == "pre-demo.example.com"
+    assert preview_env["port"] == main_env["port"] + 1000
+    assert preview_env["planned_only"] is True
+    assert main_env["database"] != preview_env["database"]
+    assert not plan["conflicts"]
+
+
+def test_plan_initialization_reports_directory_owner_conflict(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_init, "probe_port", lambda port: "free")
+    existing = tmp_path / "Projects" / "app-init" / "example--demo-app"
+    existing.mkdir(parents=True)
+    (existing / ".app-init.json").write_text(json.dumps({"repository": "other/app", "domain": "demo.example.com"}))
+    plan = app_init.plan_initialization(tmp_path, "example/demo-app", None, "demo.example.com")
+    assert plan["reuse_existing"] is True
+    assert any(item["kind"] == "directory" and item["blocking"] for item in plan["conflicts"])
+
+
+def test_plan_initialization_reports_in_use_port_as_blocking(tmp_path, monkeypatch):
+    seen = {}
+
+    def probe_port(port):
+        seen[port] = True
+        return "in-use"
+
+    monkeypatch.setattr(app_init, "probe_port", probe_port)
+    plan = app_init.plan_initialization(tmp_path, "example/demo-app", None, "demo.example.com")
+    assert any(item["kind"] == "port" and item["blocking"] for item in plan["conflicts"])
+    assert seen and all(port >= 18000 for port in seen)
+
+
+def test_plan_command_exits_nonzero_only_on_blocking_conflicts(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(app_init, "probe_port", lambda port: "free")
+    monkeypatch.setattr(app_init.Path, "home", lambda: tmp_path)
+    args = type("Args", (), {"repo": "example/demo-app", "domain": "demo.example.com", "title": None})()
+    assert app_init.plan_command(args) == 0
+    out = capsys.readouterr().out
+    assert "demo.example.com" in out and json.loads(out)
+
+    monkeypatch.setattr(app_init, "probe_port", lambda port: "in-use")
+    assert app_init.plan_command(args) == 1
+
+
 def test_gitea_push_check_uses_the_rest_permissions(monkeypatch):
     import json
     import urllib.request as urllib_request
@@ -440,3 +506,104 @@ def test_gitea_push_check_uses_the_rest_permissions(monkeypatch):
             return Reply()
     monkeypatch.setattr(urllib_request, "build_opener", lambda *a: Opener())
     app_init.require_github_push("a/b", install=False)  # must not need gh/brew
+
+
+def test_gitea_forge_remote_and_issue_url(monkeypatch):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    assert app_init.forge_remote("owner/app") == "http://127.0.0.1:3000/owner/app.git"
+    assert app_init.forge_issue_url("owner/app", 7) == "http://127.0.0.1:3000/owner/app/issues/7"
+
+
+def test_gitea_repository_is_created_when_missing(monkeypatch):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    calls = []
+    def fake(method, path, token, data=None, *, allow_missing=False):
+        calls.append((method, path, data))
+        if method == "GET" and path == "/repos/owner/new-app":
+            return None
+        if path == "/user":
+            return {"login": "owner"}
+        return {}
+    monkeypatch.setattr(app_init, "forge_api", fake)
+    app_init.ensure_forge_repository("owner/new-app", "token")
+    assert calls[0] == ("GET", "/repos/owner/new-app", None)
+    assert calls[1] == ("GET", "/user", None)
+    assert calls[2][0] == "POST" and calls[2][1] == "/user/repos"
+    assert calls[2][2]["name"] == "new-app" and calls[2][2]["default_branch"] == "main"
+
+
+def test_gitea_git_uses_one_shot_credential_helper(monkeypatch):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setenv("APP_FORGE_TOKEN", "secret-token")
+    captured = {}
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        captured["env"] = kwargs.get("env")
+        return ""
+    monkeypatch.setattr(app_init.subprocess, "check_output", fake_run)
+    app_init.git("/tmp/repo", "ls-remote", "origin")
+    command = captured["command"]
+    assert any("credential.helper=!f()" in item for item in command)
+    assert all("secret-token" not in item for item in command)
+    assert captured["env"]["GIT_TERMINAL_PROMPT"] == "0"
+
+
+def test_gitea_token_is_reused_from_private_host_config(tmp_path, monkeypatch):
+    monkeypatch.delenv("APP_FORGE_TOKEN", raising=False)
+    monkeypatch.delenv("APP_GITHUB_FEEDBACK_TOKEN", raising=False)
+    monkeypatch.delenv("APP_INIT_TOKEN", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    token = "a" * 40
+    folder = tmp_path / ".config" / "v080-gitea"
+    folder.mkdir(parents=True)
+    path = folder / "token"
+    path.write_text(token + "\n")
+    path.chmod(0o600)
+    assert app_init.configured_gitea_token() == token
+    path.chmod(0o644)
+    assert app_init.configured_gitea_token() == ""
+
+
+def test_gitea_token_env_wins_over_host_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("APP_FORGE_TOKEN", "b" * 40)
+    assert app_init.configured_gitea_token() == "b" * 40
+
+
+def test_gitea_repository_owner_typo_is_reported_clearly(monkeypatch):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    def fake(method, path, token, data=None, *, allow_missing=False):
+        if method == "GET" and path.startswith("/repos/"):
+            return None
+        if path == "/user":
+            return {"login": "layho", "is_admin": True}
+        if path == "/users/layh":
+            return None
+        raise AssertionError((method, path))
+    monkeypatch.setattr(app_init, "forge_api", fake)
+    with pytest.raises(RuntimeError, match="layh 不存在.*layho/xz"):
+        app_init.ensure_forge_repository("layh/xz", "token")
+
+
+def test_agent_project_slug_is_repository_scoped():
+    assert app_init._agent_project("layho/xz-ti-hunter") == "xz-ti-hunter"
+    assert app_init._agent_project("layho/Xiong Zhan.App") == "xiong-zhan-app"
+    assert app_init._agent_project("layho/!!!") == "app"
+
+
+def test_agent_env_values_are_appended_without_overwriting(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("APP_PUBLIC_ORIGIN=https://example.test\n")
+    env.chmod(0o600)
+    app_init._ensure_env_values(env, {
+        "BASE_AGENT_SOCKET": "/private/var/db/base-agent/socket/service.sock",
+        "APP_PUBLIC_ORIGIN": "https://ignored.test",
+    })
+    text = env.read_text()
+    assert text.count("APP_PUBLIC_ORIGIN=") == 1
+    assert "BASE_AGENT_SOCKET=/private/var/db/base-agent/socket/service.sock" in text
+    assert env.stat().st_mode & 0o777 == 0o600

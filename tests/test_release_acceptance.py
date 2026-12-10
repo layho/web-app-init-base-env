@@ -367,6 +367,57 @@ def test_candidate_update_details_never_reuses_unrelated_pr(monkeypatch):
     assert main.candidate_update_details(sha) == {}
 
 
+def test_gitea_update_record_uses_tested_merge_of_an_open_delivery(monkeypatch):
+    from app import main, pr_tracking, release_acceptance
+    sha, other = "a" * 40, "b" * 40
+    monkeypatch.setenv("APP_BASE_PREVIEW", "1")
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setattr(pr_tracking, "snapshot", lambda: {})
+    monkeypatch.setattr(pr_tracking, "active_snapshot", lambda data: {"prs": [
+        {"number": 183, "merge_state": "open", "merge_sha": None, "delivered_preview": True,
+         "title": "receipt judgment", "test": {"state": "success", "tested_merge": sha}},
+        {"number": 170, "merge_state": "open", "delivered_preview": False,
+         "title": "not this running sha", "test": {"state": "success", "tested_merge": other}},
+    ]})
+    monkeypatch.setattr(release_acceptance, "enabled", lambda: True)
+    calls = []
+
+    def api(path):
+        calls.append(path)
+        assert path == "/pulls/183"
+        return {"number": 183, "title": "receipt judgment", "body": "exact actions merge",
+                "merge_commit_sha": None, "merged_at": None, "base": {"ref": "preview"}}
+
+    monkeypatch.setattr(release_acceptance, "api", api)
+    result = main.candidate_update_details(sha)
+    assert calls == ["/pulls/183"]
+    assert result[sha]["number"] == 183
+    assert result[sha]["body"] == "exact actions merge"
+    assert result[sha]["url"] == "http://127.0.0.1:3000/layho/web-app-init-base-env/pulls/183"
+    assert other not in result
+    assert "merge_commit_sha" not in str(calls)
+
+
+def test_gitea_acceptance_readiness_requires_the_actions_receipt(monkeypatch):
+    running = "d" * 40
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setattr(acceptance, "enabled", lambda: True)
+    monkeypatch.setattr(acceptance, "ref", lambda name: running)
+    deployments = [{"code": "update_ok", "sha": running}]
+
+    def missing(_sha):
+        raise acceptance.AcceptanceError("当前候选尚无有效 Gitea Actions 精确候选成功回执")
+
+    monkeypatch.setattr(acceptance, "test_evidence", missing)
+    blocked = acceptance.acceptance_readiness(running, "0.8.8", "0.8.8", deployments)
+    assert blocked["ready"] is False
+    assert "Gitea Actions" in blocked["reason"]
+    monkeypatch.setattr(acceptance, "test_evidence", lambda sha: {"tested_merge": sha})
+    assert acceptance.acceptance_readiness(running, "0.8.8", "0.8.8", deployments)["ready"] is True
+
+
 def test_missing_candidate_metadata_does_not_block_acceptance_page(github, monkeypatch):
     from fastapi import Response
     from app import main
@@ -389,8 +440,9 @@ def test_missing_candidate_metadata_does_not_block_acceptance_page(github, monke
 
 def test_superseded_acceptance_reopens_submission(monkeypatch, github):
     """A publisher-superseded baseline record allows one fresh authorization."""
-    closed = {"number": 91, "author_association": acceptance.OWNER,
-              "state": "closed", "title": f"[BASE-ACCEPTANCE {RUNNING}]"}
+    closed = {"number": 91, "author_association": "OWNER", "user": {"login": acceptance.OWNER},
+              "state": "closed", "title": f"[BASE-ACCEPTANCE {RUNNING}]",
+              "body": "[BASE_ACCEPTANCE] {\"schema\":0}"}
     comments = [{"author_association": "OWNER", "user": {"login": acceptance.OWNER},
                  "body": acceptance.SUPERSEDED_MARKER + json.dumps({"candidate_sha": RUNNING,
                                                                    "main_sha": MAIN}, sort_keys=True)}]
@@ -427,12 +479,21 @@ def test_superseded_acceptance_reopens_submission(monkeypatch, github):
                                                                      "test_head": HEAD, "test_base": BASE,
                                                                      "tested_merge": MERGE, "tree": TREE},
                                                                     sort_keys=True, separators=(",", ":")))
-    assert found is None  # allows the fresh authorization instead of raising
+    assert found is None  # the closed owner issue is seen, then skipped because it was superseded
+    comments.clear()
+    with pytest.raises(acceptance.AcceptanceError, match="不同发布基线"):
+        acceptance.find_issue(f"[BASE-ACCEPTANCE {RUNNING}]",
+                              "[BASE_ACCEPTANCE] " + json.dumps({"candidate_sha": RUNNING,
+                                                                 "expected_main_sha": MAIN,
+                                                                 "schema": 1, "version": "0.7.0",
+                                                                 "test_head": HEAD, "test_base": BASE,
+                                                                 "tested_merge": MERGE, "tree": TREE},
+                                                                sort_keys=True, separators=(",", ":")))
 
 
 def test_silent_close_never_reopens_submission(monkeypatch, github):
     """A closed acceptance without the exact marker stays blocked."""
-    closed = {"number": 91, "author_association": acceptance.OWNER,
+    closed = {"number": 91, "author_association": "OWNER", "user": {"login": acceptance.OWNER},
               "state": "closed", "title": f"[BASE-ACCEPTANCE {RUNNING}]"}
     original = acceptance.api
 
@@ -823,6 +884,28 @@ def test_gitea_receipt_rejects_foreign_creator_tree_mismatch_and_macci_only(monk
         acceptance.test_evidence(merge)
 
 
+def test_gitea_receipt_prefers_numeric_status_id_over_clock(monkeypatch):
+    head, base, merge, tree = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+    description = (
+        f"run=57 job=exact-candidate head={head} base={base} merge={merge} tree={tree}")
+    good = {"context": acceptance.ACTIONS_CONTEXT, "status": "success",
+            "description": description, "creator": None,
+            "created_at": "2026-12-07T08:27:35Z"}
+    commits = {merge: {"sha": merge, "parents": [{"sha": base}, {"sha": head}],
+                       "tree": {"sha": tree}}}
+    higher_id = {**good, "id": 9, "created_at": "2026-12-07T07:00:00Z"}
+    lower_id = {**good, "id": 2, "status": "failure", "created_at": "2026-12-07T12:00:00Z"}
+    display = {**good, "id": 99, "context": "delivery-ci / exact-candidate (pull_request)",
+               "status": "failure", "created_at": "2026-12-07T13:00:00Z"}
+    _gitea_receipt(monkeypatch, [lower_id, display, higher_id], commits)
+    assert acceptance.test_evidence(merge)["tested_merge"] == merge
+    losing = {**good, "id": 1, "created_at": "2026-12-07T12:00:00Z"}
+    winning_failure = {**good, "id": 8, "status": "failure", "created_at": "2026-12-07T07:00:00Z"}
+    _gitea_receipt(monkeypatch, [losing, winning_failure], commits)
+    with pytest.raises(acceptance.AcceptanceError, match="精确候选成功回执"):
+        acceptance.test_evidence(merge)
+
+
 def test_gitea_features_keep_history_imports_and_current_pulls_apart(monkeypatch):
     monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
     monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
@@ -921,6 +1004,199 @@ def test_gitea_ancestry_uses_the_local_history(monkeypatch):
     monkeypatch.setattr(acceptance.subprocess, "run", refused)
     with pytest.raises(acceptance.AcceptanceError, match="ANCESTRY"):
         acceptance.contains("not-a-sha", "b" * 40)
+
+
+def _acceptance_body():
+    return "[BASE_ACCEPTANCE] " + json.dumps({
+        "schema": 1, "candidate_sha": RUNNING, "expected_main_sha": MAIN,
+        "version": "0.1.2", "test_head": HEAD, "test_base": BASE,
+        "tested_merge": MERGE, "tree": TREE,
+    }, sort_keys=True, separators=(",", ":"))
+
+
+def _acceptance_issue(**extra):
+    issue = {
+        "number": 91,
+        "title": f"[BASE-ACCEPTANCE {RUNNING}]",
+        "body": _acceptance_body(),
+        "created_at": "2026-12-10T01:00:00Z",
+        "state": "open",
+    }
+    issue.update(extra)
+    return issue
+
+
+def _published_comment(login, association):
+    text = "[BASE_PUBLISHED] " + json.dumps({
+        "candidate_sha": RUNNING, "main_sha": RUNNING, "executor": "macci-main-publish",
+    }, sort_keys=True)
+    return {
+        "author_association": association,
+        "user": {"login": login},
+        "body": text,
+        "created_at": "2026-12-10T02:00:00Z",
+        "updated_at": "2026-12-10T02:00:00Z",
+    }
+
+
+def test_github_different_baseline_is_refused(github):
+    github[2].append({
+        "number": 91,
+        "title": f"[BASE-ACCEPTANCE {RUNNING}]",
+        "author_association": "OWNER",
+        "state": "open",
+        "body": "[BASE_ACCEPTANCE] {\"schema\":0}",
+    })
+    with pytest.raises(acceptance.AcceptanceError, match="不同发布基线"):
+        acceptance.find_issue(f"[BASE-ACCEPTANCE {RUNNING}]", _acceptance_body())
+
+
+def test_github_null_association_and_pull_request_key_are_not_issues(github):
+    title = f"[BASE-ACCEPTANCE {RUNNING}]"
+    payload = _acceptance_body()
+    github[2].append({
+        "number": 91, "title": title, "body": payload, "state": "open",
+        "author_association": None, "user": {"login": acceptance.OWNER},
+    })
+    assert acceptance.find_issue(title, payload) is None
+    github[2].clear()
+    github[2].append({
+        "number": 91, "title": title, "body": payload, "state": "open",
+        "author_association": "OWNER", "user": {"login": acceptance.OWNER},
+        "pull_request": None,
+    })
+    assert acceptance.find_issue(title, payload) is None
+
+
+def test_gitea_lost_response_reuses_the_web_issue(monkeypatch, github):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setattr(acceptance, "contains", lambda ancestor, descendant: ancestor == MAIN and descendant == RUNNING)
+    monkeypatch.setattr(acceptance, "test_evidence", lambda sha: {
+        "test_head": HEAD, "test_base": BASE, "tested_merge": MERGE, "tree": TREE})
+    monkeypatch.setattr(acceptance, "features", lambda *args, **kwargs: {"features": [], "features_unavailable": True})
+    original = acceptance.api
+
+    def api(path, data=None, **kwargs):
+        created = original(path, data, **kwargs)
+        if path == "/issues" and isinstance(created, dict):
+            created["user"] = {"login": "basepreview-web"}
+            created["author_association"] = None
+            created["pull_request"] = None
+        return created
+
+    monkeypatch.setattr(acceptance, "api", api)
+    assert acceptance.submit(RUNNING, "0.1.2", True)["issue"] == 91
+    acceptance.receipt_path(RUNNING).unlink()
+    assert acceptance.submit(RUNNING, "0.1.2", True)["issue"] == 91
+    assert len(github[2]) == 1
+
+
+def test_gitea_different_baseline_superseded_and_silent_close(monkeypatch, github):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setattr(acceptance, "contains", lambda ancestor, descendant: False)
+    issue = {
+        "number": 91, "title": f"[BASE-ACCEPTANCE {RUNNING}]", "state": "open",
+        "author_association": None, "pull_request": None,
+        "user": {"login": "basepreview-web"}, "body": "[BASE_ACCEPTANCE] {\"schema\":0}",
+    }
+    comments = []
+    original = acceptance.api
+
+    def api(path, data=None, **kwargs):
+        if path == "/issues/91":
+            return issue
+        if path == "/issues/91/comments":
+            return comments
+        if path.startswith("/issues?"):
+            return [issue]
+        return original(path, data, **kwargs)
+
+    monkeypatch.setattr(acceptance, "api", api)
+    with pytest.raises(acceptance.AcceptanceError, match="不同发布基线"):
+        acceptance.find_issue(f"[BASE-ACCEPTANCE {RUNNING}]", _acceptance_body())
+    issue["state"] = "closed"
+    comments.append({
+        "author_association": None, "user": {"login": acceptance.OWNER},
+        "body": acceptance.SUPERSEDED_MARKER + "{\"candidate_sha\":\"" + RUNNING + "\"}",
+    })
+    assert acceptance.superseded(91) is True
+    assert acceptance.find_issue(f"[BASE-ACCEPTANCE {RUNNING}]", _acceptance_body()) is None
+    comments.clear()
+    assert acceptance.superseded(91) is False
+    from datetime import datetime
+    acceptance.RECEIPTS.mkdir(parents=True, exist_ok=True)
+    acceptance.save_receipt(RUNNING, {"issue": 91, "decision": "accepted",
+                                      "at": datetime.now().isoformat(), "test_head": HEAD})
+    blocked = acceptance.state(RUNNING)
+    assert blocked["state"] == "blocked"
+    assert blocked.get("baseline_carried") is not True
+
+
+def test_gitea_reject_is_blocked_only_by_a_trusted_issue(monkeypatch, github):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setattr(acceptance, "contains", lambda ancestor, descendant: False)
+    title = f"[BASE-ACCEPTANCE {RUNNING}]"
+    github[2].append({
+        "number": 91, "title": title, "state": "open", "body": "kept",
+        "author_association": None, "pull_request": None, "user": {"login": "stranger"},
+    })
+    assert acceptance.find_issue(title, "kept") is None
+    result = acceptance.reject(RUNNING, "0.1.2", "页面结果不符合预期", [])
+    assert result["state"] == "rejected"
+    assert len(github[2]) == 2
+    github[2].clear()
+    acceptance.receipt_path(RUNNING).unlink()
+    github[2].append({
+        "number": 91, "title": title, "state": "open", "body": "kept",
+        "author_association": None, "pull_request": {"merged": False},
+        "user": {"login": "basepreview-web"},
+    })
+    assert acceptance.find_issue(title, "kept") is None
+    github[2].clear()
+    github[2].append({
+        "number": 91, "title": title, "state": "open", "body": "kept",
+        "author_association": None, "pull_request": None,
+        "user": {"login": "basepreview-web"},
+    })
+    with pytest.raises(acceptance.AcceptanceError, match="拒绝并发"):
+        acceptance.reject(RUNNING, "0.1.2", "页面结果不符合预期", [])
+
+
+def test_gitea_evidence_trusts_the_web_issue_and_the_owner_comment(monkeypatch):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    issue = _acceptance_issue(author_association=None, pull_request=None,
+                              user={"login": "basepreview-web"})
+    evidence = acceptance.collect_release_evidence(issue, [_published_comment(acceptance.OWNER, None)])
+    assert evidence["decision"] == "accepted"
+    assert evidence["published_at"].startswith("2026-12-10T02:00:00")
+    unpublished = acceptance.collect_release_evidence(
+        issue, [_published_comment("basepreview-web", None)])
+    assert unpublished["decision"] == "accepted"
+    assert "published_at" not in unpublished
+    assert acceptance.collect_release_evidence(
+        _acceptance_issue(author_association=None, pull_request=None, user={"login": "stranger"}),
+        [_published_comment(acceptance.OWNER, None)]) is None
+    assert acceptance.collect_release_evidence(
+        _acceptance_issue(author_association=None, pull_request=None),
+        [_published_comment(acceptance.OWNER, None)]) is None
+    assert acceptance.collect_release_evidence(
+        _acceptance_issue(author_association=None, pull_request={"html_url": "http://127.0.0.1/pulls/1"},
+                          user={"login": "basepreview-web"}),
+        []) is None
+
+
+def test_github_evidence_still_requires_the_owner_association(monkeypatch):
+    monkeypatch.delenv("APP_FORGE_PROVIDER", raising=False)
+    owned = _acceptance_issue(author_association="OWNER", user={"login": acceptance.OWNER})
+    evidence = acceptance.collect_release_evidence(owned, [_published_comment(acceptance.OWNER, "OWNER")])
+    assert evidence["published_at"].startswith("2026-12-10T02:00:00")
+    assert acceptance.collect_release_evidence(
+        _acceptance_issue(author_association=None, user={"login": acceptance.OWNER}),
+        [_published_comment(acceptance.OWNER, "OWNER")]) is None
+    assert acceptance.collect_release_evidence(
+        owned, [_published_comment(acceptance.OWNER, None)])["decision"] == "accepted"
+    assert "published_at" not in acceptance.collect_release_evidence(
+        owned, [_published_comment(acceptance.OWNER, None)])
 
 
 def test_commit_identity_supports_both_dialects(monkeypatch):

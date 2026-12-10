@@ -64,21 +64,22 @@ PLAN_SCOPES = frozenset(
 )
 RESERVED_SHA256 = {
     # #231 changes only the listed GitHub transport entry points.
-    "deploy/app-init/bootstrap.sh": "4a5838c709c72c868daae8123b9066539380f4319dc3649d680b1269da1feb5b",
+    "deploy/app-init/bootstrap.sh": "ae24e7122bf6f07b2a326ba93f387efc08ac7387df76db5988b005bcd6608ca8",
     # Reviewed W07/W11 host preflight, isolated adapter, and generated helper files.
     # Host service console regression tests stay in generated apps. The host resource sampler is copied because hostops imports it.
-    "deploy/app-init/app_init.py": "2c4e83651a48a7d960baa0b91b67f3a33c477c4545f9519d571d6b028c630e4f",
-    "deploy/app-init/upgrade_plan.py": "6f228711c2e0e317ded455ec51ae487f1d2ff45a2dd7f3a29111b23d09fa6765",
-    "deploy/app-init/upgrade_pr.py": "357f07a8a622ab2b536e0901e9b93cceaa4a6f8177c79ee6e7dcaf9a6e1be88b",
-    "deploy/app-init/upgrade_scheduler.py": "e0286d6fba41357de3f22c74aea729ea8f9fec4127660e0551ad0444a36d6a86",
+    "deploy/app-init/app_init.py": "2e74d98f4b7d4d56557567c08f3fde4867715309599de93a0fc598f249f1a2ff",
+    "deploy/app-init/upgrade_plan.py": "b68ec6d46dadd6996e82e7e5dabef9496e36569466e5c69c7d92a410ca949dd5",
+    "deploy/app-init/upgrade_pr.py": "00995d827bd6630c153ed0ce1fe0125ea5bd9e90a94340eb876a84001cb4d02f",
+    "deploy/app-init/upgrade_scheduler.py": "d50c19b99873d2b6083ed70e24640f29094c18976e7d7fc0a08ce7a9769d334c",
     "deploy/app-init/upgrade_auto_merge.py": "295f0b277e2d523b58fa5da641e1e226e0bfea72e85e96d1f4db7942f85f270e",
-    "deploy/app-init/upgrade_runtime_auto.py": "8f91cce655b4d53019a6a4369634f1daa63899235ce266cf59cf37a0c71039e0",
+    "deploy/app-init/upgrade_runtime_auto.py": "7c32c3502ecd5f7691c79964759437c8b72e34e2e3d1e5b71e8d342257deffbe",
     # Reviewed W09-A protected maintenance service entry point.
-    "deploy/app-init/maintenance.py": "bc2626a1de38a4cb819819b2e47e233fc6dd1dc6099d2d4ac52ffd6f397f5753",
+    # 2026-12-10: the three delivery labels are com.layho.delivery.*.
+    "deploy/app-init/maintenance.py": "afb61aea9fcca89834fe59dd04702c9db4f1df3d7c8466ddb773471d52cefca3",
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
     "app/foundation_version.py": "dadffa7cee79380c721e32f0542b6b810068002ca4bcfda40898434d50a54ff5",
     # Direct browser origins share one allowlist. Password hash, session and CSRF stay.
-    "app/auth.py": "5f83b5d26381d9dd3f80ab19d1160a61ab94dfb3746bf7bd20ffdc052a5fe4d6",
+    "app/auth.py": "0214425911cb03a16546c933b39892dbdc83798c2cce7893216c063452da61e7",
     # #236 adds an allowlisted TypeScript diagnostic event; W09 isolation assertions still apply.
     "app/operations.py": "95bc3cd77348d835928aa97de9aa367b78a7652ea2196f80b22a7601fb132d67",
 }
@@ -88,6 +89,8 @@ INIT_NAMES = [
     "UPGRADE-PR.md",
     "UPGRADE-SCHEDULER.md",
     "app-init",
+    "app_automation_install.py",
+    "app_coordinator.py",
     "app_init.py",
     "bootstrap.sh",
     "control_lifecycle_adapter.py",
@@ -103,6 +106,7 @@ INIT_NAMES = [
     "service",
     "trusted_entry.py",
     "upgrade_auto_merge.py",
+    "upgrade_auto_merge_gitea.py",
     "upgrade_plan.py",
     "upgrade_pr.py",
     "upgrade_runtime_auto.py",

@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 import os
 from app import pr_tracking as p
+from app import development_tasks
 
 H, B, M = "a"*40, "b"*40, "c"*40
 
@@ -93,6 +94,8 @@ def test_collect_normal_app_prs_exact_main_without_cross_repo():
                     "base": {"ref": "preview", "sha": B},
                     "head": {"sha": H, "repo": {"full_name": repo}},
                     "draft": False, "merged_at": None, "merge_commit_sha": None}
+        if "/compare/" in path:
+            return {"total_commits": 1}
         if path.endswith("/statuses?per_page=100"):
             return [status("success", "2026-11-22T03:15:20Z")]
         raise AssertionError(path)
@@ -111,6 +114,8 @@ def test_known_merge_candidate_rejects_a_different_terminal_status():
     def github(method, path, data=None):
         if path.endswith("/branches/preview"):
             return {"commit": {"sha": B}}
+        if path.endswith("/branches/main"):
+            return {"commit": {"sha": B}}
         if "/pulls?" in path:
             return [{"number": 11, "title": "Exact merge", "state": "open",
                      "base": {"ref": "preview", "sha": B},
@@ -128,6 +133,8 @@ def test_known_merge_candidate_rejects_a_different_terminal_status():
             exact = status("failure", "2026-11-22T03:16:20Z", merge=other, phase="pytest-failed")
             wrong["creator"] = exact["creator"] = {"login": "layho"}
             return [wrong, exact]
+        if "/compare/" in path:
+            return {"total_commits": 1}
         if path.endswith("/comments?per_page=100"):
             return []
         raise AssertionError(path)
@@ -142,6 +149,8 @@ def test_known_merge_candidate_does_not_revive_a_different_status():
     def github(method, path, data=None):
         if path.endswith("/branches/preview"):
             return {"commit": {"sha": B}}
+        if path.endswith("/branches/main"):
+            return {"commit": {"sha": B}}
         if "/pulls?" in path:
             return [{"number": 12, "state": "open", "base": {"ref": "preview", "sha": B},
                      "head": {"sha": H, "repo": {"full_name": repo}},
@@ -152,6 +161,8 @@ def test_known_merge_candidate_does_not_revive_a_different_status():
                     "head": {"sha": H, "repo": {"full_name": repo}},
                     "draft": False, "merged_at": None, "merge_commit_sha": other,
                     "mergeable": True, "mergeable_state": "clean"}
+        if "/compare/" in path:
+            return {"total_commits": 1}
         if path.endswith("/statuses?per_page=100"):
             stale = status("success", "2026-11-22T03:15:20Z", merge=M)
             stale["creator"] = {"login": "layho"}
@@ -159,6 +170,41 @@ def test_known_merge_candidate_does_not_revive_a_different_status():
         raise AssertionError(path)
     rows = p.collect(github, repo, "preview")
     assert rows[0]["test"]["state"] == "unknown"
+
+
+def test_delivered_open_pr_is_marked_already_in_preview():
+    repo = "layho/web-app-init-base-env"
+    def github(method, path, data=None):
+        if path.endswith("/branches/preview"):
+            return {"commit": {"sha": B}}
+        if path.endswith("/branches/main"):
+            return {"commit": {"sha": B}}
+        if "/pulls?" in path:
+            return [{"number": 93, "title": "Delivered PR", "state": "open",
+                     "base": {"ref": "preview", "sha": B},
+                     "head": {"sha": H, "repo": {"full_name": repo}},
+                     "draft": False, "merged_at": None, "merge_commit_sha": None}]
+        if path.endswith("/pulls/93"):
+            return {"number": 93, "title": "Delivered PR", "state": "open",
+                    "base": {"ref": "preview", "sha": B},
+                    "head": {"sha": H, "repo": {"full_name": repo}},
+                    "draft": False, "merged_at": None, "merge_commit_sha": None,
+                    "mergeable": True, "mergeable_state": "clean",
+                    "user": {"login": "layho"}}
+        if "/compare/" in path:
+            return {"total_commits": 0}
+        if path.endswith("/statuses?per_page=100"):
+            return []
+        raise AssertionError(path)
+    rows = p.collect(github, repo, "preview")
+    assert len(rows) == 1
+    assert rows[0]["delivered_preview"] is True
+    assert rows[0]["published_in_main"] is True
+    task = development_tasks.unified_tasks([], {"prs": rows})[0]
+    assert task["delivery_state"] == "published"
+    assert task["published_in_main"] is True
+    assert task["delivery_status"] == "代码已正式发布 · 历史 PR 记录"
+    assert task["status"] == "已完成"
 
 
 def test_tracking_cache_never_leaks_another_application(tmp_path, monkeypatch):
@@ -189,6 +235,8 @@ def test_dirty_draft_is_blocked_even_when_old_macci_was_successful():
     def github(method, path, data=None):
         calls.append(path)
         if path.endswith("/branches/preview"):
+            return {"commit": {"sha": new_base}}
+        if path.endswith("/branches/main"):
             return {"commit": {"sha": new_base}}
         if "/pulls?state=all" in path:
             return [{"number": 71, "state": "open"}]
@@ -438,3 +486,218 @@ def test_exact_outbox_retry_uses_existing_sender_not_test_runner(tmp_path, monke
     test["failure_report"]={"run_id":run,"failures":[]}
     assert p.retry_failure_delivery(19,H,B)=={"state":"delivered"}
     assert path.is_file()
+
+
+def test_collect_surfaces_gitea_actions_success_as_test_evidence(monkeypatch):
+    repo = "layho/web-app-init-base-env"
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    tree = "e" * 40
+    actions = {"context": "delivery-ci/exact-candidate", "status": "success",
+               "description": f"run=118 job=exact-candidate head={H} base={B} merge={M} tree={tree}",
+               "creator": None, "created_at": "2026-12-08T10:26:00Z"}
+    def github(method, path, data=None):
+        if path.endswith("/branches/preview"):
+            return {"commit": {"sha": B}}
+        if path.endswith("/branches/main"):
+            return {"commit": {"sha": B}}
+        if "/pulls?" in path:
+            return [{"number": 114, "title": "Notification centre", "state": "open",
+                     "base": {"ref": "preview", "sha": B},
+                     "head": {"sha": H, "repo": {"full_name": repo}},
+                     "draft": False, "merged_at": None, "merge_commit_sha": None}]
+        if path.endswith("/pulls/114"):
+            return {"number": 114, "title": "Notification centre", "state": "open",
+                    "base": {"ref": "preview", "sha": B},
+                    "head": {"sha": H, "repo": {"full_name": repo}},
+                    "draft": False, "merged_at": None, "merge_commit_sha": None,
+                    "mergeable": True, "mergeable_state": "clean",
+                    "user": {"login": "basepreview-agent"}, "body": ""}
+        if "/compare/" in path:
+            return {"total_commits": 1}
+        if path.endswith("/statuses?per_page=100"):
+            return [actions]
+        raise AssertionError(path)
+    rows = p.collect(github, repo, "preview")
+    assert rows[0]["url"] == "http://127.0.0.1:3000/" + repo + "/pulls/114"
+    assert rows[0]["test"]["state"] == "success"
+    assert rows[0]["test"]["tested_merge"] == M
+    assert rows[0]["test"]["phase"] == "passed"
+    assert "progress" not in rows[0]["test"]
+    diagnostic = rows[0]["test"]["receipt_diagnostic"]
+    assert diagnostic["source"] == "gitea_exact_candidate"
+    assert diagnostic["matches"] is True and diagnostic["reason"] is None
+    assert rows[0]["head_status"]["state"] == "success"
+    task = development_tasks.unified_tasks([], {"prs": rows})[0]
+    assert task["test_state"] == "success"
+    assert task["delivery_status"] == "测试通过 · 待合并"
+
+
+def test_collect_keeps_delivered_success_when_receipt_base_advanced(monkeypatch):
+    repo = "layho/web-app-init-base-env"
+    latest = "d" * 40
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    actions = {"context": "delivery-ci/exact-candidate", "status": "success",
+               "description": f"run=118 job=exact-candidate head={H} base={B} merge={M} tree={'e' * 40}",
+               "creator": None, "created_at": "2026-12-08T10:26:00Z"}
+    def github(method, path, data=None):
+        if path.endswith("/branches/preview"):
+            return {"commit": {"sha": latest}}
+        if path.endswith("/branches/main"):
+            return {"commit": {"sha": latest}}
+        if "/pulls?" in path:
+            return [{"number": 114, "title": "Notification centre", "state": "open",
+                     "base": {"ref": "preview", "sha": latest},
+                     "head": {"sha": H, "repo": {"full_name": repo}},
+                     "draft": False, "merged_at": None, "merge_commit_sha": None}]
+        if path.endswith("/pulls/114"):
+            return {"number": 114, "title": "Notification centre", "state": "open",
+                    "base": {"ref": "preview", "sha": latest},
+                    "head": {"sha": H, "repo": {"full_name": repo}},
+                    "draft": False, "merged_at": None, "merge_commit_sha": None,
+                    "mergeable": True, "mergeable_state": "clean",
+                    "user": {"login": "basepreview-agent"}, "body": ""}
+        if "/compare/" in path:
+            return {"total_commits": 0, "status": "behind"}
+        if path.endswith("/statuses?per_page=100"):
+            return [actions]
+        raise AssertionError(path)
+    rows = p.collect(github, repo, "preview")
+    assert rows[0]["delivered_preview"] is True
+    assert rows[0]["test"]["state"] == "success"
+    assert rows[0]["test"].get("delivery_evidence") is True
+    diagnostic = rows[0]["test"]["receipt_diagnostic"]
+    assert diagnostic["source"] == "gitea_exact_candidate"
+    assert diagnostic["matches"] is False
+    assert diagnostic["reason"] == "test_receipt_candidate_mismatch"
+    assert rows[0]["test"]["previous_pass"]["reason"] == "base_changed"
+    assert rows[0]["test"]["previous_pass"]["base"] == B
+    task = development_tasks.unified_tasks([], {"prs": rows})[0]
+    assert task["published_in_main"] is True
+    assert task["delivery_status"] == "代码已正式发布 · 历史 PR 记录"
+    assert task["test_state"] == "success"
+
+
+def _actions(state, at, head=H, base=B, merge=M, ident=None):
+    row = {"context": "delivery-ci/exact-candidate", "status": state,
+           "description": f"run=339 job=exact-candidate head={head} base={base} merge={merge} tree={'e' * 40}",
+           "creator": None, "created_at": at}
+    if ident is not None:
+        row["id"] = ident
+    return row
+
+
+def test_gitea_evidence_ignores_a_macci_receipt(monkeypatch):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    macci = status("success", "2026-12-10T01:00:00Z")
+    macci["creator"] = {"login": "layho"}
+    shown = p.evidence([macci], B)
+    assert shown == {"state": "unknown"}
+    assert "phase" not in shown
+    assert p.historical_pass([macci], "d" * 40, "f" * 40, "layho") is None
+    assert p.head_status_diagnostic([macci]) == {"state": "unknown", "at": None}
+    failed = _actions("failure", "2026-12-10T02:00:00Z")
+    failure = p.evidence([failed], B)
+    assert failure["state"] == "failure" and failure["tested_merge"] == M
+    assert "phase" not in failure
+
+
+def test_gitea_numeric_status_id_beats_a_later_clock(monkeypatch):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    older_success = _actions("success", "2026-12-10T01:00:00Z", ident=9)
+    newer_failure = _actions("failure", "2026-12-10T03:00:00Z", ident=2, merge="d" * 40)
+    display = {**newer_failure, "id": 99, "context": "delivery-ci / exact-candidate (pull_request)"}
+    shown = p.evidence([newer_failure, display, older_success], B)
+    assert shown["state"] == "success" and shown["tested_merge"] == M
+    diagnostic = p.receipt_diagnostic([newer_failure, display, older_success], B, M, "layho")
+    assert diagnostic["matches"] is True and diagnostic["reason"] is None
+
+
+def test_gitea_collect_uses_the_actions_quadruple_not_merge_commit_sha(monkeypatch):
+    from app import feedback_delivery
+    repo = "layho/web-app-init-base-env"
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    macci_merge = "d" * 40
+    macci = status("success", "2026-12-10T03:00:00Z", merge=macci_merge)
+    macci["creator"] = {"login": "layho"}
+    actions = _actions("success", "2026-12-10T01:00:00Z", ident=4)
+
+    def github(method, path, data=None):
+        if path.endswith("/branches/preview") or path.endswith("/branches/main"):
+            return {"commit": {"sha": B}}
+        if "/pulls?" in path:
+            return [{"number": 183, "title": "receipt", "state": "open",
+                     "base": {"ref": "preview", "sha": B},
+                     "head": {"sha": H, "repo": {"full_name": repo}},
+                     "draft": False, "merged_at": None, "merge_commit_sha": None}]
+        if path.endswith("/pulls/183"):
+            return {"number": 183, "title": "receipt", "state": "open",
+                    "base": {"ref": "preview", "sha": B},
+                    "head": {"sha": H, "repo": {"full_name": repo}},
+                    "draft": False, "merged_at": None, "merge_commit_sha": None,
+                    "mergeable": True, "user": {"login": "layho"}, "body": "Refs #5"}
+        if "/compare/" in path:
+            return {"total_commits": 1}
+        if path.endswith("/statuses?per_page=100"):
+            return [macci, actions]
+        raise AssertionError(path)
+
+    rows = p.collect(github, repo, "preview")
+    assert rows[0]["test"]["tested_merge"] == M
+    assert rows[0]["test"]["state"] == "success"
+    assert rows[0]["test"]["receipt_diagnostic"]["matches"] is True
+    assert "progress" not in rows[0]["test"]
+    assert macci_merge not in str(rows[0]["test"])
+    view = feedback_delivery.timeline(
+        {"github_issue_number": 5, "developer_pr": 183, "delivered_sha": H,
+         "created_at": "2026-12-10T00:00:00+00:00"},
+        rows)
+    tests = next(step for step in view["steps"] if step["key"] == "tests")
+    assert tests["state"] == "complete"
+
+
+def test_gitea_collect_does_not_promote_a_macci_only_status(monkeypatch):
+    from app import feedback_delivery
+    repo = "layho/web-app-init-base-env"
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    macci = status("success", "2026-12-10T03:00:00Z")
+    macci["creator"] = {"login": "layho"}
+
+    def github(method, path, data=None):
+        if path.endswith("/branches/preview") or path.endswith("/branches/main"):
+            return {"commit": {"sha": B}}
+        if "/pulls?" in path:
+            return [{"number": 183, "state": "open", "base": {"ref": "preview", "sha": B},
+                     "head": {"sha": H, "repo": {"full_name": repo}},
+                     "draft": False, "merged_at": None, "merge_commit_sha": None}]
+        if path.endswith("/pulls/183"):
+            return {"number": 183, "title": "macci leftover", "state": "open",
+                    "base": {"ref": "preview", "sha": B},
+                    "head": {"sha": H, "repo": {"full_name": repo}},
+                    "draft": False, "merged_at": None, "merge_commit_sha": None,
+                    "mergeable": False, "user": {"login": "layho"}, "body": ""}
+        if "/compare/" in path:
+            return {"total_commits": 1}
+        if path.endswith("/statuses?per_page=100"):
+            return [macci]
+        if path.endswith("/files?per_page=100"):
+            return []
+        raise AssertionError(path)
+
+    rows = p.collect(github, repo, "preview")
+    assert rows[0]["test"]["state"] == "unknown"
+    assert "tested_merge" not in rows[0]["test"]
+    assert rows[0]["test"]["receipt_diagnostic"]["reason"] == "test_receipt_missing"
+    assert rows[0]["test"]["receipt_diagnostic"]["source"] == "gitea_exact_candidate"
+    assert rows[0]["head_status"]["state"] == "unknown"
+    assert rows[0]["conflict"]["reason"] == "目标分支存在合并冲突"
+    view = feedback_delivery.timeline(
+        {"github_issue_number": 5, "developer_pr": 183, "delivered_sha": H,
+         "created_at": "2026-12-10T00:00:00+00:00"}, rows)
+    tests = next(step for step in view["steps"] if step["key"] == "tests")
+    assert tests["state"] != "complete"

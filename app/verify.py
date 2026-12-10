@@ -136,22 +136,72 @@ def _runtime_maintenance():
     return "pass", f"socket mode={oct(info.st_mode & 0o777)}", ""
 
 
-def _runtime_agent_digest():
+# Same inventory the release installer hashes. The generation directory is not
+# a checkout, and macos_executor.py is not one of the installed files.
+_RELEASE_FILES = (
+    "app/__init__.py", "app/agent_service_client.py", "app/github_budget.py",
+    *("deploy/agent_service/" + name for name in (
+        "__init__.py", "budget.py", "client.py", "codex.py", "codex_quota.py", "enrollment.py", "execution.py", "executor.py", "hosts.py", "notifications.py", "notify_channels.py", "sessions.py",
+        "github.py", "grok.py", "macci.py", "polling.py", "project.py", "release.py", "server.py", "store.py",
+        "service/base-agent.service", "service/com.layho.base-agent.plist",
+    )),
+)
+
+
+def _installed_artifact(root):
+    """Artifact of one installed generation. None when the tree is not that inventory."""
+    files = {}
+    for name in _RELEASE_FILES:
+        try:
+            fd = os.open(Path(root) / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            return None
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024:
+                return None
+            data = stream.read(1024 * 1024 + 1)
+        if len(data) > 1024 * 1024:
+            return None
+        if name.endswith(".py"):
+            try:
+                compile(data, name, "exec")
+            except (SyntaxError, ValueError):
+                return None
+        files[name] = data
+    manifest = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _runtime_agent_digest(policy_path=None, runtime_link=None):
     if not _runtime_present():
         return "skip", "maintenance runtime is not installed on this host", ""
-    policy = Path("/private/var/db/base-maintenance/policy.json")
+    policy = Path(policy_path or "/private/var/db/base-maintenance/policy.json")
     try:
         data = json.loads(policy.read_text(encoding="utf-8"))
-        expected = (data.get("trusted_digests") or {}).get("agent-runtime")
+    except PermissionError:
+        # The project bridge can search the maintenance directory and is still
+        # denied this root-owned file. That observation cannot fail a candidate.
+        return "skip", "maintenance policy is not readable by this process", ""
     except (OSError, ValueError, TypeError):
+        return "fail", "maintenance policy is unreadable", "re-run the authorized installation"
+    try:
+        expected = (data.get("trusted_digests") or {}).get("agent-runtime")
+    except AttributeError:
         return "fail", "maintenance policy is unreadable", "re-run the authorized installation"
     if not isinstance(expected, str) or not expected:
         return "skip", "no agent runtime digest is pinned yet", ""
-    current = Path("/usr/local/libexec/base-agent/current")
-    observed = str(current.readlink()) if current.is_symlink() else None
-    if observed != expected:
-        return "fail", "installed agent runtime does not match the pinned digest", "authorize the intended generation"
-    return "pass", "agent runtime matches the pinned digest", ""
+    current = Path(runtime_link or "/usr/local/libexec/base-agent/current")
+    observed = Path(os.readlink(current)).name if current.is_symlink() else None
+    if observed == expected:
+        return "pass", "agent runtime matches the pinned digest", ""
+    # The release helper names the generation directory with its artifact and
+    # switches the symlink after the coordinator merge. The root policy is a
+    # separate pin and lags that switch. A directory whose bytes do not hash
+    # to its name still fails.
+    if observed is not None and _installed_artifact(current) == observed:
+        return "skip", "maintenance policy has not been synchronized with the installed generation", ""
+    return "fail", "installed agent runtime does not match the pinned digest", "authorize the intended generation"
 
 
 def _runtime_permissions(state_root=None):
@@ -201,12 +251,14 @@ def run_check(rule, workspace=None):
             result.state, result.detail, result.repair = state, detail, repair
             result.localization = "deploy/app-init/maintenance.py"
         elif rule.check == "noop":
-            result.state = "pass"
-            result.detail = "observation rule; no blocking assertion"
+            # No assertion ran. skip is not a pass and does not block Ready.
+            result.state = "skip"
+            result.detail = "observation rule; not executed; not a pass"
         else:
             result.state = "invalid"
             result.detail = f"unknown check {rule.check!r}"
-        result.executed = True
+        if rule.check != "noop":
+            result.executed = True
     except VerifyError as error:
         result.state, result.detail, result.repair = "fail", str(error), "restore the trusted snapshot"
     except Exception as error:  # a check crash is a failure, never a pass

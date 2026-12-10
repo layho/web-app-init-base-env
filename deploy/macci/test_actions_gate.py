@@ -292,6 +292,101 @@ def test_actions_receipt_accepts_only_the_pinned_run(monkeypatch):
         assert m.actions_receipt_reason([_status()], HEAD, BASE, MERGE, TREE, "token") == "actions_job_untrusted"
 
 
+def test_stale_candidate_is_refreshed_once(monkeypatch, tmp_path, capsys):
+    _enable(monkeypatch)
+    monkeypatch.setenv("MACCI_CANDIDATE_REFRESH_DIR", str(tmp_path))
+    newer = "e" * 40
+    posts = []
+    statuses = [_status(description=_description(base=BASE), sid=9)]
+
+    def api(token, path):
+        if path.startswith("/actions/runs"):
+            return {"workflow_runs": [{"id": 25, "head_sha": HEAD, "status": "completed"}]}
+        if path.startswith("/branches/"):
+            return {"commit": {"id": newer}}
+        if path.startswith("/compare/"):
+            return {"merge_base_commit": {"sha": "f" * 40}}
+        raise AssertionError(path)
+
+    def post(token, origin, path, data=None, method=None):
+        posts.append((path, data, method))
+        return None
+
+    with patch.object(m, "api", side_effect=api), patch("runner.gitea_api", side_effect=post):
+        m._maybe_refresh_stale_candidate("token", 14, HEAD, newer, statuses)
+        m._maybe_refresh_stale_candidate("token", 14, HEAD, newer, statuses)
+    assert posts == [(
+        "/repos/layho/v080-gitea-contract-test/actions/runs/25/rerun", None, "POST")]
+    assert (tmp_path / f"14-{HEAD}-{newer}").is_file()
+    assert "candidate refresh requested" in capsys.readouterr().out
+
+
+def test_delivered_or_busy_candidate_is_not_refreshed(monkeypatch, tmp_path):
+    _enable(monkeypatch)
+    monkeypatch.setenv("MACCI_CANDIDATE_REFRESH_DIR", str(tmp_path))
+    newer = "e" * 40
+    posts = []
+    statuses = [_status(description=_description(base=BASE), sid=9)]
+
+    def post(token, origin, path, data=None, method=None):
+        posts.append(path)
+        return None
+
+    def contained(token, path):
+        if path.startswith("/branches/"):
+            return {"commit": {"id": HEAD}}
+        raise AssertionError(path)
+
+    with patch.object(m, "api", side_effect=contained), patch("runner.gitea_api", side_effect=post):
+        m._maybe_refresh_stale_candidate("token", 14, HEAD, newer, statuses)
+    assert posts == []
+
+    def busy(token, path):
+        if path.startswith("/actions/runs"):
+            return {"workflow_runs": [{"head_sha": HEAD, "status": "running"}]}
+        if path.startswith("/branches/"):
+            return {"commit": {"id": newer}}
+        if path.startswith("/compare/"):
+            return {"merge_base_commit": {"sha": "f" * 40}}
+        raise AssertionError(path)
+
+    with patch.object(m, "api", side_effect=busy), patch("runner.gitea_api", side_effect=post):
+        m._maybe_refresh_stale_candidate("token", 14, HEAD, newer, statuses)
+    assert posts == []
+    assert list(tmp_path.iterdir()) == []
+    m._maybe_refresh_stale_candidate("token", 14, HEAD, BASE, statuses)
+    m._maybe_refresh_stale_candidate(
+        "token", 14, HEAD, newer, [_status(description=_description(head="ab" * 20), sid=9)])
+    assert posts == []
+
+
+def test_failed_candidate_refresh_is_not_repeated(monkeypatch, tmp_path):
+    _enable(monkeypatch)
+    monkeypatch.setenv("MACCI_CANDIDATE_REFRESH_DIR", str(tmp_path))
+    newer = "e" * 40
+    posts = []
+    statuses = [_status(description=_description(base=BASE), sid=9)]
+
+    def api(token, path):
+        if path.startswith("/actions/runs"):
+            return {"workflow_runs": [{"head_sha": HEAD, "status": "completed"}]}
+        if path.startswith("/branches/"):
+            return {"commit": {"id": newer}}
+        if path.startswith("/compare/"):
+            return {"merge_base_commit": {"sha": "f" * 40}}
+        raise AssertionError(path)
+
+    def post(token, origin, path, data=None, method=None):
+        posts.append(path)
+        raise OSError("rerun failed")
+
+    with patch.object(m, "api", side_effect=api), patch("runner.gitea_api", side_effect=post):
+        m._maybe_refresh_stale_candidate("token", 14, HEAD, newer, statuses)
+        m._maybe_refresh_stale_candidate("token", 14, HEAD, newer, statuses)
+    assert posts == ["/repos/layho/v080-gitea-contract-test/actions/runs/25/rerun"]
+    assert (tmp_path / f"14-{HEAD}-{newer}").is_file()
+
+
 def test_actions_receipt_is_unreachable_on_the_github_path(monkeypatch):
     monkeypatch.delenv("MACCI_ISOLATED_REPO", raising=False)
     assert m.actions_receipt_reason([_status()], HEAD, BASE, MERGE, TREE, "token") == "actions_receipt_missing"
@@ -421,14 +516,61 @@ def test_open_pr_counts_only_after_preview_is_the_tested_commit(monkeypatch):
         assert m.isolated_publish_evidence("token", data) is True
         pull["state"] = "open"
 
+    child = "e" * 40
+
+    def later_preview(token, path):
+        if path.startswith("/git/commits/"):
+            return commit
+        if path == "/branches/delivery-base":
+            return {"commit": {"sha": child}}
+        if path == "/compare/" + MERGE + "..." + child:
+            return {"total_commits": 1, "merge_base_commit": {"sha": MERGE}}
+        raise AssertionError(path)
+
+    with patch.object(m, "api", side_effect=later_preview), \
+            patch.object(m, "all_pages", return_value=[pull]), \
+            patch.object(m, "actions_receipt_reason", return_value=None):
+        assert m.isolated_publish_evidence("token", data) is True
+        assert data["candidate_sha"] == MERGE
+
     def other_preview(token, path):
         if path.startswith("/git/commits/"):
             return commit
         if path == "/branches/delivery-base":
             return {"commit": {"sha": "f" * 40}}
+        if path == "/compare/" + MERGE + "..." + ("f" * 40):
+            return {"total_commits": 2, "merge_base_commit": {"sha": "b" * 40}}
         raise AssertionError(path)
 
     with patch.object(m, "api", side_effect=other_preview), \
+            patch.object(m, "all_pages", return_value=[pull]), \
+            patch.object(m, "actions_receipt_reason", return_value=None):
+        assert m.isolated_publish_evidence("token", data) is False
+
+    def missing_base(token, path):
+        if path.startswith("/git/commits/"):
+            return commit
+        if path == "/branches/delivery-base":
+            return {"commit": {"sha": child}}
+        if path == "/compare/" + MERGE + "..." + child:
+            return {"total_commits": 0}
+        raise AssertionError(path)
+
+    with patch.object(m, "api", side_effect=missing_base), \
+            patch.object(m, "all_pages", return_value=[pull]), \
+            patch.object(m, "actions_receipt_reason", return_value=None):
+        assert m.isolated_publish_evidence("token", data) is False
+
+    def compare_down(token, path):
+        if path.startswith("/git/commits/"):
+            return commit
+        if path == "/branches/delivery-base":
+            return {"commit": {"sha": child}}
+        if path.startswith("/compare/"):
+            raise OSError("compare unavailable")
+        raise AssertionError(path)
+
+    with patch.object(m, "api", side_effect=compare_down), \
             patch.object(m, "all_pages", return_value=[pull]), \
             patch.object(m, "actions_receipt_reason", return_value=None):
         assert m.isolated_publish_evidence("token", data) is False

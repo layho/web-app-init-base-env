@@ -20,7 +20,7 @@ class RecoveryTests(unittest.TestCase):
         opts=self.options(["last_exit_failed","last_exit_failed","running"])
         with tempfile.TemporaryDirectory() as d:
             result=recover("macci.receipts",execute=True,root=Path(d)/"state",**opts)
-        opts["runner"].assert_called_once_with("gui/501/com.layho.macci-receipt-delivery")
+        opts["runner"].assert_called_once_with("gui/501/com.layho.delivery.receipts")
         self.assertEqual(result["state"],"running_observed")
 
     def test_running_and_race_not_restarted(self):

@@ -1,0 +1,4 @@
+ALTER TABLE user_feedback ADD COLUMN task_name VARCHAR(160);
+ALTER TABLE user_feedback ADD COLUMN version VARCHAR(32);
+ALTER TABLE user_feedback ADD COLUMN version_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE user_feedback ALTER COLUMN message TYPE VARCHAR(12000);

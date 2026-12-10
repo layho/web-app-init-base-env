@@ -60,6 +60,18 @@ def test_overlapping_uploads_release_slots():
     asyncio.run(scenario())
 
 
+def test_draft_submit_accepts_document_sized_body():
+    async def scenario():
+        body = b'{"message":"' + b"a" * 100_000 + b'"}'
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+            submit = await client.post("/api/v1/feedback/drafts/1/submit", content=body)
+            draft = await client.post("/api/v1/feedback/drafts", content=body)
+        assert submit.status_code != 413
+        assert draft.status_code == 413
+
+    asyncio.run(scenario())
+
+
 def test_slow_body_times_out_and_releases_upload_slot(monkeypatch):
     monkeypatch.setattr(request_limits, "BODY_TIMEOUT_SECONDS", 0.2)
     async def scenario():

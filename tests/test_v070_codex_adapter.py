@@ -86,3 +86,16 @@ def test_actual_provider_usage_limit_shapes_are_classified(event):
     from deploy.agent_service.codex import is_provider_quota
 
     assert is_provider_quota(event)
+
+
+def test_codex_child_keeps_env_key_provider_credentials(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-deepseek-key")
+    code = f'''
+import json, os, sys
+assert os.environ.get("DEEPSEEK_API_KEY") == "test-deepseek-key"
+print(json.dumps({{"type":"thread.started","thread_id":"{SESSION}"}}))
+print(json.dumps({{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}}}))
+'''
+    args = adapter_fixture(tmp_path, code)
+    output = invoke(*args, "test prompt")
+    assert output.session == SESSION

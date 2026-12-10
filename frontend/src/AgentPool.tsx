@@ -4,19 +4,24 @@ import { Alert, Button, Card, Drawer, Empty, Form, Input, InputNumber, Modal, Se
 
 type Environment = 'preview' | 'main' | 'standalone'
 type Account = { id: string; concurrency: number }
-type Agent = { id: string; vendor: string; account: string; model: string | null; effort: string | null; enabled: number }
+type Agent = { id: string; vendor: string; account: string; model: string | null; effort: string | null; enabled: number; priority?: number;
+  status?: string; unavailable_reason?: string | null; claim_allowed?: boolean; current_execution?: number | null; current_task?: string | null;
+  current_task_title?: string | null; progress?: string | null; quota_retry_at?: number | null; quota_state?: string | null;
+  quota_resets_at?: number | null; last_assignment_reason?: string | null }
+type SchedulingPolicy = { parallel_enabled: number; max_parallel: number; quota_skip: number; auto_recover: number; reassign_on_recovery_failure: number }
 type Application = { project: string; repository: string; environment: Environment; enrolled: number; suspended?: number }
 type Grant = { project: string; environment: Environment; agent: string }
-type Source = { id: string; kind: string; location: string; scope: string; enabled?: number; project?: string; environment?: Environment }
+type Source = { id: string; kind: string; location: string; scope: string; enabled?: number; project?: string; environment?: Environment; since?: string | null; poll_interval_seconds?: number; next_trigger?: string }
 type Audit = { at: string; project: string; environment: string; subject: string; action: string; detail: string }
-type Pool = { concurrency: number; accounts: Account[]; agents: Agent[]; applications: Application[];
+type Pool = { concurrency: number; accounts: Account[]; agents: Agent[]; applications: Application[]; scheduling: SchedulingPolicy;
   grants: Grant[]; sources: Source[]; cooldowns: { account: string; until_epoch: number }[]; registration_audit?: Audit[] }
-type Execution = { id: number; task: string; state: string; agent: string | null; session: string | null; reason: string | null; heartbeat_at?: number | null; quota_retry_at?: number | null; quota_observed_at?: number | null; quota_windows?: {used_percent:number;window_minutes:number;resets_at:number}[] }
-type Project = { project: string; repository: string; environment: Environment; sources: Source[]; executions: Execution[];
+type TimelineEvent = { stage: string; timestamp: number; sequence?: number }
+type Execution = { id: number; task: string; title?: string | null; progress?: string | null; progress_summary?: string | null; state: string; agent: string | null; session: string | null; reason: string | null; hold_reason?: string | null; heartbeat_at?: number | null; quota_retry_at?: number | null; quota_observed_at?: number | null; quota_windows?: {used_percent:number;window_minutes:number;resets_at:number}[]; timeline?: TimelineEvent[] }
+type Project = { project: string; repository: string; environment: Environment; sources: Source[]; executions: Execution[]; grants: Grant[];
   delivery: {merge: string; state: string} | null;
   logs: {sequence: number; execution: number; stage: string; timestamp: number}[] }
 type ProjectAction = {action: 'accept' | 'run' | 'instruction' | 'control'; values: Record<string, unknown>}
-type Change = { action: 'resources' | 'application' | 'authorization' | 'source' | 'source_control' | 'application_control' | 'github_budget'; values: Record<string, unknown> }
+type Change = { action: 'resources' | 'application' | 'authorization' | 'source' | 'source_control' | 'application_control' | 'github_budget' | 'scheduling'; values: Record<string, unknown> }
 export type AgentPoolApi = {
   pool: (signal: AbortSignal) => Promise<Pool>
   save: (change: Change) => Promise<Pool>
@@ -26,13 +31,13 @@ export type ApplicationAgentApi = {
   act: (change: ProjectAction) => Promise<unknown>
 }
 const environments = ['preview', 'main', 'standalone'].map(value => ({value}))
-const sourceKinds = ['gitea', 'github', 'feedback', 'custom'].map(value => ({value, label: {gitea:'Gitea', github:'GitHub', feedback:'反馈', custom:'自定义'}[value]}))
+const sourceKinds = ['gitea', 'github', 'feedback', 'custom'].map(value => ({value, label: {gitea:'Gitea', github:'Gitea（旧来源）', feedback:'反馈', custom:'自定义'}[value]}))
 const protectedApplication = (row: {project: string; repository?: string}) =>
   row.project === 'base' || row.repository === 'layho/web-app-init-base-env' || row.project.toLowerCase().includes('panel')
 const commandLabels: Record<string, string> = {
   capacity: '宿主并发', account: '账户额度', agent: '执行实例',
   application: '登记应用', authorization: '应用授权', source: '任务来源',
-  github_budget: '接口凭据绑定',
+  github_budget: '接口凭据绑定', scheduling: '调度策略',
 }
 const states: Record<string, string> = {
   pending: '待领取', leased: '执行中', completed: '已完成执行', failed: '执行失败', stopped: '已停止',
@@ -42,6 +47,33 @@ const reasons: Record<string, string> = {
   completed: '执行结束', failed: '执行失败', instruction_queued: '网页指令已排队',
   operator_paused: '已请求暂停', operator_cancelled: '已请求取消', resumed: '已恢复排队', stopped: '已停止',
   provider_quota: '账户额度耗尽', executor_interrupted: '执行进程中断', local_regression: '联合回归未通过',
+  priority_wait: '等待更高优先级实例', account_cooldown: '账户额度冷却', parallel_disabled: '并行执行已关闭',
+  scheduler_parallel_limit: '已达并行任务上限', host_capacity: '宿主并发已满', account_capacity: '账户并发已满',
+  agent_has_active_or_unfenced_execution: '实例已有执行中任务', workspace_guard_busy: '工作区围栏占用中',
+  host_identity_required: '缺少宿主身份', fenced_to_other_host: '已围栏给其他宿主',
+  reassigned: '任务已转派', session_restored: '原会话已恢复', dependency_wait: '等待前置任务',
+  conflict_wait: '等待无冲突的执行顺序', claim_conflict: '重复领取已拒绝',
+  awaiting_claim: '等待执行实例领取', not_queued: '尚未进入领取队列',
+}
+const availability: Record<string, {color: string; text: string}> = {
+  available: {color: 'success', text: '可用'}, busy: {color: 'processing', text: '执行中'},
+  quota: {color: 'warning', text: '额度冷却'}, quota_unknown: {color: 'default', text: '额度未知'},
+  unprovisioned: {color: 'default', text: '未签发凭据'}, capacity: {color: 'default', text: '并发已满'},
+  disabled: {color: 'default', text: '已停用'},
+}
+function quotaWhen(row: Agent) {
+  if (row.quota_state === 'exhausted' && (row.quota_resets_at || row.quota_retry_at)) {
+    return '恢复于 ' + new Date((row.quota_resets_at || row.quota_retry_at || 0) * 1000).toLocaleString('zh-CN', {hour12: false})
+  }
+  if (row.quota_state === 'known' && row.quota_resets_at) {
+    return '下次重置 ' + new Date(row.quota_resets_at * 1000).toLocaleString('zh-CN', {hour12: false})
+  }
+  if (row.quota_state === 'expired') return '额度记录已过期'
+  return '未知'
+}
+function executionEvents(execution: Execution, logs: {sequence: number; execution: number; stage: string; timestamp: number}[]) {
+  if (execution.timeline?.length) return execution.timeline.map((item, index) => ({...item, sequence: item.sequence ?? index + 1, execution: execution.id}))
+  return logs.filter(item => item.execution === execution.id)
 }
 
 // This view only receives a project-scoped GET loader, never an action API.
@@ -86,11 +118,12 @@ export function AgentProjectStatus({load}: {load: ApplicationAgentApi['project']
     <Space direction="vertical" style={{width:'100%'}}>
       <Typography.Text type="secondary">最近成功读取：{new Date(receivedAt).toLocaleString('zh-CN', {hour12:false})} · 仅当前应用</Typography.Text>
       <Typography.Text>{project.repository}</Typography.Text>
+      <Space wrap><Typography.Text type="secondary">已授权实例</Typography.Text>{project.grants?.length ? project.grants.map(grant => <Tag key={grant.agent} color={grant.agent === project.executions.find(execution => execution.state === 'leased')?.agent ? 'processing' : 'default'}>{grant.agent}</Tag>) : <Tag>未授权</Tag>}</Space>
       {project.delivery && <Space wrap><Tag>交付状态：{project.delivery.state}</Tag><Typography.Text code>{project.delivery.merge}</Typography.Text></Space>}
-      <div className="foundation-agent-grid">{cards.map(({agent,executions})=>{const e=executions[0];return <Card key={agent} className="foundation-agent-card"><div className="foundation-agent-card-head"><span className="foundation-agent-symbol"><RobotOutlined/></span><strong>{agent}</strong><Tag color={e.state==='leased'?'processing':e.state==='failed'?'error':e.state==='completed'?'success':'default'}>{states[e.state]??e.state}</Tag></div><div className="foundation-agent-meta"><span>任务 / 最近执行</span><strong title={e.task}>{e.task}</strong><span>Session</span><strong title={e.session??undefined}>{e.session??'未记录'}</strong><span>最近执行事件</span><strong>{project.logs.filter(l=>executions.some(run=>run.id===l.execution)).reduce((last,l)=>Math.max(last,l.timestamp),0) ? new Date(project.logs.filter(l=>executions.some(run=>run.id===l.execution)).reduce((last,l)=>Math.max(last,l.timestamp),0)*1000).toLocaleString('zh-CN',{hour12:false}) : '暂无记录'}</strong><span>最近心跳</span><strong>{e.heartbeat_at ? new Date(e.heartbeat_at*1000).toLocaleString('zh-CN',{hour12:false}) : '暂无心跳记录'}</strong><span>剩余额度</span><strong>{e.agent==='foundation-check'?'不适用':!e.quota_observed_at?'暂无额度记录':Date.now()-e.quota_observed_at*1000>600000?'额度记录已过期':e.quota_windows?.length?e.quota_windows.map(w=>(w.window_minutes===300?'5小时':w.window_minutes===10080?'7天':w.window_minutes+'分钟')+' '+(Math.round((100-w.used_percent)*10)/10)+'% · 恢复 '+new Date(w.resets_at*1000).toLocaleString('zh-CN',{hour12:false})).join('；'):'额度查询暂不可用'}{e.quota_retry_at && e.quota_retry_at*1000>Date.now() ? ' · 冷却至 '+new Date(e.quota_retry_at*1000).toLocaleString('zh-CN',{hour12:false}) : ''}</strong><span>执行记录</span><strong>{executions.length}</strong></div><Space wrap><Button size="small" onClick={()=>setSelectedExecution(e.id)}>会话与日志</Button></Space></Card>})}</div>
+      <div className="foundation-agent-grid">{cards.map(({agent,executions})=>{const e=executions[0];return <Card key={agent} className="foundation-agent-card"><div className="foundation-agent-card-head"><span className="foundation-agent-symbol"><RobotOutlined/></span><strong>{agent}</strong><Tag color={e.state==='leased'?'processing':e.state==='failed'?'error':e.state==='completed'?'success':'default'}>{states[e.state]??e.state}</Tag></div><div className="foundation-agent-meta"><span>任务 / 最近执行</span><strong title={e.task}>{e.title || e.task}</strong><span>Session</span><strong title={e.session??undefined}>{e.session??'未记录'}</strong><span>最近执行事件</span><strong>{project.logs.filter(l=>executions.some(run=>run.id===l.execution)).reduce((last,l)=>Math.max(last,l.timestamp),0) ? new Date(project.logs.filter(l=>executions.some(run=>run.id===l.execution)).reduce((last,l)=>Math.max(last,l.timestamp),0)*1000).toLocaleString('zh-CN',{hour12:false}) : '暂无记录'}</strong><span>最近心跳</span><strong>{e.heartbeat_at ? new Date(e.heartbeat_at*1000).toLocaleString('zh-CN',{hour12:false}) : '暂无心跳记录'}</strong><span>剩余额度</span><strong>{e.agent==='foundation-check'?'不适用':!e.quota_observed_at?'暂无额度记录':Date.now()-e.quota_observed_at*1000>600000?'额度记录已过期':e.quota_windows?.length?e.quota_windows.map(w=>(w.window_minutes===300?'5小时':w.window_minutes===10080?'7天':w.window_minutes+'分钟')+' '+(Math.round((100-w.used_percent)*10)/10)+'% · 恢复 '+new Date(w.resets_at*1000).toLocaleString('zh-CN',{hour12:false})).join('；'):'额度查询暂不可用'}{e.quota_retry_at && e.quota_retry_at*1000>Date.now() ? ' · 冷却至 '+new Date(e.quota_retry_at*1000).toLocaleString('zh-CN',{hour12:false}) : ''}</strong><span>执行记录</span><strong>{executions.length}</strong></div><Space wrap><Button size="small" onClick={()=>setSelectedExecution(e.id)}>会话与日志</Button></Space></Card>})}</div>
       {!cards.length&&<Empty description="当前应用暂无执行记录"/>}
     </Space>
-  </Card><Drawer title="Agent 会话与执行事件" width="min(460px,100vw)" open={selectedExecution!==null} onClose={()=>setSelectedExecution(null)}>{current?<Space direction="vertical" size="middle" style={{width:'100%'}}><Typography.Text strong>{current.task}</Typography.Text><Typography.Text>执行 ID：{current.id}</Typography.Text><Typography.Text>Agent：{current.agent??'未分配'}</Typography.Text><Typography.Text copyable={Boolean(current.session)}>Session：{current.session??'未记录'}</Typography.Text><Tag>{states[current.state]??current.state}</Tag><Typography.Text type="secondary">仅展示当前应用实际执行事件，不等同于 CLI 完整日志。</Typography.Text>{project.logs.filter(l=>l.execution===current.id).length?project.logs.filter(l=>l.execution===current.id).map(l=><Card key={l.sequence} size="small"><Typography.Text>{reasons[l.stage]??l.stage}</Typography.Text><div><Typography.Text type="secondary">{new Date(l.timestamp*1000).toLocaleString('zh-CN',{hour12:false})}</Typography.Text></div></Card>):<Empty description="暂无本次执行事件"/>}</Space>:<Empty description="当前快照未包含该执行记录"/>}</Drawer></div>
+  </Card><Drawer title="Agent 会话与执行事件" width="min(460px,100vw)" open={selectedExecution!==null} onClose={()=>setSelectedExecution(null)}>{current?<Space direction="vertical" size="middle" style={{width:'100%'}}><Typography.Text strong>{current.title || current.task}</Typography.Text><Typography.Text>执行 ID：{current.id}</Typography.Text><Typography.Text>Agent：{current.agent??'未分配'}</Typography.Text><Typography.Text copyable={Boolean(current.session)}>Session：{current.session??'未记录'}</Typography.Text><Tag>{states[current.state]??current.state}</Tag><Typography.Text type="secondary">仅展示当前应用实际执行事件，不等同于 CLI 完整日志。</Typography.Text>{current.progress_summary&&<Typography.Text>开发检查点：{current.progress_summary}</Typography.Text>}{(current.timeline?.length?current.timeline:project.logs.filter(l=>l.execution===current.id)).length?(current.timeline?.length?current.timeline:project.logs.filter(l=>l.execution===current.id)).map((l,index)=><Card key={(l.sequence??index)+'-'+l.timestamp} size="small"><Typography.Text>{reasons[l.stage]??l.stage}</Typography.Text><div><Typography.Text type="secondary">{new Date(l.timestamp*1000).toLocaleString('zh-CN',{hour12:false})}</Typography.Text></div></Card>):<Empty description="暂无本次执行事件"/>}</Space>:<Empty description="当前快照未包含该执行记录"/>}</Drawer></div>
 }
 
 export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
@@ -110,6 +143,8 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
   const [instructionJob, setInstructionJob] = useState<Execution | null>(null)
   const [instruction, setInstruction] = useState('')
   const [instructionId, setInstructionId] = useState('')
+  const [detailId, setDetailId] = useState<number | null>(null)
+  const [dragAgent, setDragAgent] = useState('')
   const [loaded, setLoaded] = useState(false)
   useEffect(() => {
     const stop = new AbortController()
@@ -211,12 +246,47 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
     }
   }
 
+  function orderedAgents() {
+    return [...(pool?.agents ?? [])].sort((a,b)=>(a.priority??0)-(b.priority??0)||a.id.localeCompare(b.id))
+  }
+
+  function savePriority(ordered: Agent[]) {
+    void submitControl({action:'scheduling', values:{priorities: ordered.map((item, order)=>({agent: item.id, priority: order}))}}, '调度优先级已保存并立即生效。')
+  }
+
+  function movePriority(agent: string, direction: -1 | 1) {
+    if (!pool || saving) return
+    const ordered = orderedAgents()
+    const index = ordered.findIndex(item=>item.id===agent)
+    const target = index + direction
+    if (index < 0 || target < 0 || target >= ordered.length) return
+    const swapped = [...ordered]
+    const current = swapped[index]
+    swapped[index] = swapped[target]
+    swapped[target] = current
+    savePriority(swapped)
+  }
+
+  function dropPriority(source: string, target: string) {
+    if (!pool || saving || !source || source === target) return
+    const ordered = orderedAgents()
+    const from = ordered.findIndex(item=>item.id===source)
+    const to = ordered.findIndex(item=>item.id===target)
+    if (from < 0 || to < 0) return
+    const next = [...ordered]
+    const [moved] = next.splice(from, 1)
+    next.splice(to, 0, moved)
+    savePriority(next)
+  }
+
   const field = (name: string, label: string) =>
     <Form.Item name={name} label={label} rules={[{required: true}]}><Input disabled={editor?.locked.includes(name)} /></Form.Item>
   const scope = <>
     {field('project', '应用标识')}
     <Form.Item name="environment" label="环境" rules={[{required: true}]}><Select disabled={editor?.locked.includes('environment')} options={environments} /></Form.Item>
   </>
+  const ranked = orderedAgents()
+  const detail = project?.executions.find(item => item.id === detailId) ?? null
   return <Space direction="vertical" size="middle" style={{width: '100%'}}>
     {!pool && !project && loaded && <Alert type="info" message="当前实例尚未连接已授权的 Agent 服务" />}
     {notice && <Alert type="success" showIcon message={notice} closable onClose={()=>setNotice('')}/>}
@@ -230,12 +300,46 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
           {title:'操作',render:(_,row)=><Button size="small" disabled={saving} onClick={()=>openEditor('account',{account:row.id,concurrency:row.concurrency},['account'])}>编辑</Button>},
         ]}/><Button type="dashed" disabled={saving} onClick={()=>openEditor('account')}>添加账户</Button>
       </Card>
+      <Card title="调度策略" size="small">
+        <Space direction="vertical" size="middle" style={{width: '100%'}}>
+          <Space wrap>
+            <Typography.Text>执行优先级：拖动行或上下移动。保存后无需重启，立即生效。</Typography.Text>
+          </Space>
+          <Table<Agent> size="small" rowKey="id" pagination={false} dataSource={ranked} onRow={row => ({
+            draggable: !saving, onDragStart: () => setDragAgent(row.id),
+            onDragOver: event => event.preventDefault(),
+            onDrop: () => dropPriority(dragAgent, row.id),
+          })} columns={[
+            {title:'优先级', width:80, render:(_,row)=>{const index=ranked.findIndex(item=>item.id===row.id);return <Tag color={index===0?'processing':'default'}>{index+1}</Tag>}},
+            {title:'实例', dataIndex:'id'},
+            {title:'自动领取', dataIndex:'enabled', render:enabled=><Tag color={enabled?'success':'default'}>{enabled?'允许':'停用'}</Tag>},
+            {title:'移动', width:150, render:(_,row)=><Space>
+              <Button size="small" disabled={saving||ranked.findIndex(item=>item.id===row.id)===0} onClick={()=>movePriority(row.id,-1)}>上移</Button>
+              <Button size="small" disabled={saving||ranked.findIndex(item=>item.id===row.id)===ranked.length-1} onClick={()=>movePriority(row.id,1)}>下移</Button>
+            </Space>},
+          ]}/>
+          <Space wrap>
+            <Space><Typography.Text>多 Agent 并行执行</Typography.Text><Switch checked={pool.scheduling.parallel_enabled===1} disabled={saving} onChange={checked=>void submitControl({action:'scheduling', values:{parallel_enabled:checked}}, '并行执行策略已保存。')}/></Space>
+            <Space><Typography.Text>额度耗尽自动跳过</Typography.Text><Switch checked={pool.scheduling.quota_skip===1} disabled={saving} onChange={checked=>void submitControl({action:'scheduling', values:{quota_skip:checked}}, '额度跳过策略已保存。')}/></Space>
+            <Space><Typography.Text>异常退出自动恢复</Typography.Text><Switch checked={pool.scheduling.auto_recover===1} disabled={saving} onChange={checked=>void submitControl({action:'scheduling', values:{auto_recover:checked}}, '异常恢复策略已保存。')}/></Space>
+            <Space><Typography.Text>恢复失败自动转派</Typography.Text><Switch checked={pool.scheduling.reassign_on_recovery_failure===1} disabled={saving} onChange={checked=>void submitControl({action:'scheduling', values:{reassign_on_recovery_failure:checked}}, '转派策略已保存。')}/></Space>
+            <Space><Typography.Text>最大并行任务数</Typography.Text><InputNumber key={pool.scheduling.max_parallel} min={1} max={256} precision={0} defaultValue={pool.scheduling.max_parallel} disabled={saving} onBlur={event=>{const value=Number(event.currentTarget.value);if(value&&value>=1&&value<=256&&value!==pool.scheduling.max_parallel)void submitControl({action:'scheduling', values:{max_parallel:value}}, '并行上限已保存。')}}/></Space>
+          </Space>
+        </Space>
+      </Card>
       <Card title="Agent 实例" size="small" extra={<Button type="primary" disabled={saving} onClick={()=>openEditor('agent',{enabled:false})}>添加实例</Button>}>
         <Typography.Paragraph type="secondary">启用仅表示允许调度，不代表 CLI 已登录或模型可用。</Typography.Paragraph>
-        <Table<Agent> size="small" rowKey="id" scroll={{x:780}} dataSource={pool.agents} pagination={false} columns={[
+        <Table<Agent> size="small" rowKey="id" scroll={{x:1480}} dataSource={pool.agents} pagination={false} columns={[
+          {title:'优先级', render:(_,row)=>{const index=ranked.findIndex(item=>item.id===row.id);return <Tag color={index===0?'processing':'default'}>{index+1}</Tag>}},
           {title:'实例',dataIndex:'id'},{title:'提供方',dataIndex:'vendor'},{title:'账户',dataIndex:'account'},
           {title:'模型',dataIndex:'model',render:value=>value||'默认'}, {title:'推理强度',dataIndex:'effort',render:value=>value||'默认'},
-          {title:'状态',dataIndex:'enabled',render:enabled=><Tag color={enabled?'success':'default'}>{enabled?'启用':'停用'}</Tag>},
+          {title:'自动领取',dataIndex:'enabled',render:enabled=><Tag color={enabled?'success':'default'}>{enabled?'允许':'停用'}</Tag>},
+          {title:'当前可领取', dataIndex:'claim_allowed', render:value=><Tag color={value?'success':'default'}>{value?'允许':'不允许'}</Tag>},
+          {title:'可用状态', render:(_,row)=>{const item=availability[row.status??'']??{color:'default', text:'已停用'};return <Space direction="vertical" size={0}><Tag color={item.color}>{item.text}</Tag>{row.unavailable_reason&&<Typography.Text type="secondary" style={{fontSize:12}}>{row.unavailable_reason}</Typography.Text>}</Space>}},
+          {title:'当前任务', render:(_,row)=>row.current_task_title||row.current_task||'—'},
+          {title:'进度', dataIndex:'progress', render:value=>reasons[value??'']??value??'—'},
+          {title:'额度恢复', render:(_,row)=>quotaWhen(row)},
+          {title:'最近分配原因', dataIndex:'last_assignment_reason', render:value=>reasons[value??'']??value??'—'},
           {title:'操作',render:(_,row)=>{const values={agent:row.id,vendor:row.vendor,account:row.account,model:row.model,effort:row.effort,enabled:Boolean(row.enabled)};return <Space wrap><Button size="small" disabled={saving} onClick={()=>openEditor('agent',values,['agent'])}>编辑</Button><Button size="small" disabled={saving} onClick={()=>openEditor('agent',{...values,enabled:!row.enabled},['agent'])}>{row.enabled?'停用':'启用'}</Button></Space>}},
         ]}/>
       </Card>
@@ -254,10 +358,12 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
         ]}/>
       </Card>
       <Card title="任务来源" size="small" extra={<Space wrap><Button disabled={saving} onClick={()=>openEditor('github_budget')}>接口凭据绑定</Button><Button disabled={saving} onClick={()=>openEditor('source')}>添加来源</Button></Space>}>
-        <Table<Source> size="small" rowKey={row=>[row.project,row.environment,row.id].join('/')} scroll={{x:980}} dataSource={pool.sources} pagination={false} columns={[
+        <Table<Source> size="small" rowKey={row=>[row.project,row.environment,row.id].join('/')} scroll={{x:1280}} dataSource={pool.sources} pagination={false} columns={[
           {title:'应用 / 环境',render:(_,row)=>[row.project,row.environment].join(' / ')},{title:'来源',dataIndex:'id'},
           {title:'类型',dataIndex:'kind',render:value=>sourceKinds.find(item=>item.value===value)?.label??value},
           {title:'地址',dataIndex:'location'},{title:'领取范围',dataIndex:'scope'},
+          {title:'最近轮询',dataIndex:'since',render:value=>value?new Date(value).toLocaleString('zh-CN',{hour12:false}):'尚未成功'},
+          {title:'下次触发',dataIndex:'next_trigger',render:value=>value??'—'},
           {title:'状态',dataIndex:'enabled',render:value=>value===0?<Tag>已停用</Tag>:<Tag color="success">启用</Tag>},
           {title:'操作',render:(_,row)=>{
             const scope={project:row.project,environment:row.environment,source:row.id}
@@ -315,6 +421,7 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
       </Form>}
     </Drawer>
     {project && <Card title={project.project + ' · ' + project.environment}>
+      <Alert type="info" showIcon style={{marginBottom:12}} message="全局调度策略由基座管理。当前应用只能使用已授权的 Agent，不能修改优先级、并行或转派配置。" />
       <Typography.Paragraph>{project.repository}</Typography.Paragraph>
       {project.delivery && <Space wrap>
         <Typography.Text code>{project.delivery.merge}</Typography.Text>
@@ -328,9 +435,9 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
       {projectMessage && <Typography.Paragraph role="status">{projectMessage}</Typography.Paragraph>}
       <Space wrap>{project.sources.map(source => <Tag key={source.id}>{source.id} · {source.scope}</Tag>)}</Space>
       <Table<Execution> size="small" rowKey="id" dataSource={project.executions} columns={[
-        {title: '任务', dataIndex: 'task'}, {title: '状态', dataIndex: 'state', render: value => states[value] || value},
+        {title: '任务', render: (_, row) => row.title || row.task}, {title: '状态', dataIndex: 'state', render: value => states[value] || value},
         {title: '实例', dataIndex: 'agent'}, {title: '会话', dataIndex: 'session'},
-        {title: '诊断', dataIndex: 'reason', render: value => reasons[value] || '—'},
+        {title: '诊断', render: (_, row) => reasons[row.hold_reason || ''] || reasons[row.reason || ''] || (row.state === 'pending' ? '等待执行实例领取' : '—')},
         {title: '操作', render: (_, row) => <Space>
           {row.state === 'pending' && <Button disabled={acting} size="small"
             onClick={() => void act({action: 'run', values: {id: row.id}})}>立即执行</Button>}
@@ -341,6 +448,7 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
           {row.state === 'pending' && <Button size="small" disabled={acting}
             onClick={() => void act({action: 'control', values: {id: row.id, action: 'cancel'}})}>取消执行</Button>}
           <Button size="small" onClick={() => {setInstructionJob(row); setInstruction(''); setInstructionId(crypto.randomUUID())}}>发指令</Button>
+          <Button size="small" onClick={() => setDetailId(row.id)}>执行记录</Button>
         </Space>},
       ]} />
       {instructionJob && <Space direction="vertical" style={{width: '100%'}}>
@@ -358,6 +466,20 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
         {title: '时间', dataIndex: 'timestamp', render: value => new Date(value * 1000).toLocaleTimeString()},
         {title: '执行', dataIndex: 'execution'}, {title: '事件', dataIndex: 'stage', render: value => reasons[value] || value},
       ]} />
+      <Drawer title="任务执行记录" width="min(460px,100vw)" open={detail!==null} onClose={()=>setDetailId(null)}>
+        {detail ? <Space direction="vertical" size="middle" style={{width:'100%'}}>
+          <Typography.Text strong>{detail.title || detail.task}</Typography.Text>
+          <Typography.Text>执行 ID：{detail.id}</Typography.Text>
+          <Typography.Text>Agent：{detail.agent ?? '未分配'}</Typography.Text>
+          <Tag>{states[detail.state] ?? detail.state}</Tag>
+          {detail.progress_summary && <Typography.Text>开发检查点：{detail.progress_summary}</Typography.Text>}
+          <Typography.Text type="secondary">领取、执行、恢复、转派和完成按实际记录展示。</Typography.Text>
+          {executionEvents(detail, project.logs).length ? executionEvents(detail, project.logs).map(item => <Card key={item.sequence + '-' + item.timestamp} size="small">
+            <Typography.Text>{reasons[item.stage] ?? item.stage}</Typography.Text>
+            <div><Typography.Text type="secondary">{new Date(item.timestamp * 1000).toLocaleString('zh-CN', {hour12:false})}</Typography.Text></div>
+          </Card>) : <Empty description="暂无本次执行事件" />}
+        </Space> : <Empty description="当前快照未包含该执行记录" />}
+      </Drawer>
     </Card>}
   </Space>
 }

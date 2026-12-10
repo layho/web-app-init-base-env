@@ -1818,24 +1818,22 @@ RECEIPT_LOCK_PAUSE = 0.4
 
 
 def deliver_pending_reports(token, *, test_receipts=True):
-    """Return true only when every selected channel has no outstanding failure.
+    """Retry deployment status and deployment-failure issues.
 
-    The receipt sender retries deployment status and deployment-failure issues.
-    It does not post MacCI test statuses: Gitea Actions writes
-    delivery-ci/exact-candidate. The retired test worker can still pass
-    test_receipts=True. Another sender keeps the lock. Wait a bounded number
-    of times and say why delivery did not start. An unsafe lock is not retried.
+    test_receipts is accepted and ignored. Gitea Actions writes
+    delivery-ci/exact-candidate. This sender does not post
+    macmini/isolated-tests-v1 or replay the retired test outbox.
+    Another sender keeps the lock. Wait a bounded number of times and say
+    why delivery did not start. An unsafe lock is not retried.
     """
+    del test_receipts
     for attempt in range(RECEIPT_LOCK_ATTEMPTS):
         try:
             with receipt_lock():
                 delivered = True
-                if ISOLATED:
-                    destinations = (flush_managed_receipts, flush_reports) if test_receipts else ()
-                elif test_receipts:
-                    destinations = (flush_managed_receipts, report_base_deployments, flush_reports)
-                else:
-                    destinations = (report_base_deployments,)
+                # Isolated drills have no Preview deployment journal. The
+                # foundation sender only retries deployment status and failure issues.
+                destinations = () if ISOLATED else (report_base_deployments,)
                 for deliver in destinations:
                     try:
                         if deliver(token) is not True:

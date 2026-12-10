@@ -1,57 +1,85 @@
 # macOS 应用初始化
 
-首次运行前先按[凭证准备清单](../../README.md#使用前准备)准备账号、令牌和三个 Cloudflare ID。
+App-init 将空仓库初始化成独立运行、可登录、可反馈、可升级的 Web 应用。统一标准见
+[操作指南](../../docs/APP_INIT_GUIDE.md)、[技术规范](../../docs/APP_INIT_SPEC.md)、
+[测试与验收标准](../../docs/APP_INIT_ACCEPTANCE.md) 与
+[异常诊断、恢复与卸载](../../docs/APP_INIT_TROUBLESHOOTING.md)。本目录内的文档只补充安装细节，
+与统一标准冲突时以统一标准为准。
 
-将独立入口 `bootstrap.sh` 保存为 `~/bin/app-init`，之后只需运行：
+## 入口
+
+独立入口 `bootstrap.sh` 保存为 `~/bin/app-init`：
 
 ```bash
 bash ~/bin/app-init
 ```
 
-入口会检查 GitHub 网站和 API 的连通性。直连失败时输入局域网或本机的 HTTP 代理地址，
-例如 `http://127.0.0.1:7890`，并复测两个地址。入口匿名拉取公开基座。需要目标仓库写权限时，通过浏览器登录 GitHub。随后输入已创建的空 GitHub 仓库
-（格式 `owner/repo`）、正式域名、管理员账号、密码和只限该目标仓库的细粒度令牌。
-令牌需要 **Issues 读写**和 **Contents 读取**，分别用于反馈与后台 Git 拉取。
-浏览器登录用于首次推送。后台读仓库令牌保存在本地 Git 目录中，文件权限为 `600`。
-需要代理时，若希望开机后自动拉取和同步反馈，代理也必须在用户登录前可用。
+入口检查网络与权限、拉取基座并启动安装。新应用推荐使用本机 Gitea：
 
-开发者可以从基座的本地副本运行内部入口 `bash deploy/app-init/app-init`（默认使用 SSH）。
-
-使用有管理权限的普通 macOS 用户运行。Apple Silicon 与 Intel Mac 的标准 Homebrew 路径均可用。
-需要 Python 3.10+、可构建前端的 Node.js/npm 和 PostgreSQL 服务端工具。若已安装 Homebrew，可以用
-`bash deploy/app-init/app-init --install-deps` 安装缺失依赖。安装应用时由 macOS 的 `sudo`
-提示授权注册系统服务。基座仓库的副本可以放在任意本地目录。
-
-目标 Mac 需要一个在该机运行的远程管理 Cloudflare Tunnel。如果使用内部入口的 SSH 模式，
-还需要无人登录时可用的 SSH 凭据。新机器应配置其对应的隧道。使用已有隧道前应确认它的连接器都能访问同一个回源，
-因为此脚本添加的回源地址是该机的 `127.0.0.1`。
-
-首次初始化时脚本提示输入 Cloudflare 配置，隐藏令牌输入，并将配置以 `600` 权限保存到
-`~/.config/app-init/cloudflare.json`。后续自动读取已有文件，字段如下：
-
-```json
-{
-  "account_id": "...",
-  "zone_id": "...",
-  "tunnel_id": "...",
-  "api_token": "..."
-}
+```bash
+bash ~/bin/app-init --gitea
 ```
 
-Cloudflare API Token 需能读取和更新指定的 Tunnel 配置及该 Zone 的 DNS。目标仓库 Token
-单独配置。自动合并使用具有合并权限的 GitHub CLI 登录。
-初始化会校验域名冲突和本机 SHA 后添加指定域名的 DNS 与回源规则。
+它通过 Gitea API 自动创建仓库，使用 HTTPS 推送基座，安装数据库/Web/更新/反馈服务，登记 Gitea 任务来源，并安装每应用 Agent 开发轮询器、project 桥和精确候选协调器；随后验证公网 HTTPS 登录与反馈同步。生成应用包含 exact-candidate CI，CI 回执通过后才推进 main 并由 updater 部署。
 
-公开基座会下载到临时目录。终端当前目录可用于启动脚本；持久化的应用目录为 `~/Projects/app-init/owner--repo`（原有 `~/Applications/app-init/owner--repo` 安装会继续沿用旧位置，不自动迁移；两处同时存在时中止以便人工核查）。数据库启动检查超时时，查看该应用目录的 `logs/*.db.err` 中 PostgreSQL 的具体错误。
+执行器实例授权仍由应用所有者在基座页面确认；app-init 不代替授权，也不绕过 CI、质量门或协调器。
+基座开发者可从本地副本运行内部入口：
 
-每个应用包含独立 PostgreSQL 数据目录、
-本机端口和开机启动任务。更新器每五分钟检查 main，同时响应应用内的手动更新按钮。
-脚本以公网 HTTPS 登录、会话恢复、运行 SHA 和真实反馈同步通过作为完成条件。
+```bash
+APP_FORGE_PROVIDER=gitea APP_FORGE_BASE_URL=http://127.0.0.1:3000/api/v1 \
+APP_FORGE_TOKEN=... bash deploy/app-init/app-init --gitea
+```
 
-仅生成基座可运行 `bash deploy/app-init/app-init --seed-only`。再次运行会复用已有仓库和
-本地配置。生成后的仓库可用 `bash deploy/macmini/acceptance.sh --release PR号 完整候选SHA`
-执行验收、合并和部署。
+内部入口默认使用 SSH；需要 HTTPS + 浏览器授权时追加 `--github-https`。
 
-### V0.6.0 候选宿主预检
+## 命令行
 
-在候选仓库内运行 `bash deploy/app-init/app-init --host-preflight`。该命令从当前宿主读取发行版、架构、依赖命令的可见性及主目录所在文件系统的可用空间，按 W09 平台表判定。输出 JSON。退出码 0 表示这些预检通过，2 表示有缺项。该结果仅用于安装前检查；服务启动、端口预约、凭据、部署回滚和 MacCI 需单独验证。
+| 参数 | 作用 |
+|---|---|
+| `--install-deps` | 用 Homebrew 安装缺失依赖（node、postgresql@17） |
+| `--seed-only` | 仅生成并推送应用基座，不安装服务 |
+| `--gitea` | 使用本机 Gitea 一键初始化新应用（自动创建仓库） |
+| `--github-https` | 通过 GitHub 浏览器登录初始化仓库（历史路径） |
+| `--host-preflight` | 只读检查宿主平台、依赖及可用磁盘（退出码 0 通过、2 缺项） |
+| `--plan --repo O/R --domain 域名 [--title 名称]` | 只读生成初始化计划与冲突检测，不写入 |
+| `--control-adapter status\|plan\|record` | 只运行隔离生命周期适配器 |
+
+计划模式示例：
+
+```bash
+bash deploy/app-init/app-init --plan --repo owner/repo --domain hunter.layho.com
+```
+
+## 交互输入
+
+用户只输入必要信息：仓库 `owner/repo`、正式域名、管理员用户名与管理员密码。Gitea Token 自动复用宿主 `~/.config/v080-gitea/token`（或 `.config/gitea/token`、`.config/app-init/gitea-token`），仅缺失时才提示输入。
+其余信息自动派生或发现：安装目录、端口、数据库、launchd 服务名、Cloudflare DNS/Tunnel 规则。
+
+## 凭据与目录
+
+- Cloudflare 配置保存为 `~/.config/app-init/cloudflare.json`（0600），字段：`account_id`、`zone_id`、
+  `tunnel_id`、`api_token`；已有配置自动复用。
+- 应用目录：`~/Projects/app-init/owner--repo`；旧 `~/Applications/app-init/owner--repo` 沿用，不自动迁移，
+  两处同时存在时中止核查。
+- 应用 `.env` 与应用 `.git/app-init-credentials`（HTTPS 模式）均为 0600。
+- 初始化完成后自动签发 Agent Service 应用凭据并写入 `.git/agent-service-token`，同时写回 `BASE_AGENT_*` 配置。
+- 应用自动化运行时以 `_basepreview` 安装来源轮询器与 project 桥，协调器以当前用户安装；工作区在 `/private/var/db/base-agent-workspaces/<project>`，凭据在 `/Users/_basepreview/.config/basepreview/apps/`。
+- 新应用 CI 使用宿主全局 `v080-ci-container`/`v080-ci-offline` runner 与 `/ci-exchange` 卷；不要求每仓库注册 runner。
+
+## 完成条件
+
+安装只有在服务实际启动、运行 SHA 一致、公网 HTTPS 登录/会话恢复、反馈同步产生 Issue 编号后才算完成；
+仅“launchd 服务已注册”不算启动成功。
+
+## 双环境与端口预留
+
+双环境规划与端口预留由独立模块提供，已有专项测试，但尚未接入主交互流程（详见技术规范的阶段九）：
+
+- `dual_environment.py`：Preview 域名派生、环境规划、注册、盘点与 journal 化 apply（支持 dry-run）。
+- `port_reservation.py`：原子端口预留、冲突拒绝与释放。
+
+## 宿主机预检
+
+在候选仓库内运行 `bash deploy/app-init/app-init --host-preflight`。该命令从当前宿主读取发行版、架构、
+依赖命令可见性与可用磁盘，按平台表判定，输出 JSON。退出码 0 表示预检通过，2 表示缺项。预检只用于安装前
+检查；服务启动、端口预约、凭据、部署回滚与 CI 需单独验证。

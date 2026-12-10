@@ -1,6 +1,6 @@
 import {useState} from 'react'
 import {Alert, Button, Image, Space, Typography, Upload} from 'antd'
-export function ScreenshotPicker({value,onChange,disabled=false}:{value:string[];onChange:(v:string[])=>void;disabled?:boolean}){
+export function ScreenshotPicker({value=[],onChange=()=>undefined,disabled=false}:{value?:string[];onChange?:(v:string[])=>void;disabled?:boolean}){
   const [error,setError]=useState('')
   const [reading,setReading]=useState(false)
   async function add(files:File[]){
@@ -25,6 +25,5 @@ export function ScreenshotPicker({value,onChange,disabled=false}:{value:string[]
     </Upload.Dragger>
     {error&&<Alert type="error" message={error}/>}
     <Space wrap>{value.map((data,i)=><Space key={i} direction="vertical"><Image width={96} height={72} style={{objectFit:'contain'}} src={'data:'+ (data.startsWith('iVBOR')?'image/png':data.startsWith('UklGR')?'image/webp':'image/jpeg') + ';base64,'+data}/><Button size="small" danger disabled={disabled||reading} onClick={()=>onChange(value.filter((_,n)=>n!==i))}>删除</Button></Space>)}</Space>
-    <Typography.Text type="secondary">最多9张，单张10MB，总计30MB；请先遮盖敏感信息。图片随表单保存，查看需登录或授权。</Typography.Text>
   </Space>
 }

@@ -1,9 +1,10 @@
 """Push pending Web App admin feedback to GitHub Issues; no GitHub token in browser."""
 import json, os, urllib.request, urllib.parse, urllib.error
+from types import SimpleNamespace
 from datetime import timedelta, timezone
 from sqlalchemy import select
 from app.db import SessionLocal
-from app import feedback_progress, feedback_attachments, feedback_queue
+from app import feedback_progress, feedback_attachments, feedback_queue, feedback_tasks
 from app.github_budget import BudgetDeferred, TrustStoreUnavailable, describe_transport_failure, json_read, trusted_https_context
 from app.models import UserFeedback, utcnow
 from app.release_acceptance import NoRedirect
@@ -81,11 +82,21 @@ def issue_body(entry, source="app.example.com"):
     attachments=feedback_attachments.listing("feedback",entry.id)
     origin=os.getenv("APP_PUBLIC_ORIGIN","").rstrip("/")
     evidence="\n".join(f"- 截图（需授权）：{origin}{x['url']}" for x in attachments) if origin.startswith("https://") else ""
+    lead, documents = feedback_attachments.development_document_parts("feedback", entry.id)
+    task_name = getattr(entry, "task_name", None)
+    version = getattr(entry, "version", None)
+    identity = ""
+    if isinstance(task_name, str) and task_name.strip():
+        identity = (f"Task name: {task_name.strip()}\n"
+                    f"Version: {'V' + version if isinstance(version, str) and version else '临时任务'}\n")
     return (f"Source: {source} admin feedback\n"
             f"Internal feedback ID: {entry.id}\n"
-            f"Category: {entry.category}\n\n"
+            f"Category: {entry.category}\n"
+            f"{identity}\n"
+            f"{lead + chr(10) + chr(10) if lead else ''}"
             f"{entry.message}\n\n"
             f"{evidence + chr(10) + chr(10) if evidence else ''}"
+            f"{documents}"
             "Do not treat this as tested/verified without evidence.")
 
 
@@ -108,20 +119,20 @@ def issue_association(issue):
     return association
 
 
-def matches_issue(issue, feedback_id, category):
+def matches_issue(issue, entry):
     marker = issue.get("pull_request") if isinstance(issue, dict) else None
     if not isinstance(issue, dict) or (isinstance(marker, dict)):
         return False
     number = issue.get("number")
     body = issue.get("body")
     association = issue_association(issue)
-    marker = f"[APP-FEEDBACK #{feedback_id}]"
+    expected_title = feedback_tasks.issue_title(entry)
     return (type(number) is int and number > 0
             and isinstance(association, str) and association in feedback_progress.TRUSTED_ASSOCIATIONS
-            and issue.get("title") in (marker, f"{marker} {category}")
+            and issue.get("title") == expected_title
             and isinstance(body, str)
             and body.splitlines()[:3] == [f"Source: {feedback_source()} admin feedback",
-                                         f"Internal feedback ID: {feedback_id}", f"Category: {category}"])
+                                         f"Internal feedback ID: {entry.id}", f"Category: {entry.category}"])
 
 
 def find_existing_issue(entry):
@@ -139,7 +150,7 @@ def find_existing_issue(entry):
         if not isinstance(issues, list):
             raise ValueError("Unexpected GitHub issue list")
         for issue in issues:
-            if matches_issue(issue, entry.id, entry.category):
+            if matches_issue(issue, entry):
                 return issue
         if len(issues) < page_size:
             return None
@@ -156,19 +167,18 @@ def main():
         items = db.scalars(select(UserFeedback).where(UserFeedback.status.in_(statuses))
                            .order_by(UserFeedback.id).limit(15)).all()
         for entry in items:
-            marker=f"[APP-FEEDBACK #{entry.id}]"
             operation = "lookup"
             try:
                 exact = find_existing_issue(entry)
                 if exact is None:
                     operation = "create"
-                    data = {"title": f"{marker} {entry.category}", "body": issue_body(entry, feedback_source())}
+                    data = {"title": feedback_tasks.issue_title(entry), "body": issue_body(entry, feedback_source())}
                     if entry.status == feedback_queue.PENDING_DEVELOPMENT:
                         data["labels"] = forge_label_ids([label])
                     result = github("POST", f"/repos/{REPO}/issues", data)
                 else:
                     result=exact
-                if not matches_issue(result, entry.id, entry.category):
+                if not matches_issue(result, entry):
                     raise ValueError("Unverified feedback issue")
                 if (entry.status == feedback_queue.PENDING_DEVELOPMENT and result.get("state") != "closed"
                         and not any(isinstance(item, dict) and item.get("name") == label
@@ -205,17 +215,19 @@ def refresh_progress():
     with SessionLocal() as db:
         rows = db.scalars(select(UserFeedback).where(UserFeedback.github_issue_number.is_not(None))
                           .order_by(UserFeedback.id.desc()).limit(100)).all()
-        linked = [(row.id, row.github_issue_number, row.category) for row in rows]
+        linked = [(row.id, row.github_issue_number, row.category, row.task_name, row.version)
+                  for row in rows]
     # Prioritize the oldest or never refreshed entries, at most 15 each run.
     def checked_at(link):
         entry = feedback_progress.current_entry(cache, *link[:2])
         return feedback_progress.parse_time(entry.get("checked_at")) or now - timedelta(days=36500)
     due = [link for link in linked if now - checked_at(link) >= feedback_progress.REFRESH_INTERVAL]
     failed = False
-    for feedback_id, issue_number, category in sorted(due, key=checked_at)[:15]:
+    for feedback_id, issue_number, category, task_name, version in sorted(due, key=checked_at)[:15]:
         try:
             issue = read_progress(f"/repos/{REPO}/issues/{issue_number}")
-            if not matches_issue(issue, feedback_id, category) or issue["number"] != issue_number:
+            entry = SimpleNamespace(id=feedback_id, category=category, task_name=task_name, version=version)
+            if not matches_issue(issue, entry) or issue["number"] != issue_number:
                 cache.pop(str(issue_number), None)
                 raise ValueError("Unverified feedback issue link")
             comments = []
@@ -257,7 +269,7 @@ def refresh_progress():
             failed = True
             print(f"Feedback progress refresh failed for issue {issue_number}: {type(exc).__name__}", flush=True)
     # Retain only entries tied to the currently visible feedback records.
-    cache = {str(number): cache[str(number)] for _, number, _ in linked if str(number) in cache}
+    cache = {str(link[1]): cache[str(link[1])] for link in linked if str(link[1]) in cache}
     feedback_progress.save_cache(cache)
     return 1 if failed else 0
 

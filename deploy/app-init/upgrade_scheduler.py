@@ -20,6 +20,7 @@ from tempfile import NamedTemporaryFile
 
 import upgrade_pr as upgrade
 import upgrade_auto_merge as auto_merge
+import upgrade_auto_merge_gitea as gitea_merge
 
 ROOT = Path.home() / ".local/share/macmini-foundation-upgrades"
 INTERVAL = 300
@@ -113,7 +114,12 @@ def open_upgrades(repo):
 
 
 def safe_url(repo, value):
-    if isinstance(value, str) and re.fullmatch(r"https://github\.com/" + re.escape(repo) + r"/pull/[1-9]\d*", value):
+    if not isinstance(value, str):
+        return None
+    gitea = upgrade.forge_web_root() + "/" + repo + "/pulls/"
+    if value.startswith(gitea) and re.fullmatch(r"[1-9]\d*", value[len(gitea):]):
+        return value
+    if re.fullmatch(r"https://github\.com/" + re.escape(repo) + r"/pull/[1-9]\d*", value):
         return value
     return None
 
@@ -174,7 +180,7 @@ def tick_app(repo, entry, target, force=False):
     mode = entry["mode"]
     auto_merge.deny("not_checked")
     try:
-        app_sha = upgrade.remote_ref("git@github.com:" + repo + ".git", "refs/heads/main")
+        app_sha = upgrade.remote_ref(upgrade.app_git_url(repo), "refs/heads/main")
         if not app_sha:
             return record(repo, mode, target, None, "no_main")
         if mode == "observe":
@@ -191,6 +197,15 @@ def tick_app(repo, entry, target, force=False):
             url = safe_url(repo, row.get("url"))
             branch = row.get("headRefName", "")
             match = re.fullmatch(r"base-upgrade/([0-9a-f]{40})", branch)
+            if repo in gitea_merge.APPROVED_REPOS and upgrade.is_gitea():
+                pending_target = match.group(1) if match else None
+                if pending_target != target:
+                    return record(repo, mode, target, app_sha, "upgrade_pending",
+                                  pr_url=url, reason="pending_target_differs")
+                if gitea_merge.promote(repo, row, app_sha, target):
+                    return record(repo, mode, target, app_sha, "merged", pr_url=url)
+                return record(repo, mode, target, app_sha, "upgrade_pending",
+                              pr_url=url, reason=gitea_merge.last_reason)
             if repo not in auto_merge.APPROVED_REPOS:
                 return record(repo, mode, target, app_sha, "upgrade_pending", pr_url=url)
             if not match or not isinstance(row.get("number"), int):

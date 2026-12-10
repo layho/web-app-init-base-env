@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -1235,6 +1236,24 @@ class ReviewClosureTests(unittest.TestCase):
         third, _ = self._claim(world, third_head)
         self.assertEqual(third["attempt"], 1)
         self.assertEqual(world.run(second["run_id"])["state"], "LEASED")
+
+    def test_issued_secret_that_matches_the_credential_pattern_is_returned_intact(self):
+        from app.control_identity.boundary import redact
+
+        token = "aaaask-Abcd1234zzzzzzzzzzzzzzzzzzzzzzzzz"
+        self.assertIn("[redacted]", redact(token))
+        world = standard_world()
+        with patch("app.control_identity.service.new_token", return_value=token):
+            issued, _ = world.post("session.issue", "agent-1", credential_scope="session")
+            self.assertEqual(issued.status_code, 200, issued.text)
+            self.assertEqual(issued.json()["session_id"], token)
+            first, _ = self._claim(world, HEAD)
+        self.assertEqual(first["lease_token"], token)
+        done, _ = world.post(
+            "run.complete", "agent-1", run_id=first["run_id"], credential_scope="run",
+            lease_token=first["lease_token"], lease_generation=1, result="SUCCEEDED", expected_revision=1,
+        )
+        self.assertEqual(done.status_code, 200, done.text)
 
     def test_wrong_candidate_cross_subject_and_stale_lease_do_not_cross(self):
         world = standard_world()

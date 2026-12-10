@@ -22,7 +22,7 @@ const resourceIcons: Record<string, ReactNode> = {
   '系统负载': <LineChartOutlined/>, '运行时间': <ClockCircleOutlined/>, '网络速率': <WifiOutlined/>,
 }
 const serviceNames: Record<string,string> = {
-  'macci.runner':'旧 MacCI 执行器（已停用）', 'macci.preview':'Preview 合并协调器',
+  'macci.runner':'旧测试执行器（已停用）', 'macci.preview':'Preview 合并协调器',
   'macci.publish':'Main 发布协调器', 'macci.receipts':'部署状态回执（不含 CI 测试）', 'panel.merge':'Panel 合并协调器',
 }
 

@@ -7,7 +7,7 @@ import { AppstoreOutlined, UnorderedListOutlined, ReloadOutlined, UserOutlined, 
 import './task-board.css'
 import { Alert, Button, Card, Descriptions, Drawer, Empty, Flex, Modal, Popover, Select, Input, Space, Table, Tag, Typography } from 'antd'
 
-type LinkedPR = {number: number; head?:string|null; base?:string|null; delivery_state?: string; title?: string; url?: string; owner?: string; test?: {state?: string; started_at?: string; finished_at?: string; phase?: string}; merge_state?: string; merged_at?: string | null; merge_sha?: string | null; deployment?: {state?: string; at?: string | null}; conflict?: {blocked?: boolean}}
+type LinkedPR = {number: number; head?:string|null; base?:string|null; delivery_state?: string; title?: string; url?: string; owner?: string; test?: {state?: string; started_at?: string; finished_at?: string; phase?: string}; merge_state?: string; merged_at?: string | null; merge_sha?: string | null; deployment?: {state?: string; at?: string | null}; conflict?: {blocked?: boolean}; delivered_preview?: boolean; published_in_main?: boolean}
 type DevelopmentTask = {
   owner?: string
   issue_state?: string
@@ -27,6 +27,8 @@ type DevelopmentTask = {
   merge_state?: string | null
   delivery_state?: string | null
   deployment_state?: string | null
+  delivered_preview?: boolean
+  published_in_main?: boolean
   number: number
   title: string
   url: string
@@ -35,15 +37,31 @@ type DevelopmentTask = {
   total_steps: number
   updated_at: string | null
   note: string
+  unclaimed_reason?: string | null
 }
 
-type PRRecord = { head_branch?: string | null; base_branch?: string | null; number: number; title: string; url: string; head: string; base: string | null; test: {state: string; previous_pass?: PreviousPass|null; receipt_diagnostic?: ReceiptDiagnostic; started_at?: string; finished_at?: string; duration_seconds?: number | null; phase?: string; tested_merge?: string | null; progress?: {phase:string;heartbeat_at:string;heartbeat_stale:boolean;elapsed_seconds:number}|null; failure_report?: {run_id:string; failures:{file:string;category:string;test?:string;line?:number;column?:number}[]}|null}; head_status?: {state: string; at: string | null}; log?: {pytest: Record<string, number> | null; phase: string} | null; merge_state: string; merge_blocked?: boolean; mergeability?: string; conflict?: {blocked: boolean; base_sha: string; candidate_files: string[]; file_scope: string; reason: string | null}; merged_at: string | null; merge_sha: string | null; deployment: {state: string; at: string | null} }
+type PRRecord = { head_branch?: string | null; base_branch?: string | null; number: number; title: string; url: string; head: string; base: string | null; delivered_preview?: boolean; published_in_main?: boolean; test: {state: string; previous_pass?: PreviousPass|null; receipt_diagnostic?: ReceiptDiagnostic; started_at?: string; finished_at?: string; duration_seconds?: number | null; phase?: string; tested_merge?: string | null; progress?: {phase:string;heartbeat_at:string;heartbeat_stale:boolean;elapsed_seconds:number}|null; failure_report?: {run_id:string; failures:{file:string;category:string;test?:string;line?:number;column?:number}[]}|null}; head_status?: {state: string; at: string | null}; log?: {pytest: Record<string, number> | null; phase: string} | null; merge_state: string; merge_blocked?: boolean; mergeability?: string; conflict?: {blocked: boolean; base_sha: string; candidate_files: string[]; file_scope: string; reason: string | null}; merged_at: string | null; merge_sha: string | null; deployment: {state: string; at: string | null} }
 type PRTracking = { active_synced_at?: string; history_synced_at?: string|null; running_sha?: string | null; synced_at: string | null; stale: boolean; prs: PRRecord[]; repository?: string; branch?: string; can_release_draft?: boolean; manual_actions_available?: boolean }
-export type TaskSnapshot = { github_retry_at?: number | null; active_refresh_status?: {state:string;reason?:string;updated_at?:string;first_failed_at?:string;last_success_at?:string|null}; refresh_status?: {state: string; token_health_checked_at?: string | null; phase?: string; requests?: number; elapsed_seconds?: number; reason?: string; token_health?: Record<string, {state:string; reason?:string; login?:string; permission?:string; remaining?:number; limit?:number; permissions?:Record<string,boolean>; elapsed_seconds?:number}>}; synced_at: string | null; stale: boolean; tasks: DevelopmentTask[]; pr_tracking?: PRTracking }
+export type TaskSnapshot = { github_retry_at?: number | null; issue_poll?: {provider: string; interval_seconds: number; last_polled_at: string | null; next_trigger: string} | null; active_refresh_status?: {state:string;reason?:string;updated_at?:string;first_failed_at?:string;last_success_at?:string|null}; refresh_status?: {state: string; token_health_checked_at?: string | null; phase?: string; requests?: number; elapsed_seconds?: number; reason?: string; token_health?: Record<string, {state:string; reason?:string; login?:string; permission?:string; remaining?:number; limit?:number; permissions?:Record<string,boolean>; elapsed_seconds?:number}>}; synced_at: string | null; stale: boolean; tasks: DevelopmentTask[]; pr_tracking?: PRTracking }
+const unclaimedLabels: Record<string, string> = {
+  not_queued: '尚未进入领取队列', awaiting_claim: '等待执行实例领取',
+  dependency_wait: '等待前置任务', conflict_wait: '等待无冲突的执行顺序',
+  parallel_disabled: '并行执行已关闭', scheduler_parallel_limit: '已达并行任务上限',
+  host_capacity: '宿主并发已满', account_capacity: '账户并发已满',
+  priority_wait: '等待更高优先级实例', account_cooldown: '账户额度冷却',
+  agent_has_active_or_unfenced_execution: '实例已有执行中任务',
+}
+function taskOwner(task: DevelopmentTask) {
+  const name = task.owner || '未指定'
+  if (!task.unclaimed_reason) return name
+  return <span>{name}<br/><Typography.Text type="secondary">{unclaimedLabels[task.unclaimed_reason] ?? task.unclaimed_reason}</Typography.Text></span>
+}
 
 export function taskCategory(t: DevelopmentTask) {
     const stage=t.delivery_status ?? ''
     if (t.status === '已关闭' || (t.source === 'pr' && t.merge_state === 'closed')) return 'closed'
+    if (t.published_in_main === true) return 'done'
+    if (t.delivered_preview === true) return 'review'
     if (t.status === '已完成' || (t.source==='pr' && stage === '用户验收通过 · 已正式发布')) return 'done'
     if (t.test_failures?.length || t.status === '受阻' || /冲突|失败|不通过/.test(stage)) return 'blocked'
     if (/待验收确认|待正式发布/.test(stage) || (t.status==='待验收' && t.merge_state==='merged' && t.deployment_state==='running')) return 'review'
@@ -90,10 +108,10 @@ function formatDate(value: string | null) {
 const ciLabels: Record<string, string> = { success: '通过', pending: '测试中', failure: '失败', error: '失效 / 异常', unknown: '待测试 / 未记录' }
 const mergeLabels: Record<string, string> = { merged: '已合并', draft: '草稿 · 开发未完成', open: '待合并', closed: '已关闭' }
 const deployLabels: Record<string, string> = { running: '当前运行', deployed: '曾成功部署', failed: '部署失败 / 回退', unverified: '无部署证据', not_merged: '尚未合并' }
-const deliveryLabels: Record<string,string> = {published:'已正式发布',awaiting_main:'验收通过 · 待发布',awaiting_acceptance:'已部署 · 待验收',awaiting_deploy:'已合并 · 待部署确认',failed:'部署异常',rejected:'验收不通过',not_merged:'待合并',closed:'已关闭',not_started:'未开始',running:'当前运行',deployed:'已部署',mixed:'部分已发布',unverified:'无交付证据'}
+const deliveryLabels: Record<string,string> = {published:'已正式发布',delivered_preview:'已交付 · 预览已包含',awaiting_main:'验收通过 · 待发布',awaiting_acceptance:'已部署 · 待验收',awaiting_deploy:'已合并 · 待部署确认',failed:'部署异常',rejected:'验收不通过',not_merged:'待合并',closed:'已关闭',not_started:'未开始',running:'当前运行',deployed:'已部署',mixed:'部分已发布',unverified:'无交付证据'}
 function deliveryTag(state?:string|null) {
   const key=state??'unverified'
-  return <Tag color={['published','running','deployed'].includes(key)?'success':['failed','rejected'].includes(key)?'error':['awaiting_main','awaiting_acceptance','awaiting_deploy'].includes(key)?'processing':'default'} style={{whiteSpace:'normal'}}>{deliveryLabels[key]??deployLabels[key]??'无交付证据'}</Tag>
+  return <Tag color={['published','running','deployed'].includes(key)?'success':key==='delivered_preview'?'success':['failed','rejected'].includes(key)?'error':['awaiting_main','awaiting_acceptance','awaiting_deploy'].includes(key)?'processing':'default'} style={{whiteSpace:'normal'}}>{deliveryLabels[key]??deployLabels[key]??'无交付证据'}</Tag>
 }
 const phaseLabels: Record<string, string> = { pending: '正在测试', passed: '后端测试、编译及前端构建通过', 'setup-failed': '环境准备失败', 'fetch-failed': '候选代码拉取失败', 'context-failed': '构建上下文失败', 'dependencies-failed': '依赖安装 / 镜像构建失败', 'pytest-failed': '后端测试失败', 'compile-failed': 'Python 编译失败', 'frontend-failed': '前端构建失败', 'test-failed': '容器测试失败', 'ref-changed': '分支已变更，回执无效' }
 const progressLabels: Record<string,string>={setup:'准备环境',fetch:'拉取精确候选',context:'准备构建上下文',dependencies:'依赖安装 / 镜像构建',test:'隔离容器测试及构建',cleanup:'清理测试环境'}
@@ -115,6 +133,8 @@ function matchesSearch(query:string, fields:unknown[]) {
 }
 function receiptStatus(row: PRRecord, stale: boolean) {
   const active = row.merge_state === 'open' || row.merge_state === 'draft'
+  if(row.published_in_main)return <Tag color="success" style={{whiteSpace:'normal'}}>已正式发布</Tag>
+  if(row.delivered_preview)return <Tag color="success" style={{whiteSpace:'normal'}} title="交付时精确候选已通过 CI；PR 保留 open 作为交付证据">交付时已通过</Tag>
   if(stale)return <Tag color="warning" style={{whiteSpace:'normal'}}>历史记录 · {ciLabels[row.test.state]??'未记录'}</Tag>
   const detail = receiptPresentation(row.test.receipt_diagnostic, stale)
   const previous = row.test.previous_pass
@@ -263,7 +283,7 @@ function PRTrackingPage({data, tasks, onRefresh, cooling, onReleaseDraft, onRequ
           return <Alert showIcon type={detail.matched ? 'info' : 'warning'} message={detail.label}
             description={<Flex vertical gap={4}>
               <Typography.Text>{detail.hint}</Typography.Text>
-              <Typography.Text type="secondary">来源：{selected.test.receipt_diagnostic?.source === 'gitea_exact_candidate' ? 'Gitea Actions 精确候选' : selected.test.receipt_diagnostic?.source === 'github_raw_statuses' ? 'GitHub 原始状态' : '未记录'}；时间：{formatDate(selected.test.receipt_diagnostic?.at ?? null)}。仅诊断，不触发部署。</Typography.Text>
+              <Typography.Text type="secondary">来源：{selected.test.receipt_diagnostic?.source === 'gitea_exact_candidate' ? 'Gitea Actions 精确候选' : selected.test.receipt_diagnostic?.source === 'github_raw_statuses' ? '历史测试回执' : '未记录'}；时间：{formatDate(selected.test.receipt_diagnostic?.at ?? null)}。仅诊断，不触发部署。</Typography.Text>
               <Space><Button size="small" disabled={cooling} onClick={onRefresh}>立即同步</Button><Typography.Link href={selected.url} target="_blank" rel="noreferrer">核对 PR</Typography.Link></Space>
             </Flex>} />
         })()}
@@ -415,6 +435,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
         data?.synced_at ? '同步已延迟，以下为上次成功获取的记录。' : '等待从 Gitea 同步开发任务。'
       } />}
       {data?.synced_at && <Typography.Text type="secondary">最近同步 {formatDate(data.synced_at)}</Typography.Text>}
+      <Typography.Text type="secondary">最近轮询：{data?.issue_poll?.last_polled_at ? formatDate(data.issue_poll.last_polled_at) : '尚未成功'}。下次触发：{data?.issue_poll?.next_trigger ?? '尚未取得议题轮询记录'}</Typography.Text>
         </Flex>
       </Drawer>
       <div className="task-kpis">{[
@@ -473,9 +494,9 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
         locale={{emptyText:'暂无匹配任务'}}
         columns={[
           {title:columnTitle('任务 / 交付记录',0),dataIndex:'title',width:treeWidths[0],render:(title:string,r)=> r.kind==='version'?<Typography.Text strong>{title}</Typography.Text>:<Space size={4} className="task-tree-title"><Tag>{r.kind==='task'?(r.task.source==='pr'?'代码':'任务'):r.kind==='pr'||r.kind==='reference'?'PR':r.kind==='candidate'?'候选':'记录'}</Tag><Button type="link" size="small" className="task-tree-title-button" title={title} onClick={()=>r.kind!=='task'&&r.tracked?setPRDetail(r.tracked.number):setTaskSelected(taskKey(r.task))}>{title}</Button></Space>},
-          {title:columnTitle('负责人 / 执行者',1),width:treeWidths[1],render:(_,r)=>r.kind==='version'?'—':r.kind==='task'?r.task.owner||'未指定':r.kind==='pr'?r.pr?.owner||'未记录':r.kind==='test'&&r.tracked?.test.progress&&!r.tracked.test.progress.heartbeat_stale?'MacCI（有心跳）':'未记录'},
-          {title:columnTitle('当前阶段 / 动作',2),width:treeWidths[2],render:(_,r)=>r.kind==='version'?'—':r.kind==='candidate'?(candidateKey(r.pr?.head,r.pr?.base)?'HEAD / BASE 已记录':'缺少精确候选证据'):r.kind==='task'?<div className="task-row-phase"><Tag color={statusColors[r.task.status]??'default'} title={r.task.delivery_status??r.task.status}>{r.task.delivery_status??r.task.status}</Tag>{r.task.note&&<Typography.Text type="secondary" ellipsis={{tooltip:r.task.note}}>{r.task.note}</Typography.Text>}</div>:r.kind==='test'?(r.tracked?.test.progress?.phase?progressLabels[r.tracked.test.progress.phase]??r.tracked.test.progress.phase:!data?.pr_tracking?.stale&&r.tracked?.test.previous_pass&&r.tracked.test.state==='unknown'?'旧证据失效 · 待重新测试':phaseLabels[r.pr?.test?.phase??'']??'未记录'):r.kind==='merge'?(mergeLabels[r.pr?.merge_state??'']??'未记录'):r.kind==='deploy'?(deployLabels[r.pr?.deployment?.state??'']??'未记录'):(mergeLabels[r.pr?.merge_state??'']??'未记录')},
-          {title:columnTitle('测试',3),width:treeWidths[3],render:(_,r)=>r.kind==='version'||r.kind==='candidate'||r.kind==='reference'||r.kind==='merge'||r.kind==='deploy'?'—':r.tracked?receiptStatus(r.tracked,data?.pr_tracking?.stale??true):r.kind==='task'&&r.task.test_failures?.length?<Tag color="error" style={{whiteSpace:'normal'}}>{!data?.pr_tracking?.stale&&r.task.delivery_status==='测试回执已发 · 等待修复'?'测试回执已发 · 等待修复':'失败'}</Tag>:(()=>{const state=rowTestState(r.kind,r.task.test_state,r.pr?.test?.state);return state?(r.kind!=='task'&&state==='success'?<Tag color="warning">通过记录 · 未核实</Tag>:ciTag(state)):'—'})()},
+          {title:columnTitle('负责人 / 执行者',1),width:treeWidths[1],render:(_,r)=>r.kind==='version'?'—':r.kind==='task'?taskOwner(r.task):r.kind==='pr'?r.pr?.owner||'未记录':r.kind==='test'&&r.tracked?.test.progress&&!r.tracked.test.progress.heartbeat_stale?'历史测试心跳':'未记录'},
+          {title:columnTitle('当前阶段 / 动作',2),width:treeWidths[2],render:(_,r)=>r.kind==='version'?'—':r.kind==='candidate'?(candidateKey(r.pr?.head,r.pr?.base)?'HEAD / BASE 已记录':'缺少精确候选证据'):r.kind==='task'?<div className="task-row-phase"><Tag color={statusColors[r.task.status]??'default'} title={r.task.delivery_status??r.task.status}>{r.task.delivery_status??r.task.status}</Tag>{r.task.note&&<Typography.Text type="secondary" ellipsis={{tooltip:r.task.note}}>{r.task.note}</Typography.Text>}</div>:r.kind==='test'?(r.tracked?.published_in_main?'已正式发布 · 交付时已通过':r.tracked?.delivered_preview?'交付时已通过 · PR 保留为交付证据':r.tracked?.test.progress?.phase?progressLabels[r.tracked.test.progress.phase]??r.tracked.test.progress.phase:!data?.pr_tracking?.stale&&r.tracked?.test.previous_pass&&r.tracked.test.state==='unknown'?'旧证据失效 · 待重新测试':phaseLabels[r.pr?.test?.phase??'']??'未记录'):r.kind==='merge'?(r.tracked?.published_in_main?'已正式发布':r.tracked?.delivered_preview?'已直接推送交付':mergeLabels[r.pr?.merge_state??'']??'未记录'):r.kind==='deploy'?(deployLabels[r.pr?.deployment?.state??'']??'未记录'):(mergeLabels[r.pr?.merge_state??'']??'未记录')},
+          {title:columnTitle('测试',3),width:treeWidths[3],render:(_,r)=>r.kind==='version'||r.kind==='candidate'||r.kind==='reference'||r.kind==='merge'||r.kind==='deploy'?'—':r.kind==='task'&&r.task.published_in_main?<Tag color="success" style={{whiteSpace:'normal'}}>交付时已通过</Tag>:r.kind==='task'&&r.task.delivered_preview?<Tag color="success" style={{whiteSpace:'normal'}}>交付时已通过</Tag>:r.tracked?receiptStatus(r.tracked,data?.pr_tracking?.stale??true):r.kind==='task'&&r.task.test_failures?.length?<Tag color="error" style={{whiteSpace:'normal'}}>{!data?.pr_tracking?.stale&&r.task.delivery_status==='测试回执已发 · 等待修复'?'测试回执已发 · 等待修复':'失败'}</Tag>:(()=>{const state=rowTestState(r.kind,r.task.test_state,r.pr?.test?.state);return state?(r.kind!=='task'&&state==='success'?<Tag color="warning">通过记录 · 未核实</Tag>:ciTag(state)):'—'})()},
           {title:columnTitle('交付',4),width:treeWidths[4],render:(_,r)=>r.kind==='version'||r.kind==='candidate'||r.kind==='reference'||r.kind==='test'||r.kind==='merge'?'—':r.kind==='deploy'?deliveryTag(r.pr?.deployment?.state):deliveryTag(r.kind==='task'?r.task.delivery_state:r.pr?.delivery_state)},
           {title:columnTitle('最近活动',5),width:treeWidths[5],render:(_,r)=>r.kind==='version'||r.kind==='candidate'?'—':formatDate(r.kind==='task'?r.task.updated_at:r.kind==='test'?r.pr?.test?.finished_at??r.pr?.test?.started_at??null:r.kind==='deploy'?r.pr?.deployment?.at??null:r.pr?.merged_at??null)},
           {title:columnTitle('操作',6),width:treeWidths[6],render:(_,r)=>r.kind==='version'?'—':<Button type="text" size="small" icon={<MoreOutlined/>} aria-label={'查看 '+r.title+' 详情'} onClick={()=>r.kind!=='task'&&r.tracked?setPRDetail(r.tracked.number):setTaskSelected(taskKey(r.task))}/>},

@@ -49,7 +49,7 @@ sudo /usr/bin/python3 -I /private/etc/basepreview/gitea-cutover/activate_gitea.p
 | `files` | 每个明确审批的配置键包含 `before`、`after` 两个 SHA-256；切换包中同名 `键.after` 存放完整新配置 |
 | `transfer` | 干净迁移工具的绝对路径 `checkout`、`checkout_sha`、可信解释器绝对路径 `python`、裸镜像 `source`、`refs`、`active`、`binding`、`relations` 的路径及各自 `_sha256`、迁移专用 `token` 文件路径、Gitea `account`、映射输出的路径模板 `mapping_base` |
 
-`files` 至少覆盖 `preview_env`、`preview_git` 和 `com.layho.macci-preview-merge`。需要改动的 Agent 和 updater plist 一并列入。Web、Agent、协调器、迁移工具和 Actions 各自按已核对的用途引用凭据。切换包的 `gitea-operator-token` 用于正式仓 Actions 设置和专用 Runner 核验。任何令牌都留在本机保护路径。
+`files` 至少覆盖 `preview_env`、`preview_git` 和 `com.layho.delivery.preview-merge`。需要改动的 Agent 和 updater plist 一并列入。Web、Agent、协调器、迁移工具和 Actions 各自按已核对的用途引用凭据。切换包的 `gitea-operator-token` 用于正式仓 Actions 设置和专用 Runner 核验。任何令牌都留在本机保护路径。
 
 脚本要求正式仓 Runner 名单与批准清单完全一致，且已批准的 Runner 均在线、未禁用。正式启用前由 Gitea 管理员确认工作流目录顺序、Runner 隔离、可调度来源及仓库写权限。所有此次导入的 PR 头须携带与正式 Preview 相同的已批准 Gitea 工作流。暂不符合条件的开发成果可按停写清单保留分支和源 PR 关联，待候选对齐后再开放 Gitea PR。停写后复核待迁任务及当前租约，明确仍保留在 GitHub 的记录，避免两套调度同时领取。
 

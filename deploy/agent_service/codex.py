@@ -21,6 +21,18 @@ ENV_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 EFFORT = {"none", "minimal", "low", "medium", "high", "xhigh"}
 
 
+def provider_path(home):
+    """Put this provider's read-only git wrapper ahead of the system git."""
+    try:
+        bindir = Path(home) / "bin"
+        wrapper = bindir / "git"
+        if bindir.is_symlink() or wrapper.is_symlink() or not wrapper.is_file() or bindir.resolve() != bindir:
+            return ENV_PATH
+    except OSError:
+        return ENV_PATH
+    return str(bindir) + os.pathsep + ENV_PATH
+
+
 class TurnError(RuntimeError):
     def __init__(self, reason, session=None, *, category=None):
         super().__init__(reason)
@@ -45,7 +57,7 @@ def session_id(value):
 def command(binary, prompt_from_stdin, *, model, effort, session):
     args = [str(binary), "-a", "never", "-s", "workspace-write", "-c",
             "sandbox_workspace_write.network_access=false", "-c",
-            'shell_environment_policy.include_only=["PATH","HOME","LANG","GIT_TERMINAL_PROMPT"]',
+            'shell_environment_policy.include_only=["PATH","HOME","LANG","GIT_TERMINAL_PROMPT","DEEPSEEK_API_KEY"]',
             "exec", "--json"]
     if model is not None:
         if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", model):
@@ -132,7 +144,11 @@ def is_provider_quota(event):
         message = error if isinstance(error, str) else ""
     normalized = message.lower().replace("’", "'").replace("‘", "'").strip()
     return (normalized.startswith(("you've hit your usage limit", "usage limit reached"))
-            or "insufficient_quota" in normalized)
+            or "insufficient_quota" in normalized
+            or "insufficient balance" in normalized
+            or "insufficient_balance" in normalized
+            or "payment required" in normalized
+            or fields.get("status") == 429)
 
 
 def invoke(binary, worktree, home, codex_home, prompt, *, model=None, effort=None,
@@ -147,8 +163,14 @@ def invoke(binary, worktree, home, codex_home, prompt, *, model=None, effort=Non
     if not prompt or len(prompt) > MAX_PROMPT:
         raise TurnError("Codex prompt exceeds the allowed bounds")
     args = command(binary, "-", model=model, effort=effort, session=session)
-    env = {"PATH": ENV_PATH, "HOME": str(home), "CODEX_HOME": str(codex_home), "LANG": "en_US.UTF-8",
+    env = {"PATH": provider_path(home), "HOME": str(home), "CODEX_HOME": str(codex_home), "LANG": "en_US.UTF-8",
            "GIT_TERMINAL_PROMPT": "0"}
+    # Env-key providers (DeepSeek through the Codex Responses provider) need the
+    # key in the child environment; it is already root-provisioned in the
+    # executor's own environment and never stored in the task worktree.
+    provider_key = os.environ.get("DEEPSEEK_API_KEY")
+    if provider_key:
+        env["DEEPSEEK_API_KEY"] = provider_key
     if provider_proxy is not None:
         try:
             proxy = urlsplit(provider_proxy)
