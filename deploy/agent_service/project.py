@@ -561,6 +561,27 @@ class Forge:
             raise ProjectError("multiple open PRs for task branch")
         return rows[0] if rows else None
 
+    def open_pulls(self):
+        """Every open pull request.
+
+        Gitea ignores the head filter and per_page. The default page is 30
+        pulls, while limit is honored, so the scan walks pages of 50.
+        """
+        if self.forge_provider != "gitea":
+            raise ProjectError("open pull scan is only defined for gitea")
+        found = []
+        for page in range(1, 11):
+            rows = self.api(f"repos/{self.repo}/pulls", "--method", "GET", "-f", "state=open",
+                            "-f", "limit=50", "-f", f"page={page}")
+            if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                raise ProjectError("unexpected pull list")
+            found.extend(rows)
+            if len(rows) < 50:
+                break
+        else:
+            raise ProjectError("open pull scan exceeded its page limit")
+        return found
+
     def _same_repository(self, pr):
         return all(((pr.get(key) or {}).get("repo") or {}).get("full_name", "").lower() == self.repo
                    for key in ("head", "base"))
@@ -662,6 +683,19 @@ class Forge:
     def preview_head(self):
         commit = self.api(f"repos/{self.repo}/branches/preview")["commit"]
         return commit.get("sha") or commit.get("id")
+
+    def commit_in_preview(self, preview, commit):
+        """Whether Preview already contains this commit.
+
+        None means the compare answer cannot be used. A caller must not treat
+        that as permission to deliver the same commit again.
+        """
+        if not valid_sha(preview) or not valid_sha(commit):
+            return None
+        compared = self.api(f"repos/{self.repo}/compare/{preview}...{commit}")
+        if not isinstance(compared, dict) or type(compared.get("total_commits")) is not int:
+            return None
+        return compared["total_commits"] == 0
 
     def candidate(self, pr):
         base = self.preview_head()
@@ -995,6 +1029,88 @@ class Project:
             git(checkout, "fetch", "--no-tags", "--", staging, ref + ":" + ref)
         self.call("execution/integrate", {"id": job["id"], "base": base})
 
+    def _refresh_unmerged_drafts(self):
+        """Queue one integration when a real commit is still on a draft PR.
+
+        The check is already delivered, so the normal queue will not see it.
+        Preview containing the commit, a ready PR, or a current candidate stays
+        unchanged. The local commit is not deleted.
+        """
+        payload = self.call("execution/activity")
+        rows = payload.get("executions") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            return
+        try:
+            preview = self.forge.preview_head()
+        except (ProjectError, AttributeError):
+            return
+        if not valid_sha(preview):
+            return
+        pending = []
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            if item.get("state") != "completed" or not item.get("delivered") or item.get("reason") == "no_change":
+                continue
+            execution_id = item.get("id")
+            head = item.get("checked_head")
+            if type(execution_id) is not int or not valid_sha(head):
+                continue
+            try:
+                task = identifier(item.get("task"))
+            except ServiceError:
+                continue
+            checkout = self.root / task
+            if (not checkout.is_dir() or checkout.is_symlink()
+                    or checkout.resolve() != checkout):
+                continue
+            try:
+                if ancestor(checkout, head, preview):
+                    continue
+            except (OSError, subprocess.CalledProcessError):
+                continue
+            pending.append((execution_id, task, head))
+        if not pending:
+            return
+        try:
+            pulls = self.forge.open_pulls()
+        except (ProjectError, AttributeError):
+            return
+        if not isinstance(pulls, list):
+            return
+        by_branch = {}
+        for pr in pulls:
+            if not isinstance(pr, dict):
+                continue
+            ref = (pr.get("head") or {}).get("ref")
+            repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
+            if not isinstance(ref, str) or repo != getattr(self.forge, "repo", repo):
+                continue
+            by_branch.setdefault(ref, []).append(pr)
+        for execution_id, task, head in pending:
+            matches = by_branch.get(task_branch(task)) or []
+            if len(matches) != 1:
+                continue
+            pr = matches[0]
+            if (pr.get("head") or {}).get("sha") != head:
+                continue
+            title = pr.get("title") if isinstance(pr.get("title"), str) else ""
+            if pr.get("draft") is not True and re.match(r"(?i)^(?:draft|wip)\b", title.strip()) is None:
+                continue
+            # merge-base is false when the Preview object is missing locally.
+            # Queue only when the forge compare says the commit is still outside.
+            try:
+                contained = self.forge.commit_in_preview(preview, head)
+            except ProjectError:
+                continue
+            if contained is not False:
+                continue
+            try:
+                self.call("execution/integrate", {"id": execution_id, "base": preview})
+            except RequestError as error:
+                if error.status != 409:
+                    raise
+
     def _reopen_empty_documents(self):
         """Requeue a completed development task that cannot prove a local result.
 
@@ -1200,6 +1316,7 @@ class Project:
                     raise handoff_error
                 return None
             self._reopen_empty_documents()
+            self._refresh_unmerged_drafts()
             jobs = self._checked_queue()
             if not jobs:
                 if handoff_error is not None:
