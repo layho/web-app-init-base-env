@@ -1019,14 +1019,21 @@ class Project:
     def queue_integration(self, checkout, job, base):
         # Fetch into a clean repository with the trusted credential. The task
         # checkout receives only a local Git object and an immutable ref.
+        # A ref that already names this Preview is left untouched so a running
+        # executor is not fetched over.
         ref = integration_ref(base)
-        with TemporaryDirectory(prefix="agent-base-") as staging:
-            git(staging, "init", "--bare")
-            git(staging, *self.credential_args(), "fetch", "--no-tags", "--",
-                self.forge.remote, "refs/heads/preview:" + ref)
-            if git(staging, "rev-parse", ref) != base:
-                return
-            git(checkout, "fetch", "--no-tags", "--", staging, ref + ":" + ref)
+        try:
+            already = git(checkout, "rev-parse", ref) == base
+        except (OSError, subprocess.CalledProcessError):
+            already = False
+        if not already:
+            with TemporaryDirectory(prefix="agent-base-") as staging:
+                git(staging, "init", "--bare")
+                git(staging, *self.credential_args(), "fetch", "--no-tags", "--",
+                    self.forge.remote, "refs/heads/preview:" + ref)
+                if git(staging, "rev-parse", ref) != base:
+                    return
+                git(checkout, "fetch", "--no-tags", "--", staging, ref + ":" + ref)
         self.call("execution/integrate", {"id": job["id"], "base": base})
 
     def _refresh_unmerged_drafts(self):
@@ -1106,10 +1113,12 @@ class Project:
             if contained is not False:
                 continue
             try:
-                self.call("execution/integrate", {"id": execution_id, "base": preview})
+                self.queue_integration(self.root / task, {"id": execution_id}, preview)
             except RequestError as error:
                 if error.status != 409:
                     raise
+            except (OSError, subprocess.CalledProcessError, ProjectError):
+                continue
 
     def _reopen_empty_documents(self):
         """Requeue a completed development task that cannot prove a local result.
