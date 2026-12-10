@@ -211,14 +211,35 @@ def test_missing_agent_runtime_link_still_fails_with_a_pinned_policy(tmp_path, m
     assert repair
 
 
+def _write_release_tree(root):
+    import app.verify as verify
+    for name in verify._RELEASE_FILES:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"value = 1\n" if name.endswith(".py") else b"service\n")
+
+
+def test_release_file_list_matches_installer():
+    from deploy.agent_service.install import FILES
+    import app.verify as verify
+    assert verify._RELEASE_FILES == FILES
+
+
+def test_installed_artifact_matches_installer(tmp_path):
+    from deploy.agent_service.install import artifact
+    import app.verify as verify
+    _write_release_tree(tmp_path)
+    assert verify._installed_artifact(tmp_path) == artifact(tmp_path)[0]
+
+
 def test_policy_lag_does_not_fail_a_self_consistent_generation(tmp_path, monkeypatch):
     import app.verify as verify
 
-    digest = "b" * 64
-    generation = tmp_path / digest
-    source = generation / "deploy" / "agent_service"
-    source.mkdir(parents=True)
-    (source / "macos_executor.py").write_text(f'DIGEST = "{digest}"\n')
+    generation = tmp_path / "generation"
+    _write_release_tree(generation)
+    digest = verify._installed_artifact(generation)
+    named = tmp_path / digest
+    generation.rename(named)
     link = tmp_path / "current"
     link.symlink_to(digest)
     policy = tmp_path / "policy.json"
@@ -234,9 +255,7 @@ def test_inconsistent_generation_still_fails_when_policy_differs(tmp_path, monke
     import app.verify as verify
 
     generation = tmp_path / ("b" * 64)
-    source = generation / "deploy" / "agent_service"
-    source.mkdir(parents=True)
-    (source / "macos_executor.py").write_text('DIGEST = "' + "c" * 64 + '"\n')
+    _write_release_tree(generation)
     link = tmp_path / "current"
     link.symlink_to("b" * 64)
     policy = tmp_path / "policy.json"
