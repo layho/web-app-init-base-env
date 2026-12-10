@@ -118,7 +118,7 @@ test('deployment receipt duty is visible and the test resend button is gone',asy
   assert.ok(tasks.includes('delivery-ci/exact-candidate'))
   assert.ok(!tasks.includes('重新发送'))
   assert.ok(host.includes('部署状态回执（不含 CI 测试）'))
-  assert.ok(host.includes('旧 MacCI 执行器（已停用）'))
+  assert.ok(host.includes('旧测试执行器（已停用）'))
 })
 
 function sample() {
