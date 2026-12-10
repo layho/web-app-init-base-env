@@ -1020,6 +1020,17 @@ class Project:
                     git(root, "fetch", "--no-tags", "--", str(checkout), ref)
                     if git(root, "rev-parse", "FETCH_HEAD") != head:
                         raise ProjectError("task HEAD changed after local checks")
+                    if remote and not (len(remote) == 2 and remote[1] == ref and valid_sha(remote[0])):
+                        raise ProjectError("remote task branch is invalid")
+                    if remote:
+                        git(root, *self.credential_args(), "fetch", "--no-tags", "--",
+                            self.forge.remote, ref + ":refs/agent/remote-tip")
+                        if git(root, "rev-parse", "refs/agent/remote-tip") != remote[0]:
+                            return None
+                        # Another delivery already owns this branch. Do not
+                        # force-push it, and do not fail the rest of this tick.
+                        if not ancestor(root, remote[0], head):
+                            return None
                     git(root, *self.credential_args(), "push", "--",
                         self.forge.remote, f"{head}:{ref}")
             display_title = job.get("title") if isinstance(job.get("title"), str) and job["title"].strip() else "Development task " + task
@@ -1128,12 +1139,22 @@ class Project:
 
     def tick(self, *, admit_only=False):
         with self.tick_lock():
-            self.consume_sources()
+            # One document copy can fail its git command. The checked queue
+            # still runs, and the copy is retried on the next tick.
+            handoff_error = None
+            try:
+                self.consume_sources()
+            except (ProjectError, subprocess.CalledProcessError) as error:
+                handoff_error = error
             if admit_only:
+                if handoff_error is not None:
+                    raise handoff_error
                 return None
             self._reopen_empty_documents()
             jobs = self._checked_queue()
             if not jobs:
+                if handoff_error is not None:
+                    raise handoff_error
                 return None
             first_error = None
             for job in jobs:
@@ -1149,6 +1170,8 @@ class Project:
                 return candidate
             if first_error is not None:
                 raise first_error
+            if handoff_error is not None:
+                raise handoff_error
             return None
 
 

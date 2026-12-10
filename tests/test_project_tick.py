@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import subprocess
 
 from deploy.agent_service.project import Project
 
@@ -35,6 +36,64 @@ def test_blocked_task_does_not_starve_next_checked_task():
     project.publish = publish
     assert project.tick() == {"pr": 9}
     assert delivered == [{"id": 2, "candidate": {"pr": 9}}]
+
+
+def test_document_git_failure_still_publishes_a_checked_task():
+    project = Project.__new__(Project)
+
+    @contextmanager
+    def lock():
+        yield
+
+    project.tick_lock = lock
+
+    def consume():
+        raise subprocess.CalledProcessError(128, ["git", "fetch"])
+
+    project.consume_sources = consume
+    delivered = []
+
+    def call(endpoint, data=None):
+        if endpoint == "execution/activity":
+            return {"executions": []}
+        if endpoint == "execution/checked":
+            return {"jobs": [{"id": 4, "task": "t", "checked_head": "a" * 40}]}
+        if endpoint == "execution/delivered":
+            delivered.append(data)
+            return {}
+        raise AssertionError(endpoint)
+
+    project.call = call
+    project.publish = lambda job: {"pr": 9}
+    assert project.tick() == {"pr": 9}
+    assert delivered == [{"id": 4, "candidate": {"pr": 9}}]
+
+
+def test_document_git_failure_is_retried_when_the_queue_is_empty():
+    project = Project.__new__(Project)
+
+    @contextmanager
+    def lock():
+        yield
+
+    project.tick_lock = lock
+    project.consume_sources = lambda: (_ for _ in ()).throw(
+        subprocess.CalledProcessError(128, ["git", "fetch"]))
+
+    def call(endpoint, data=None):
+        if endpoint == "execution/activity":
+            return {"executions": []}
+        if endpoint == "execution/checked":
+            return {"jobs": []}
+        raise AssertionError(endpoint)
+
+    project.call = call
+    try:
+        project.tick()
+    except subprocess.CalledProcessError as error:
+        assert error.returncode == 128
+    else:
+        raise AssertionError("empty queue must retry the document copy")
 
 
 def test_finished_preview_slot_is_acknowledged_before_the_next_check():
