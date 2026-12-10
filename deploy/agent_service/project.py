@@ -420,7 +420,9 @@ def integration_ref(base):
 
 
 def ancestor(checkout, older, newer):
-    result = subprocess.run(["/usr/bin/git", "-C", str(checkout), "merge-base", "--is-ancestor", older, newer],
+    # Same ownership rule as the executor commit: the checkout may belong to
+    # the project user while this process does not.
+    result = subprocess.run(["/usr/bin/git", "-C", str(checkout), "-c", "safe.directory=" + str(checkout), "merge-base", "--is-ancestor", older, newer],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
     return result.returncode == 0
 
