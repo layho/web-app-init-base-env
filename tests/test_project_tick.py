@@ -316,6 +316,128 @@ def test_ready_delivered_pr_is_not_refreshed(tmp_path):
     assert all(name != "execution/integrate" for name, _ in calls)
 
 
+def test_ready_successor_outside_preview_is_integrated(tmp_path):
+    project = Project.__new__(Project)
+
+    @contextmanager
+    def lock():
+        yield
+
+    project.tick_lock = lock
+    project.consume_sources = lambda: 0
+    project.root = tmp_path
+    task = "task1"
+    checkout = tmp_path / task
+    checkout.mkdir()
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "init", "-q"], check=True)
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "config", "user.name", "t"], check=True)
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "commit", "--allow-empty", "-qm", "checked"], check=True)
+    checked = subprocess.check_output(["/usr/bin/git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "commit", "--allow-empty", "-qm", "integrated"], check=True)
+    successor = subprocess.check_output(["/usr/bin/git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip()
+    remote = tmp_path / "preview.git"
+    subprocess.run(["/usr/bin/git", "init", "--bare", "-q", str(remote)], check=True)
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    subprocess.run(["/usr/bin/git", "-C", str(seed), "init", "-q"], check=True)
+    subprocess.run(["/usr/bin/git", "-C", str(seed), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["/usr/bin/git", "-C", str(seed), "config", "user.name", "t"], check=True)
+    subprocess.run(["/usr/bin/git", "-C", str(seed), "commit", "--allow-empty", "-qm", "preview"], check=True)
+    subprocess.run(["/usr/bin/git", "-C", str(seed), "push", "-q", str(remote), "HEAD:refs/heads/preview"], check=True)
+    preview = subprocess.check_output(
+        ["/usr/bin/git", "--git-dir", str(remote), "rev-parse", "refs/heads/preview"], text=True).strip()
+    calls = []
+
+    def call(endpoint, data=None):
+        calls.append((endpoint, data))
+        if endpoint == "execution/activity":
+            return {"executions": [{
+                "id": 21, "task": task, "state": "completed", "delivered": True,
+                "checked_head": checked, "reason": None,
+            }]}
+        if endpoint == "execution/checked":
+            return {"jobs": []}
+        if endpoint == "execution/integrate":
+            return {"execution": 40}
+        raise AssertionError(endpoint)
+
+    class Forge:
+        def preview_head(self):
+            return preview
+
+        def open_pulls(self):
+            return [{"draft": False, "title": "Development task",
+                     "head": {"ref": "agent/" + task, "sha": successor}}]
+
+        def commit_in_preview(self, preview_sha, commit):
+            assert preview_sha == preview and commit == successor
+            return False
+
+    project.call = call
+    project.credential_args = lambda: []
+    project.forge = Forge()
+    project.forge.remote = str(remote)
+    assert project.tick() is None
+    assert ("execution/integrate", {"id": 21, "base": preview}) in calls
+    assert subprocess.check_output(
+        ["/usr/bin/git", "-C", str(checkout), "rev-parse", "HEAD"], text=True,
+    ).strip() == successor
+
+
+def test_ready_successor_on_current_preview_is_not_integrated(tmp_path):
+    project = Project.__new__(Project)
+
+    @contextmanager
+    def lock():
+        yield
+
+    project.tick_lock = lock
+    project.consume_sources = lambda: 0
+    project.root = tmp_path
+    task = "task1"
+    checkout = tmp_path / task
+    checkout.mkdir()
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "init", "-q"], check=True)
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "config", "user.name", "t"], check=True)
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "commit", "--allow-empty", "-qm", "preview"], check=True)
+    preview = subprocess.check_output(["/usr/bin/git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "commit", "--allow-empty", "-qm", "checked"], check=True)
+    checked = subprocess.check_output(["/usr/bin/git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "commit", "--allow-empty", "-qm", "integrated"], check=True)
+    successor = subprocess.check_output(["/usr/bin/git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip()
+    calls = []
+
+    def call(endpoint, data=None):
+        calls.append((endpoint, data))
+        if endpoint == "execution/activity":
+            return {"executions": [{
+                "id": 21, "task": task, "state": "completed", "delivered": True,
+                "checked_head": checked, "reason": None,
+            }]}
+        if endpoint == "execution/checked":
+            return {"jobs": []}
+        raise AssertionError(endpoint)
+
+    class Forge:
+        def preview_head(self):
+            return preview
+
+        def open_pulls(self):
+            return [{"draft": False, "title": "Development task",
+                     "head": {"ref": "agent/" + task, "sha": successor}}]
+
+        def commit_in_preview(self, preview_sha, commit):
+            assert commit == successor
+            return False
+
+    project.call = call
+    project.forge = Forge()
+    assert project.tick() is None
+    assert all(name != "execution/integrate" for name, _ in calls)
+
+
 def test_open_pulls_reads_the_second_gitea_page(monkeypatch):
     monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
     monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
