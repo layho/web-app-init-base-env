@@ -1246,6 +1246,11 @@ def reopen_uncommitted(db, principal, job):
 
 
 def pending_checks(db, principal):
+    # A success receipt releases its own slot before the queue is read, so a
+    # finished delivery cannot hide every later check. The explicit published
+    # acknowledgement stays idempotent for the isolated Main path.
+    from .macci import held_slot, release_satisfied_slot
+    release_satisfied_slot(db, principal.project, principal.environment)
     rows = db.execute(
         """SELECT e.id, e.task, c.head AS checked_head, event.document AS event_document
            FROM execution_checks c
@@ -1283,7 +1288,11 @@ def pending_checks(db, principal):
         if event_has_documents(row["event_document"]):
             job["documents"] = True
         jobs.append(job)
-    return {"jobs": jobs}
+    body = {"jobs": jobs}
+    slot = held_slot(db, principal)
+    if slot is not None:
+        body["slot"] = slot
+    return body
 
 
 

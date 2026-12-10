@@ -35,3 +35,102 @@ def test_blocked_task_does_not_starve_next_checked_task():
     project.publish = publish
     assert project.tick() == {"pr": 9}
     assert delivered == [{"id": 2, "candidate": {"pr": 9}}]
+
+
+def test_finished_preview_slot_is_acknowledged_before_the_next_check():
+    project = Project.__new__(Project)
+    project.repo = "example/queue"
+
+    @contextmanager
+    def lock():
+        yield
+
+    project.tick_lock = lock
+    project.consume_sources = lambda: 0
+    head, base, merge, tree = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+    slot = {"pr": 7, "head": head, "base": base, "merge": merge, "tree": tree}
+    calls = []
+
+    def call(endpoint, data=None):
+        calls.append((endpoint, data))
+        if endpoint == "execution/activity":
+            return {"executions": []}
+        if endpoint == "execution/checked":
+            if not any(name == "macci/published" for name, _ in calls):
+                return {"jobs": [], "slot": slot}
+            return {"jobs": [{"id": 2, "task": "next", "checked_head": "e" * 40}]}
+        if endpoint == "execution/actions-receipt":
+            return {"sequence": 1}
+        if endpoint == "macci/results/ack":
+            return {"sequence": 1}
+        if endpoint == "macci/published":
+            return {"released": True}
+        if endpoint == "execution/delivered":
+            return {}
+        raise AssertionError(endpoint)
+
+    class Forge:
+        def api(self, path):
+            if path.endswith("/statuses"):
+                return [{"context": "delivery-ci/exact-candidate", "status": "success", "id": 4,
+                         "description": f"run=322 job=exact-candidate head={head} base={base} merge={merge} tree={tree}"}]
+            if "/git/commits/" in path:
+                return {"parents": [{"sha": base}, {"sha": head}], "commit": {"tree": {"sha": tree}}}
+            if "/compare/" in path:
+                return {"commits": [], "total_commits": 0}
+            raise AssertionError(path)
+
+        def preview_head(self):
+            return "f" * 40
+
+    project.call = call
+    project.forge = Forge()
+    project.publish = lambda job: {"pr": 8, "head": job["checked_head"], "base": base, "merge": merge, "tree": tree}
+    assert project.tick()["pr"] == 8
+    assert ("execution/actions-receipt", {
+        "pr": 7, "head": head, "base": base, "merge": merge, "tree": tree, "run_id": "322",
+    }) in calls
+    assert ("macci/results/ack", {"sequence": 1}) in calls
+    assert ("macci/published", {"merge": merge}) in calls
+
+
+def test_unproven_slot_is_not_acknowledged():
+    project = Project.__new__(Project)
+    project.repo = "example/queue"
+
+    @contextmanager
+    def lock():
+        yield
+
+    project.tick_lock = lock
+    project.consume_sources = lambda: 0
+    head, base, merge, tree = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+    calls = []
+
+    def call(endpoint, data=None):
+        calls.append(endpoint)
+        if endpoint == "execution/activity":
+            return {"executions": []}
+        if endpoint == "execution/checked":
+            return {"jobs": [], "slot": {"pr": 7, "head": head, "base": base, "merge": merge, "tree": tree}}
+        raise AssertionError(endpoint)
+
+    class Forge:
+        def api(self, path):
+            if path.endswith("/statuses"):
+                return [{"context": "delivery-ci/exact-candidate", "status": "failure", "id": 4,
+                         "description": f"run=322 job=exact-candidate head={head} base={base} merge={merge} tree={tree}"}]
+            if "/git/commits/" in path:
+                return {"parents": [{"sha": base}, {"sha": head}], "commit": {"tree": {"sha": tree}}}
+            if "/compare/" in path:
+                return {"commits": [{}], "total_commits": 1}
+            raise AssertionError(path)
+
+        def preview_head(self):
+            return "f" * 40
+
+    project.call = call
+    project.forge = Forge()
+    assert project.tick() is None
+    assert "execution/actions-receipt" not in calls
+    assert "macci/published" not in calls

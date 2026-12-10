@@ -126,6 +126,37 @@ def actions_receipt(statuses, head):
     return {"state": state, "run": run, "head": head, "base": base, "merge": merge, "tree": tree}
 
 
+def matching_actions_success(statuses, head, base, merge, tree):
+    """The exact-candidate success that names this quadruple, not merely the newest status."""
+    if not isinstance(statuses, list) or not all(map(valid_sha, (head, base, merge, tree))):
+        return None
+    for row in statuses:
+        if not isinstance(row, dict) or row.get("context") != "delivery-ci/exact-candidate":
+            continue
+        state = row.get("status") or row.get("state")
+        if state != "success":
+            continue
+        match = _ACTIONS_RECEIPT.fullmatch(row.get("description") or "")
+        if match is None:
+            continue
+        run, got_head, got_base, got_merge, got_tree = match.groups()
+        if (got_head, got_base, got_merge, got_tree) == (head, base, merge, tree):
+            return run
+    return None
+
+
+def compare_contains(compared):
+    """True when the candidate is the tip or its ancestor.
+
+    Gitea compare has no merge-base field. Comparing the tip to the candidate
+    yields no commits exactly when every commit of the candidate is already
+    in the tip.
+    """
+    if not isinstance(compared, dict) or type(compared.get("total_commits")) is not int:
+        return False
+    return compared["total_commits"] == 0
+
+
 VERIFY_FILES = ("app/verify.py", "app/verify_rules_snapshot.json")
 
 
@@ -1035,13 +1066,73 @@ class Project:
             return None
         return candidate
 
+    def _acknowledge_finished_slot(self, slot):
+        """Record the Actions receipt for a delivery Preview already contains.
+
+        The slot stays until that receipt is stored. A missing or mismatched
+        receipt leaves the slot in place. The status, the merge commit, and
+        Preview ancestry all have to name the same quadruple.
+        """
+        if not isinstance(slot, dict):
+            return False
+        pr = slot.get("pr")
+        head, base, merge, tree = (slot.get(name) for name in ("head", "base", "merge", "tree"))
+        if type(pr) is not int or not all(map(valid_sha, (head, base, merge, tree))):
+            return False
+        try:
+            statuses = self.forge.api(f"repos/{self.repo}/commits/{head}/statuses")
+            commit = self.forge.api(f"repos/{self.repo}/git/commits/{merge}")
+            preview = self.forge.preview_head()
+            contained = self.forge.api(f"repos/{self.repo}/compare/{preview}...{merge}")
+        except ProjectError:
+            return False
+        run = matching_actions_success(statuses, head, base, merge, tree)
+        if (run is None or commit_parents(commit) != [base, head] or commit_tree(commit) != tree
+                or not valid_sha(preview) or not compare_contains(contained)):
+            return False
+        try:
+            recorded = self.call("execution/actions-receipt", {
+                "pr": pr, "head": head, "base": base, "merge": merge, "tree": tree, "run_id": run,
+            })
+        except RequestError as error:
+            if error.status != 409:
+                raise
+            return False
+        sequence = recorded.get("sequence") if isinstance(recorded, dict) else None
+        if type(sequence) is int:
+            # The row only releases the slot. Acknowledging it stops a later
+            # publisher from treating this historical receipt as a new deployment.
+            try:
+                self.call("macci/results/ack", {"sequence": sequence})
+            except RequestError as error:
+                if error.status != 404:
+                    raise
+        self.call("macci/published", {"merge": merge})
+        return True
+
+    def _checked_queue(self):
+        payload = self.call("execution/checked")
+        if not isinstance(payload, dict):
+            return []
+        jobs = payload.get("jobs")
+        if not isinstance(jobs, list):
+            return []
+        slot = payload.get("slot")
+        if jobs or not isinstance(slot, dict):
+            return jobs
+        if not self._acknowledge_finished_slot(slot):
+            return []
+        payload = self.call("execution/checked")
+        refreshed = payload.get("jobs") if isinstance(payload, dict) else None
+        return refreshed if isinstance(refreshed, list) else []
+
     def tick(self, *, admit_only=False):
         with self.tick_lock():
             self.consume_sources()
             if admit_only:
                 return None
             self._reopen_empty_documents()
-            jobs = self.call("execution/checked")["jobs"]
+            jobs = self._checked_queue()
             if not jobs:
                 return None
             first_error = None
