@@ -632,11 +632,39 @@ def commit_tree_sha(commit):
     return None
 
 
-def _isolated_pr_integrated(token, candidate, head):
-    """Preview must already be this commit. A stale forge merge SHA does not count."""
-    preview = branch_name("preview")
-    if branch_commit_sha(api(token, "/branches/" + preview)) != candidate:
+def _merge_base_sha(compared):
+    if not isinstance(compared, dict):
+        return None
+    commit = compared.get("merge_base_commit")
+    if not isinstance(commit, dict):
+        return None
+    sha = commit.get("sha")
+    return sha if valid(sha) else None
+
+
+def _preview_contains(token, candidate):
+    """True when this commit is the Preview tip or an ancestor of that tip.
+
+    Acceptance of A stays publishable after B enters Preview. The check does
+    not move Preview and does not substitute the later tip for A.
+    """
+    if not valid(candidate):
         return False
+    tip = branch_commit_sha(api(token, "/branches/" + branch_name("preview")))
+    if not valid(tip):
+        return False
+    if tip == candidate:
+        return True
+    try:
+        compared = api(token, "/compare/" + candidate + "..." + tip)
+    except (OSError, ValueError):
+        return False
+    return _merge_base_sha(compared) == candidate
+
+
+def _isolated_pr_integrated(token, candidate, head):
+    """The tested head still has a Preview PR. A stale forge merge SHA does not count."""
+    preview = branch_name("preview")
     found = []
     for state in ("open", "closed"):
         found.extend(all_pages(token, f"/pulls?state={state}&base={preview}"))
@@ -650,8 +678,8 @@ def _isolated_pr_integrated(token, candidate, head):
         # Foundation Preview is advanced by a direct tested push, not a forge
         # merge, so delivered PRs are normally left open. A PR that was closed
         # after delivery is still valid integration evidence here: the caller
-        # has already verified that the live Preview is exactly this candidate
-        # and that the exact Actions receipt/tree match this head.
+        # has already verified that this candidate is contained in Preview and
+        # that the exact Actions receipt and tree match this head.
         recorded = pr.get("merge_commit_sha")
         if pr.get("merged") is True and valid(recorded) and recorded != candidate:
             continue
@@ -674,7 +702,7 @@ def isolated_publish_evidence(token, data):
     if actions_receipt_reason(statuses, data["test_head"], data["test_base"],
                               data["tested_merge"], data["tree"], token) is not None:
         return False
-    if branch_commit_sha(api(token, "/branches/" + branch_name("preview"))) != candidate:
+    if not _preview_contains(token, candidate):
         return False
     return _isolated_pr_integrated(token, candidate, data["test_head"])
 
