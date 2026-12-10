@@ -28,7 +28,10 @@ from .sessions import (
 )
 from .github import read_token
 from .grok import invoke as invoke_grok
-from .project import ancestor, integration_ref, task_branch
+from .project import (
+    ProjectError, ancestor, integration_ref, task_branch, task_document_directory,
+    verify_task_documents,
+)
 from .store import identifier
 
 
@@ -232,7 +235,7 @@ def _shrink_documents(source):
     return True
 
 
-def task_prompt(assignment, integration=None):
+def task_prompt(assignment, integration=None, *, documents_directory=None):
     source = assignment["event"]["payload"]
     repair = assignment["repair"]
     instruction = (
@@ -261,6 +264,11 @@ def task_prompt(assignment, integration=None):
             "PDF entries are architecture design text. HTML entries are prototype source. "
             "Use them as the design reference for this requirement.\n"
         )
+        if documents_directory is not None:
+            instruction += (
+                "The original files are in " + str(documents_directory) + ". "
+                "The text in this prompt is only an excerpt.\n"
+            )
     document = _prompt_document(assignment, integration, follow_up)
     for _ in range(24):
         body = json.dumps(document, ensure_ascii=False)
@@ -455,7 +463,18 @@ def execute_job(call, job, workspace_root, binary, home, vendor, provider_home, 
             if not check_command:
                 raise TurnError("integration requires a project regression command")
             integration = integration_context(checkout, job["repair"], check_command, home, guard_fd)
-        prompt = task_prompt(job, integration)
+        event = job.get("event") if isinstance(job.get("event"), dict) else {}
+        payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+        documents = payload.get("documents") if isinstance(payload.get("documents"), list) else []
+        document_dir = None
+        if any(isinstance(item, dict) and item.get("sha256") for item in documents):
+            try:
+                verify_task_documents(checkout, documents)
+            except ProjectError as error:
+                raise TurnError(
+                    "development documents were not delivered", category="executor_interrupted") from error
+            document_dir = task_document_directory(checkout)
+        prompt = task_prompt(job, integration, documents_directory=document_dir)
         remember_session_event(
             call, fence, spool, job["id"], "sessions/message",
             {"role": "system", "kind": "prompt", "summary": prompt})
