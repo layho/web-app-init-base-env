@@ -19,7 +19,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from .client import RequestError, ServiceUnavailable, request
 from .macci import SHA
-from .store import identifier, repository
+from .store import ServiceError, identifier, repository
 from .github import publish_runtime_status, read_token, status_documents
 
 
@@ -124,6 +124,37 @@ def actions_receipt(statuses, head):
     if got_head != head or not all(map(valid_sha, (base, merge, tree))):
         return None
     return {"state": state, "run": run, "head": head, "base": base, "merge": merge, "tree": tree}
+
+
+def matching_actions_success(statuses, head, base, merge, tree):
+    """The exact-candidate success that names this quadruple, not merely the newest status."""
+    if not isinstance(statuses, list) or not all(map(valid_sha, (head, base, merge, tree))):
+        return None
+    for row in statuses:
+        if not isinstance(row, dict) or row.get("context") != "delivery-ci/exact-candidate":
+            continue
+        state = row.get("status") or row.get("state")
+        if state != "success":
+            continue
+        match = _ACTIONS_RECEIPT.fullmatch(row.get("description") or "")
+        if match is None:
+            continue
+        run, got_head, got_base, got_merge, got_tree = match.groups()
+        if (got_head, got_base, got_merge, got_tree) == (head, base, merge, tree):
+            return run
+    return None
+
+
+def compare_contains(compared):
+    """True when the candidate is the tip or its ancestor.
+
+    Gitea compare has no merge-base field. Comparing the tip to the candidate
+    yields no commits exactly when every commit of the candidate is already
+    in the tip.
+    """
+    if not isinstance(compared, dict) or type(compared.get("total_commits")) is not int:
+        return False
+    return compared["total_commits"] == 0
 
 
 VERIFY_FILES = ("app/verify.py", "app/verify_rules_snapshot.json")
@@ -234,6 +265,69 @@ def git_credential_args(project, environment):
             or "agent-forge-token" in text or "gitea-git-credential" in text):
         raise ProjectError("project git credential is unsafe")
     return ("-c", "credential.helper=", "-c", "credential.helper=!" + path.as_posix())
+
+
+def clone_base_from_reflog(text):
+    """Oldest branch tip. The bridge creates the task branch at cloned Preview."""
+    if not isinstance(text, str):
+        return None
+    lines = [line for line in text.splitlines() if SHA.fullmatch(line)]
+    return lines[-1] if lines else None
+
+
+_TASK_BRANCH = re.compile(r"agent/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\Z")
+
+
+def commit_matches_clone_base(checkout, branch, head):
+    """True when this commit is still the Preview commit the branch was created from."""
+    if not valid_sha(head) or not isinstance(branch, str) or _TASK_BRANCH.fullmatch(branch) is None:
+        return False
+    try:
+        current = git(checkout, "rev-parse", "HEAD")
+        text = git(checkout, "reflog", "show", "--format=%H", "refs/heads/" + branch)
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return current == head and clone_base_from_reflog(text) == head
+
+
+def pin_baseline(checkout):
+    """Record the clone base. Never invent it from the current HEAD.
+
+    An existing ref is kept. Otherwise only the oldest branch reflog entry is
+    trusted. A missing reflog leaves the ref absent so the caller fails closed.
+    """
+    try:
+        existing = git(checkout, "rev-parse", "--verify", "--quiet", "refs/agent/baseline")
+    except (OSError, subprocess.CalledProcessError):
+        existing = ""
+    if valid_sha(existing):
+        return existing
+    try:
+        branch = git(checkout, "branch", "--show-current")
+        if _TASK_BRANCH.fullmatch(branch or "") is None:
+            return None
+        text = git(checkout, "reflog", "show", "--format=%H", "refs/heads/" + branch)
+        base = clone_base_from_reflog(text)
+        if not valid_sha(base):
+            return None
+        git(checkout, "update-ref", "refs/agent/baseline", base)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return base
+
+
+def development_is_unproven(checkout, task):
+    """True when this worktree has no commit past a trusted baseline."""
+    try:
+        if (not checkout.is_dir() or checkout.is_symlink() or checkout.resolve() != checkout
+                or git(checkout, "branch", "--show-current") != task_branch(task)):
+            return True
+        baseline = pin_baseline(checkout)
+        if not valid_sha(baseline):
+            return True
+        return git(checkout, "rev-parse", "HEAD") == baseline
+    except (OSError, subprocess.CalledProcessError, ServiceError):
+        return True
 
 
 def git(path, *args):
@@ -781,12 +875,15 @@ class Project:
         if checkout.exists():
             if git(checkout, "branch", "--show-current") != task_branch(task):
                 raise ProjectError("existing workspace belongs to another branch")
+            pin_baseline(checkout)
             return checkout
         with TemporaryDirectory(dir=self.root, prefix=".clone-") as staging:
             target = Path(staging) / "checkout"
             git(staging, *self.credential_args(), "clone", "--single-branch",
                 "--branch", "preview", "--", self.forge.remote, str(target))
             git(target, "switch", "-c", task_branch(task))
+            # HEAD here is the cloned Preview commit. Do not derive it later from a moved branch.
+            git(target, "update-ref", "refs/agent/baseline", "HEAD")
             # The executor gets a local branch. Only the project bridge pushes.
             git(target, "remote", "remove", "origin")
             target.rename(checkout)
@@ -849,13 +946,59 @@ class Project:
             git(checkout, "fetch", "--no-tags", "--", staging, ref + ":" + ref)
         self.call("execution/integrate", {"id": job["id"], "base": base})
 
+    def _reopen_empty_documents(self):
+        """Requeue a completed development task that cannot prove a local result.
+
+        A real commit past the baseline is left in place for publish. A recorded
+        no-change, a delivered check, and a current candidate stay unchanged.
+        """
+        payload = self.call("execution/activity")
+        rows = payload.get("executions") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            return
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            if item.get("state") != "completed" or item.get("delivered") or item.get("reason") == "no_change":
+                continue
+            execution = item.get("id")
+            if type(execution) is not int:
+                continue
+            try:
+                task = identifier(item.get("task"))
+            except ServiceError:
+                continue
+            checkout = self.root / task
+            if checkout.is_symlink() or (checkout.exists() and checkout.resolve() != checkout):
+                continue
+            if not checkout.is_dir():
+                self.call("execution/reopen-uncommitted", {"id": execution})
+                continue
+            try:
+                head = git(checkout, "rev-parse", "HEAD")
+            except (OSError, subprocess.CalledProcessError):
+                self.call("execution/reopen-uncommitted", {"id": execution})
+                continue
+            recorded = item.get("checked_head")
+            if isinstance(recorded, str) and valid_sha(recorded) and recorded != head:
+                continue
+            if development_is_unproven(checkout, task):
+                self.call("execution/reopen-uncommitted", {"id": execution})
+
     def publish(self, job):
         task = identifier(job["task"])
         branch = task_branch(task)
         checkout = self.root / task
         head = job["checked_head"]
-        if not valid_sha(head) or checkout.resolve() != checkout:
+        if not valid_sha(head) or (checkout.exists() and checkout.resolve() != checkout):
             raise ProjectError("missing exact local check")
+        # An empty or unbaselined worktree is not a delivery, for every development task.
+        # A missing directory is handled by the recovery scan; an already-pushed head can
+        # still bind the remote branch when this bridge no longer has the checkout.
+        if checkout.is_dir() and not checkout.is_symlink() and development_is_unproven(checkout, task):
+            if type(job.get("id")) is int:
+                self.call("execution/reopen-uncommitted", {"id": job["id"]})
+            return None
         pr = self.forge.find(branch)
         if pr is None:
             # An owner PR already carries this checked commit. Bind that PR
@@ -923,12 +1066,73 @@ class Project:
             return None
         return candidate
 
+    def _acknowledge_finished_slot(self, slot):
+        """Record the Actions receipt for a delivery Preview already contains.
+
+        The slot stays until that receipt is stored. A missing or mismatched
+        receipt leaves the slot in place. The status, the merge commit, and
+        Preview ancestry all have to name the same quadruple.
+        """
+        if not isinstance(slot, dict):
+            return False
+        pr = slot.get("pr")
+        head, base, merge, tree = (slot.get(name) for name in ("head", "base", "merge", "tree"))
+        if type(pr) is not int or not all(map(valid_sha, (head, base, merge, tree))):
+            return False
+        try:
+            statuses = self.forge.api(f"repos/{self.repo}/commits/{head}/statuses")
+            commit = self.forge.api(f"repos/{self.repo}/git/commits/{merge}")
+            preview = self.forge.preview_head()
+            contained = self.forge.api(f"repos/{self.repo}/compare/{preview}...{merge}")
+        except ProjectError:
+            return False
+        run = matching_actions_success(statuses, head, base, merge, tree)
+        if (run is None or commit_parents(commit) != [base, head] or commit_tree(commit) != tree
+                or not valid_sha(preview) or not compare_contains(contained)):
+            return False
+        try:
+            recorded = self.call("execution/actions-receipt", {
+                "pr": pr, "head": head, "base": base, "merge": merge, "tree": tree, "run_id": run,
+            })
+        except RequestError as error:
+            if error.status != 409:
+                raise
+            return False
+        sequence = recorded.get("sequence") if isinstance(recorded, dict) else None
+        if type(sequence) is int:
+            # The row only releases the slot. Acknowledging it stops a later
+            # publisher from treating this historical receipt as a new deployment.
+            try:
+                self.call("macci/results/ack", {"sequence": sequence})
+            except RequestError as error:
+                if error.status != 404:
+                    raise
+        self.call("macci/published", {"merge": merge})
+        return True
+
+    def _checked_queue(self):
+        payload = self.call("execution/checked")
+        if not isinstance(payload, dict):
+            return []
+        jobs = payload.get("jobs")
+        if not isinstance(jobs, list):
+            return []
+        slot = payload.get("slot")
+        if jobs or not isinstance(slot, dict):
+            return jobs
+        if not self._acknowledge_finished_slot(slot):
+            return []
+        payload = self.call("execution/checked")
+        refreshed = payload.get("jobs") if isinstance(payload, dict) else None
+        return refreshed if isinstance(refreshed, list) else []
+
     def tick(self, *, admit_only=False):
         with self.tick_lock():
             self.consume_sources()
             if admit_only:
                 return None
-            jobs = self.call("execution/checked")["jobs"]
+            self._reopen_empty_documents()
+            jobs = self._checked_queue()
             if not jobs:
                 return None
             first_error = None
@@ -1036,10 +1240,30 @@ def _public_feedback(item):
     }
 
 
+def _public_stages(item):
+    timeline = item.get("timeline") if isinstance(item, dict) else None
+    if not isinstance(timeline, list):
+        return []
+    stages = []
+    for event in timeline:
+        stage = event.get("stage") if isinstance(event, dict) else None
+        if isinstance(stage, str) and re.fullmatch(r"[a-z0-9_]{1,40}", stage):
+            stages.append(stage)
+        if len(stages) == 40:
+            break
+    return stages
+
+
 def _public_execution(item):
     if not isinstance(item, dict):
         return None
     execution = item.get("id")
+    head = item.get("checked_head")
+    delivered = item.get("delivered")
+    if delivered in (0, 1):
+        delivered = bool(delivered)
+    elif type(delivered) is not bool:
+        delivered = None
     return {
         "id": execution if type(execution) is int else None,
         "task": _clip(item.get("task"), 80),
@@ -1047,6 +1271,10 @@ def _public_execution(item):
         "reason": _clip(item.get("reason"), 120),
         "hold_reason": _clip(item.get("hold_reason"), 80),
         "title": _clip(item.get("title"), 160),
+        "checked_head": head if valid_sha(head) else None,
+        "delivered": delivered,
+        "documents": item.get("documents") is True,
+        "timeline": _public_stages(item),
     }
 
 

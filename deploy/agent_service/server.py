@@ -65,6 +65,7 @@ HOST_ROUTES = {
     ("POST", "/v1/execution/integrate"): ("application", execution.request_integration, ("id", "base")),
     ("POST", "/v1/execution/repair"): ("application", execution.repair_checked_failure,
                                        ("id", "run_id", "pr", "head", "base", "merge", "tree", "phase", "failures")),
+    ("POST", "/v1/execution/reopen-uncommitted"): ("application", execution.reopen_uncommitted, ("id",)),
     ("POST", "/v1/execution/defer"): ("executor", execution.defer, ("id", "generation", "lease", "reason")),
     ("POST", "/v1/execution/stop"): ("executor", execution.stop, ("id", "generation", "lease")),
     ("POST", "/v1/execution/control"): ("application", execution.control, ("id", "action")),
@@ -75,7 +76,10 @@ HOST_ROUTES = {
     ("GET", "/v1/grants"): ("application", execution.granted_agents, ()),
     ("GET", "/v1/execution/checked"): ("application", execution.pending_checks, ()),
     ("POST", "/v1/execution/checked"): ("executor", execution.checked, ("id", "generation", "lease", "head")),
+    ("POST", "/v1/execution/no-change"): ("executor", execution.accept_no_change, ("id", "generation", "lease", "reason")),
     ("POST", "/v1/execution/delivered"): ("application", macci.submit_checked_candidate, ("id", "candidate")),
+    ("POST", "/v1/execution/actions-receipt"): (
+        "application", macci.record_actions_receipt, ("pr", "head", "base", "merge", "tree", "run_id")),
     ("POST", "/v1/execution/finish"): ("executor", execution.finish, ("id", "generation", "lease", "outcome")),
     ("POST", "/v1/macci/credential"): ("controller", macci.install_credential, ("project", "environment", "enabled")),
     ("POST", "/v1/macci/candidate"): ("controller", macci.register_candidate, None),

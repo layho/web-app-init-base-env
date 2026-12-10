@@ -205,7 +205,9 @@ def test_exact_preview_integration_exposes_real_conflict_or_joint_regression(tmp
     policy.write_text("original\n")
     git(checkout, "add", ".")
     git(checkout, "commit", "-m", "initial Preview")
+    initial = git(checkout, "rev-parse", "HEAD")
     git(checkout, "switch", "-c", "agent/task")
+    git(checkout, "update-ref", "refs/agent/baseline", initial)
     if kind == "text":
         policy.write_text("task\n")
     else:
