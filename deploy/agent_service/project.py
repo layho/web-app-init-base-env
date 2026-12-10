@@ -160,13 +160,56 @@ def compare_contains(compared):
 VERIFY_FILES = ("app/verify.py", "app/verify_rules_snapshot.json")
 
 
+def _archive_name_is_safe(name):
+    if not isinstance(name, str) or name in {"", "."} or "\x00" in name or "\n" in name:
+        return False
+    path = Path(name)
+    return not path.is_absolute() and ".." not in path.parts
+
+
+def _extract_checked_tree(checkout, head, destination):
+    """Materialize the checked commit for Quality Guard.
+
+    The executor writes the shared worktree with a private umask, so the
+    bridge can read the Git objects and still be unable to read the files.
+    The guard judges the commit. A missing object keeps the caller's
+    worktree, which the unit fixtures use for a synthetic head.
+    """
+    try:
+        git(checkout, "cat-file", "-e", f"{head}^{{commit}}")
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    import io
+    import tarfile
+    blob = git_bytes(checkout, "archive", "--format=tar", head)
+    destination.mkdir(parents=True, exist_ok=True)
+    root = destination.resolve()
+    try:
+        with tarfile.open(fileobj=io.BytesIO(blob), mode="r:") as archive:
+            members = archive.getmembers()
+            for member in members:
+                target = (destination / member.name).resolve()
+                inside = target == root or root in target.parents
+                if not (member.isreg() or member.isdir()) or not _archive_name_is_safe(member.name) or not inside:
+                    raise ProjectError("checked tree archive is unsafe")
+                keep_executable = member.isdir() or bool(member.mode & 0o111)
+                member.mode = 0o755 if keep_executable else 0o644
+            archive.extractall(destination, members=members)
+    except ProjectError:
+        raise
+    except (OSError, tarfile.TarError) as error:
+        raise ProjectError("checked tree archive is unreadable") from error
+    return destination
+
+
 def verify_ready(checkout, head, base, project, environment):
     """Trusted Quality Guard gate before Ready (W02).
 
     The rules snapshot and the verify implementation are both resolved from the
     approved base commit, so a candidate cannot rewrite the gate it is judged by.
-    Checks run in a subprocess against the checked workspace so the project
-    service's own interpreter/dependencies cannot influence the result.
+    Checks run in a subprocess against the checked commit when that object is
+    present. A missing object keeps the caller's workspace. The project
+    service's own interpreter and forge environment do not enter the check.
     """
     import json as _json
     import subprocess
@@ -194,6 +237,7 @@ print(json.dumps({"blockers": blockers, "record": record}, ensure_ascii=False))
         folder = Path(temp)
         for name in VERIFY_FILES:
             (folder / Path(name).name).write_bytes(git_bytes(checkout, "show", f"{base}:{name}"))
+        judged = _extract_checked_tree(checkout, head, folder / "tree") or checkout
         python = os.getenv("APP_VERIFY_PYTHON", "").strip() or sys.executable
         # Judge the candidate in a clean, CI-like environment: the project
         # service's forge configuration must not leak into historical checks.
@@ -201,23 +245,28 @@ print(json.dumps({"blockers": blockers, "record": record}, ensure_ascii=False))
                             "http_", "https_", "ALL_", "all_", "NO_PROXY", "no_proxy")
         environment_vars = {k: v for k, v in os.environ.items()
                             if not k.startswith(blocked_prefixes)}
-        environment_vars.update({"VERIFY_ROOT": str(checkout),
-                                 "PYTHONPATH": str(checkout),
+        environment_vars.update({"VERIFY_ROOT": str(judged),
+                                 "PYTHONPATH": str(judged),
                                  "HOME": str(checkout.parent / ".verify-home"),
                                  "TMPDIR": os.environ.get("TMPDIR", "/private/tmp")})
         Path(environment_vars["HOME"]).mkdir(mode=0o700, exist_ok=True)
         proc = subprocess.run(
-            [python, "-I", "-B", "-c", runner, str(checkout), str(folder), head, base, project, environment],
-            cwd=str(checkout), env=environment_vars, capture_output=True, text=True, timeout=1800)
+            [python, "-I", "-B", "-c", runner, str(judged), str(folder), head, base, project, environment],
+            cwd=str(judged), env=environment_vars, capture_output=True, text=True, timeout=1800)
         if proc.returncode != 0:
             raise ProjectError("Quality Guard execution failed: " + (proc.stderr or proc.stdout or "")[-400:])
         payload = _json.loads(proc.stdout.strip().splitlines()[-1])
         if payload.get("blockers"):
             raise ProjectError("Quality Guard blocked Ready: " + " | ".join(payload["blockers"]))
         record = payload["record"]
-        evidence_root = checkout / ".verify"
-        evidence_root.mkdir(mode=0o700, exist_ok=True)
-        (evidence_root / f"evidence-{head}.json").write_text(json.dumps(record, indent=1))
+        # The decision is the blocker list. A private worktree must not turn a
+        # passed guard into a tick failure by refusing the local evidence file.
+        try:
+            evidence_root = checkout / ".verify"
+            evidence_root.mkdir(mode=0o700, exist_ok=True)
+            (evidence_root / f"evidence-{head}.json").write_text(json.dumps(record, indent=1))
+        except PermissionError:
+            pass
         return record
 
 
@@ -1350,6 +1399,13 @@ def watch_problem(error):
     return "project_blocked", None
 
 
+def _watch_detail(error):
+    """Short public failure text. Long credentials and paths are not status."""
+    text = " ".join(str(error).split())
+    text = re.sub(r"[A-Za-z0-9_/+:=-]{24,}", "[redacted]", text)
+    return text[:180]
+
+
 def watch_project(cycle, diagnostics, *, sleep=time.sleep, repository=None):
     previous = None
     failures = 0
@@ -1367,7 +1423,8 @@ def watch_project(cycle, diagnostics, *, sleep=time.sleep, repository=None):
             if category == "rate_limited":
                 delay = max(60, delay, min(86400, (retry_at or 0) - time.time()))
             record = {"state": "blocked" if alert else "retrying", "category": category,
-                      "attempts": failures, "retry_at": int(time.time() + delay)}
+                      "attempts": failures, "retry_at": int(time.time() + delay),
+                      "detail": _watch_detail(error)}
             if failures == 1:
                 print(json.dumps(record), file=sys.stderr, flush=True)
         else:
@@ -1398,6 +1455,8 @@ def watch_project(cycle, diagnostics, *, sleep=time.sleep, repository=None):
             watch["attempts"] = record["attempts"]
         if type(record.get("retry_at")) is int:
             watch["retry_at"] = record["retry_at"]
+        if isinstance(record.get("detail"), str) and record["detail"]:
+            watch["detail"] = record["detail"]
         publish_runtime_status("project", {"watch": watch}, repository=repository)
         sleep(delay)
 
