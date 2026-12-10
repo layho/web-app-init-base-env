@@ -1307,3 +1307,24 @@ def test_coordinator_timeout_reaps_a_grandchild(tmp_path):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_installed_runner_embeds_the_helper_sources():
+    import types
+    from pathlib import Path
+    import runner
+    refresh_module = None
+    cache_module = None
+    for name in ("merge_refresh", "github_read_cache"):
+        source = Path(name + ".py").read_text(encoding="utf-8")
+        assert runner._EMBEDDED_HELPERS[name] == source
+        module = types.ModuleType(name + "_embed_check")
+        exec(compile(source, name + ".py", "exec"), module.__dict__)
+        if name == "merge_refresh":
+            refresh_module = module
+        else:
+            cache_module = module
+    assert callable(refresh_module.deterministic_merge)
+    assert callable(refresh_module.cached_merge)
+    assert cache_module.allows_ttl("https://api.github.com/repos/a/b/commits/abc") is True
+    assert cache_module.allows_ttl("https://api.github.com/repos/a/b/statuses/1") is False

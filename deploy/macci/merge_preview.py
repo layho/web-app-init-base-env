@@ -279,13 +279,21 @@ def preview_deployment_events(raw):
 
 
 def _sibling(name):
+    """Use the checkout helper, or the copy embedded in the installed runner."""
     try:
         return __import__(name)
     except ImportError:
         folder = str(Path(__file__).resolve().parent)
         if folder not in sys.path:
             sys.path.append(folder)
-        return __import__(name)
+        try:
+            return __import__(name)
+        except ImportError:
+            if __package__:
+                from .runner import _embedded_helper
+            else:
+                from runner import _embedded_helper
+            return _embedded_helper(name)
 
 
 def api(token, path):
