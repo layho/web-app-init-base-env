@@ -145,8 +145,12 @@ def quiet_now(now=None):
 
 
 def in_quiet_window(start, end, minutes):
-    """Half-open minute window; a start greater than end wraps midnight."""
-    if not start or not end or start == end:
+    """Half-open minute window. Equal endpoints mean no window.
+
+    Minute 0 is midnight, not an unset value. A window that ends at midnight
+    is stored as end=0 and must still wrap.
+    """
+    if start == end:
         return False
     if start < end:
         return start <= minutes < end

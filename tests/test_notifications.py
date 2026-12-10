@@ -126,13 +126,29 @@ def test_mark_read_scoped_and_missing_refused(tmp_path):
 
 
 def test_quiet_windows_use_local_minutes_and_wrap_midnight():
-    import time as time_module
     n = __import__("deploy.agent_service.notifications", fromlist=["x"])
     assert n.in_quiet_window(22 * 60, 7 * 60, 23 * 60) is True
     assert n.in_quiet_window(22 * 60, 7 * 60, 3 * 60) is True
     assert n.in_quiet_window(22 * 60, 7 * 60, 8 * 60) is False
     assert n.in_quiet_window(9 * 60, 18 * 60, 10 * 60) is True
     assert n.in_quiet_window(0, 0, 10 * 60) is False
+    # 23:30–24:00 is stored as end=0. That minute must stay quiet.
+    assert n.in_quiet_window(23 * 60 + 30, 0, 23 * 60 + 30) is True
+    assert n.in_quiet_window(23 * 60 + 30, 0, 0) is False
+    # 00:00–01:00 uses start=0 and must not be treated as unset.
+    assert n.in_quiet_window(0, 60, 0) is True
+    assert n.in_quiet_window(0, 60, 30) is True
+    assert n.in_quiet_window(0, 60, 60) is False
+
+
+def test_subscription_ending_at_midnight_is_quiet(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    monkeypatch.setattr(
+        n.time, "localtime",
+        lambda _stamp=None: time.struct_time((2026, 12, 9, 23, 30, 50, 1, 343, 0)))
+    n.set_subscription(db, Principal("web", "preview"), "macci_failed", enabled=True,
+                       quiet_start=23 * 60, quiet_end=0)
+    assert n.enabled(db, "web", "preview", "macci_failed", now=1_700_000_000) is False
 
 
 def test_quiet_now_returns_minutes_of_day():
