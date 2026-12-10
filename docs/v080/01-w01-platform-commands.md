@@ -37,6 +37,10 @@ tests/test_platform_registry.py 强制：新增未登记的 subprocess/os 调用
 | codesign / sysctl | agent_service/install、preview_observer、app/host_resources.py | Darwin 专用；已登记。资源采样只用 hw.memsize、hw.ncpu、kern.boottime |
 | docker info / docker buildx ls | app/network_center.py | 固定 argv、无 shell、超时 4 秒；只读查询本地 daemon 与 builder。缺失或退出码 127 记为未配置，不创建 builder，不改 daemon 代理，命令输出正文不入库 |
 | git merge-tree / commit-tree / rev-parse | deploy/macci/merge_refresh.py | 固定 argv，仅在 GitHub merge ref 与当前 preview 不一致时重建精确提交；冲突返回空，不把祖先当作成功 |
+| dig +short @1.1.1.1 | `deploy/app-init/app_init.py` | 新建域名首次验收时绕过本机负缓存；仅解析 hostname，curl 仍固定 argv 且使用 HTTPS，不关闭证书校验 |
+| launchctl bootstrap/bootout/kickstart | `deploy/app-init/app_automation_install.py` | 每应用轮询器、project 桥、精确候选协调器的固定 LaunchDaemon 安装；root-only，输入不是浏览器参数 |
+| chmod +a / `chmod -R +a` | `deploy/app-init/app_automation_install.py` | 仅对应用工作区授予 `_basepreview` 与 `_basecodex` 最小 ACL；路径来自固定 project id |
+| git fetch / push / merge-base | `deploy/app-init/app_coordinator.py` | 只推进已在 exact-candidate 回执中绑定 head/base/merge 的候选；固定仓库与 token 文件，不使用浏览器输入 |
 | git fetch / push 进程组 | deploy/macci/merge_preview.py、runner.py、publish_main.py、merge_application.py | 只有网络 git 单独成会话。协调器、主分支发布器和派生应用发布器在 SIGTERM 时回收已记录的会话；装不下的 fetch/push 不启动。本地 git 与 Docker 构建/测试留在调用方进程组，超时只结束直接子进程 |
 
 完整调用点基线：tests/fixtures/platform_call_sites.json（生成自 app/、deploy/、scripts/，
@@ -96,3 +100,22 @@ test_platform_registry.py 失败。
 
 
 - `deploy/agent_service/executors.py`：可信执行器安装器（仅 root）。`subprocess.run(["/bin/launchctl", ...])` 只对固定 label 执行 bootout/bootstrap；`os.execve` 在 drop 到 `_basecodex` 后以固定 argv 启动 Agent Service executor，不执行 shell、不接受调用方参数。该工具不进入服务运行路径。
+
+- `deploy/agent_service/release_upgrade.py`：已审 Preview 制品的根切换任务。唯一外部命令入口是 `_run` 里的 `subprocess.run(args, ...)`，argv 为列表，不经 shell。它只调用固定的 `launchctl print/bootout/bootstrap/kickstart`、带本次 checkout `safe.directory` 的 `git`，以及摘要核对后的 `/usr/bin/python3 -I` 安装器。执行器正忙、摘要不符或提交者不是协调器时拒绝切换。
+
+- 执行器 hardening（PR #93）：`check_and_commit`、集成合并、祖先判断与后置检查脚本均 pin `safe.directory=<task checkout>`；检查脚本位于固定代次目录 `/usr/local/libexec/base-agent/<digest>/check.py`（root 0555），执行器用户可读执行。Grok 执行器使用 `workspace` sandbox profile，避免 `strict` 在 `/var/run/docker.sock` 指向其它用户 home 时拒绝启动；工具白名单/禁 web-search/禁 subagents/MCP deny 保持不变。
+
+## App-init Gitea installation (W09 app-init)
+
+`deploy/app-init/app_init.py` keeps two narrowly scoped elevated command
+sites because it installs root-owned launchd jobs for a new macOS application:
+
+- `run_sudo([...])` calls `/usr/bin/sudo -S` when `APP_INIT_SUDO_PASSWORD` is
+  supplied for non-interactive verification, and otherwise uses the normal
+  interactive `sudo` path.
+- Both forms are limited to `launchctl bootout/bootstrap` and `install` of the
+  generated app's `com.appinit.*.plist`; the app-init process never runs the
+  whole installer as root and never writes application secrets to system logs.
+
+The public HTTPS verification path uses `/usr/bin/curl` with `--noproxy '*'`
+because newly mapped Cloudflare hostnames can fail TLS through a host proxy.

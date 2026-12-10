@@ -29,6 +29,7 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://webapp.example")
     monkeypatch.setenv("APP_COOKIE_SECURE", "true")
     monkeypatch.delenv("APP_API_TOKEN", raising=False)
+    monkeypatch.delenv("APP_ADMIN_DB_AUTH", raising=False)
     with TestClient(app, base_url="https://webapp.example") as test_client:
         yield test_client
     app.dependency_overrides.clear()

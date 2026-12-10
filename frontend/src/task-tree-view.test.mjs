@@ -15,9 +15,9 @@ test('expansion preferences are deduplicated and validated',()=>{
 })
 test('only explicit title version labels group tasks',()=>{
   assert.equal(versionLabel('[V0.8.0][W07] work'),'V0.8.0')
-  assert.equal(versionLabel(' v0.8.0 later'),'未标注版本')
-  assert.equal(versionLabel('[V0.8] incomplete'),'未标注版本')
-  assert.deepEqual(['未标注版本','V0.9.0','V0.10.0'].sort(compareVersions),['V0.10.0','V0.9.0','未标注版本'])
+  assert.equal(versionLabel(' v0.8.0 later'),'临时任务')
+  assert.equal(versionLabel('[V0.8] incomplete'),'临时任务')
+  assert.deepEqual(['临时任务','V0.9.0','V0.10.0'].sort(compareVersions),['V0.10.0','V0.9.0','临时任务'])
 })
 test('candidate identity requires full head and base; issue and PR keys differ',()=>{
   const a='a'.repeat(40),b='b'.repeat(40)

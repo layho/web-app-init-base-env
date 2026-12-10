@@ -229,7 +229,7 @@ function featureMark(item: {pr: number | null; title: string; source: string; ur
   if (!item.pr) return <Tag>未关联 PR</Tag>
   const href = item.url ?? (item.source === 'gitea' ? undefined : 'https://github.com/layho/web-app-init-base-env/pull/' + item.pr)
   if (!href) return <Tag>未关联 PR</Tag>
-  const label = item.source === 'github' ? `历史 GitHub PR #${item.pr}` : `PR #${item.pr}`
+  const label = item.source === 'github' ? `历史 PR #${item.pr}` : `PR #${item.pr}`
   return <Typography.Link href={href} target="_blank" rel="noreferrer">{label}</Typography.Link>
 }
 

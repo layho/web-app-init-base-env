@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 import json
+import os
 import subprocess
 from types import SimpleNamespace
 
@@ -152,6 +153,11 @@ def test_published_repair_waits_for_pr_projection_without_repush(tmp_path, monke
     bridge.root = tmp_path
     bridge.forge = forge
     bridge.identity = {"project": "demo", "environment": "preview"}
+    helper = tmp_path / "apps" / "demo-git-credential"
+    helper.parent.mkdir()
+    helper.write_text("#!/bin/sh\nTOKEN_FILE=/srv/apps/demo-forge.token\ncat \"$TOKEN_FILE\"\n")
+    os.chmod(helper, 0o700)
+    monkeypatch.setenv("BASE_PROJECT_GIT_CREDENTIAL_HELPER", str(helper))
 
     def exact_remote(_path, *args):
         if args[:2] == ("init", "--bare"):
@@ -168,6 +174,72 @@ def test_published_repair_waits_for_pr_projection_without_repush(tmp_path, monke
     job = {"task": "task", "checked_head": head}
     assert bridge.publish(job) is None
     assert bridge.publish(job) == expected
+
+
+def _local_git(repo, *args):
+    subprocess.run(
+        ["/usr/bin/git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@localhost",
+         "-c", "commit.gpgsign=false", *args],
+        check=True, capture_output=True, text=True)
+
+
+def _task_checkout(path):
+    path.mkdir(parents=True)
+    _local_git(path, "init", "-b", "agent/task348")
+    (path / "note.txt").write_text("base\n")
+    _local_git(path, "add", "note.txt")
+    _local_git(path, "commit", "-m", "base")
+    _local_git(path, "update-ref", "refs/agent/baseline", "HEAD")
+    (path / "note.txt").write_text("head\n")
+    _local_git(path, "commit", "-am", "head")
+    return git(path, "rev-parse", "HEAD")
+
+
+def test_diverged_remote_branch_is_left_in_place(tmp_path):
+    from deploy.agent_service.project import Project
+
+    bare = tmp_path / "remote.git"
+    _local_git(tmp_path, "init", "--bare", str(bare))
+    other = tmp_path / "other"
+    other.mkdir()
+    _local_git(other, "init", "-b", "agent/task348")
+    (other / "note.txt").write_text("other\n")
+    _local_git(other, "add", "note.txt")
+    _local_git(other, "commit", "-m", "other")
+    _local_git(other, "push", str(bare), "HEAD:refs/heads/agent/task348")
+    before = git(bare, "rev-parse", "refs/heads/agent/task348")
+    head = _task_checkout(tmp_path / "ws" / "task348")
+    bridge = Project.__new__(Project)
+    bridge.root = tmp_path / "ws"
+    bridge.credential_args = lambda: ()
+    bridge.forge = SimpleNamespace(
+        remote=str(bare), find=lambda _branch: None, adopt_checked=lambda _head: None,
+        create=lambda *_args: pytest.fail("a diverged branch must not open another pull request"))
+    assert bridge.publish({"task": "task348", "checked_head": head, "id": 37}) is None
+    assert git(bare, "rev-parse", "refs/heads/agent/task348") == before
+
+
+def test_fast_forward_remote_branch_is_still_pushed(tmp_path):
+    from deploy.agent_service.project import Project
+
+    bare = tmp_path / "remote.git"
+    _local_git(tmp_path, "init", "--bare", str(bare))
+    checkout = tmp_path / "ws" / "task348"
+    head = _task_checkout(checkout)
+    _local_git(checkout, "push", str(bare), "refs/agent/baseline:refs/heads/agent/task348")
+    bridge = Project.__new__(Project)
+    bridge.root = tmp_path / "ws"
+    bridge.credential_args = lambda: ()
+
+    def create(branch, _title):
+        return {"number": 1, "head": {"sha": head, "ref": branch}}
+
+    bridge.forge = SimpleNamespace(
+        remote=str(bare), find=lambda _branch: None, adopt_checked=lambda _head: None, create=create,
+        check_pull=lambda pr, _branch: pr, preview_head=lambda: (_ for _ in ()).throw(ProjectError("stop after push")))
+    with pytest.raises(ProjectError, match="stop after push"):
+        bridge.publish({"task": "task348", "checked_head": head, "id": 38})
+    assert git(bare, "rev-parse", "refs/heads/agent/task348") == head
 
 
 def test_waiting_acceptance_still_admits_development_without_publishing():
@@ -199,7 +271,9 @@ def test_exact_preview_integration_exposes_real_conflict_or_joint_regression(tmp
     policy.write_text("original\n")
     git(checkout, "add", ".")
     git(checkout, "commit", "-m", "initial Preview")
+    initial = git(checkout, "rev-parse", "HEAD")
     git(checkout, "switch", "-c", "agent/task")
+    git(checkout, "update-ref", "refs/agent/baseline", initial)
     if kind == "text":
         policy.write_text("task\n")
     else:

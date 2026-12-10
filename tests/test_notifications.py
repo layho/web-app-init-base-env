@@ -126,13 +126,29 @@ def test_mark_read_scoped_and_missing_refused(tmp_path):
 
 
 def test_quiet_windows_use_local_minutes_and_wrap_midnight():
-    import time as time_module
     n = __import__("deploy.agent_service.notifications", fromlist=["x"])
     assert n.in_quiet_window(22 * 60, 7 * 60, 23 * 60) is True
     assert n.in_quiet_window(22 * 60, 7 * 60, 3 * 60) is True
     assert n.in_quiet_window(22 * 60, 7 * 60, 8 * 60) is False
     assert n.in_quiet_window(9 * 60, 18 * 60, 10 * 60) is True
     assert n.in_quiet_window(0, 0, 10 * 60) is False
+    # 23:30–24:00 is stored as end=0. That minute must stay quiet.
+    assert n.in_quiet_window(23 * 60 + 30, 0, 23 * 60 + 30) is True
+    assert n.in_quiet_window(23 * 60 + 30, 0, 0) is False
+    # 00:00–01:00 uses start=0 and must not be treated as unset.
+    assert n.in_quiet_window(0, 60, 0) is True
+    assert n.in_quiet_window(0, 60, 30) is True
+    assert n.in_quiet_window(0, 60, 60) is False
+
+
+def test_subscription_ending_at_midnight_is_quiet(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    monkeypatch.setattr(
+        n.time, "localtime",
+        lambda _stamp=None: time.struct_time((2026, 12, 9, 23, 30, 50, 1, 343, 0)))
+    n.set_subscription(db, Principal("web", "preview"), "macci_failed", enabled=True,
+                       quiet_start=23 * 60, quiet_end=0)
+    assert n.enabled(db, "web", "preview", "macci_failed", now=1_700_000_000) is False
 
 
 def test_quiet_now_returns_minutes_of_day():
@@ -194,3 +210,21 @@ def test_daily_digest_respects_local_hour_and_is_idempotent(tmp_path):
     other_hour = (local.tm_hour + 5) % 24
     n.set_subscription(db, principal, "macci_failed", enabled=True, digest=1, digest_hour=other_hour)
     assert n.digest_pass(db, now=now) == 0
+
+
+def test_list_messages_uses_generated_task_title_instead_of_hash(tmp_path):
+    db = make_db(tmp_path)
+    task = "7b7e05c866cf48738556682215238571"
+    db.execute("INSERT INTO tasks (project, id) VALUES ('web', ?)", (task,))
+    db.execute("""INSERT INTO events (project, environment, source, event_id, task, document)
+                  VALUES ('web','preview','issues','hash-title',?,?)""",
+               (task, json.dumps({"payload": {"title": "[V0.8.1] 全链路自动化开发测试第一版"}})))
+    db.execute("""INSERT INTO notification_messages
+                  (project, environment, event, severity, title, body, dedupe_key, created, task)
+                  VALUES ('web','preview','task_completed','success',? ,? ,'task:t1',?,?)""",
+               (f"任务 {task} 完成", f"任务 {task} 已完成交付", int(time.time()), task))
+    db.commit()
+    row = n.list_messages(db, Principal("web", "preview"))[0]
+    assert "7b7e05" not in row["title"] and "7b7e05" not in row["body"]
+    assert "[V0.8.1] 全链路自动化开发测试第一版" in row["title"]
+    assert row["task_title"] == "[V0.8.1] 全链路自动化开发测试第一版"

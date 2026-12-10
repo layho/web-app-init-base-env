@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 import sys
 args = sys.argv[1:]
-assert args[args.index("--sandbox")+1] == "strict"
+assert args[args.index("--sandbox")+1] == "workspace"
 assert args[args.index("--permission-mode")+1] == "acceptEdits"
 assert "--disable-web-search" in args
 assert "run_terminal_cmd" not in args[args.index("--tools")+1]

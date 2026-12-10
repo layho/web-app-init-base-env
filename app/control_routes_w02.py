@@ -14,7 +14,7 @@ import json
 
 from app.control_authz.canonical import canonical_query
 
-from .control_identity.boundary import CSP, HSTS, redact
+from .control_identity.boundary import CSP, HSTS, scrub_response
 from .control_identity.errors import ControlError
 from .control_identity.service import ControlIdentityService
 
@@ -74,7 +74,7 @@ def build_app(service: ControlIdentityService, *, route_class: str = "isolated")
                 payload += chunk
         else:
             payload = getattr(response, "body", b"") or b""
-        text = redact(payload.decode("utf-8", "replace"))
+        text = scrub_response(payload.decode("utf-8", "replace"))
         headers = {key: value for key, value in response.headers.items() if key.lower() != "content-length"}
         headers["content-security-policy"] = CSP
         headers["x-content-type-options"] = "nosniff"

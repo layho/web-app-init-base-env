@@ -59,7 +59,10 @@ def parse_issue(issue: dict, repository: str, comments: list[dict] | None = None
         "claimed_at": claimed_at, "development_started_at": started_at,
         "agent": claim, "github_actor": receipt["developer_actor"],
         "feedback_progress": receipt,
-        "origin": "feedback" if issue.get("title", "").startswith("[APP-FEEDBACK #") else "issue",
+        "origin": "feedback" if (
+            issue.get("title", "").startswith("[APP-FEEDBACK #")
+            or ("Internal feedback ID:" in body and body.startswith("Source: "))
+        ) else "issue",
         "number": number,
         "title": issue["title"],
         "url": _issue_url(repository, number),
@@ -93,11 +96,16 @@ def display_test_state(pr: dict) -> str:
     """Do not promote an explicit failed receipt check to a passed task."""
     test = pr.get("test") or {}
     state = test.get("state", "unknown")
+    if test.get("delivery_evidence") is True and state == "success":
+        # The PR is already contained in Preview; its successful receipt was
+        # bound to the previous Preview base, which is still delivery truth.
+        return "success"
     diagnostic = test.get("receipt_diagnostic")
+    verified = (isinstance(diagnostic, dict)
+                and diagnostic.get("source") in {"github_raw_statuses", "gitea_exact_candidate"}
+                and diagnostic.get("matches") is True and diagnostic.get("reason") is None)
     if (pr.get("merge_state") in {"open", "draft"} and state == "success"
-            and isinstance(diagnostic, dict)
-            and not (diagnostic.get("source") == "github_raw_statuses"
-                     and diagnostic.get("matches") is True and diagnostic.get("reason") is None)):
+            and isinstance(diagnostic, dict) and not verified):
         return "unknown"
     return state
 
@@ -118,8 +126,12 @@ def pr_stage(pr: dict) -> tuple[str, str]:
     deploy = (pr.get("deployment") or {}).get("state") or "unverified"
     if merge == "closed":
         return "已关闭", "已关闭"
+    if pr.get("published_in_main"):
+        return "代码已正式发布 · 历史 PR 记录", "已完成"
     if merge == "merged" and pr.get("published_in_main"):
         return "代码已正式发布", "已完成"
+    if merge in {"open", "draft"} and pr.get("delivered_preview"):
+        return "已交付 · 预览已包含", "待验收"
     if (pr.get("conflict") or {}).get("blocked"):
         return "合并冲突", "受阻"
     if merge == "draft" and test.get("state") in {"failure","error"}:
@@ -140,7 +152,10 @@ def pr_stage(pr: dict) -> tuple[str, str]:
         return "测试进行中", "开发中"
     if test.get("state") == "success":
         if display_test_state(pr) != "success":
-            return "MacCI 回执待核实", "开发中"
+            diagnostic = test.get("receipt_diagnostic")
+            if isinstance(diagnostic, dict) and diagnostic.get("source") == "gitea_exact_candidate":
+                return "精确候选回执待核实", "开发中"
+            return "历史测试回执待核实", "开发中"
         return "测试通过 · 待合并", "待验收"
     return "等待测试状态回执", "开发中"
 
@@ -152,10 +167,12 @@ def delivery_state(pr):
     accepted = (pr.get("acceptance") or {}).get("decision")
     if merge == "closed":
         return "closed"
-    if merge != "merged":
-        return "not_merged" if merge in {"open", "draft"} else "unverified"
     if pr.get("published_in_main"):
         return "published"
+    if merge != "merged":
+        if pr.get("delivered_preview"):
+            return "delivered_preview"
+        return "not_merged" if merge in {"open", "draft"} else "unverified"
     if accepted == "rejected":
         return "rejected"
     if deploy == "failed":
@@ -173,8 +190,8 @@ def aggregate_delivery(prs, linked):
         return "closed" if linked else "not_started"
     if len(states) == 1:
         return next(iter(states))
-    for state in ("failed", "rejected", "not_merged", "unverified", "awaiting_deploy",
-                  "awaiting_acceptance", "awaiting_main"):
+    for state in ("failed", "rejected", "not_merged", "unverified", "delivered_preview",
+                  "awaiting_deploy", "awaiting_acceptance", "awaiting_main"):
         if state in states:
             return state
     return "deployed" if states <= {"deployed", "running"} else "mixed"
@@ -187,8 +204,56 @@ def test_failures(prs):
             for p in prs if (p.get("test") or {}).get("state") in {"failure", "error"}]
 
 
-def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
+def unclaimed_reason(task: dict, activity) -> str | None:
+    """Why an open task has no claim yet. None means it is already moving."""
+    if task.get("status") in {"已完成", "已关闭"}:
+        return None
+    state = activity.get("state") if isinstance(activity, dict) else None
+    if state in {"leased", "started", "completed"}:
+        return None
+    if state == "pending":
+        reason = activity.get("hold_reason") if isinstance(activity, dict) else None
+        return reason if isinstance(reason, str) and reason else "awaiting_claim"
+    if state in {"failed", "stopped"}:
+        return None
+    owner = task.get("owner")
+    # Only tasks the existing poll is expected to admit. Other issues stay quiet.
+    if owner in (None, "", "未指定") and (
+        task.get("origin") == "feedback" or task.get("status") == "待开发"
+    ):
+        return "not_queued"
+    return None
+
+
+def issue_poll_status():
+    """Last Gitea or GitHub issue poll visible to this application."""
+    from fastapi import HTTPException
+
+    from deploy.agent_service.polling import schedule
+
+    from . import agent_pool
+    try:
+        payload = agent_pool.call("application", "sources")
+    except HTTPException:
+        return None
+    sources = payload.get("sources") if isinstance(payload, dict) else None
+    if not isinstance(sources, list):
+        return None
+    tracked = [row for row in sources if isinstance(row, dict)
+               and row.get("kind") in {"github", "gitea"} and row.get("enabled", 1) != 0]
+    if not tracked:
+        return None
+    kind = "gitea" if any(row.get("kind") == "gitea" for row in tracked) else "github"
+    stamps = [row.get("since") for row in tracked if isinstance(row.get("since"), str)]
+    return schedule(kind, max(stamps) if stamps else None)
+
+
+def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | None = None) -> list[dict]:
     """Issue is primary; each PR belongs to an explicit Issue or its own record.
+
+    ``executions`` maps external feedback/Issue numbers to Agent execution
+    evidence so an Issue row shows who claimed it and what stage it reached
+    before any PR exists.
 
     Only explicit PR body closing/referencing phrases or a dedicated Issue
     '关联 PR' section form links. Do not infer connections from numeric ID or title.
@@ -205,6 +270,11 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
     repo = tracking.get("repository") if isinstance(tracking, dict) else None
     if isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         for n in missing:
+            referencing = [p for p in prs if n in pr_linked_issues(p)]
+            if referencing and all(p.get("merge_state") == "closed" for p in referencing):
+                # A closed historical attempt must not leave a phantom task
+                # behind after its Issue is intentionally removed.
+                continue
             real_issues.append({"number": n, "title": "关联 Issue 待同步",
                 "url": _issue_url(repo, n), "owner": "待同步",
                 "status": "待同步", "issue_missing": True, "completed_steps": 0,
@@ -213,7 +283,14 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
     result = []
     for task in real_issues:
         number = task["number"]
+        activity = (executions or {}).get(str(number)) if isinstance(executions, dict) else None
+        executor_agent = activity.get("agent") if isinstance(activity, dict) else None
+        executor_state = activity.get("state") if isinstance(activity, dict) else None
         referenced = set(task.get("linked_prs") or [])
+        # The Agent candidate receipt binds the tested PR to this task even
+        # when the forge Issue/PR does not carry a textual back-reference.
+        if isinstance(activity, dict) and type(activity.get("pr")) is int:
+            referenced.add(activity["pr"])
         referenced |= {p["number"] for p in prs if number in pr_linked_issues(p)}
         linked = [by_number[n] for n in sorted(referenced) if n in by_number]
         attached.update(p["number"] for p in linked)
@@ -225,6 +302,17 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
         deploys = [(p.get("deployment") or {}).get("state", "unverified") for p in active]
         if task.get("issue_missing"):
             stage = "关联 Issue 待同步"
+        elif not active and activity and task.get("status") not in {"已完成", "已关闭"}:
+            if executor_state in {"leased", "started"}:
+                stage, task = "Agent 正在执行", {**task, "status": "开发中"}
+            elif executor_state == "completed":
+                stage, task = "Agent 已完成开发 · 等待提交 PR", {**task, "status": "开发完成"}
+            elif executor_state in {"failed", "stopped"}:
+                stage, task = "Agent 执行未完成 · 待重新调度", {**task, "status": "受阻"}
+            elif executor_state == "pending":
+                stage = task.get("status") or "待开发"
+            else:
+                stage = task.get("status", "未记录开发状态")
         elif task.get("status") in {"已完成", "已关闭"}:
             stage = task["status"]
         elif task.get("status") == "受阻":
@@ -233,8 +321,12 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
             stage = "关联 PR 已关闭 · 待重新开发"
         elif not linked:
             stage = task.get("status", "未记录开发状态")
-        elif active and all(p.get("merge_state") == "merged" and p.get("published_in_main") for p in active):
-            stage = "关联代码已正式发布 · 需求待结项"
+        elif active and all(p.get("published_in_main") for p in active):
+            stage = ("已完成 · 已正式发布"
+                     if all((p.get("acceptance") or {}).get("decision") == "accepted" for p in active)
+                     else "关联代码已正式发布 · 需求待结项")
+        elif active and all(p.get("delivered_preview") for p in active):
+            stage = "已交付 · 预览已包含"
         elif any((p.get("conflict") or {}).get("blocked") for p in active):
             stage = "关联代码存在冲突"
         elif any(x in {"failure", "error"} for x in tests):
@@ -246,7 +338,9 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
         elif any(x not in {"running", "deployed"} for x in deploys):
             stage = "代码已合并 · 部署待核验"
         elif active and all((p.get("acceptance") or {}).get("decision") == "accepted" for p in active):
-            stage = "用户验收通过 · 已正式发布" if all((p.get("acceptance") or {}).get("published_at") for p in active) else "用户验收通过 · 待正式发布"
+            stage = ("用户验收通过 · 已正式发布"
+                     if all((p.get("published_in_main") or (p.get("acceptance") or {}).get("published_at")) for p in active)
+                     else "用户验收通过 · 待正式发布")
         elif any((p.get("acceptance") or {}).get("decision") == "rejected" for p in active):
             stage = "验收不通过 · 待修复"
         else:
@@ -254,7 +348,11 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
         result.append({
             **task, "key": "issue-" + str(number), "source": "issue",
             "pr_number": None, "pr_numbers": [p["number"] for p in linked],
-            "prs": [pr_detail(p) for p in linked], "owner": task.get("owner") or "未指定",
+            "prs": [pr_detail(p) for p in linked],
+            "owner": (task.get("owner") if task.get("owner") not in (None, "", "未指定")
+                      else executor_agent or "未指定"),
+            "unclaimed_reason": unclaimed_reason(task, activity),
+            "executor_agent": executor_agent, "executor_state": executor_state,
             "delivery_status": stage,
             "test_failures": test_failures(active),
             "historical_test_failures": test_failures([p for p in linked if p.get("merge_state") == "closed"]),
@@ -265,6 +363,8 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
             "delivery_state": aggregate_delivery(active, linked),
             "deployment_state": "running" if deploys and all(x == "running" for x in deploys) else
                                 "unverified" if deploys else None,
+            "delivered_preview": bool(active) and all(p.get("delivered_preview") is True for p in active),
+            "published_in_main": bool(active) and all(p.get("published_in_main") is True for p in active),
         })
     for pr in prs:
         if pr["number"] in attached:
@@ -292,6 +392,8 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict) -> list[dict]:
             "merge_state": pr.get("merge_state", "unknown"),
             "delivery_state": delivery_state(pr),
             "deployment_state": deploy, "head": pr.get("head"), "base": pr.get("base"),
+            "delivered_preview": pr.get("delivered_preview") is True,
+            "published_in_main": pr.get("published_in_main") is True,
         })
     return result
 
@@ -301,4 +403,5 @@ def pr_detail(pr: dict) -> dict:
     return {"delivery_state": delivery_state(pr), **{key: pr.get(key) for key in
             ("number", "title", "url", "owner", "head", "base", "test",
              "merge_state", "merge_sha", "merged_at", "deployment", "conflict",
-             "linked_issues", "review_state", "reviewed_at", "accepted_at", "acceptance", "published_in_main")}}
+             "linked_issues", "review_state", "reviewed_at", "accepted_at", "acceptance",
+             "published_in_main", "delivered_preview")}}

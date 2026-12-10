@@ -55,3 +55,7 @@
 - 构建步骤需要代理时，可按次传入 `--build-arg HTTP_PROXY=http://host.docker.internal:7897` 和对应的 `HTTPS_PROXY`。镜像拉取使用 Docker Desktop/daemon 的代理链路。保留系统代理、TUN 和生产网络设置。先根据探测结果更换有效链路或恢复缓存，再重试。
 - BuildKit 可在依赖下载步骤挂载按平台区分的 pip 缓存，例如 `RUN --mount=type=cache,id=macci-pip-arm64,target=/root/.cache/pip,sharing=locked ...`。启用该缓存时去掉下载步骤的 `--no-cache-dir`。以哈希锁文件选择依赖，并把本次选定的 wheel 存到镜像内的专用目录。缓存不得携带代理凭据，缓存命中也必须经过现有依赖哈希校验。
 - 镜像构建阶段允许联网下载；回归容器继续使用 `--network none`，依赖通过 `--no-index --find-links` 从镜像内 wheelhouse 安装，保留空目录安装回归。临时代理构建与复测是诊断证据，正式结果来自已安装可信 Runner 产生的精确 HEAD/base/merge 回执。
+
+## App-init 初始化标准（V0.8.3）
+
+应用初始化统一执行 [App-init 操作指南](APP_INIT_GUIDE.md) 与 [技术规范](APP_INIT_SPEC.md) 定义的 13 阶段流程；测试与验收依据 [测试与验收标准](APP_INIT_ACCEPTANCE.md)；异常处理、恢复与卸载依据 [异常诊断指南](APP_INIT_TROUBLESHOOTING.md)。文档必须与实际运行代码一致，不得将规划中的能力描述为已实现。

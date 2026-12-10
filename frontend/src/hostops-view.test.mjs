@@ -86,6 +86,12 @@ test('Agent management moves to navigation without expanding permissions', async
   assert.ok(main.includes("page === 'settings'"))
   assert.ok(!host.includes('AgentPool') && !host.includes('agentApi'))
   assert.ok(pool.includes('删除应用') && pool.includes('删除来源') && pool.includes('切换为 Gitea'))
+  assert.ok(pool.includes('调度优先级已保存并立即生效'))
+  assert.ok(pool.includes('onDrop: () => dropPriority(dragAgent, row.id)'))
+  assert.ok(pool.includes('额度记录已过期'))
+  assert.ok(pool.includes('全局调度策略由基座管理'))
+  assert.ok(pool.includes('领取、执行、恢复、转派和完成按实际记录展示'))
+  assert.ok(main.includes("label:'本应用执行'"))
   assert.ok(pool.includes("action:'application_control'") && pool.includes("action:'source_control'"))
   assert.ok(pool.includes("value:'gitea'") || pool.includes('gitea:'))
   assert.ok(host.includes("const tab = canManage ? selectedTab : 'overview'"))
@@ -112,7 +118,7 @@ test('deployment receipt duty is visible and the test resend button is gone',asy
   assert.ok(tasks.includes('delivery-ci/exact-candidate'))
   assert.ok(!tasks.includes('重新发送'))
   assert.ok(host.includes('部署状态回执（不含 CI 测试）'))
-  assert.ok(host.includes('旧 MacCI 执行器（已停用）'))
+  assert.ok(host.includes('旧测试执行器（已停用）'))
 })
 
 function sample() {

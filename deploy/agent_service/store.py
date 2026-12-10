@@ -71,7 +71,8 @@ CREATE TABLE IF NOT EXISTS accounts (
 );
 CREATE TABLE IF NOT EXISTS agents (
     id TEXT PRIMARY KEY, vendor TEXT NOT NULL, account TEXT NOT NULL
-        REFERENCES accounts(id), model TEXT, effort TEXT, enabled INTEGER NOT NULL
+        REFERENCES accounts(id), model TEXT, effort TEXT, enabled INTEGER NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -275,7 +276,7 @@ class Store:
         return {"source": source}
 
     def _column(self, db, table, name):
-        if table not in {"sources", "applications"}:
+        if table not in {"sources", "applications", "agents"}:
             raise ServiceError(500, "unknown registration table")
         return any(row[1] == name for row in db.execute(f"PRAGMA table_info({table})"))
 
@@ -291,6 +292,18 @@ class Store:
                          "ALTER TABLE applications ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
         self._add_column(db, "applications", "suspended",
                          "ALTER TABLE applications ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0")
+        self._add_column(db, "agents", "priority",
+                         "ALTER TABLE agents ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+        # First scheduling-aware startup backfills the documented defaults only
+        # while no explicit policy row exists; later edits are never overwritten.
+        if self._table(db, "scheduler_policy") and db.execute(
+            "SELECT 1 FROM scheduler_policy WHERE id = 1"
+        ).fetchone() is None:
+            for prefix, value in (("deepseek", 0), ("grok", 1), ("codex", 2)):
+                db.execute(
+                    "UPDATE agents SET priority = ? WHERE priority = 0 AND LOWER(id) LIKE ?",
+                    (value, prefix + "%"),
+                )
         db.execute(
             """CREATE TABLE IF NOT EXISTS registration_audit (
                id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL,
@@ -490,18 +503,24 @@ class Store:
             db.execute("INSERT INTO accounts VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET concurrency = excluded.concurrency",
                        (identifier(data["account"]), bounded_integer(data["concurrency"], 256)))
         elif fields == {"agent", "vendor", "account", "model", "effort", "enabled"}:
+            agent = identifier(data["agent"])
             account = identifier(data["account"])
             if db.execute("SELECT 1 FROM accounts WHERE id = ?", (account,)).fetchone() is None:
                 raise ServiceError(409, "agent account is missing")
             if type(data["enabled"]) is not bool:
                 raise ServiceError(400, "invalid enabled value")
+            existing = db.execute("SELECT priority FROM agents WHERE id = ?", (agent,)).fetchone()
+            priority = existing["priority"] if existing else self._default_agent_priority(db, agent)
             db.execute(
-                """INSERT INTO agents VALUES (?, ?, ?, ?, ?, ?)
+                """INSERT INTO agents (id, vendor, account, model, effort, enabled, priority)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(id) DO UPDATE SET vendor = excluded.vendor, account = excluded.account,
-                   model = excluded.model, effort = excluded.effort, enabled = excluded.enabled""",
-                (identifier(data["agent"]), identifier(data["vendor"]), account,
+                   model = excluded.model, effort = excluded.effort, enabled = excluded.enabled,
+                   priority = agents.priority""",
+                (agent, identifier(data["vendor"]), account,
                  identifier(data["model"]) if data["model"] is not None else None,
-                 identifier(data["effort"]) if data["effort"] is not None else None, data["enabled"]),
+                 identifier(data["effort"]) if data["effort"] is not None else None,
+                 data["enabled"], priority),
             )
         else:
             raise ServiceError(400, "invalid resource configuration")
@@ -511,11 +530,130 @@ class Store:
         return {
             "concurrency": db.execute("SELECT concurrency FROM host").fetchone()[0],
             "accounts": [dict(row) for row in db.execute("SELECT * FROM accounts ORDER BY id")],
-            "agents": [dict(row) for row in db.execute("SELECT * FROM agents ORDER BY id")],
+            "agents": [dict(row) for row in db.execute(
+                "SELECT id, vendor, account, model, effort, enabled, priority FROM agents ORDER BY priority, id")],
+        }
+
+    @staticmethod
+    def _default_agent_priority(db, agent):
+        lowered = agent.lower()
+        for prefix, priority in (("deepseek", 0), ("grok", 1), ("codex", 2)):
+            if lowered.startswith(prefix):
+                return priority
+        row = db.execute("SELECT COALESCE(MAX(priority), -1) + 1 AS next FROM agents").fetchone()
+        return max(0, int(row["next"]))
+
+    @staticmethod
+    def _task_title(document):
+        try:
+            item = json.loads(document)
+            payload = item.get("payload") if isinstance(item, dict) else None
+            title = payload.get("title") if isinstance(payload, dict) else None
+            if isinstance(title, str):
+                title = title.strip()
+                if title and len(title) <= 200 and not any(ord(char) < 32 or ord(char) == 127 for char in title):
+                    return title
+        except (ValueError, TypeError):
+            return None
+        return None
+
+    def _scheduling(self, db):
+        if not self._table(db, "scheduler_policy"):
+            return {"parallel_enabled": 1, "max_parallel": 3, "quota_skip": 1,
+                    "auto_recover": 1, "reassign_on_recovery_failure": 1}
+        from .execution import policy as scheduling_policy
+        return scheduling_policy(db)
+
+    def _agent_runtime(self, db, agent):
+        now = int(datetime.now(timezone.utc).timestamp())
+        current = db.execute(
+            """SELECT e.id, e.task, e.state, e.reason, e.session, e.generation,
+                      event.document AS document, sessions.checkpoint AS progress
+               FROM executions e
+               JOIN events event ON event.sequence = e.source_sequence
+               LEFT JOIN session_index sessions ON sessions.execution = e.id
+               WHERE e.agent = ? AND e.state = 'leased'
+               ORDER BY e.id DESC LIMIT 1""",
+            (agent,),
+        ).fetchone()
+        cooldown = db.execute(
+            """SELECT cooldown.until_epoch FROM executor_account_cooldowns cooldown
+               JOIN agents a ON a.account = cooldown.account
+               WHERE a.id = ? AND cooldown.until_epoch > ?""",
+            (agent, now),
+        ).fetchone()
+        account = db.execute("SELECT account FROM agents WHERE id = ?", (agent,)).fetchone()
+        account_active = 0
+        account_capacity = 0
+        if account is not None:
+            account_active = db.execute(
+                """SELECT COUNT(*) FROM executions e JOIN agents a ON a.id = e.agent
+                   WHERE a.account = ? AND e.state = 'leased'""",
+                (account["account"],),
+            ).fetchone()[0]
+            capacity = db.execute("SELECT concurrency FROM accounts WHERE id = ?",
+                                  (account["account"],)).fetchone()
+            account_capacity = int(capacity["concurrency"]) if capacity else 0
+        provisioned = db.execute("SELECT 1 FROM executor_credentials WHERE agent = ?", (agent,)).fetchone()
+        leased = db.execute("SELECT COUNT(*) FROM executions WHERE state = 'leased'").fetchone()[0]
+        host_concurrency = db.execute("SELECT concurrency FROM host").fetchone()[0]
+        scheduling = self._scheduling(db)
+        max_parallel = int(scheduling["max_parallel"])
+        status = "disabled"
+        unavailable_reason = "实例已停用"
+        view = {"quota_state": "unknown", "quota_resets_at": None}
+        if account is not None:
+            from .execution import quota_view
+            view = quota_view(db, account["account"], now)
+        agent_enabled = db.execute("SELECT enabled FROM agents WHERE id = ?", (agent,)).fetchone()
+        if not agent_enabled or not agent_enabled["enabled"]:
+            pass
+        elif current is not None:
+            status, unavailable_reason = "busy", None
+        elif cooldown is not None and view["quota_state"] == "exhausted":
+            status, unavailable_reason = "quota", "账户额度耗尽"
+        elif cooldown is not None:
+            status, unavailable_reason = "quota_unknown", "额度记录未知或已过期，未判定为耗尽"
+        elif provisioned is None:
+            status, unavailable_reason = "unprovisioned", "尚未签发执行凭据"
+        elif leased >= min(host_concurrency, max_parallel):
+            status, unavailable_reason = "capacity", "宿主并行任务数已满"
+        elif account_active >= account_capacity:
+            status, unavailable_reason = "capacity", "账户并发已满"
+        else:
+            status, unavailable_reason = "available", None
+        last_event = db.execute(
+            """SELECT activity.stage, e.reason FROM execution_activity activity
+               JOIN executions e ON e.id = activity.execution
+               WHERE e.agent = ? ORDER BY activity.sequence DESC LIMIT 1""",
+            (agent,),
+        ).fetchone()
+        last_reason = None
+        if last_event is not None:
+            if last_event["stage"] in ("reassigned", "session_restored") and last_event["reason"]:
+                last_reason = last_event["reason"]
+            else:
+                last_reason = last_event["stage"]
+        title = self._task_title(current["document"]) if current is not None else None
+        return {
+            "status": status,
+            "unavailable_reason": unavailable_reason,
+            "claim_allowed": status == "available",
+            "current_execution": current["id"] if current is not None else None,
+            "current_task": current["task"] if current is not None else None,
+            "current_task_title": title,
+            "progress": current["progress"] if current is not None else None,
+            "quota_retry_at": cooldown["until_epoch"] if cooldown is not None else None,
+            "quota_state": view["quota_state"],
+            "quota_resets_at": view["quota_resets_at"],
+            "last_assignment_reason": last_reason,
         }
 
     def pool(self, db):
         resources = self.resources(db)
+        resources["scheduling"] = self._scheduling(db)
+        resources["agents"] = [dict(row, **self._agent_runtime(db, row["id"]))
+                               for row in resources["agents"]]
         resources["applications"] = [dict(row) for row in db.execute(
             """SELECT a.project, a.environment, a.enrolled, a.suspended, p.repository
                FROM applications a JOIN projects p ON p.id=a.project
@@ -524,13 +662,23 @@ class Store:
         resources["grants"] = [dict(row) for row in db.execute(
             "SELECT project, environment, agent FROM executor_grants ORDER BY project, environment, agent",
         )]
-        resources["sources"] = [dict(row) for row in db.execute(
-            """SELECT s.project, s.environment, s.id, s.kind, s.location, s.scope, s.enabled
+        from .polling import schedule
+        sources = []
+        for row in db.execute(
+            """SELECT s.project, s.environment, s.id, s.kind, s.location, s.scope, s.enabled, c.since
                FROM sources s JOIN applications a
                  ON a.project = s.project AND a.environment = s.environment
+               LEFT JOIN source_cursors c ON c.project = s.project AND c.source = s.id
                WHERE a.active = 1
                ORDER BY s.project, s.environment, s.id""",
-        )]
+        ):
+            item = dict(row)
+            info = schedule(item.get("kind"), item.get("since"))
+            if info is not None:
+                item["poll_interval_seconds"] = info["interval_seconds"]
+                item["next_trigger"] = info["next_trigger"]
+            sources.append(item)
+        resources["sources"] = sources
         resources["registration_audit"] = [dict(row) for row in db.execute(
             """SELECT at, project, environment, subject, action, detail FROM registration_audit
                ORDER BY id DESC LIMIT 20""",

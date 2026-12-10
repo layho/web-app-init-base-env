@@ -21,15 +21,16 @@ SERVICES = {
     "database": ("PostgreSQL 数据库", ("com.layho.basepreview.db",), None, None, ("com.layho.basepreview.db.out", "com.layho.basepreview.db.err")),
     "tunnel": ("Cloudflare Tunnel", ("com.cloudflare.cloudflared", "homebrew.mxcl.cloudflared", "com.cloudflare.cloudflared.service"), None, None, ()),
     "feedback": ("需求与反馈同步", ("com.layho.basepreview.feedback",), 60, "run", ("feedback.out.log", "feedback.err.log", "com.layho.basepreview.feedback.out", "com.layho.basepreview.feedback.err")),
-    "preview": ("Preview 合并协调器", ("com.layho.macci-preview-merge",), 60, "run", ("preview-merge.log", "preview-merge.stderr.log")),
+    "preview": ("Preview 合并协调器", ("com.layho.delivery.preview-merge", "com.layho.macci-preview-merge"), 60, "run", ("preview-merge.log", "preview-merge.stderr.log")),
     "updater": ("Preview 部署更新器", ("com.layho.basepreview.updater",), 300, "run", ("update.out.log", "update.err.log", "com.layho.basepreview.updater.out", "com.layho.basepreview.updater.err")),
-    "publish": ("Main 发布协调器", ("com.layho.macci-main-publish",), 60, "run", ("main-publish.log", "main-publish.stderr.log")),
-    "receipts": ("部署状态回执", ("com.layho.macci-receipt-delivery",), 60, "run", ("receipt-delivery.log", "receipt-delivery.stderr.log")),
+    "publish": ("Main 发布协调器", ("com.layho.delivery.main-publish", "com.layho.macci-main-publish"), 60, "run", ("main-publish.log", "main-publish.stderr.log")),
+    "receipts": ("部署状态回执", ("com.layho.delivery.receipts", "com.layho.macci-receipt-delivery"), 60, "run", ("receipt-delivery.log", "receipt-delivery.stderr.log")),
     "agent-service": ("公共 Agent 服务", ("com.layho.base-agent",), None, "restart", ()),
     "hostops": ("HostOps Agent", ("com.layho.hostops.agent",), None, "restart", ("agent.log", "agent.stderr.log", "hostops.log", "hostops.stderr.log")),
 }
-# The unloaded com.layho.macci worker stays out of this list. Its plist and
-# runtime generation remain the rollback; Gitea Actions writes test status.
+# The unloaded com.layho.macci test executor stays out of this list. Delivery
+# jobs use com.layho.delivery.*. The second label is only the legacy name, so
+# a console probe still sees a service until that plist is unloaded.
 RUNTIME_IDS = {"preview", "publish", "receipts"}
 DUTY = {
     "web": "基座 Preview 站点。",

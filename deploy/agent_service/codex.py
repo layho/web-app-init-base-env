@@ -21,6 +21,18 @@ ENV_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 EFFORT = {"none", "minimal", "low", "medium", "high", "xhigh"}
 
 
+def provider_path(home):
+    """Put this provider's read-only git wrapper ahead of the system git."""
+    try:
+        bindir = Path(home) / "bin"
+        wrapper = bindir / "git"
+        if bindir.is_symlink() or wrapper.is_symlink() or not wrapper.is_file() or bindir.resolve() != bindir:
+            return ENV_PATH
+    except OSError:
+        return ENV_PATH
+    return str(bindir) + os.pathsep + ENV_PATH
+
+
 class TurnError(RuntimeError):
     def __init__(self, reason, session=None, *, category=None):
         super().__init__(reason)
@@ -151,7 +163,7 @@ def invoke(binary, worktree, home, codex_home, prompt, *, model=None, effort=Non
     if not prompt or len(prompt) > MAX_PROMPT:
         raise TurnError("Codex prompt exceeds the allowed bounds")
     args = command(binary, "-", model=model, effort=effort, session=session)
-    env = {"PATH": ENV_PATH, "HOME": str(home), "CODEX_HOME": str(codex_home), "LANG": "en_US.UTF-8",
+    env = {"PATH": provider_path(home), "HOME": str(home), "CODEX_HOME": str(codex_home), "LANG": "en_US.UTF-8",
            "GIT_TERMINAL_PROMPT": "0"}
     # Env-key providers (DeepSeek through the Codex Responses provider) need the
     # key in the child environment; it is already root-provisioned in the

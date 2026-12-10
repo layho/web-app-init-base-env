@@ -9,6 +9,50 @@ import time
 
 from .github import poll, read_token
 
+# GitHub stays on the historical minute. Gitea uses a shorter normal interval.
+# Failure backoff is shared and does not follow the success interval.
+FAILURE_FLOOR = 60
+FAILURE_CAP = 900
+
+
+def _bounded_seconds(name, default):
+    raw = os.environ.get(name, "").strip()
+    if not raw.isdigit():
+        return default
+    value = int(raw)
+    if value < 5 or value > 300:
+        return default
+    return value
+
+
+def normal_interval(provider=None):
+    """Seconds between successful issue polls. Gitea defaults to 10 and is configurable."""
+    kind = provider if provider is not None else os.environ.get("APP_FORGE_PROVIDER", "")
+    if str(kind).strip().lower() == "gitea":
+        return _bounded_seconds("APP_GITEA_POLL_SECONDS", 10)
+    return _bounded_seconds("APP_ISSUE_POLL_SECONDS", 60)
+
+
+def failure_wait(previous):
+    """Return the wait for this failure and the seed for the next one."""
+    waited = previous if previous >= FAILURE_FLOOR else FAILURE_FLOOR
+    return waited, min(waited * 2, FAILURE_CAP)
+
+
+def schedule(kind, last_polled_at=None):
+    """Describe the existing poll. This is not a second scheduler."""
+    if kind not in {"github", "gitea"}:
+        return None
+    seconds = normal_interval(kind)
+    return {
+        "provider": kind,
+        "interval_seconds": seconds,
+        "last_polled_at": last_polled_at if isinstance(last_polled_at, str) else None,
+        "next_trigger": (
+            f"成功后每 {seconds} 秒轮询开放议题；失败从 {FAILURE_FLOOR} 秒加倍退避，最长 {FAILURE_CAP} 秒"
+        ),
+    }
+
 
 def load_sources(path):
     details = path.lstat()
@@ -44,12 +88,11 @@ def reconcile(socket, sources, stop, *, poll_once=poll, clock=time.monotonic):
                 upstream = read_token(github) if github else None
                 poll_once(socket, token, upstream)
             except (OSError, RuntimeError, ValueError) as error:
-                delay = delays[index]
-                delays[index] = min(delay * 2, 900)
+                delay, delays[index] = failure_wait(delays[index])
                 print(f"agent-service: GitHub adapter {index + 1} failed ({type(error).__name__}); retry in {delay}s",
                       flush=True)
             else:
-                delay = delays[index] = 60
+                delay = delays[index] = normal_interval()
             next_poll[index] = clock() + delay
         stop.wait(1)
 

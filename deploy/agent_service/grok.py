@@ -9,7 +9,7 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from .codex import EFFORT, ENV_PATH, MAX_PROMPT, Turn, TurnError, events, session_id, stop_group
+from .codex import EFFORT, MAX_PROMPT, Turn, TurnError, events, provider_path, session_id, stop_group
 
 
 def invoke(binary, worktree, home, grok_home, prompt, *, model=None, effort=None,
@@ -30,7 +30,10 @@ def invoke(binary, worktree, home, grok_home, prompt, *, model=None, effort=None
     expected = session_id(session) if session else str(uuid4())
     args = [str(binary), "--output-format", "stream-json", "--no-auto-update",
             "--disable-web-search", "--no-memory", "--no-subagents",
-            "--sandbox", "strict", "--permission-mode", "acceptEdits",
+            # `strict` refuses to start when a runtime-socket path (for example
+            # /var/run/docker.sock) resolves through another user's locked home.
+            # The trusted worker still limits Grok to file tools below.
+            "--sandbox", "workspace", "--permission-mode", "acceptEdits",
             # Grok's macOS sandbox does not block child network access. Limit
             # both platforms to file tools and let the trusted worker run tests.
             "--tools", "Read,Grep,Glob,StrReplace,EditNotebook,read_file,grep,list_dir,write,search_replace",
@@ -42,7 +45,7 @@ def invoke(binary, worktree, home, grok_home, prompt, *, model=None, effort=None
         args.extend(("--model", model))
     if effort:
         args.extend(("--effort", effort))
-    env = {"PATH": ENV_PATH, "HOME": str(home), "GROK_HOME": str(grok_home), "LANG": "en_US.UTF-8",
+    env = {"PATH": provider_path(home), "HOME": str(home), "GROK_HOME": str(grok_home), "LANG": "en_US.UTF-8",
            "GIT_TERMINAL_PROMPT": "0"}
     if provider_proxy is not None:
         try:

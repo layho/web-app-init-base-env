@@ -2,16 +2,13 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { AppstoreOutlined, HistoryOutlined, ProfileOutlined, CloudDownloadOutlined, UnorderedListOutlined, RobotOutlined, ApiOutlined, SettingOutlined, UserOutlined, SunOutlined, CheckOutlined, BellOutlined, ClusterOutlined } from '@ant-design/icons'
-import { Alert, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Flex, Form, Input, Modal, Popover, Select, Space, Switch, Table, Tabs, Tag, Typography, theme } from 'antd'
+import { Alert, Badge, Button, Card, ConfigProvider, Descriptions, Drawer, Empty, Flex, Form, Input, Modal, Popover, Select, Space, Switch, Table, Tabs, Tag, Typography, theme } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import 'antd/dist/reset.css'
 import { ReleasePage, SystemLogPage } from './OperationsPage'
 import type { ReleaseHistory, SystemLogs } from './OperationsPage'
-type NotifyMessage = {sequence:number;event:string;severity:string;title:string;body:string;created:number;read:number}
-type NotifySubscription = {event:string;enabled:boolean;quiet_start:number;quiet_end:number;digest:boolean}
-type NotificationsPayload = {available:boolean;messages:NotifyMessage[];subscriptions:NotifySubscription[];subscription_updates?:string}
-type ChannelPayload = {available:boolean;channels:unknown[]}
 import { DevelopmentTasksPage, workspaceDisplayMetrics } from './DevelopmentTasksPage'
+import { NotificationCenter } from './NotificationCenter'
 import type { TaskSnapshot } from './DevelopmentTasksPage'
 import { FoundationVersionPanel } from './ProjectInfoPage'
 import type { ProjectInfo } from './ProjectInfoPage'
@@ -21,10 +18,15 @@ import { HostOpsPage } from './HostOpsPage'
 import { AgentPool, AgentProjectStatus, GitHubBudget } from './AgentPool'
 import { SessionHistory } from './SessionHistory'
 import { ModuleNav } from './ModuleNav'
-import { channelRows, credentialEntry, qualityEvidence, quietWindow, subscriptionRows } from './assembly-view.mjs'
+import { credentialEntry, qualityEvidence } from './assembly-view.mjs'
 import { WorkspaceShell } from './WorkspaceShell'
 import { LoginPage } from './LoginPage'
 import { FeedbackDelivery } from './FeedbackDelivery'
+import { deliveryPhaseText } from './delivery-phase'
+import { ScreenshotPicker } from './ScreenshotPicker'
+import { DocumentPicker } from './DocumentPicker'
+import type { DevelopmentDocumentInput } from './DocumentPicker'
+import { MarkdownPreview } from './MarkdownPreview'
 import { widthsKey, expandedKey } from './task-tree-view'
 import { getWorkspaceTheme, parseTheme, resolveTheme, themeStorageKey } from './workspace-theme.ts'
 import type { ThemePreference } from './workspace-theme.ts'
@@ -48,9 +50,10 @@ type AppBranding = { workspace_name: string; reference_name: string }
 type RunningVersion = { version: string; running_sha: string; manual_update_available: boolean }
 type Session = { username: string; csrf_token: string }
 type AgentCapabilities = { host_management: boolean; application_agent: boolean; host_diagnostics: boolean }
-type FeedbackInput = { category: string; message: string }
-type Feedback = FeedbackInput & {
+type FeedbackInput = { category: string; message: string; task_name?: string; version_enabled?: boolean; screenshots?: string[]; documents?: DevelopmentDocumentInput[] }
+type Feedback = Omit<FeedbackInput, 'documents'> & {
   id: number; status: string; github_issue_number: number | null
+  task_name?: string | null; version?: string | null; version_enabled?: boolean
   created_at?: string | null; synced_at?: string | null
   claimed_at?: string | null; development_started_at?: string | null
   development_finished_at?: string | null; development_submitted_at?: string | null
@@ -59,6 +62,7 @@ type Feedback = FeedbackInput & {
   progress_synced_at?: string | null; progress_stale?: boolean
   developer_agent?: string | null; developer_actor?: string | null
   attachments?: {id:string;url:string}[]
+  documents?: {id:string; name:string; kind:'pdf'|'html'; bytes:number; url:string; handoff?: string}[]
   legacy?: boolean; phase_text?: string; executor_label?: string
   next_trigger_label?: string; issue_label?: string
   delivery?: Delivery
@@ -75,9 +79,21 @@ const feedbackStatus: Record<string, { label: string; color: string }> = {
   accepted: { label: '已验收', color: 'success' },
   legacy_migration_record: { label: '历史记录', color: 'default' },
   blocked: { label: '受阻', color: 'error' },
+  rejected: { label: '验收不通过', color: 'error' },
+  issue_closed: { label: 'Issue 已关闭', color: 'default' },
 }
+function nextTaskVersion(version?: string | null) {
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version ?? '')
+  return match ? `${match[1]}.${match[2]}.${Number(match[3]) + 1}` : null
+}
+
+function plainMarkdownSnippet(value: string) {
+  return value.replace(/```[\s\S]*?```/g, ' ').replace(/[#>*_`]/g, ' ').replace(/\s+/g, ' ').trim()
+}
+
 function FeedbackStatus({ row }: { row: Feedback }) {
-  const state = row.legacy ? 'legacy_migration_record' : row.delivery?.release_acceptance?.decision === 'accepted' ? 'accepted' : row.delivery?.release_acceptance?.decision === 'rejected' ? 'blocked' : row.overall_status ?? (row.status === 'synced' ? 'awaiting_claim' : 'pending_sync')
+  const decision = row.delivery?.release_acceptance?.decision
+  const state = row.legacy ? 'legacy_migration_record' : decision === 'accepted' ? 'accepted' : decision === 'rejected' || row.delivery?.current_stage === 'rejected' ? 'rejected' : row.overall_status ?? (row.status === 'synced' ? 'awaiting_claim' : 'pending_sync')
   const info = feedbackStatus[state] ?? { label: '状态未记录', color: 'default' }
   return <Space size={4} wrap><Tag color={info.color}>{info.label}</Tag>{row.progress_stale && <Tag>待刷新</Tag>}</Space>
 }
@@ -89,12 +105,12 @@ const navigation = [
   { key: 'feedback', label: '需求管理', icon: <ProfileOutlined /> },
   { key: 'tasks', label: '开发任务', icon: <UnorderedListOutlined /> },
   { key: 'releases', label: '更新记录', icon: <HistoryOutlined /> },
-  { key: 'logs', label: '运行诊断', icon: <ProfileOutlined /> },
+  { key: 'logs', label: '运行诊断', icon: <ProfileOutlined />, hidden: true },
   { key: 'agents', label: 'Agent 管理', icon: <RobotOutlined /> },
   { key: 'hostops', label: '宿主机管理', icon: <CloudDownloadOutlined /> },
   { key: 'network', label: '网络管理', icon: <ApiOutlined /> },
   { key: 'notifications', label: '通知中心', icon: <BellOutlined /> },
-  { key: 'modules', label: '业务模块', icon: <ClusterOutlined /> },
+  { key: 'modules', label: '业务模块', icon: <ClusterOutlined />, hidden: true },
   { key: 'settings', label: '系统设置', icon: <SettingOutlined /> },
 ] as const
 
@@ -117,7 +133,7 @@ type NetworkSnapshot = {
   accepted?:boolean
   ticket?:string
 }
-const githubIssues = basePreview ? 'https://github.com/layho/web-app-init-base-env/issues' : 'https://github.com/example/web-app/issues'
+const githubIssues = null
 
 function safeForgeUrl(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
@@ -210,8 +226,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const taskReadSequence=useRef(0)
   const taskAppliedSequence=useRef(0)
   const [systemLogs, setSystemLogs] = useState<SystemLogs | null>(null)
-  const [notifications, setNotifications] = useState<NotificationsPayload | null>(null)
-  const [channels, setChannels] = useState<ChannelPayload | null>(null)
+  const [notificationUnread, setNotificationUnread] = useState(0)
   const operationRead = useRef<Record<string, number>>({})
   const [networkSnapshot, setNetworkSnapshot] = useState<NetworkSnapshot | null>(null)
   const [networkLoading, setNetworkLoading] = useState(false)
@@ -219,6 +234,10 @@ function App({preference,onThemeChange}:AppearanceProps) {
   const [loadingOperations, setLoadingOperations] = useState<'releases' | 'logs' | 'tasks' | 'notifications' | 'network' | 'project' | null>(null)
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
   const [form] = Form.useForm<FeedbackInput>()
+  const feedbackCategory = Form.useWatch('category', form)
+  const feedbackVersionEnabled = Form.useWatch('version_enabled', form) ?? true
+  const feedbackMessage = Form.useWatch('message', form)
+  const autoTaskVersion = nextTaskVersion(runningVersion?.version)
 
   useEffect(() => {
     api<Session>('/api/session')
@@ -414,7 +433,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
 
   function openFeedbackDraft(row?:Feedback) {
     setDraftId(row?.id??null)
-    form.setFieldsValue({category:row?.category??'suggestion',message:row?.message??''})
+    form.setFieldsValue({category:row?.category??'suggestion',message:row?.message??'',task_name:row?.task_name??'',version_enabled:row?.version_enabled??true,screenshots:[],documents:[]})
     setFeedbackOpen(true)
   }
   async function saveFeedback(values:FeedbackInput, draft:boolean) {
@@ -423,9 +442,11 @@ function App({preference,onThemeChange}:AppearanceProps) {
     try {
       const path=draft ? (draftId===null?'/api/v1/feedback/drafts':'/api/v1/feedback/drafts/'+draftId)
         : (draftId===null?'/api/v1/feedback':'/api/v1/feedback/drafts/'+draftId+'/submit')
-      const result=await api<Pick<Feedback,'id'|'status'>>(path,{method:draft&&draftId!==null?'PUT':'POST',body:JSON.stringify(values)},session.csrf_token)
+      const payload=draft ? {category:values.category,message:values.message??'',task_name:values.task_name,version_enabled:values.version_enabled} : values
+      const result=await api<Pick<Feedback,'id'|'status'>>(path,{method:draft&&draftId!==null?'PUT':'POST',body:JSON.stringify(payload)},session.csrf_token)
+      const submittedName=String(values.task_name??'').trim()
       form.resetFields();setDraftId(null);setFeedbackOpen(false)
-      setNotice({type:'success',text:draft?'草稿已保存，不会同步到代码平台。':`需求 #${result.id} 已提交，等待同步到 Gitea。`})
+      setNotice({type:'success',text:draft?'草稿已保存，不会同步到代码平台。':`需求${submittedName?`「${submittedName}」`:''}已提交，等待同步到 Gitea。`})
       await loadFeedback()
     }catch(error){showError(error)}finally{setBusy(false)}
   }
@@ -492,16 +513,6 @@ function App({preference,onThemeChange}:AppearanceProps) {
         const value = await api<SystemLogs>('/api/v1/system-logs')
         if (!still()) return
         setSystemLogs(value)
-      }
-      else if (key === 'notifications') {
-        const [notes, channelStatus] = await Promise.allSettled([
-          api<NotificationsPayload>('/api/notifications'),
-          api<ChannelPayload>('/api/notifications/channels'),
-        ])
-        if (!still()) return
-        setChannels(channelStatus.status === 'fulfilled' ? channelStatus.value : null)
-        if (notes.status === 'rejected') throw notes.reason
-        setNotifications(notes.value)
       }
       else if (key === 'network') {
         const value = await api<NetworkSnapshot>('/api/network/status')
@@ -571,6 +582,19 @@ function App({preference,onThemeChange}:AppearanceProps) {
     }, 3000)
     return () => window.clearInterval(timer)
   }, [page, session, networkSnapshot?.queue?.pending, networkSnapshot?.queue?.running])
+  useEffect(() => {
+    if (!session) return
+    let active = true
+    const refreshUnread = () => {
+      void api<{unread?: number; available?: boolean}>('/api/notifications/stats')
+        .then(value => { if (active && Number.isFinite(value.unread)) setNotificationUnread(value.unread as number) })
+        .catch(() => {})
+    }
+    refreshUnread()
+    const timer = window.setInterval(refreshUnread, 30000)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [session])
+
   function navigate(key: Page) {
     if ((key === 'hostops' && !showHostOps) || (key === 'network' && !showGitHubBudget)) key = 'workspace'
     if (key !== 'hostops' && (window.location.hash === '#hostops' || /^\/hostops\/?$/.test(window.location.pathname))) {
@@ -585,14 +609,8 @@ function App({preference,onThemeChange}:AppearanceProps) {
     setSelectedFeedbackId(null)
     setNotice(null)
     if (key === 'feedback') void loadFeedback()
-    if (key === 'releases' || key === 'logs' || key === 'tasks' || key === 'notifications' || key === 'network') void loadOperations(key)
+    if (key === 'releases' || key === 'logs' || key === 'tasks' || key === 'network') void loadOperations(key)
   }
-  const markNotificationRead = async (sequence:number) => {
-    if (!session) return
-    await api(`/api/notifications/read?sequence=${sequence}`, {method:'POST'}, session.csrf_token)
-    setNotifications(current => current ? {...current, messages: current.messages.map(row => row.sequence === sequence ? {...row, read:1} : row)} : current)
-  }
-
   if (loading) return <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center' }}>正在验证登录状态…</div>
   if (!session) return <LoginPage brand={branding.reference_name} busy={busy} notice={notice} onLogin={login}
     themeControl={<ThemeSelect preference={preference} onThemeChange={onThemeChange}/>}/>
@@ -614,6 +632,9 @@ function App({preference,onThemeChange}:AppearanceProps) {
       onProfile={() => { setSettingsTab('password');navigate('settings') }}
       onHelp={()=>{setHelpSnapshot(null);setHelpError(null);setHelpOpen(true)}}
       headerActions={<>
+        <Badge count={notificationUnread} size="small" offset={[-2, 2]}>
+          <Button size="small" type="text" icon={<BellOutlined />} aria-label={notificationUnread ? `通知中心，${notificationUnread} 条未读` : '通知中心'} onClick={() => navigate('notifications')} />
+        </Badge>
         <ThemeSelect preference={preference} onThemeChange={onThemeChange}/>
         {deployStatus && <Popover trigger={['click']} title="更新及部署详情" content={deployStatus.event ? <Space direction="vertical" size={0}>
            <span>{new Date(deployStatus.event.at).toLocaleString()} · {deployStatus.event.sha.slice(0,8)}{deployStatus.locked ? ' · 更新锁占用' : ''}</span>
@@ -690,7 +711,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
       </section>) : page === 'workspace' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
           <WorkbenchPage embedded onOpenTasks={()=>navigate('tasks')} {...overviewEvidence(displayedTasks,deployStatus,systemLogs?.events ?? null)} metrics={workspaceDisplayMetrics(developmentTasks)} snapshotAt={developmentTasks?.synced_at} snapshotStale={displayedTasks?.stale ?? true} project={projectInfo} running={versionUnavailable ? null : runningVersion} versions={{running: versionUnavailable ? null : runningVersion?.version}} />
-          <Space wrap><Button onClick={() => void loadOperations('tasks', true)} loading={loadingOperations === 'tasks'} disabled={Boolean(developmentTasks?.github_retry_at && developmentTasks.github_retry_at * 1000 > Date.now())}>刷新任务数据</Button><Button type="primary" onClick={() => navigate('tasks')}>开发任务</Button><Button onClick={() => {navigate('feedback');openFeedbackDraft()}}>提交需求</Button><Button onClick={() => navigate('releases')}>更新记录</Button><Button onClick={() => navigate('logs')}>运行诊断</Button></Space>
+          <Space wrap><Button onClick={() => void loadOperations('tasks', true)} loading={loadingOperations === 'tasks'} disabled={Boolean(developmentTasks?.github_retry_at && developmentTasks.github_retry_at * 1000 > Date.now())}>刷新任务数据</Button><Button type="primary" onClick={() => navigate('tasks')}>开发任务</Button><Button onClick={() => {navigate('feedback');openFeedbackDraft()}}>提交需求</Button><Button onClick={() => navigate('releases')}>更新记录</Button></Space>
         </Space>
       ) : page === 'tasks' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
@@ -728,7 +749,6 @@ function App({preference,onThemeChange}:AppearanceProps) {
           <header className="foundation-page-head"><span className="foundation-eyebrow">AGENT POOL / 执行资源</span><h1>Agent 管理</h1><p>会话、任务、能力与额度统一展示。</p></header>
           <Tabs activeKey={activeAgentTab} onChange={setAgentTab} items={[
             {key:'overview', label:'运行概览', children:activeAgentTab === 'overview' ? <Space direction="vertical" size="middle" style={{width:'100%'}}>
-          <Alert type="info" showIcon message="Agent 状态 · 只读" description="此入口不启用调度、不修改配置，也不授予宿主管理权限。仅在当前应用已有授权时读取本应用任务和事件。"/>
           {!capabilities ? <Alert type="warning" message="Agent 权限状态尚未确认" description="等待能力接口返回；系统会自动重试。"/> : <Descriptions column={1} size="small">
             <Descriptions.Item label="当前应用 Agent 访问权限">{capabilities.application_agent ? '已配置 · 实际连接见下方' : '未获确认或不可用'}</Descriptions.Item>
             <Descriptions.Item label="宿主管理权限">{capabilities.host_management ? '已配置' : '未获确认或不可用'}</Descriptions.Item>
@@ -740,7 +760,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
             }}/></> :
             <Alert type="warning" showIcon message="暂无可读取的当前应用执行记录" description="宿主服务安装或隔离试运行成功，不代表本 Web 应用已获授权。未授权的其他项目和全局运行数据不会在此显示。"/>}
         </Space> : null},
-            ...(capabilities?.application_agent === true ? [{key:'project', label:'调度设置', children:activeAgentTab === 'project' ? capabilities?.application_agent === true && <AgentPool key="project" api={{
+            ...(capabilities?.application_agent === true ? [{key:'project', label:'本应用执行', children:activeAgentTab === 'project' ? capabilities?.application_agent === true && <AgentPool key="project" api={{
           project: signal => api('/api/hostops/v1/agent-pool/project', {signal}),
           act: change => api('/api/hostops/v1/agent-pool/project', {method:'POST', body:JSON.stringify(change)}, session.csrf_token),
         }} /> : null}] : []),
@@ -751,48 +771,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
           ]}/>
         </Space>
       ) : page === 'notifications' ? (
-        <Space direction="vertical" size="middle" style={{width:'100%'}}>
-          <div className="workspace-page-heading"><Typography.Title level={3}>通知中心</Typography.Title><Typography.Text type="secondary">真实事件通知；未接入或未配置如实显示</Typography.Text></div>
-          {notifications?.available === false && <Alert type="info" showIcon message="当前实例未接入公共通知服务（Agent 服务未配置）" />}
-          {notifications?.available === true && <Card title="站内消息" extra={<Button size="small" loading={loadingOperations === 'notifications'} disabled={loadingOperations === 'notifications'} onClick={()=>void loadOperations('notifications')}>刷新</Button>}>
-            {notifications.messages.length === 0 ? <Empty description="暂无消息" image={Empty.PRESENTED_IMAGE_SIMPLE} />
-            : notifications.messages.slice(0,50).map(row => <div key={row.sequence} style={{padding:'8px 0',borderBottom:'1px solid #f0f0f0'}}>
-              <Flex align="center" justify="space-between">
-                <Space size={8}><Tag color={{error:'error',warning:'warning',success:'success',info:'default'}[row.severity] ?? 'default'}>{row.event}</Tag>
-                  <Typography.Text strong={row.read !== 1}>{row.title}</Typography.Text></Space>
-                <Typography.Text type="secondary">{new Date(row.created*1000).toLocaleString('zh-CN',{hour12:false})}</Typography.Text>
-              </Flex>
-              <Typography.Paragraph type="secondary" ellipsis={{rows:2}} style={{margin:'4px 0'}}>{row.body}</Typography.Paragraph>
-              {row.read !== 1 && <Button size="small" type="link" onClick={()=>void markNotificationRead(row.sequence)}>标记已读</Button>}
-            </div>)}
-          </Card>}
-          {notifications && <Card title="订阅">
-            {subscriptionRows(notifications).state === 'unavailable' && <Alert type="info" showIcon message="订阅状态未接入"/>}
-            {subscriptionRows(notifications).state === 'unknown' && <Alert type="warning" showIcon message="订阅记录格式未知"/>}
-            {subscriptionRows(notifications).state === 'empty' && <Empty description="尚未配置订阅" image={Empty.PRESENTED_IMAGE_SIMPLE}/>}
-            {subscriptionRows(notifications).state === 'ready' && <Table size="small" pagination={false} rowKey="event" dataSource={subscriptionRows(notifications).rows} columns={[
-              {title:'事件', dataIndex:'event'},
-              {title:'启用', dataIndex:'enabled', render:(value:boolean|null)=>value===null?'未知':value?'是':'否'},
-              {title:'免打扰', render:(_, row)=>quietWindow(row.quietStart, row.quietEnd)},
-              {title:'摘要', dataIndex:'digest', render:(value:boolean|null)=>value===null?'未知':value?'是':'否'},
-            ]}/>}
-            <Typography.Paragraph type="secondary" style={{marginTop:12, marginBottom:0}}>{subscriptionRows(notifications).updates === 'unknown' ? '订阅是否可修改：未知。' : '订阅变更未接通。当前传输不能调用公共通知服务的写入接口，本页不提供开关。'}</Typography.Paragraph>
-          </Card>}
-          <Card title="渠道状态">
-            {channels === null && <Alert type={loadingOperations === 'notifications' ? 'info' : 'warning'} showIcon message={loadingOperations === 'notifications' ? '正在读取渠道状态' : '渠道状态未知'} description={loadingOperations === 'notifications' ? undefined : '读取失败。不把未知显示成未配置。'}/>}
-            {channels && channelRows(channels).state === 'unavailable' && <Alert type="info" showIcon message="当前实例未接入通知渠道"/>}
-            {channels && channelRows(channels).state === 'unknown' && <Alert type="warning" showIcon message="渠道状态格式未知"/>}
-            {channels && channelRows(channels).state === 'ready' && <Table size="small" pagination={false} rowKey="channel" dataSource={channelRows(channels).rows} columns={[
-              {title:'渠道', dataIndex:'channel', width:100},
-              {title:'名称', dataIndex:'name', render:(value:string)=>value||'未命名'},
-              {title:'登记', dataIndex:'present', render:(value:boolean)=>value?'已登记':'未登记'},
-              {title:'启用', dataIndex:'enabled', render:(value:boolean|null)=>value===null?'未知':value?'是':'否'},
-              {title:'校验', dataIndex:'verified', render:(value:string)=>value==='verified'?'已校验':value==='unverified'?'未校验':'未知'},
-              {title:'配置', dataIndex:'configured', render:(value:boolean)=>value?'有配置':'无配置'},
-            ]}/>}
-            <Typography.Paragraph type="secondary" style={{marginTop:12, marginBottom:0}}>不显示地址、收件人、用户名或秘密。真实投递凭据仍待授权。</Typography.Paragraph>
-          </Card>
-        </Space>
+        <NotificationCenter api={api} csrf={session.csrf_token} onNavigate={key => navigate(key as Page)} onUnreadChange={setNotificationUnread} />
       ) : page === 'network' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
           <div className="workspace-page-heading"><Typography.Title level={3}>网络管理</Typography.Title><Typography.Text type="secondary">当前已接入的 代码平台 API 额度与调用诊断</Typography.Text></div>
@@ -861,16 +840,17 @@ function App({preference,onThemeChange}:AppearanceProps) {
             <Typography.Paragraph type="secondary">一条反馈、一条交付链。点击详情查看提交 → 领取 → 开发 → 测试 → 合并 → 部署 → 验收的真实证据和任务执行状态。</Typography.Paragraph>
             <Space style={{marginBottom:12}}><Select value={feedbackFilter} onChange={setFeedbackFilter} options={[{value:'all',label:'全部需求'},{value:'draft',label:'草稿'},{value:'submitted',label:'已提交'}]}/></Space>
             <Table<Feedback> rowKey="id" size="small" dataSource={records.filter(row=>feedbackFilter==='all'||(feedbackFilter==='draft'?row.status==='draft':row.status!=='draft'))} loading={feedbackLoading}
-              scroll={{ x: 1050 }} pagination={{ pageSize: 15, showSizeChanger: true }} columns={[
-                { title: '编号', dataIndex: 'id', width: 80, render: (id: number) => '#' + id },
-                { title: '反馈内容', dataIndex: 'message', ellipsis: true, render: (message: string, row) =>
-                  <Button type="link" style={{ padding: 0, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', textAlign: 'left', display: 'block' }} onClick={() => row.status==='draft'?openFeedbackDraft(row):setSelectedFeedbackId(row.id)}>{message}</Button> },
+              scroll={{ x: 1200 }} pagination={{ pageSize: 15, showSizeChanger: true }} columns={[
+                { title: '任务名称', key: 'task', width: 240, render: (_, row) =>
+                  <Space direction="vertical" size={2}>
+                    <Button type="link" style={{ padding: 0, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', textAlign: 'left', display: 'block', fontWeight: 600 }} onClick={() => row.status==='draft'?openFeedbackDraft(row):setSelectedFeedbackId(row.id)}>{row.task_name || '未命名任务'}</Button>
+                    <Space size={4} wrap><Tag color={row.version?'blue':'default'}>{row.version ? 'V'+row.version : '临时任务'}</Tag>{row.documents?.length ? <Tag>{row.documents.length} 个文档</Tag> : null}<Typography.Text type="secondary" style={{fontSize:12}}>#{row.id}</Typography.Text></Space>
+                  </Space> },
+                { title: '需求内容', dataIndex: 'message', ellipsis: true, render: (message: string, row) =>
+                  <Typography.Text style={{whiteSpace:'normal'}}>{plainMarkdownSnippet(message).slice(0,120)}</Typography.Text> },
                 { title: '当前交付阶段', key: 'phase', width: 190, render: (_, row) =>
                   <Space direction="vertical" size={0}><FeedbackStatus row={row} /><Typography.Text type="secondary" style={{fontSize:12}}>{
-                    row.phase_text ?? (
-                    row.delivery?.current_stage === 'blocked' ? '需处理阻塞' :
-                    row.delivery?.current_stage === 'failed' ? '测试/部署失败' :
-                    row.delivery?.steps.find(step => step.key === row.delivery?.current_stage)?.label ?? '等待交付证据')
+                    deliveryPhaseText({phase_text: row.phase_text, current_stage: row.delivery?.current_stage, steps: row.delivery?.steps})
                   }</Typography.Text></Space> },
                 { title: '执行情况', key: 'executor', width: 220, render: (_, row) =>
                   <Space direction="vertical" size={0}>
@@ -894,8 +874,8 @@ function App({preference,onThemeChange}:AppearanceProps) {
                   row.status==='draft'?<Button type="link" onClick={()=>openFeedbackDraft(row)}>编辑草稿</Button>:<Button type="link" onClick={() => setSelectedFeedbackId(row.id)}>查看链路</Button> },
               ]} />
           </Card>
-          <Modal title={draftId===null?"提交需求":"编辑需求草稿"} open={feedbackOpen} onCancel={() => { if (!busy) setFeedbackOpen(false) }} footer={null} width="min(460px,100vw)">
-            <Form form={form} layout="vertical" onFinish={values=>void saveFeedback(values,false)} initialValues={{ category: 'suggestion' }}>
+          <Modal title={draftId===null?"提交需求":"编辑需求草稿"} open={feedbackOpen} onCancel={() => { if (!busy) setFeedbackOpen(false) }} footer={null} width="min(560px,100vw)">
+            <Form form={form} layout="vertical" onFinish={values=>void saveFeedback(values,false)} initialValues={{ category: 'suggestion', version_enabled: true, screenshots: [], documents: [] }}>
               <Form.Item name="category" label="类型" rules={[{ required: true }]}>
                 <Select options={[
                   { label: '需求 / 建议', value: 'suggestion' },
@@ -903,22 +883,62 @@ function App({preference,onThemeChange}:AppearanceProps) {
                   { label: '验收意见', value: 'acceptance' },
                 ]} />
               </Form.Item>
-              <Form.Item name="message" label="详细说明" rules={[{ required: true, whitespace: true, min: 5, max: 2000 }]}>
-                <Input.TextArea rows={6} maxLength={2000} showCount placeholder="描述操作步骤、实际结果与预期效果，请勿填写密码或密钥" />
+              <Form.Item name="task_name" label="任务名称" rules={feedbackCategory==='acceptance'?[]:[{ required: true, whitespace: true, message: '请输入便于识别的任务名称' }, { max: 160 }]}>
+                <Input maxLength={160} showCount placeholder="例如：开发任务页增加任务名称与版本分流；后续任务/PR 均显示该名称" />
+              </Form.Item>
+              <Form.Item name="version_enabled" label="版本号" valuePropName="checked" tooltip="启用后按当前运行版本自动生成下一小版本；关闭后归入「临时任务」">
+                <Switch checkedChildren="启用版本号" unCheckedChildren="临时任务" />
+              </Form.Item>
+              {feedbackVersionEnabled ? <Form.Item label="自动版本">
+                <Space wrap><Tag color="blue">{autoTaskVersion ? 'V'+autoTaskVersion : '提交时按当前运行版本生成'}</Tag><Typography.Text type="secondary">当前运行版本 {runningVersion?.version ? 'v'+runningVersion.version : '读取中'}，提交时服务端再次核对</Typography.Text></Space>
+              </Form.Item> : <Alert type="info" showIcon message="临时任务" description="不启用版本号：该需求会归入「临时任务」分组，后续任务与 PR 使用任务名称显示。" />}
+              <Tabs items={[
+                { key: 'edit', label: '编辑 Markdown', children: <Form.Item name="message" label="需求内容（支持 Markdown）" rules={[{ required: true, whitespace: true, min: 5, max: 12000 }]}>
+                  <Input.TextArea rows={8} maxLength={12000} showCount placeholder="支持 Markdown：# 标题、**加粗**、- 列表、`代码`、[链接](https://...)；图片、架构 PDF 和原型 HTML 请通过下方附件上传，请勿填写密码或密钥" />
+                </Form.Item> },
+                { key: 'preview', label: '预览', children: <Card size="small"><MarkdownPreview text={String(feedbackMessage ?? '')} /></Card> },
+              ]} />
+              <Form.Item name="screenshots" label="图片附件（最多9张，正式提交时保存）">
+                <ScreenshotPicker />
+              </Form.Item>
+              <Form.Item name="documents" label="开发文档（PDF 架构设计或原型 HTML，最多 3 个，正式提交时保存）">
+                <DocumentPicker disabled={busy} />
               </Form.Item>
               <Space style={{ display: 'flex', justifyContent: 'flex-end' }}>
                 <Button disabled={busy} onClick={() => setFeedbackOpen(false)}>取消</Button>
-                <Button disabled={busy} onClick={()=>void saveFeedback({category:form.getFieldValue('category')??'suggestion',message:form.getFieldValue('message')??''},true)}>保存草稿</Button>
+                <Button disabled={busy} onClick={()=>void saveFeedback(form.getFieldsValue(),true)}>保存草稿</Button>
                 <Button type="primary" htmlType="submit" loading={busy}>提交需求</Button>
               </Space>
             </Form>
           </Modal>
-          <Drawer width="min(460px,100vw)" title={selectedFeedback ? '反馈 #' + selectedFeedback.id : '反馈详情'}
+          <Drawer width="min(520px,100vw)" title={selectedFeedback ? (selectedFeedback.task_name || '未命名任务') + ' · #' + selectedFeedback.id : '反馈详情'}
             open={selectedFeedbackId !== null} onClose={() => setSelectedFeedbackId(null)}
             extra={<Button loading={feedbackLoading} onClick={() => void loadFeedback()}>刷新状态</Button>}>
             {selectedFeedback ? <Space direction="vertical" size="middle" style={{ width: '100%' }}>
               <FeedbackDelivery delivery={selectedFeedback.delivery} issueBase={issueCollection(selectedFeedback.issue_url) ?? (basePreview ? null : githubIssues)} />
+              <Card size="small" title="需求内容（Markdown）"><MarkdownPreview text={selectedFeedback.message} /></Card>
+              <Card size="small" title="开发文档">
+                {selectedFeedback.documents?.length ? <Space direction="vertical" style={{width:'100%'}}>
+                  {selectedFeedback.documents.map(doc => {
+                    const href = /^\/api\/v1\/development-documents\/feedback\/[0-9a-f]{1,40}\/[0-9a-f]{32}$/.test(doc.url) ? doc.url : ''
+                    const label = `${doc.name}（${doc.kind === 'pdf' ? 'PDF' : 'HTML'}，${Math.max(1, Math.ceil(doc.bytes / 1024))} KB）`
+                    const handoff = doc.handoff === 'complete'
+                      ? '全文已保存，提取出的文本可以放进提示词。'
+                      : doc.handoff === 'excerpt'
+                        ? '全文已保存。提示词只有共享 12KB 摘录，不是全文。'
+                        : doc.handoff === 'no_text'
+                          ? '全文已保存。这个 PDF 没有可提取的文本层，提示词里没有正文。'
+                          : '文件已登记，交接状态还没有核对。'
+                    return <div key={doc.id}>
+                      {href ? <a href={href} download={doc.name}>{label}</a> : <Typography.Text>{label}</Typography.Text>}
+                      <Typography.Text type="secondary" style={{display:'block'}}>{handoff}</Typography.Text>
+                    </div>
+                  })}
+                </Space> : <Typography.Text type="secondary">未附带开发文档</Typography.Text>}
+              </Card>
               <Descriptions bordered size="small" column={1} items={[
+                { key: 'task', label: '任务名称', children: selectedFeedback.task_name || '未命名任务' },
+                { key: 'version', label: '版本', children: selectedFeedback.version ? 'V'+selectedFeedback.version : '临时任务' },
                 { key: 'category', label: '反馈类别', children: feedbackLabels[selectedFeedback.category] ?? selectedFeedback.category },
                 { key: 'created', label: '提交时间', children: feedbackDate(selectedFeedback.created_at) },
                 { key: 'synced', label: '同步时间', children: feedbackDate(selectedFeedback.synced_at) },

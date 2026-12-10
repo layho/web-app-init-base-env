@@ -10,10 +10,54 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 
 if [[ "${1:-}" == --help ]]; then
   printf '%s\n' '在 Mac 终端执行此文件。它会检查网络与权限、拉取应用基座并启动初始化。'
+  printf '%s\n' '用法：app-init [--gitea]   （--gitea 使用本机 Gitea 一键初始化新应用）'
   exit 0
 fi
 [[ "$(uname -s)" == Darwin && "$EUID" != 0 ]] || fail '请在 macOS 上用普通管理员账户运行。'
 [[ -t 0 ]] || fail '请在可交互的 Mac 终端运行。'
+
+gitea_mode=0
+if [[ "${1:-}" == --gitea ]]; then
+  gitea_mode=1
+  shift
+fi
+
+if [[ "$gitea_mode" == 1 ]]; then
+  gitea_api="${APP_FORGE_BASE_URL:-http://127.0.0.1:3000/api/v1}"
+  gitea_web="${gitea_api%/api/v1}"
+  [[ "$gitea_api" =~ ^https?://[A-Za-z0-9.:-]+/api/v1$ ]] || fail 'APP_FORGE_BASE_URL 必须是 http(s)://host[:port]/api/v1'
+  curl --silent --fail --noproxy '*' --connect-timeout 5 --max-time 10 "$gitea_web/api/v1/version" >/dev/null ||
+    fail '本机 Gitea 不可达，请确认服务已启动。'
+  gitea_token="${APP_FORGE_TOKEN:-${APP_INIT_TOKEN:-}}"
+  if [[ -z "$gitea_token" ]]; then
+    for token_file in "$HOME/.config/v080-gitea/token" "$HOME/.config/gitea/token" "$HOME/.config/app-init/gitea-token"; do
+      if [[ -f "$token_file" && -r "$token_file" ]]; then
+        gitea_token="$(tr -d '\r\n' <"$token_file")"
+        if [[ ${#gitea_token} -ge 20 && ${#gitea_token} -le 300 && "$gitea_token" =~ ^[A-Za-z0-9_-]+$ ]]; then
+          break
+        fi
+        gitea_token=""
+      fi
+    done
+  fi
+  if [[ -z "$gitea_token" ]]; then
+    read -r -s -p '未发现宿主 Gitea Token，请选择输入（隐藏输入）：' gitea_token
+    printf '\n'
+  fi
+  [[ -n "$gitea_token" ]] || fail '需要 Gitea Token 才能创建/推送新应用仓库。'
+  printf '%s\n' 'Gitea 网络检查通过。'
+  work="$(mktemp -d "${TMPDIR:-/tmp}/app-init.XXXXXXXX")"
+  trap 'rm -rf "$work"' EXIT
+  git init -q "$work"
+  git -C "$work" remote add origin "$gitea_web/$foundation.git"
+  git -C "$work" -c credential.helper= -c "credential.helper=!f() { echo username=x-access-token; echo password=\${APP_FORGE_TOKEN}; }; f" \
+    fetch --quiet --depth=1 --no-tags origin "refs/heads/$branch" ||
+    fail "无法从 Gitea 拉取基座 $foundation，请检查 Token 权限。"
+  git -C "$work" checkout --quiet --detach FETCH_HEAD
+  printf '已拉取基座 %s\n' "$(git -C "$work" rev-parse HEAD)"
+  exec env APP_FORGE_PROVIDER=gitea APP_FORGE_BASE_URL="$gitea_api" APP_FORGE_TOKEN="$gitea_token" \
+    bash "$work/deploy/app-init/app-init" --gitea "$@"
+fi
 
 github_reachable() {
   local url

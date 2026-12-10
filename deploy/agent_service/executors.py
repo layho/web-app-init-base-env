@@ -73,9 +73,57 @@ INSTANCES = {
     },
 }
 
-CHECK = ROOT / "check.py"
+CHECK_SOURCE = '''"""Bounded post-turn check for trusted executor commits.
 
-CHECK_SOURCE = '"""Bounded post-turn check for trusted executor commits.\n\nThe trusted CI exact-candidate run is the authoritative gate. This local check\nonly ensures the agent left a committable, parseable change: every Python file\nin the commit compiles and every changed JSON file is valid.\n"""\nimport json\nimport subprocess\nimport sys\nfrom pathlib import Path\n\nROOT = Path.cwd()\n\ndef git(*args):\n    return subprocess.check_output(["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],\n                                   cwd=ROOT, text=True, timeout=30).strip()\n\ndef main():\n    if len(git("rev-parse", "HEAD~1")) != 40:\n        print("check: no parent commit", file=sys.stderr)\n        return 1\n    names = [item for item in git("diff", "--name-only", "HEAD~1", "HEAD").splitlines() if item]\n    for name in names:\n        path = ROOT / name\n        if not path.is_file() or path.is_symlink():\n            print("check: unsupported path " + name, file=sys.stderr)\n            return 1\n        if name.endswith(".py"):\n            try:\n                compile(path.read_text(encoding="utf-8"), name, "exec")\n            except (OSError, SyntaxError, UnicodeError):\n                print("check: python syntax failed " + name, file=sys.stderr)\n                return 1\n        elif name.endswith(".json"):\n            try:\n                json.loads(path.read_text(encoding="utf-8"))\n            except (OSError, ValueError):\n                print("check: json invalid " + name, file=sys.stderr)\n                return 1\n    print("check: ok (" + str(len(names)) + " changed files)")\n    return 0\n\nif __name__ == "__main__":\n    raise SystemExit(main())\n'
+The trusted CI exact-candidate run is the authoritative gate. This local check
+only ensures the agent left a committable, parseable change: every Python file
+in the commit compiles and every changed JSON file is valid.
+"""
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path.cwd()
+
+
+def git(*args):
+    return subprocess.check_output(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null",
+         "-c", "safe.directory=" + str(ROOT), *args],
+        cwd=ROOT, text=True, timeout=30,
+    ).strip()
+
+
+def main():
+    if len(git("rev-parse", "HEAD~1")) != 40:
+        print("check: no parent commit", file=sys.stderr)
+        return 1
+    names = [item for item in git("diff", "--name-only", "HEAD~1", "HEAD").splitlines() if item]
+    for name in names:
+        path = ROOT / name
+        if not path.is_file() or path.is_symlink():
+            print("check: unsupported path " + name, file=sys.stderr)
+            return 1
+        if name.endswith(".py"):
+            try:
+                compile(path.read_text(encoding="utf-8"), name, "exec")
+            except (OSError, SyntaxError, UnicodeError):
+                print("check: python syntax failed " + name, file=sys.stderr)
+                return 1
+        elif name.endswith(".json"):
+            try:
+                json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                print("check: json invalid " + name, file=sys.stderr)
+                return 1
+    print("check: ok (" + str(len(names)) + " changed files)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
 
 LAUNCHER = '''import os, pwd, stat, re
 from pathlib import Path
@@ -240,7 +288,7 @@ def launcher_source(name, digest):
             .replace("__PROVIDER_HOME_DIR__", str(provider_home))
             .replace("__VENDOR__", spec["vendor"])
             .replace("__GUARDS__", GUARDS)
-            .replace("__CHECK__", str(CHECK))
+            .replace("__CHECK__", str(RUNTIME / digest / "check.py"))
             .replace("__ENV_PATH__", ENV_PATH)
             .replace("__EXTRA_ARGS__", extra_text))
 
@@ -275,10 +323,11 @@ def install(name, digest):
         raise ValueError("executor installation requires root")
     spec = INSTANCES[name]
     validate_instance(name, spec)
-    fd = os.open(CHECK, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o500)
+    checkpoint = RUNTIME / digest / "check.py"
+    fd = os.open(checkpoint, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o555)
     try:
         os.write(fd, CHECK_SOURCE.encode())
-        os.fchmod(fd, 0o500)
+        os.fchmod(fd, 0o555)
     finally:
         os.close(fd)
     source = launcher_source(name, digest)

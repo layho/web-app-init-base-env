@@ -228,6 +228,15 @@ def submit_checked_candidate(db, principal, job, data):
         (*scope, row["task"], result["candidate"]),
     )
     db.execute("UPDATE execution_checks SET delivered=1 WHERE execution=?", (job,))
+    # A failed integration/retry attempt is not the task's delivery state once
+    # an exact candidate has been delivered. Keep the execution history, but
+    # stop projecting that intermediate failure as the latest task failure.
+    db.execute(
+        """UPDATE executions SET state='stopped', reason='superseded_by_delivery'
+           WHERE project=? AND environment=? AND task=? AND id<>?
+             AND state='failed' AND trigger LIKE 'integration-%'""",
+        (principal.project, principal.environment, row["task"], job),
+    )
     return result
 
 
@@ -241,6 +250,111 @@ def confirm_published(db, principal, merge):
            )""", (principal.project, principal.environment, merge),
     ).rowcount
     return {"released": bool(changed)}
+
+
+def release_satisfied_slot(db, project, environment):
+    """Release a slot that can no longer be the active delivery.
+
+    A success receipt on the slot's own current candidate is one case. A
+    candidate that is no longer current, or a slot whose candidate row is
+    gone, is the other: confirm_published only matches current=1, so those
+    rows would otherwise hide every later check. Listing the queue is the
+    reconciliation point. The foundation bridge does not run the isolated
+    Main publisher.
+    """
+    db.execute(
+        """DELETE FROM macci_delivery_slots WHERE project=? AND environment=? AND (
+               candidate IN (
+                   SELECT c.sequence FROM macci_candidates c JOIN macci_results r ON r.candidate=c.sequence
+                   WHERE c.sequence=macci_delivery_slots.candidate AND c.project=macci_delivery_slots.project
+                     AND c.environment=macci_delivery_slots.environment AND c.current=1
+                     AND json_extract(r.document, '$.state')='success'
+               )
+               OR candidate IN (
+                   SELECT c.sequence FROM macci_candidates c
+                   WHERE c.sequence=macci_delivery_slots.candidate AND c.project=macci_delivery_slots.project
+                     AND c.environment=macci_delivery_slots.environment AND c.current=0
+               )
+               OR NOT EXISTS (
+                   SELECT 1 FROM macci_candidates c WHERE c.sequence=macci_delivery_slots.candidate
+               )
+           )""",
+        (project, environment),
+    )
+
+
+def held_slot(db, principal):
+    """The current candidate still holding this project's delivery slot, if any."""
+    row = db.execute(
+        """SELECT c.pr, c.head, c.base, c.merge, c.tree FROM macci_delivery_slots d
+           JOIN macci_candidates c ON c.sequence=d.candidate
+           WHERE d.project=? AND d.environment=? AND c.project=d.project
+             AND c.environment=d.environment AND c.current=1""",
+        (principal.project, principal.environment),
+    ).fetchone()
+    if row is None:
+        return None
+    return {"pr": row["pr"], "head": row["head"], "base": row["base"],
+            "merge": row["merge"], "tree": row["tree"]}
+
+
+def record_actions_receipt(db, principal, pr, head, base, merge, tree, run_id):
+    """Store one Actions success that matches a delivered current candidate.
+
+    The legacy test runner posts macci/results only after it resolves a candidate.
+    Gitea registers that candidate once Preview already contains the tested merge,
+    so the runner never sees it. The receipt is still the exact-candidate status.
+    A run is stored once; a different document for the same run is rejected.
+    """
+    if type(pr) is not int or not 1 <= pr <= 1_000_000_000:
+        raise ServiceError(400, "invalid actions pull request")
+    for name, value in (("head", head), ("base", base), ("merge", merge), ("tree", tree)):
+        if not isinstance(value, str) or SHA.fullmatch(value) is None:
+            raise ServiceError(400, "invalid actions " + name)
+    if not isinstance(run_id, str) or re.fullmatch(r"[1-9][0-9]{0,11}", run_id) is None:
+        raise ServiceError(400, "invalid actions run")
+    row = db.execute(
+        """SELECT c.sequence, c.task, p.repository FROM macci_candidates c
+           JOIN projects p ON p.id=c.project
+           WHERE c.project=? AND c.environment=? AND c.current=1
+             AND c.pr=? AND c.head=? AND c.base=? AND c.merge=? AND c.tree=?""",
+        (principal.project, principal.environment, pr, head, base, merge, tree),
+    ).fetchone()
+    if row is None:
+        raise ServiceError(409, "actions receipt does not match a current candidate")
+    delivered = db.execute(
+        """SELECT 1 FROM execution_checks c JOIN executions e ON e.id=c.execution
+           WHERE e.project=? AND e.environment=? AND e.task=? AND c.delivered=1
+             AND (c.head=? OR EXISTS (
+                 SELECT 1 FROM macci_delivery_slots d
+                 WHERE d.project=e.project AND d.environment=e.environment
+                   AND d.task=e.task AND d.candidate=?
+             ))""",
+        (principal.project, principal.environment, row["task"], head, row["sequence"]),
+    ).fetchone()
+    if delivered is None:
+        raise ServiceError(409, "actions receipt is not a delivered check")
+    stored_run = format(int(run_id), "032x")
+    document = json.dumps({
+        "base": base, "environment": principal.environment, "failures": [],
+        "finished_at": 1, "head": head, "merge": merge, "phase": "passed",
+        "pr": pr, "project": principal.project, "repository": row["repository"],
+        "run_id": stored_run, "started_at": 1, "state": "success",
+        "task": row["task"], "tree": tree,
+    }, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    existing = db.execute(
+        "SELECT sequence, document FROM macci_results WHERE run_id=?", (stored_run,),
+    ).fetchone()
+    if existing:
+        if existing["document"] != document:
+            raise ServiceError(409, "MacCI run already has a different result")
+        return {"sequence": existing["sequence"]}
+    sequence = db.execute(
+        "INSERT INTO macci_results (run_id, candidate, document) VALUES (?, ?, ?)",
+        (stored_run, row["sequence"], document),
+    ).lastrowid
+    return {"sequence": sequence}
+
 
 def delivery_status(db, principal, *, fresh=True):
     row = db.execute(
