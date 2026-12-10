@@ -7,6 +7,7 @@ import re
 import subprocess
 import time
 import stat
+from . import api_performance
 
 OPERATIONS_LOG = Path(__file__).resolve().parents[1] / "logs" / "operations.tsv"
 
@@ -73,6 +74,8 @@ def check_available_update(running_sha: str) -> dict:
     branch = "preview" if os.getenv("APP_BASE_PREVIEW") == "1" else "main"
     if not re.fullmatch(r"[0-9a-f]{40}", running_sha):
         return {"state": "unavailable", "branch": branch, "reason": "运行 SHA 不可用"}
+    started = time.perf_counter()
+    api_performance.increment("git_subprocesses")
     try:
         result = subprocess.run(
             ["git", "-C", str(root), "ls-remote", "--exit-code", "origin", f"refs/heads/{branch}"],
@@ -86,6 +89,8 @@ def check_available_update(running_sha: str) -> dict:
             raise ValueError("Invalid remote SHA")
     except (OSError, subprocess.SubprocessError, ValueError):
         return {"state": "unavailable", "branch": branch, "reason": "无法读取远程版本，请检查网络或仓库凭据"}
+    finally:
+        api_performance.record("git_ms", (time.perf_counter() - started) * 1000)
     return {"state": "available" if sha != running_sha else "current",
             "branch": branch, "running_sha": running_sha, "remote_sha": sha}
 

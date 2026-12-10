@@ -1,5 +1,6 @@
 import base64
 import json
+from datetime import datetime, timedelta, timezone
 
 from app import foundation_version as fv
 
@@ -29,11 +30,16 @@ def test_pinned_latest(monkeypatch):
 
 def test_registered_version_and_stale_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(fv, "ROOT", tmp_path)
+    cache_path = tmp_path / "logs" / "foundation-version.json"
+    monkeypatch.setattr(fv, "CACHE_PATH", cache_path)
     monkeypatch.delenv("APP_BASE_PREVIEW", raising=False)
     metadata = {"foundation": {"schema": 1, "repository": fv.REPOSITORY, "version": "0.1.3", "sha": "a" * 40}, "secret": "never expose"}
     (tmp_path / ".app-init.json").write_text(json.dumps(metadata))
     old = {"version": "0.1.5", "sha": "b" * 40}
-    monkeypatch.setattr(fv, "_cache", {"latest": old, "checked_at": "prior", "stale": False, "expires": 0})
+    cache_path.parent.mkdir(parents=True)
+    cache_path.write_text(json.dumps({"latest": old,
+        "checked_at": (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat(),
+        "stale": False, "source": "gitea_api"}))
     def offline():
         raise OSError("offline")
     monkeypatch.setattr(fv, "fetch_latest", offline)

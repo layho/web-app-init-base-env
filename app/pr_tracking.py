@@ -111,21 +111,41 @@ def branch_contains_head(github, prefix, branch_sha, head, cache):
     test receipt: the PR is already delivered. Compare is read-only and its
     result is cached for one scan.
     """
-    if not valid_sha(branch_sha) or not valid_sha(head) or branch_sha == head:
-        return False
+    if not valid_sha(branch_sha) or not valid_sha(head):
+        return None
+    if branch_sha == head:
+        return True
     key = (branch_sha, head)
     if key in cache:
         return cache[key]
-    result = False
+    from app import release_acceptance
+    relation = None
+    if release_acceptance.forge_provider() == "gitea":
+        try:
+            # Prefer the local object database. Unknown (for example a missing
+            # PR object) is never stored as a negative result.
+            relation = release_acceptance.contains(head, branch_sha)
+        except release_acceptance.AcceptanceError:
+            relation = None
+        if relation is not None:
+            cache[key] = relation
+            return relation
     try:
         row = github("GET", prefix + "/compare/" + branch_sha + "..." + head)
         total = row.get("total_commits") if isinstance(row, dict) else None
         status = row.get("status") if isinstance(row, dict) else None
-        result = (type(total) is int and total == 0) or status in {"behind", "identical"}
+        if type(total) is int and total == 0 or status in {"behind", "identical"}:
+            relation = True
+        elif status in {"ahead", "diverged"}:
+            relation = False
     except (OSError, ValueError, KeyError, TypeError):
-        result = False
-    cache[key] = result
-    return result
+        relation = None
+    if relation is not None:
+        cache[key] = relation
+        if release_acceptance.forge_provider() == "gitea":
+            release_acceptance._ancestry_cache_write(
+                release_acceptance._ancestry_key(head, branch_sha), relation)
+    return relation
 
 
 def _actions_rows(statuses):
@@ -463,7 +483,7 @@ def current_failure(number, head, base):
     """Select only a current cached failure in the foundation Preview."""
     if target() != (REPO, "preview") or type(number) is not int or number <= 0 or not valid_sha(head) or not valid_sha(base):
         raise ValueError("当前环境或候选不支持回执操作")
-    data = active_snapshot(snapshot())
+    data = snapshot(merge_active_snapshot(read_snapshot()))
     if data.get("stale"):
         raise ValueError("任务快照已过期，请先同步")
     for row in data.get("prs", []):
@@ -520,6 +540,9 @@ def failure_delivery_detail(number, head, base):
 
 
 def retry_failure_delivery(number, head, base):
+    # POST remains an exact live validation path; the diagnostic GET below is
+    # served from the persisted projection only.
+    current_failure_verified(number, head, base)
     detail = failure_delivery_detail(number, head, base)
     if detail["delivery"] == "delivered":
         return {"state": "delivered"}
@@ -528,6 +551,20 @@ def retry_failure_delivery(number, head, base):
     # Gitea Actions writes delivery-ci/exact-candidate. Do not kick the
     # deployment sender to replay a MacCI test comment.
     raise ValueError("测试状态由 Gitea Actions 的 delivery-ci/exact-candidate 写入，不再由部署回执服务重发。部署失败会自动重试。")
+
+
+def current_failure_verified(number, head, base):
+    if target() != (REPO, "preview") or type(number) is not int or number <= 0 or not valid_sha(head) or not valid_sha(base):
+        raise ValueError("当前环境或候选不支持回执操作")
+    data = project_snapshot(merge_active_snapshot(read_snapshot()))
+    if data.get("stale"):
+        raise ValueError("任务快照已过期，请先同步")
+    for row in data.get("prs", []):
+        if (row.get("number") == number and row.get("head") == head
+                and row.get("test", {}).get("tested_base") == base
+                and row.get("test", {}).get("state") in {"failure", "error"}):
+            return row
+    raise ValueError("未找到当前精确候选的测试失败回执")
 
 
 def explicit_issue_refs(body):
@@ -646,7 +683,7 @@ def list_updated_prs(github, prefix, since):
         page += 1
 
 
-def collect(github, repo=None, branch=None, *, cached=None, listings=None):
+def collect(github, repo=None, branch=None, *, cached=None, listings=None, ref_shas=None):
     current = target() if repo is None else (repo, branch or "main")
     if current is None or not valid_repository(current[0]):
         raise ValueError("No verified application repository")
@@ -659,6 +696,8 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
     latest_sha = branch_row.get("sha") or branch_row.get("id")
     if not valid_sha(latest_sha):
         raise ValueError("Invalid current branch")
+    if isinstance(ref_shas, dict):
+        ref_shas["preview" if branch == "preview" else "main"] = latest_sha
     main_sha = latest_sha if branch == "main" else None
     if main_sha is None:
         try:
@@ -666,6 +705,8 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
             candidate_main = main_row.get("sha") or main_row.get("id")
             if valid_sha(candidate_main):
                 main_sha = candidate_main
+                if isinstance(ref_shas, dict):
+                    ref_shas["main"] = candidate_main
         except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
             main_sha = None
     rows = []
@@ -715,11 +756,13 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
             parents = [p["sha"] for p in commit["parents"]]
             # Closed PR base ref may advance. Use the actual merged parents.
             base = parents[0] if len(parents) == 2 and parents[1] == head and valid_sha(parents[0]) else None
-        delivered = (not merged and pr.get("state") == "open" and not pr.get("draft")
-                     and branch_contains_head(github, prefix, latest_sha, head, contained))
-        published = bool(delivered and valid_sha(main_sha)
-                         and (main_sha == latest_sha
-                              or branch_contains_head(github, prefix, main_sha, head, contained)))
+        eligible = not merged and pr.get("state") == "open" and not pr.get("draft")
+        delivery_relation = (branch_contains_head(github, prefix, latest_sha, head, contained)
+                             if eligible else False)
+        delivered = delivery_relation is True
+        publication_relation = (branch_contains_head(github, prefix, main_sha, head, contained)
+                                if eligible and valid_sha(main_sha) else None)
+        published = publication_relation is True
         if (merged and old.get("merge_sha") == merge and old.get("head") == head
                 and old.get("github_updated_at") == pr.get("updated_at")
                 and pr.get("updated_at") and old.get("base") == base
@@ -728,6 +771,8 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
             # Manual refresh bypasses this cache.
             rows.append({**old, "observed_at": observed_at, "title": str(pr.get("title", ""))[:300],
                          "delivered_preview": delivered, "published_in_main": published,
+                         "delivery_relation_state": "contains" if delivered else "unknown" if delivery_relation is None else "not_contains",
+                         "published_in_main_state": "published" if published else "unknown" if publication_relation is None else "not_published",
                          "linked_issues": explicit_issue_refs(pr.get("body"))})
             continue
         statuses = github("GET", prefix + "/commits/" + head + "/statuses?per_page=100")
@@ -808,6 +853,8 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None):
                      "head": head, "base": base, "head_branch": pr["head"].get("ref"),
                      "base_branch": pr["base"].get("ref"), "delivered_preview": delivered,
                      "published_in_main": published,
+                     "delivery_relation_state": "contains" if delivered else "unknown" if delivery_relation is None else "not_contains",
+                     "published_in_main_state": "published" if published else "unknown" if publication_relation is None else "not_published",
                      "test": test, "log": log,
                      "head_status": head_status_diagnostic(statuses),
                      "merge_state": "merged" if merged else "closed" if pr.get("state") == "closed" else "draft" if pr.get("draft") else "open",
@@ -825,7 +872,7 @@ def sync(github, *, force=False):
     current_target = target()
     if current_target is None:
         return
-    current = snapshot()
+    current = read_snapshot()
     previous = instant(current.get("synced_at"))
     if not force and previous and (datetime.now(timezone.utc) - previous).total_seconds() < 300:
         return
@@ -843,7 +890,8 @@ def sync(github, *, force=False):
                 os.unlink(out.name)
 
 
-def snapshot(data=None):
+def read_snapshot(data=None):
+    """Load and validate a tracking snapshot without deriving live evidence."""
     current = target()
     try:
         if data is None:
@@ -855,6 +903,26 @@ def snapshot(data=None):
             raise ValueError("invalid snapshot")
     except (OSError, ValueError, KeyError, TypeError):
         return {"synced_at": None, "stale": True, "prs": []}
+    now = datetime.now(timezone.utc)
+    active_dt = instant(data.get("active_synced_at"))
+    stale = ((now - dt).total_seconds() > 600 or data.get("projection_stale") is True)
+    if active_dt:
+        stale = stale or (now - active_dt).total_seconds() > 120
+    return {**data, "stale": stale}
+
+
+def project_snapshot(data=None):
+    """Derive expensive publication/deployment evidence in a sync worker.
+
+    This function may consult the Forge or execute bounded local Git commands.
+    Ordinary GET routes must use ``snapshot`` instead.
+    """
+    data = read_snapshot(data)
+    data.pop("projection_stale", None)
+    current = target()
+    dt = instant(data.get("synced_at"))
+    if current is None or dt is None or not isinstance(data.get("prs"), list):
+        return data
     events = operations.recent_operations(operations.OPERATIONS_LOG)
     running = os.getenv("APP_RUNNING_SHA", "unknown")
     from app import release_acceptance
@@ -869,16 +937,28 @@ def snapshot(data=None):
         except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
             main_sha = None
     running_sha = running if valid_sha(running) else None
+    relation_unknown = False
     for row in data["prs"]:
         sha = row.get("merge_sha")
         if row.get("merge_state") == "merged":
-            row["published_in_main"] = bool(valid_sha(sha) and published.get(sha) is True)
-            if (not row["published_in_main"] and valid_sha(sha) and valid_sha(main_sha)):
+            if current != (REPO, "preview"):
+                relation = row.get("published_in_main") if type(row.get("published_in_main")) is bool else False
+            elif valid_sha(sha) and published.get(sha) is True:
+                relation = True
+            elif valid_sha(sha) and sha == main_sha:
+                relation = True
+            elif valid_sha(sha) and valid_sha(main_sha):
                 try:
-                    row["published_in_main"] = release_acceptance.contains(sha, main_sha)
+                    relation = release_acceptance.contains(sha, main_sha)
                 except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
-                    row["published_in_main"] = False
-            if (row["published_in_main"] and isinstance(acceptance_receipt, dict)
+                    relation = None
+            else:
+                relation = None
+            row["published_in_main"] = relation
+            row["published_in_main_state"] = ("published" if relation is True else
+                                               "not_published" if relation is False else "unknown")
+            relation_unknown = relation_unknown or (current == (REPO, "preview") and relation is None)
+            if (relation is True and isinstance(acceptance_receipt, dict)
                     and acceptance_receipt.get("decision") == "accepted"
                     and isinstance(acceptance_receipt.get("at"), str)):
                 # A release acceptance covers every merged PR contained in the
@@ -890,14 +970,19 @@ def snapshot(data=None):
             # Direct-push delivery leaves the PR open. collect() records
             # whether the current Main/Preview already contains its head.
             row["delivered_preview"] = bool(row.get("delivered_preview") is True)
-            row["published_in_main"] = bool(row.get("published_in_main") is True)
-            if (current == (REPO, "preview") and valid_sha(row.get("head"))
-                    and valid_sha(main_sha)):
-                try:
-                    if release_acceptance.contains(row["head"], main_sha):
-                        row["published_in_main"] = True
-                except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
-                    pass
+            if current == (REPO, "preview"):
+                relation = None
+                if valid_sha(row.get("head")) and valid_sha(main_sha):
+                    try:
+                        relation = release_acceptance.contains(row["head"], main_sha)
+                    except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
+                        relation = None
+                row["published_in_main"] = relation
+                row["published_in_main_state"] = ("published" if relation is True else
+                                                   "not_published" if relation is False else "unknown")
+                relation_unknown = relation_unknown or relation is None
+            else:
+                row["published_in_main"] = bool(row.get("published_in_main") is True)
         event = next((e for e in events if sha and e["sha"] == sha and e["code"] in {"install_ok", "update_ok", "rollback", "install_failed"}), None)
         if (current == (REPO, "preview")
                 and (row.get("merge_state") == "merged" or row.get("published_in_main") is True)
@@ -933,9 +1018,19 @@ def snapshot(data=None):
                              "deployed" if event and event["code"] in {"install_ok", "update_ok"} else
                              "failed" if event else "unverified",
                              "at": running_event["at"] if deployed_by_running else event["at"] if event else None}
+    data["projection_stale"] = relation_unknown
+    active_stamp = instant(data.get("active_synced_at"))
+    stale = ((datetime.now(timezone.utc) - dt).total_seconds() > 600 or relation_unknown)
+    if active_stamp:
+        stale = stale or (datetime.now(timezone.utc) - active_stamp).total_seconds() > 120
     return {**data, "running_sha": running if valid_sha(running) else None,
             "can_release_draft": current == (REPO, "preview"),
-            "stale": (datetime.now(timezone.utc) - dt).total_seconds() > 600}
+            "stale": stale}
+
+
+def snapshot(data=None):
+    """Read a validated persisted projection; never contact Forge or Git."""
+    return read_snapshot(data)
 
 def merge_observations(history, active):
     """Merge by PR identity and observation time, not batch completion.
@@ -961,8 +1056,8 @@ def merge_observations(history, active):
     return sorted(rows.values(), key=lambda p: p["number"], reverse=True)
 
 
-def active_snapshot(data):
-    """Merge independent observations without dropping newly observed PRs."""
+def merge_active_snapshot(data):
+    """Merge active observations into validated history without live projection."""
     current = target()
     try:
         raw = json.loads((CACHE.parent / "pr-active.json").read_text())
@@ -974,12 +1069,14 @@ def active_snapshot(data):
             return data
         rows = merge_observations(data, raw)
         latest = max(stamp, history_stamp) if history_stamp else stamp
-        result = snapshot({**data, "repository":current[0],"branch":current[1],
-                           "synced_at":latest.isoformat(),"prs":rows})
-        result["active_synced_at"] = raw["synced_at"]
-        result["history_synced_at"] = data.get("synced_at")
-        # A recent history scan must not conceal an expired active observation.
-        result["stale"] = (datetime.now(timezone.utc)-stamp).total_seconds()>120
-        return result
+        return {**data, "repository":current[0], "branch":current[1],
+                "synced_at":latest.isoformat(), "prs":rows,
+                "active_synced_at":raw["synced_at"],
+                "history_synced_at":data.get("synced_at")}
     except (OSError, ValueError, TypeError, KeyError):
         return data
+
+
+def active_snapshot(data):
+    """Merge and project observations for background synchronization only."""
+    return project_snapshot(merge_active_snapshot(data))

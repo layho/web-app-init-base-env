@@ -4,14 +4,17 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from . import upgrade_status
+from . import api_performance
 from .github_budget import github_request_route, open_github
 
 REPOSITORY = "layho/web-app-init-base-env"
@@ -22,6 +25,84 @@ RAW = f"https://raw.githubusercontent.com/{REPOSITORY}"
 _cache = {"latest": None, "checked_at": None, "stale": True, "expires": 0.0,
           "attempted_at": None, "source": None, "error": None, "last_attempt": None}
 _lock = threading.Lock()
+_cache_loaded = False
+_refresh_thread = None
+_refresh_lock = threading.Lock()
+_refresh_id = None
+CACHE_PATH = ROOT / "logs" / "foundation-version.json"
+
+
+def _saved_status():
+    try:
+        data = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
+        latest = data.get("latest")
+        if latest is not None and (not isinstance(latest, dict)
+                                   or version_info(latest.get("version"), latest.get("sha")) != latest):
+            return None
+        checked_value = data.get("checked_at")
+        checked = datetime.fromisoformat(checked_value) if checked_value else None
+        if checked and checked.tzinfo is None:
+            return None
+        age = max(0, (datetime.now(timezone.utc) - checked.astimezone(timezone.utc)).total_seconds()) if checked else 0
+        return {"latest": latest, "checked_at": checked_value,
+                "stale": bool(data.get("stale") or not checked or age > 300),
+                "attempted_at": data.get("attempted_at"), "source": data.get("source"),
+                "error": data.get("error")}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"latest": None, "checked_at": None, "stale": True,
+                "attempted_at": None, "source": None, "error": None}
+
+
+def _persist_status():
+    CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    data = {key: _cache.get(key) for key in
+            ("latest", "checked_at", "stale", "attempted_at", "source", "error")}
+    fd, name = tempfile.mkstemp(prefix=CACHE_PATH.name + ".", suffix=".tmp", dir=CACHE_PATH.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=False, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, CACHE_PATH)
+    finally:
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
+
+
+def refresh_if_due():
+    """Refresh official version metadata from the existing background worker."""
+    saved = _saved_status()
+    if saved is None:
+        return latest_status(force=True)
+    attempted = saved.get("attempted_at")
+    if saved["stale"] and attempted:
+        try:
+            if (datetime.now(timezone.utc) - datetime.fromisoformat(attempted)).total_seconds() < 60:
+                return saved
+        except (TypeError, ValueError):
+            pass
+    if saved["stale"]:
+        return latest_status(force=True)
+    return saved
+
+
+def request_refresh():
+    """Queue one bounded official-version refresh and return immediately."""
+    global _refresh_thread, _refresh_id
+    with _refresh_lock:
+        if _refresh_thread is not None and _refresh_thread.is_alive():
+            return {"accepted": True, "state": "running", "task_id": _refresh_id}
+        _refresh_id = uuid.uuid4().hex
+        task_id = _refresh_id
+
+        def run():
+            latest_status(force=True)
+
+        _refresh_thread = threading.Thread(target=run, name="foundation-version-refresh", daemon=True)
+        _refresh_thread.start()
+        return {"accepted": True, "state": "queued", "task_id": task_id}
 
 
 def version_info(version, sha):
@@ -113,11 +194,16 @@ def fetch_latest_via_git():
         root = release_acceptance.forge_base()
         root = root[:-len("/api/v1")] if root.endswith("/api/v1") else root
         git_url = root.rstrip("/") + "/" + REPOSITORY + ".git"
-    result = subprocess.run(
-        ["git", "-c", "credential.helper=", "ls-remote", "--refs", git_url, "refs/heads/main"],
-        cwd=ROOT, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-        capture_output=True, text=True, timeout=6, check=True,
-    )
+    started = time.perf_counter()
+    api_performance.increment("git_subprocesses")
+    try:
+        result = subprocess.run(
+            ["git", "-c", "credential.helper=", "ls-remote", "--refs", git_url, "refs/heads/main"],
+            cwd=ROOT, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            capture_output=True, text=True, timeout=6, check=True,
+        )
+    finally:
+        api_performance.record("git_ms", (time.perf_counter() - started) * 1000)
     fields = result.stdout.strip().split()
     if len(fields) != 2 or fields[1] != "refs/heads/main" or not re.fullmatch(r"[0-9a-f]{40}", fields[0]):
         raise ValueError("Invalid Git main reference")
@@ -154,7 +240,15 @@ FAILURES = (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.Sub
 
 
 def latest_status(force=False):
+    global _cache_loaded
     with _lock:
+        if not _cache_loaded:
+            saved = _saved_status()
+            if saved:
+                _cache.update(saved)
+                if saved.get("checked_at") and not saved.get("stale"):
+                    _cache["expires"] = time.monotonic() + 300
+            _cache_loaded = True
         now = time.monotonic()
         last = _cache.get("last_attempt")
         # Manual refresh bypasses five-minute cache, with a short anti-stampede limit.
@@ -174,10 +268,13 @@ def latest_status(force=False):
             if latest is not None:
                 _cache.update(latest=latest, checked_at=datetime.now(timezone.utc).isoformat(),
                               source=source, error=None, stale=False, expires=time.monotonic() + 300)
+            _cache["attempted_at"] = datetime.now(timezone.utc).isoformat()
+            _persist_status()
         return {k: _cache.get(k) for k in ("latest", "checked_at", "stale", "attempted_at", "source", "error")}
 
 
-def snapshot(force=False):
+def snapshot():
+    """Read persisted version status only; network/Git refresh is worker-only."""
     root_role = os.getenv("APP_BASE_PREVIEW") == "1"
     current = registered_version()
     if root_role:
@@ -186,7 +283,7 @@ def snapshot(force=False):
             current = version_info(version, os.getenv("APP_RUNNING_SHA", ""))
         except (OSError, ValueError, KeyError, TypeError, IndexError):
             current = None
-    remote = (latest_status(force=True) if force else latest_status()) if current is not None or root_role else {
+    remote = _saved_status() if current is not None or root_role else {
         "latest": None, "checked_at": None, "stale": True}
     latest = remote["latest"]
     status = ("unregistered" if current is None else "unknown" if remote["stale"] or latest is None

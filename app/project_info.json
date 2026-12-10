@@ -374,6 +374,28 @@
             "check": "新 HTTP/HTTPS 登录与 SHA 完成验证后再结束旧服务。"
           }
         ]
+      },
+      {
+        "id": "api-sync",
+        "title": "05 · API 同步异常与性能诊断",
+        "summary": "普通页面查询读取本地同步快照；Forge 与 Git 投影在后台更新。",
+        "steps": [
+          {
+            "title": "检查同步状态",
+            "detail": "任务、更新或部署状态显示过期时，页面继续保留最近成功数据并标出同步异常。首次同步完成前会显示初始化状态。",
+            "check": "过期或未知的验收状态不能启用发布确认。"
+          },
+          {
+            "title": "查看请求诊断",
+            "detail": "从浏览器 Network 记录 X-Request-ID、Server-Timing 和 X-Snapshot-Generation，再与 Mac mini logs/api-performance.log 中的请求或后台同步计时对应。",
+            "check": "公网 TTFB 与 Mac mini 本地认证 API 数据分开统计；日志不含凭据或请求体。"
+          },
+          {
+            "title": "恢复后台同步",
+            "detail": "确认本机 Gitea、Git 对象和同步服务恢复后，通过任务页刷新请求后台同步。不要删除快照或游标来掩盖失败。",
+            "check": "同步恢复后核对 generation、候选 SHA、精确测试回执和真实运行 SHA。"
+          }
+        ]
       }
     ]
   },

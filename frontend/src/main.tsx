@@ -65,6 +65,7 @@ type Feedback = Omit<FeedbackInput, 'documents'> & {
   documents?: {id:string; name:string; kind:'pdf'|'html'; bytes:number; url:string; handoff?: string}[]
   legacy?: boolean; phase_text?: string; executor_label?: string
   next_trigger_label?: string; issue_label?: string
+  issue_state_stale?: boolean; sync_error?: string
   delivery?: Delivery
 }
 const feedbackStatus: Record<string, { label: string; color: string }> = {
@@ -161,17 +162,69 @@ class ApiError extends Error {
   }
 }
 
+let apiSessionScope = 'anonymous'
+const apiReadFlights = new Map<string, Promise<unknown>>()
+const apiReadCache = new Map<string, { expires: number; value: unknown }>()
+const apiReadEpoch = new Map<string, number>()
+
+function setApiSessionScope(scope: string) {
+  if (scope === apiSessionScope) return
+  apiSessionScope = scope
+  apiReadFlights.clear()
+  apiReadCache.clear()
+  apiReadEpoch.clear()
+}
+
+function apiReadTtl(path: string) {
+  if (path.startsWith('/api/v1/development-tasks')) return 1000
+  if (path === '/api/release-notes') return 3000
+  if (path === '/api/v1/deploy/status') return 1000
+  if (path === '/api/v1/project-info') return 10000
+  if (path === '/api/version') return 60000
+  if (path === '/api/hostops/v1/agent-pool/capabilities') return 60000
+  return 0
+}
+
 async function api<T>(path: string, init: RequestInit = {}, csrf?: string): Promise<T> {
   const headers = new Headers(init.headers)
   if (init.body) headers.set('Content-Type', 'application/json')
   if (csrf) headers.set('X-CSRF-Token', csrf)
-  const response = await fetch(path, { ...init, headers, credentials: 'same-origin', cache: 'no-store' })
-  const data = await response.json().catch(() => null)
-  if (!response.ok) {
-    const message = typeof data?.detail === 'string' ? data.detail : `请求失败（${response.status}）`
-    throw new ApiError(response.status, message)
+  const method = (init.method ?? 'GET').toUpperCase()
+  const key = `${window.location.origin}\0${apiSessionScope}\0${path}`
+  if (method !== 'GET') {
+    const invalidated = path === '/api/v1/project-info/refresh' ? '/api/v1/project-info' :
+      path.startsWith('/api/v1/development-tasks/') ? '/api/v1/development-tasks' : null
+    if (invalidated) {
+      const staleKey = `${window.location.origin}\0${apiSessionScope}\0${invalidated}`
+      apiReadEpoch.set(staleKey, (apiReadEpoch.get(staleKey) ?? 0) + 1)
+      apiReadCache.delete(staleKey)
+      apiReadFlights.delete(staleKey)
+    }
   }
-  return data as T
+  const ttl = method === 'GET' && !init.signal ? apiReadTtl(path) : 0
+  const readEpoch = apiReadEpoch.get(key) ?? 0
+  if (ttl) {
+    const cached = apiReadCache.get(key)
+    if (cached && cached.expires > Date.now()) return cached.value as T
+    const flight = apiReadFlights.get(key)
+    if (flight) return flight as Promise<T>
+  }
+  const request = (async () => {
+    const response = await fetch(path, { ...init, headers, credentials: 'same-origin', cache: 'no-store' })
+    const data = await response.json().catch(() => null)
+    if (!response.ok) {
+      const message = typeof data?.detail === 'string' ? data.detail : `请求失败（${response.status}）`
+      throw new ApiError(response.status, message)
+    }
+    if (ttl && (apiReadEpoch.get(key) ?? 0) === readEpoch) {
+      apiReadCache.set(key, { expires: Date.now() + ttl, value: data })
+    }
+    return data as T
+  })()
+  if (!ttl) return request
+  apiReadFlights.set(key, request)
+  try { return await request }
+  finally { if (apiReadFlights.get(key) === request) apiReadFlights.delete(key) }
 }
 
 const themeOptions = [{value:'light',label:'浅色'},{value:'dark',label:'深色'},{value:'system',label:'跟随系统'}]
@@ -250,6 +303,9 @@ function App({preference,onThemeChange}:AppearanceProps) {
   }, [])
 
   const signedIn = session !== null
+  useEffect(() => {
+    setApiSessionScope(session?.csrf_token ?? 'anonymous')
+  }, [session?.csrf_token])
   useEffect(()=>{
     if(!helpOpen||!session)return
     const controller=new AbortController()
@@ -268,17 +324,19 @@ function App({preference,onThemeChange}:AppearanceProps) {
     let active = true
     let pending: AbortController | undefined
     const refresh = () => {
+      if (document.visibilityState !== 'visible') return
       pending?.abort()
       const controller = new AbortController()
       pending = controller
       void api<AgentCapabilities>('/api/hostops/v1/agent-pool/capabilities', {signal: controller.signal})
         .then(data => { if (active && !controller.signal.aborted) setCapabilities(data) })
-        .catch(() => { if (active && !controller.signal.aborted) setCapabilities(null) })
+        .catch(() => {})
     }
     refresh()
-    const timer = window.setInterval(refresh, 10000)
+    const timer = window.setInterval(refresh, 60000)
     window.addEventListener('focus', refresh)
-    return () => { active = false; pending?.abort(); window.clearInterval(timer); window.removeEventListener('focus', refresh) }
+    document.addEventListener('visibilitychange', refresh)
+    return () => { active = false; pending?.abort(); window.clearInterval(timer); window.removeEventListener('focus', refresh); document.removeEventListener('visibilitychange', refresh) }
   }, [session])
   useEffect(() => {
     if (capabilities && !showHostOps && requestedPage === 'hostops') {
@@ -301,6 +359,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
     if (!signedIn) return
     let active = true
     async function readVersion() {
+      if (document.visibilityState !== 'visible') return
       try {
         const data = await api<RunningVersion>('/api/version')
         if (active) {
@@ -308,33 +367,43 @@ function App({preference,onThemeChange}:AppearanceProps) {
           setVersionUnavailable(false)
         }
       } catch {
-        if (active) setVersionUnavailable(true)
+        if (active && !runningVersion) setVersionUnavailable(true)
       }
     }
 
     void readVersion()
-    const timer = window.setInterval(() => void readVersion(), 15_000)
+    const timer = window.setInterval(() => void readVersion(), 60_000)
+    window.addEventListener('focus', readVersion)
+    document.addEventListener('visibilitychange', readVersion)
     return () => {
       active = false
       window.clearInterval(timer)
+      window.removeEventListener('focus', readVersion)
+      document.removeEventListener('visibilitychange', readVersion)
     }
-  }, [signedIn])
+  }, [signedIn, runningVersion])
 
   useEffect(() => {
     if (!signedIn) { setDeployStatus(null); return }
     let active = true
+    let pending = false
     async function readDeployStatus() {
+      if (document.visibilityState !== 'visible' || pending) return
+      pending = true
       try {
         const result = await api<DeployStatus>('/api/v1/deploy/status')
         if (active) setDeployStatus(result)
       } catch {
-        if (active) setDeployStatus(null)
-      }
+        // Keep the last known state visible while a status read recovers.
+      } finally { pending = false }
     }
+    const activeUpdate = deployStatus?.locked || /^(update_fetch|update_started|update_candidate|update_dependencies|update_test_build|update_restarting)$/.test(deployStatus?.state ?? '')
+    const timer = window.setInterval(() => void readDeployStatus(), activeUpdate ? 3000 : 30000)
     void readDeployStatus()
-    const timer = window.setInterval(() => void readDeployStatus(), 5000)
-    return () => { active = false; window.clearInterval(timer) }
-  }, [signedIn])
+    window.addEventListener('focus', readDeployStatus)
+    document.addEventListener('visibilitychange', readDeployStatus)
+    return () => { active = false; window.clearInterval(timer); window.removeEventListener('focus', readDeployStatus); document.removeEventListener('visibilitychange', readDeployStatus) }
+  }, [signedIn, deployStatus?.locked, deployStatus?.state])
 
   function showError(error: unknown) {
     if (error instanceof ApiError && error.status === 401 && session) {
@@ -456,7 +525,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
     let active = true
     let pending = false
     async function readTasks() {
-      if (pending) return
+      if (pending || document.visibilityState !== 'visible') return
       pending = true
       const sequence=++taskReadSequence.current
       try {
@@ -470,8 +539,10 @@ function App({preference,onThemeChange}:AppearanceProps) {
       } finally { pending = false }
     }
     void readTasks()
-    const timer=window.setInterval(()=>void readTasks(),page==='tasks'?3000:30000)
-    return () => { active = false; window.clearInterval(timer) }
+    const timer=window.setInterval(()=>void readTasks(),page==='tasks'?15000:30000)
+    window.addEventListener('focus', readTasks)
+    document.addEventListener('visibilitychange', readTasks)
+    return () => { active = false; window.clearInterval(timer); window.removeEventListener('focus', readTasks); document.removeEventListener('visibilitychange', readTasks) }
   }, [signedIn, page])
 
   useEffect(() => {
@@ -487,8 +558,8 @@ function App({preference,onThemeChange}:AppearanceProps) {
           api<SystemLogs>('/api/v1/system-logs'),
         ])
         if (!active) return
-        setProjectInfo(project.status === 'fulfilled' ? project.value : null)
-        setSystemLogs(logs.status === 'fulfilled' ? logs.value : null)
+        if (project.status === 'fulfilled') setProjectInfo(project.value)
+        if (logs.status === 'fulfilled') setSystemLogs(logs.value)
       } finally { pending = false }
     }
     void refreshOverview()
@@ -531,7 +602,10 @@ function App({preference,onThemeChange}:AppearanceProps) {
         if(taskSequence>taskAppliedSequence.current){taskAppliedSequence.current=taskSequence;setDevelopmentTasks(result);setTaskReadError(false)}
       }
       else {
-        const value = await api<ProjectInfo>(refresh ? '/api/v1/project-info?refresh=true' : '/api/v1/project-info')
+        if (refresh && session) {
+          await api('/api/v1/project-info/refresh', {method:'POST'}, session.csrf_token)
+        }
+        const value = await api<ProjectInfo>('/api/v1/project-info')
         if (!still()) return
         setProjectInfo(value)
       }
@@ -838,6 +912,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
             <Button type="primary" onClick={() => openFeedbackDraft()}>新建需求</Button>
           </Space>}>
             <Typography.Paragraph type="secondary">一条反馈、一条交付链。点击详情查看提交 → 领取 → 开发 → 测试 → 合并 → 部署 → 验收的真实证据和任务执行状态。</Typography.Paragraph>
+            {records.some(row=>row.issue_state_stale)&&<Alert type="warning" showIcon message="Issue 状态同步异常" description="列表保留上次状态；后台恢复后会自动更新，不会把缺失状态判断为已关闭或已验收。" style={{marginBottom:12}}/>}
             <Space style={{marginBottom:12}}><Select value={feedbackFilter} onChange={setFeedbackFilter} options={[{value:'all',label:'全部需求'},{value:'draft',label:'草稿'},{value:'submitted',label:'已提交'}]}/></Space>
             <Table<Feedback> rowKey="id" size="small" dataSource={records.filter(row=>feedbackFilter==='all'||(feedbackFilter==='draft'?row.status==='draft':row.status!=='draft'))} loading={feedbackLoading}
               scroll={{ x: 1200 }} pagination={{ pageSize: 15, showSizeChanger: true }} columns={[
