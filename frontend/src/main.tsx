@@ -594,7 +594,6 @@ function App({preference,onThemeChange}:AppearanceProps) {
       else if (key === 'tasks') {
         taskSequence = ++taskReadSequence.current
         if (refresh && session && !(developmentTasks?.github_retry_at && developmentTasks.github_retry_at * 1000 > Date.now())) {
-          await api('/api/v1/development-tasks/active-refresh',{method:'POST'},session.csrf_token)
           await api('/api/v1/development-tasks/refresh', {method:'POST'}, session.csrf_token)
           if (!still() || taskSequence !== taskReadSequence.current) return
         }
