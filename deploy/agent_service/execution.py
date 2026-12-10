@@ -578,6 +578,86 @@ def request_repair(db, receipt, candidate):
         )
 
 
+_FAILURE_FILE = re.compile(r"tests/[A-Za-z0-9_./]{1,160}\.py\Z")
+_FAILURE_TEST = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,80}(?:::[A-Za-z_][A-Za-z0-9_]{0,80}){0,2}\Z")
+_FAILURE_CATEGORY = re.compile(r"[a-z-]{1,40}\Z")
+
+
+def _checked_failures(failures):
+    if not isinstance(failures, list) or not 1 <= len(failures) <= 12:
+        raise ServiceError(400, "invalid actions failure list")
+    cleaned = []
+    for item in failures:
+        if not isinstance(item, dict):
+            raise ServiceError(400, "invalid actions failure")
+        if set(item) == {"file", "test"}:
+            file_name, test_name = item["file"], item["test"]
+            if (not isinstance(file_name, str) or _FAILURE_FILE.fullmatch(file_name) is None
+                    or not isinstance(test_name, str) or _FAILURE_TEST.fullmatch(test_name) is None):
+                raise ServiceError(400, "invalid actions failure")
+            cleaned.append({"file": file_name, "test": test_name})
+            continue
+        if set(item) == {"category"} and isinstance(item["category"], str) and _FAILURE_CATEGORY.fullmatch(item["category"]):
+            cleaned.append({"category": item["category"]})
+            continue
+        raise ServiceError(400, "invalid actions failure")
+    return cleaned
+
+
+def repair_checked_failure(db, principal, job, run_id, pr, head, base, merge, tree, phase, failures):
+    """Reassign one checked head after a known exact-candidate exit code."""
+    job = bounded_integer(job, 2**63 - 1)
+    if not isinstance(run_id, str) or re.fullmatch(r"[1-9][0-9]{0,11}", run_id) is None:
+        raise ServiceError(400, "invalid actions run")
+    if type(pr) is not int or not 1 <= pr <= 1_000_000_000:
+        raise ServiceError(400, "invalid actions pull request")
+    if phase not in REPAIRABLE:
+        raise ServiceError(400, "unrepairable actions phase")
+    for name, value in (("head", head), ("base", base), ("merge", merge), ("tree", tree)):
+        if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{40}", value) is None:
+            raise ServiceError(400, "invalid actions " + name)
+    cleaned = _checked_failures(failures)
+    if any(item.get("category") not in (None, phase) for item in cleaned):
+        raise ServiceError(400, "actions failure category does not match the phase")
+    row = db.execute(
+        """SELECT e.task, e.state, e.session, c.head, c.delivered
+           FROM executions e JOIN execution_checks c ON c.execution=e.id
+           WHERE e.id=? AND e.project=? AND e.environment=?""",
+        (job, principal.project, principal.environment),
+    ).fetchone()
+    if row is None or row["head"] != head or row["state"] != "completed":
+        raise ServiceError(409, "actions failure does not match a checked execution")
+    existing = db.execute(
+        """SELECT id, state FROM executions WHERE project=? AND environment=? AND task=?
+           AND trigger IN (?, ?)""",
+        (principal.project, principal.environment, row["task"],
+         "repair-" + run_id, "stop-loss-" + run_id),
+    ).fetchone()
+    if row["delivered"]:
+        if existing is None:
+            return {"state": "already_delivered"}
+        return {"execution": existing["id"], "state": existing["state"]}
+    receipt = {
+        "state": "failure", "phase": phase, "project": principal.project,
+        "environment": principal.environment, "task": row["task"], "run_id": run_id,
+        "pr": pr, "head": head, "base": base, "merge": merge, "tree": tree,
+        "failures": cleaned,
+    }
+    # No MacCI candidate row exists for an Actions failure. The repair execution
+    # stays unbound, and the unique trigger ignores a repeated report.
+    request_repair(db, receipt, None)
+    created = existing or db.execute(
+        """SELECT id, state FROM executions WHERE project=? AND environment=? AND task=?
+           AND trigger IN (?, ?)""",
+        (principal.project, principal.environment, row["task"],
+         "repair-" + run_id, "stop-loss-" + run_id),
+    ).fetchone()
+    if created is None:
+        return {"state": "waiting"}
+    db.execute("UPDATE execution_checks SET delivered=1 WHERE execution=? AND head=?", (job, head))
+    return {"execution": created["id"], "state": created["state"]}
+
+
 def request_integration(db, principal, job, base):
     job = bounded_integer(job, 2**63 - 1)
     if not isinstance(base, str) or re.fullmatch(r"[0-9a-f]{40}", base) is None:

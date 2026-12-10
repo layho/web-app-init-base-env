@@ -529,6 +529,57 @@ def test_checked_worker_scopes_mac_ci_handoff_to_actual_committed_head(service, 
     assert call("execution/checked", token=app)["jobs"] == []
 
 
+def test_actions_exact_candidate_failure_reassigns_the_checked_head(service, tmp_path):
+    import subprocess
+
+    from deploy.agent_service.codex import Turn
+    from deploy.agent_service.executor import run_once
+    from deploy.agent_service.project import git, task_branch
+
+    call, provision, _, _, socket, _ = service
+    app = provision("repair", "preview", "example/repair")
+    call("resources", account="shared", concurrency=1)
+    call("resources", agent="codex", vendor="codex", account="shared", model=None, effort=None, enabled=True)
+    worker = call("execution/credential", agent="codex", enabled=True)["token"]
+    call("execution/grant", project="repair", environment="preview", agent="codex", enabled=True)
+    call("source", project="repair", source="issues", kind="github", location="example/repair",
+         scope="ready", environment="preview")
+    source = call("events", token=app, source="issues", external_id="9", event_id="opened",
+                  payload={"title": "Repair the failing candidate"})
+    call("execution/request", token=app, sequence=source["sequence"])
+    checkout = tmp_path / "repair" / "preview" / source["task"]
+    checkout.mkdir(parents=True)
+    git(checkout, "init", "-b", task_branch(source["task"]))
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "-c", "user.name=Test",
+                    "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
+                    "commit", "--allow-empty", "-m", "seed"], check=True)
+    session = "22222222-2222-2222-2222-222222222222"
+
+    def make_change(_binary, worktree, *_args, **options):
+        (worktree / "feature.txt").write_text("repair")
+        options["on_session"](session)
+        return Turn(session, "changed", {})
+
+    outcome = run_once(
+        socket, worker, workspace_root=tmp_path, home=tmp_path, binary=tmp_path, codex_home=tmp_path,
+        run_turn=make_change, check_command=[sys.executable, "-c",
+            "from pathlib import Path; assert Path('feature.txt').read_text() == 'repair'"],
+    )
+    head = git(checkout, "rev-parse", "HEAD")
+    fields = dict(id=outcome["execution"], run_id="348", pr=9, head=head, base="b" * 40,
+                  merge="c" * 40, tree="d" * 40, phase="pytest-failed",
+                  failures=[{"file": "tests/test_demo.py", "test": "test_one"}])
+    with pytest.raises(RequestError, match="unrepairable actions phase"):
+        call("execution/repair", token=app, **{**fields, "phase": "lint-failed"})
+    created = call("execution/repair", token=app, **fields)
+    assert created["state"] == "pending"
+    assert call("execution/repair", token=app, **fields) == created
+    assert call("execution/checked", token=app)["jobs"] == []
+    assignment = ipc(socket, "/v1/execution/claim", token=worker, data={})["assignment"]
+    assert assignment["id"] == created["execution"]
+    assert assignment["task"] == source["task"]
+
+
 def test_development_owner_handoff_is_persistent_and_requires_drain(service):
     call, provision, process, start, socket, _ = service
     binding = dict(project="scope", environment="preview")

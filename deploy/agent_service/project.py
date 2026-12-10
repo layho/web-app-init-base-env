@@ -66,6 +66,45 @@ def commit_tree(commit):
     return None
 
 
+_EXIT_CODE = re.compile(r"##\[error\]Process completed with exit code ([1-9][0-9]{0,2})\.")
+_PYTEST_NODE = re.compile(
+    r"FAILED (tests/[A-Za-z0-9_./]{1,140}\.py::"
+    r"[A-Za-z_][A-Za-z0-9_]{0,80}(?:::[A-Za-z_][A-Za-z0-9_]{0,80}){0,2})")
+_EXIT_PHASE = {"41": "pytest-failed", "42": "compile-failed", "43": "frontend-failed"}
+
+
+def actions_failure_report(log):
+    """Map one exact-candidate log to a repair phase.
+
+    Exit 41, 42 and 43 are the workflow's pytest, compileall and frontend
+    steps. Any other exit, or more than one exit line, is not a repair.
+    """
+    if not isinstance(log, str) or not log or len(log) > 300_000:
+        return None
+    codes = _EXIT_CODE.findall(log)
+    if len(codes) != 1:
+        return None
+    phase = _EXIT_PHASE.get(codes[0])
+    if phase is None:
+        return None
+    if phase != "pytest-failed":
+        return {"phase": phase, "failures": [{"category": phase}]}
+    seen = []
+    for node in _PYTEST_NODE.findall(log):
+        if node not in seen:
+            seen.append(node)
+        if len(seen) == 12:
+            break
+    failures = []
+    for node in seen:
+        file_name, separator, test_name = node.partition("::")
+        if separator and file_name and test_name:
+            failures.append({"file": file_name, "test": test_name})
+    if not failures:
+        failures = [{"category": "pytest-failed"}]
+    return {"phase": phase, "failures": failures}
+
+
 def actions_receipt(statuses, head):
     """Newest exact-candidate receipt for this head, or None when it is not final."""
     if not isinstance(statuses, list) or not valid_sha(head):
@@ -328,6 +367,42 @@ class Forge:
             raise ProjectError("forge response exceeds the limit")
         return json.loads(raw) if raw else None
 
+    def _gitea_text(self, path):
+        """Read one Gitea text body and keep its tail. Logs are not JSON."""
+        if self.forge_provider != "gitea" or not isinstance(path, str) or path.startswith("/"):
+            raise ProjectError("unsupported forge log")
+        token = (os.getenv("APP_FORGE_TOKEN", "").strip()
+                 or os.getenv("APP_GITHUB_TOKEN", "").strip()
+                 or os.getenv("APP_GITHUB_PR_TOKEN", "").strip())
+        if not token:
+            token_path = os.getenv("APP_FORGE_TOKEN_FILE", "").strip()
+            if token_path:
+                try:
+                    token = Path(token_path).read_text(encoding="ascii").strip()
+                except OSError:
+                    token = ""
+        if not token:
+            raise ProjectError("forge token is not configured")
+        request = Request(self.api_origin + "/" + path, method="GET",
+                          headers={"Authorization": "token " + token,
+                                   "User-Agent": "base-agent-project"})
+        opener = build_opener(ProxyHandler({}), _NoRedirect())
+        try:
+            with opener.open(request, timeout=20) as reply:
+                kept = b""
+                total = 0
+                while True:
+                    block = reply.read(65536)
+                    if not block:
+                        break
+                    total += len(block)
+                    if total > 8 * 1024 * 1024:
+                        raise ProjectError("forge log exceeds the limit")
+                    kept = (kept + block)[-262144:]
+        except HTTPError as error:
+            raise ProjectError(f"forge rejected request: {error.code}") from None
+        return kept.decode("utf-8", "replace")
+
     def pull(self, number):
         return self.api(f"repos/{self.repo}/pulls/{number}")
 
@@ -468,6 +543,50 @@ class Forge:
             return None
         return {"pr": pr["number"], "head": head, "base": base,
                 "merge": receipt["merge"], "tree": receipt["tree"]}
+
+    def actions_failure(self, run):
+        """Read the failed exact-candidate log. Unknown exits return None."""
+        if (self.forge_provider != "gitea" or not isinstance(run, str)
+                or re.fullmatch(r"[1-9][0-9]{0,11}", run) is None):
+            return None
+        try:
+            body = self.api(f"repos/{self.repo}/actions/runs/{run}/jobs")
+        except ProjectError:
+            return None
+        jobs = body.get("jobs") if isinstance(body, dict) else None
+        if not isinstance(jobs, list):
+            return None
+        exact = [job for job in jobs
+                 if isinstance(job, dict) and job.get("name") == "exact-candidate"
+                 and job.get("conclusion") == "failure" and type(job.get("id")) is int
+                 and 0 < job["id"] <= 10**12]
+        if len(exact) != 1:
+            return None
+        try:
+            log = self._gitea_text(f"repos/{self.repo}/actions/jobs/{exact[0]['id']}/logs")
+        except ProjectError:
+            return None
+        return actions_failure_report(log)
+
+    def repairable_failure(self, pr, base):
+        """A current-base exact-candidate failure whose phase is known."""
+        if self.forge_provider != "gitea" or not valid_sha(base) or type(pr.get("number")) is not int:
+            return None
+        head = (pr.get("head") or {}).get("sha")
+        if not valid_sha(head):
+            return None
+        try:
+            statuses = self.api(f"repos/{self.repo}/commits/{head}/statuses")
+        except ProjectError:
+            return None
+        receipt = actions_receipt(statuses, head)
+        if receipt is None or receipt["state"] != "failure" or receipt["base"] != base:
+            return None
+        report = self.actions_failure(receipt["run"])
+        if report is None:
+            return None
+        return {"run_id": receipt["run"], "pr": pr["number"], "head": head, "base": base,
+                "merge": receipt["merge"], "tree": receipt["tree"], **report}
 
     def preview_outcome(self, pr, head):
         """Classify a Preview tip that is not an ancestor of the checked head.
@@ -759,6 +878,13 @@ class Project:
             pr = self.forge.ready(pr, branch, head)
         candidate = self.forge.candidate(pr)
         if candidate is None or candidate["base"] != base:
+            # A failed exact-candidate receipt is not delivery. Reassign only
+            # when the log names exit 41, 42 or 43. Leave every other failure
+            # on this check so the next tick can read the log again.
+            if candidate is None and getattr(self.forge, "forge_provider", "") == "gitea":
+                failed = self.forge.repairable_failure(pr, base)
+                if failed is not None:
+                    self.call("execution/repair", {"id": job["id"], **failed})
             return None
         # Gitea leaves merge_commit_sha empty. The receipt already names the
         # deterministic merge, but Preview has not absorbed it. Recording the
