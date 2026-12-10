@@ -119,7 +119,7 @@ def _known_quota_reset(db, account, now):
 PREFERRED_AGENT_GRACE = 60
 QUOTA_OBSERVATION_TTL = 600
 OPERATOR_STOPS = {"operator_paused", "operator_cancelled"}
-RECOVERY_REASONS = {"provider_quota", "executor_interrupted", "local_regression"}
+RECOVERY_REASONS = {"provider_quota", "executor_interrupted", "local_regression", "no_commit"}
 REPAIRABLE = {"pytest-failed", "compile-failed", "frontend-failed"}
 
 SCHEDULING_FIELDS = {
@@ -783,7 +783,7 @@ def requeue(db, row, reason):
             state = "failed"
     scheduling = policy(db)
     preferred = None
-    if state == "pending" and reason == "executor_interrupted" and scheduling["auto_recover"]:
+    if state == "pending" and reason in {"executor_interrupted", "no_commit"} and scheduling["auto_recover"]:
         # Try the original session before any other agent is allowed to take over.
         preferred = row["agent"]
     elif state == "pending" and reason == "provider_quota" and not scheduling["quota_skip"]:
@@ -797,7 +797,7 @@ def requeue(db, row, reason):
 
 
 def defer(db, principal, job, generation, token, reason):
-    if reason not in ("provider_quota", "executor_interrupted", "local_regression"):
+    if reason not in ("provider_quota", "executor_interrupted", "local_regression", "no_commit"):
         raise ServiceError(400, "invalid deferral reason")
     row = active(db, principal, job, generation, token)
     if reason == "provider_quota":
@@ -1142,7 +1142,57 @@ def checked(db, principal, job, generation, token, head):
         record(db, job, "local_checks_passed")
     if db.execute("SELECT head FROM execution_checks WHERE execution=?", (job,)).fetchone()["head"] != head:
         raise ServiceError(409, "execution already checked a different Git HEAD")
+    db.execute("UPDATE executions SET reason=NULL WHERE id=? AND reason='no_commit'", (job,))
     return {"head": head}
+
+
+def event_has_documents(document):
+    """True when the source event names file bytes. Document text stays out of this flag."""
+    try:
+        item = json.loads(document) if isinstance(document, str) else None
+    except (TypeError, ValueError):
+        return False
+    payload = item.get("payload") if isinstance(item, dict) else None
+    documents = payload.get("documents") if isinstance(payload, dict) else None
+    if not isinstance(documents, list):
+        return False
+    return any(
+        isinstance(entry, dict) and isinstance(entry.get("sha256"), str)
+        and re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]) is not None
+        for entry in documents
+    )
+
+
+def reopen_uncommitted(db, principal, job):
+    """Return one completed document task to pending when it produced no candidate.
+
+    The project bridge calls this only after the task branch is still the cloned
+    Preview commit. A recorded candidate or a delivered check is left alone.
+    Repeated empty attempts use the existing interruption cap, then fail closed.
+    """
+    job = bounded_integer(job, 2**63 - 1)
+    row = db.execute(
+        """SELECT e.id, e.state, e.task, e.agent, c.delivered, event.document AS document
+           FROM executions e
+           JOIN events event ON event.sequence=e.source_sequence
+           LEFT JOIN execution_checks c ON c.execution=e.id
+           WHERE e.id=? AND e.project=? AND e.environment=? AND e.trigger='development'""",
+        (job, principal.project, principal.environment),
+    ).fetchone()
+    if row is None or row["state"] != "completed" or row["delivered"]:
+        return {"state": "unchanged"}
+    if not event_has_documents(row["document"]):
+        return {"state": "unchanged"}
+    candidate = db.execute(
+        """SELECT 1 FROM macci_candidates
+           WHERE project=? AND environment=? AND task=? AND current=1""",
+        (principal.project, principal.environment, row["task"]),
+    ).fetchone()
+    if candidate is not None:
+        return {"state": "unchanged"}
+    state = requeue(db, row, "no_commit")
+    db.execute("DELETE FROM execution_checks WHERE execution=?", (job,))
+    return {"state": state}
 
 
 def pending_checks(db, principal):
@@ -1180,6 +1230,8 @@ def pending_checks(db, principal):
         job = {"id": row["id"], "task": row["task"], "checked_head": row["checked_head"]}
         if title is not None:
             job["title"] = title
+        if event_has_documents(row["event_document"]):
+            job["documents"] = True
         jobs.append(job)
     return {"jobs": jobs}
 
@@ -1237,6 +1289,7 @@ def activity(db, principal):
         raw = item.pop("quota_windows_json")
         item["quota_windows"] = json.loads(raw) if raw else []
         document = item.pop("event_document", None)
+        item["documents"] = event_has_documents(document)
         if document is not None:
             item["title"] = _task_title(document)
         checkpoint = db.execute("SELECT checkpoint FROM session_index WHERE execution = ?",

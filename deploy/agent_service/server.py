@@ -65,6 +65,7 @@ HOST_ROUTES = {
     ("POST", "/v1/execution/integrate"): ("application", execution.request_integration, ("id", "base")),
     ("POST", "/v1/execution/repair"): ("application", execution.repair_checked_failure,
                                        ("id", "run_id", "pr", "head", "base", "merge", "tree", "phase", "failures")),
+    ("POST", "/v1/execution/reopen-uncommitted"): ("application", execution.reopen_uncommitted, ("id",)),
     ("POST", "/v1/execution/defer"): ("executor", execution.defer, ("id", "generation", "lease", "reason")),
     ("POST", "/v1/execution/stop"): ("executor", execution.stop, ("id", "generation", "lease")),
     ("POST", "/v1/execution/control"): ("application", execution.control, ("id", "action")),

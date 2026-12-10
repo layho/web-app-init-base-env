@@ -16,6 +16,8 @@ def test_blocked_task_does_not_starve_next_checked_task():
     delivered = []
 
     def call(endpoint, data=None):
+        if endpoint == "execution/activity":
+            return {"executions": []}
         if endpoint == "execution/checked":
             return {"jobs": jobs}
         if endpoint == "execution/delivered":

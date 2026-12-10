@@ -29,8 +29,8 @@ from .sessions import (
 from .github import read_token
 from .grok import invoke as invoke_grok
 from .project import (
-    ProjectError, ancestor, integration_ref, task_branch, task_document_directory,
-    verify_task_documents,
+    ProjectError, ancestor, clone_base_from_reflog, integration_ref, task_branch,
+    task_document_directory, verify_task_documents,
 )
 from .store import identifier
 
@@ -247,6 +247,12 @@ def task_prompt(assignment, integration=None, *, documents_directory=None):
     )
     if assignment.get("recovered_from"):
         instruction += "Continue the interrupted assignment. Inspect and keep relevant changes in the existing checkout.\n"
+        if assignment.get("recovered_from") == "no_commit":
+            instruction += (
+                "The previous attempt left this branch at the cloned Preview commit. "
+                "Write the required source files in the worktree. Do not commit or update the Git index. "
+                "The executor commits the worktree and runs the local checks.\n"
+            )
     if integration is not None:
         instruction += (
             "Current Preview was joined into this branch because it changed after development. "
@@ -312,7 +318,7 @@ def integration_context(checkout, repair, command, home, guard_fd):
     return context
 
 
-def check_and_commit(checkout, task, command, home, cancelled, guard_fd=None):
+def check_and_commit(checkout, task, command, home, cancelled, guard_fd=None, *, delivered_documents=False):
     env = {"PATH": ENV_PATH, "HOME": str(home), "GIT_TERMINAL_PROMPT": "0"}
     inherited = (guard_fd,) if guard_fd is not None else ()
 
@@ -331,6 +337,13 @@ def check_and_commit(checkout, task, command, home, cancelled, guard_fd=None):
         git("-c", "user.name=Agent Service", "-c", "user.email=agent@localhost",
             "-c", "commit.gpgsign=false", "commit", "-m", "Implement development task " + task)
     head = git("rev-parse", "HEAD")
+    branch = task_branch(task)
+    try:
+        base = clone_base_from_reflog(git("reflog", "show", "--format=%H", "refs/heads/" + branch))
+    except subprocess.CalledProcessError:
+        base = None
+    if delivered_documents and base is not None and head == base:
+        raise TurnError("development documents produced no commit", category="no_commit")
     subprocess.run(command, check=True, timeout=600, cwd=checkout, env=env, pass_fds=inherited)
     if cancelled.is_set() or git("rev-parse", "HEAD") != head or git("status", "--porcelain"):
         raise TurnError("local test evidence no longer matches the checked branch")
@@ -494,7 +507,9 @@ def execute_job(call, job, workspace_root, binary, home, vendor, provider_home, 
             raise TurnError("completed turn could not be fenced", turn.session)
         if check_command:
             try:
-                checked_head = check_and_commit(checkout, job["task"], check_command, home, lost, guard_fd)
+                checked_head = check_and_commit(
+                    checkout, job["task"], check_command, home, lost, guard_fd,
+                    delivered_documents=document_dir is not None)
             except subprocess.CalledProcessError as error:
                 if integration is None:
                     raise

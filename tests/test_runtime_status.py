@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 import pytest
 
 from deploy.agent_service.github import publish_runtime_status, watch
-from deploy.agent_service.project import Project, ProjectError, _handoff_code
+from deploy.agent_service.project import Project, ProjectError, _handoff_code, publish_project_activity
 
 
 def _allow(path):
@@ -351,3 +351,43 @@ def test_poll_failure_is_recorded_on_that_repository_only(tmp_path, monkeypatch)
     status = json.loads(text)
     assert status["repositories"]["example/a"]["state"] == "polled"
     assert status["repositories"]["example/b"] == {"state": "retrying", "error": "RuntimeError"}
+
+
+def test_execution_status_keeps_the_checked_head_and_drops_progress(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_RUNTIME_STATUS_DIR", str(tmp_path))
+    _allow(tmp_path)
+    head = "ab" * 20
+
+    class Bridge:
+        repo = "layho/web-app-init-base-env"
+
+        def call(self, endpoint, payload=None):
+            if endpoint == "execution/feedback":
+                return {"feedback": []}
+            return {"executions": [{
+                "id": 103,
+                "task": "10a00d00b0fc4ae6bb0ffccb7592610e",
+                "state": "completed",
+                "reason": None,
+                "title": "architecture",
+                "checked_head": head,
+                "delivered": 0,
+                "documents": True,
+                "timeline": [
+                    {"stage": "claimed", "timestamp": 1},
+                    {"stage": "local_checks_passed", "timestamp": 2},
+                    {"stage": "Not A Stage", "timestamp": 3},
+                ],
+                "progress": "SECRET-PROGRESS",
+                "progress_summary": "SECRET-PAGE-TEXT",
+            }]}
+
+    publish_project_activity(Bridge())
+    text = (tmp_path / "project.json").read_text(encoding="ascii")
+    assert "SECRET-PROGRESS" not in text
+    assert "SECRET-PAGE-TEXT" not in text
+    row = json.loads(text)["repositories"]["layho/web-app-init-base-env"]["executions"][0]
+    assert row["checked_head"] == head
+    assert row["delivered"] is False
+    assert row["documents"] is True
+    assert row["timeline"] == ["claimed", "local_checks_passed"]
