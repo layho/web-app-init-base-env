@@ -119,8 +119,27 @@ def _known_quota_reset(db, account, now):
 PREFERRED_AGENT_GRACE = 60
 QUOTA_OBSERVATION_TTL = 600
 OPERATOR_STOPS = {"operator_paused", "operator_cancelled"}
-RECOVERY_REASONS = {"provider_quota", "executor_interrupted", "local_regression", "no_commit"}
+RECOVERY_REASONS = {"provider_quota", "executor_interrupted", "local_regression", "no_commit", "no_evidence"}
+DEFERRAL_REASONS = frozenset({
+    "provider_quota", "executor_interrupted", "local_regression", "no_commit", "no_evidence",
+})
 REPAIRABLE = {"pytest-failed", "compile-failed", "frontend-failed"}
+
+
+def valid_no_change_reason(value):
+    """A legal no-change note. Control characters are rejected; the text is not a commit."""
+    if not isinstance(value, str) or not 8 <= len(value) <= 500:
+        return False
+    return all(32 <= ord(char) != 127 for char in value)
+
+
+def _matching_fence(stored, principal, generation, token):
+    """Same agent, generation and lease. An older generation never matches."""
+    if stored is None or stored["agent"] != principal.agent or stored["generation"] != generation:
+        return False
+    if not isinstance(token, str) or TOKEN.fullmatch(token) is None or not stored["lease"]:
+        return False
+    return secrets.compare_digest(stored["lease"], digest(token))
 
 SCHEDULING_FIELDS = {
     "parallel_enabled", "max_parallel", "quota_skip",
@@ -783,13 +802,15 @@ def requeue(db, row, reason):
             state = "failed"
     scheduling = policy(db)
     preferred = None
-    if state == "pending" and reason in {"executor_interrupted", "no_commit"} and scheduling["auto_recover"]:
+    if state == "pending" and reason in {"executor_interrupted", "no_commit", "no_evidence"} and scheduling["auto_recover"]:
         # Try the original session before any other agent is allowed to take over.
         preferred = row["agent"]
     elif state == "pending" and reason == "provider_quota" and not scheduling["quota_skip"]:
         preferred = row["agent"]
+    # Keep the lease hash. Claim replaces it. A lost defer reply can be retried
+    # with the same fence and must not be counted as a second attempt.
     db.execute(
-        """UPDATE executions SET state=?, lease=NULL, expires=NULL, preferred_agent=?, reason=?
+        """UPDATE executions SET state=?, expires=NULL, preferred_agent=?, reason=?
            WHERE id=?""", (state, preferred, reason, row["id"]),
     )
     record(db, row["id"], reason)
@@ -797,8 +818,16 @@ def requeue(db, row, reason):
 
 
 def defer(db, principal, job, generation, token, reason):
-    if reason not in ("provider_quota", "executor_interrupted", "local_regression", "no_commit"):
+    if reason not in DEFERRAL_REASONS:
         raise ServiceError(400, "invalid deferral reason")
+    job = bounded_integer(job, 2**63 - 1)
+    generation = bounded_integer(generation, 2**63 - 1)
+    stored = db.execute(
+        "SELECT agent, generation, lease, state, reason FROM executions WHERE id=?", (job,),
+    ).fetchone()
+    if (_matching_fence(stored, principal, generation, token)
+            and stored["state"] in {"pending", "failed"} and stored["reason"] == reason):
+        return {"state": stored["state"]}
     row = active(db, principal, job, generation, token)
     if reason == "provider_quota":
         now = int(time.time())
@@ -1108,9 +1137,7 @@ def finish(db, principal, job, generation, token, outcome):
     if outcome not in ("completed", "failed"):
         raise ServiceError(400, "invalid execution outcome")
     stored = db.execute("SELECT agent, generation, lease, state FROM executions WHERE id=?", (job,)).fetchone()
-    if (stored and stored["agent"] == principal.agent and stored["generation"] == generation and stored["state"] == outcome
-            and isinstance(token, str) and TOKEN.fullmatch(token) and stored["lease"]
-            and secrets.compare_digest(stored["lease"], digest(token))):
+    if _matching_fence(stored, principal, generation, token) and stored["state"] == outcome:
         return {"state": outcome}
     active(db, principal, job, generation, token)
     db.execute("UPDATE executions SET state=?, expires=NULL WHERE id=?", (outcome, job))
@@ -1142,8 +1169,32 @@ def checked(db, principal, job, generation, token, head):
         record(db, job, "local_checks_passed")
     if db.execute("SELECT head FROM execution_checks WHERE execution=?", (job,)).fetchone()["head"] != head:
         raise ServiceError(409, "execution already checked a different Git HEAD")
-    db.execute("UPDATE executions SET reason=NULL WHERE id=? AND reason='no_commit'", (job,))
+    db.execute(
+        "UPDATE executions SET reason=NULL WHERE id=? AND reason IN ('no_commit', 'no_evidence')", (job,),
+    )
     return {"head": head}
+
+
+def accept_no_change(db, principal, job, generation, token, reason):
+    """Record a proven no-code-change. It is complete and is not a delivery candidate."""
+    if not valid_no_change_reason(reason):
+        raise ServiceError(400, "invalid no-change reason")
+    job = bounded_integer(job, 2**63 - 1)
+    generation = bounded_integer(generation, 2**63 - 1)
+    stored = db.execute(
+        "SELECT agent, generation, lease, state, reason FROM executions WHERE id=?", (job,),
+    ).fetchone()
+    if (_matching_fence(stored, principal, generation, token) and stored["state"] == "completed"
+            and stored["reason"] == "no_change"):
+        return {"state": "completed"}
+    active(db, principal, job, generation, token)
+    if db.execute("SELECT 1 FROM execution_checks WHERE execution=?", (job,)).fetchone() is not None:
+        raise ServiceError(409, "execution already has a checked commit")
+    db.execute(
+        "UPDATE executions SET state='completed', expires=NULL, reason='no_change' WHERE id=?", (job,),
+    )
+    record(db, job, "no_change")
+    return {"state": "completed"}
 
 
 def event_has_documents(document):
@@ -1164,24 +1215,23 @@ def event_has_documents(document):
 
 
 def reopen_uncommitted(db, principal, job):
-    """Return one completed document task to pending when it produced no candidate.
+    """Return one completed development task to pending when it has no delivery.
 
-    The project bridge calls this only after the task branch is still the cloned
-    Preview commit. A recorded candidate or a delivered check is left alone.
-    Repeated empty attempts use the existing interruption cap, then fail closed.
+    The project bridge calls this when the checkout is missing, the baseline
+    cannot be proved, or HEAD is still that baseline. A current candidate, a
+    delivered check, or a recorded no-change stays unchanged. Repeated empty
+    attempts use the existing interruption cap, then fail closed.
     """
     job = bounded_integer(job, 2**63 - 1)
     row = db.execute(
-        """SELECT e.id, e.state, e.task, e.agent, c.delivered, event.document AS document
+        """SELECT e.id, e.state, e.task, e.agent, e.reason, c.delivered, event.document AS document
            FROM executions e
            JOIN events event ON event.sequence=e.source_sequence
            LEFT JOIN execution_checks c ON c.execution=e.id
            WHERE e.id=? AND e.project=? AND e.environment=? AND e.trigger='development'""",
         (job, principal.project, principal.environment),
     ).fetchone()
-    if row is None or row["state"] != "completed" or row["delivered"]:
-        return {"state": "unchanged"}
-    if not event_has_documents(row["document"]):
+    if row is None or row["state"] != "completed" or row["delivered"] or row["reason"] == "no_change":
         return {"state": "unchanged"}
     candidate = db.execute(
         """SELECT 1 FROM macci_candidates

@@ -76,6 +76,7 @@ HOST_ROUTES = {
     ("GET", "/v1/grants"): ("application", execution.granted_agents, ()),
     ("GET", "/v1/execution/checked"): ("application", execution.pending_checks, ()),
     ("POST", "/v1/execution/checked"): ("executor", execution.checked, ("id", "generation", "lease", "head")),
+    ("POST", "/v1/execution/no-change"): ("executor", execution.accept_no_change, ("id", "generation", "lease", "reason")),
     ("POST", "/v1/execution/delivered"): ("application", macci.submit_checked_candidate, ("id", "candidate")),
     ("POST", "/v1/execution/finish"): ("executor", execution.finish, ("id", "generation", "lease", "outcome")),
     ("POST", "/v1/macci/credential"): ("controller", macci.install_credential, ("project", "environment", "enabled")),

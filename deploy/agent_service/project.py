@@ -259,6 +259,46 @@ def commit_matches_clone_base(checkout, branch, head):
     return current == head and clone_base_from_reflog(text) == head
 
 
+def pin_baseline(checkout):
+    """Record the clone base. Never invent it from the current HEAD.
+
+    An existing ref is kept. Otherwise only the oldest branch reflog entry is
+    trusted. A missing reflog leaves the ref absent so the caller fails closed.
+    """
+    try:
+        existing = git(checkout, "rev-parse", "--verify", "--quiet", "refs/agent/baseline")
+    except (OSError, subprocess.CalledProcessError):
+        existing = ""
+    if valid_sha(existing):
+        return existing
+    try:
+        branch = git(checkout, "branch", "--show-current")
+        if _TASK_BRANCH.fullmatch(branch or "") is None:
+            return None
+        text = git(checkout, "reflog", "show", "--format=%H", "refs/heads/" + branch)
+        base = clone_base_from_reflog(text)
+        if not valid_sha(base):
+            return None
+        git(checkout, "update-ref", "refs/agent/baseline", base)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return base
+
+
+def development_is_unproven(checkout, task):
+    """True when this worktree has no commit past a trusted baseline."""
+    try:
+        if (not checkout.is_dir() or checkout.is_symlink() or checkout.resolve() != checkout
+                or git(checkout, "branch", "--show-current") != task_branch(task)):
+            return True
+        baseline = pin_baseline(checkout)
+        if not valid_sha(baseline):
+            return True
+        return git(checkout, "rev-parse", "HEAD") == baseline
+    except (OSError, subprocess.CalledProcessError, ServiceError):
+        return True
+
+
 def git(path, *args):
     from app.github_budget import github_environment, github_proxy_url
 
@@ -804,12 +844,15 @@ class Project:
         if checkout.exists():
             if git(checkout, "branch", "--show-current") != task_branch(task):
                 raise ProjectError("existing workspace belongs to another branch")
+            pin_baseline(checkout)
             return checkout
         with TemporaryDirectory(dir=self.root, prefix=".clone-") as staging:
             target = Path(staging) / "checkout"
             git(staging, *self.credential_args(), "clone", "--single-branch",
                 "--branch", "preview", "--", self.forge.remote, str(target))
             git(target, "switch", "-c", task_branch(task))
+            # HEAD here is the cloned Preview commit. Do not derive it later from a moved branch.
+            git(target, "update-ref", "refs/agent/baseline", "HEAD")
             # The executor gets a local branch. Only the project bridge pushes.
             git(target, "remote", "remove", "origin")
             target.rename(checkout)
@@ -873,7 +916,11 @@ class Project:
         self.call("execution/integrate", {"id": job["id"], "base": base})
 
     def _reopen_empty_documents(self):
-        """Requeue a completed document task whose branch never moved past Preview."""
+        """Requeue a completed development task that cannot prove a local result.
+
+        A real commit past the baseline is left in place for publish. A recorded
+        no-change, a delivered check, and a current candidate stay unchanged.
+        """
         payload = self.call("execution/activity")
         rows = payload.get("executions") if isinstance(payload, dict) else None
         if not isinstance(rows, list):
@@ -881,8 +928,7 @@ class Project:
         for item in rows:
             if not isinstance(item, dict):
                 continue
-            if (item.get("state") != "completed" or item.get("delivered")
-                    or item.get("documents") is not True):
+            if item.get("state") != "completed" or item.get("delivered") or item.get("reason") == "no_change":
                 continue
             execution = item.get("id")
             if type(execution) is not int:
@@ -892,16 +938,20 @@ class Project:
             except ServiceError:
                 continue
             checkout = self.root / task
+            if checkout.is_symlink() or (checkout.exists() and checkout.resolve() != checkout):
+                continue
+            if not checkout.is_dir():
+                self.call("execution/reopen-uncommitted", {"id": execution})
+                continue
             try:
-                if not checkout.is_dir() or checkout.resolve() != checkout:
-                    continue
                 head = git(checkout, "rev-parse", "HEAD")
             except (OSError, subprocess.CalledProcessError):
+                self.call("execution/reopen-uncommitted", {"id": execution})
                 continue
             recorded = item.get("checked_head")
-            if isinstance(recorded, str) and recorded != head:
+            if isinstance(recorded, str) and valid_sha(recorded) and recorded != head:
                 continue
-            if commit_matches_clone_base(checkout, task_branch(task), head):
+            if development_is_unproven(checkout, task):
                 self.call("execution/reopen-uncommitted", {"id": execution})
 
     def publish(self, job):
@@ -909,13 +959,15 @@ class Project:
         branch = task_branch(task)
         checkout = self.root / task
         head = job["checked_head"]
-        if not valid_sha(head) or checkout.resolve() != checkout:
+        if not valid_sha(head) or (checkout.exists() and checkout.resolve() != checkout):
             raise ProjectError("missing exact local check")
-        if job.get("documents") is True and commit_matches_clone_base(checkout, branch, head):
-            # Checking the cloned Preview commit does not deliver the documents.
-            reopened = self.call("execution/reopen-uncommitted", {"id": job["id"]})
-            if isinstance(reopened, dict) and reopened.get("state") in {"pending", "failed"}:
-                return None
+        # An empty or unbaselined worktree is not a delivery, for every development task.
+        # A missing directory is handled by the recovery scan; an already-pushed head can
+        # still bind the remote branch when this bridge no longer has the checkout.
+        if checkout.is_dir() and not checkout.is_symlink() and development_is_unproven(checkout, task):
+            if type(job.get("id")) is int:
+                self.call("execution/reopen-uncommitted", {"id": job["id"]})
+            return None
         pr = self.forge.find(branch)
         if pr is None:
             # An owner PR already carries this checked commit. Bind that PR

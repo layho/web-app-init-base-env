@@ -109,6 +109,10 @@ def _checkout(project, task):
     git(checkout, "init", "-b", "agent/" + task)
     subprocess.run(["/usr/bin/git", "-C", str(checkout), "-c", "user.name=Test",
                     "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
+                    "commit", "--allow-empty", "-m", "base"], check=True)
+    git(checkout, "update-ref", "refs/agent/baseline", "HEAD")
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "-c", "user.name=Test",
+                    "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
                     "commit", "--allow-empty", "-m", "head"], check=True)
     return git(checkout, "rev-parse", "HEAD")
 
@@ -211,6 +215,7 @@ def test_gitea_receipt_waits_until_preview_absorbs_the_merge(tmp_path, monkeypat
                     "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
                     "commit", "--allow-empty", "-m", "base"], check=True)
     forge.base = git(checkout, "rev-parse", "HEAD")
+    git(checkout, "update-ref", "refs/agent/baseline", forge.base)
     subprocess.run(["/usr/bin/git", "-C", str(checkout), "-c", "user.name=Test",
                     "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
                     "commit", "--allow-empty", "-m", "head"], check=True)
@@ -312,6 +317,7 @@ def test_current_base_failure_is_reassigned_and_an_unknown_exit_is_not(tmp_path,
                     "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
                     "commit", "--allow-empty", "-m", "base"], check=True)
     forge.base = git(checkout, "rev-parse", "HEAD")
+    git(checkout, "update-ref", "refs/agent/baseline", forge.base)
     subprocess.run(["/usr/bin/git", "-C", str(checkout), "-c", "user.name=Test",
                     "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
                     "commit", "--allow-empty", "-m", "head"], check=True)

@@ -1306,6 +1306,7 @@ def test_publish_adopts_existing_pr_without_opening_another(tmp_path):
                     "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
                     "commit", "--allow-empty", "-m", "base"], check=True)
     forge.base = git(checkout, "rev-parse", "HEAD")
+    git(checkout, "update-ref", "refs/agent/baseline", forge.base)
     subprocess.run(["/usr/bin/git", "-C", str(checkout), "-c", "user.name=Test",
                     "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
                     "commit", "--allow-empty", "-m", "head"], check=True)
