@@ -367,6 +367,57 @@ def test_candidate_update_details_never_reuses_unrelated_pr(monkeypatch):
     assert main.candidate_update_details(sha) == {}
 
 
+def test_gitea_update_record_uses_tested_merge_of_an_open_delivery(monkeypatch):
+    from app import main, pr_tracking, release_acceptance
+    sha, other = "a" * 40, "b" * 40
+    monkeypatch.setenv("APP_BASE_PREVIEW", "1")
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setattr(pr_tracking, "snapshot", lambda: {})
+    monkeypatch.setattr(pr_tracking, "active_snapshot", lambda data: {"prs": [
+        {"number": 183, "merge_state": "open", "merge_sha": None, "delivered_preview": True,
+         "title": "receipt judgment", "test": {"state": "success", "tested_merge": sha}},
+        {"number": 170, "merge_state": "open", "delivered_preview": False,
+         "title": "not this running sha", "test": {"state": "success", "tested_merge": other}},
+    ]})
+    monkeypatch.setattr(release_acceptance, "enabled", lambda: True)
+    calls = []
+
+    def api(path):
+        calls.append(path)
+        assert path == "/pulls/183"
+        return {"number": 183, "title": "receipt judgment", "body": "exact actions merge",
+                "merge_commit_sha": None, "merged_at": None, "base": {"ref": "preview"}}
+
+    monkeypatch.setattr(release_acceptance, "api", api)
+    result = main.candidate_update_details(sha)
+    assert calls == ["/pulls/183"]
+    assert result[sha]["number"] == 183
+    assert result[sha]["body"] == "exact actions merge"
+    assert result[sha]["url"] == "http://127.0.0.1:3000/layho/web-app-init-base-env/pulls/183"
+    assert other not in result
+    assert "merge_commit_sha" not in str(calls)
+
+
+def test_gitea_acceptance_readiness_requires_the_actions_receipt(monkeypatch):
+    running = "d" * 40
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setattr(acceptance, "enabled", lambda: True)
+    monkeypatch.setattr(acceptance, "ref", lambda name: running)
+    deployments = [{"code": "update_ok", "sha": running}]
+
+    def missing(_sha):
+        raise acceptance.AcceptanceError("当前候选尚无有效 Gitea Actions 精确候选成功回执")
+
+    monkeypatch.setattr(acceptance, "test_evidence", missing)
+    blocked = acceptance.acceptance_readiness(running, "0.8.8", "0.8.8", deployments)
+    assert blocked["ready"] is False
+    assert "Gitea Actions" in blocked["reason"]
+    monkeypatch.setattr(acceptance, "test_evidence", lambda sha: {"tested_merge": sha})
+    assert acceptance.acceptance_readiness(running, "0.8.8", "0.8.8", deployments)["ready"] is True
+
+
 def test_missing_candidate_metadata_does_not_block_acceptance_page(github, monkeypatch):
     from fastapi import Response
     from app import main
@@ -829,6 +880,28 @@ def test_gitea_receipt_rejects_foreign_creator_tree_mismatch_and_macci_only(monk
         acceptance.test_evidence(merge)
     newer_failure = {**good, "status": "failure", "created_at": "2026-12-07T09:00:00Z"}
     _gitea_receipt(monkeypatch, [good, newer_failure], commits)
+    with pytest.raises(acceptance.AcceptanceError, match="精确候选成功回执"):
+        acceptance.test_evidence(merge)
+
+
+def test_gitea_receipt_prefers_numeric_status_id_over_clock(monkeypatch):
+    head, base, merge, tree = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+    description = (
+        f"run=57 job=exact-candidate head={head} base={base} merge={merge} tree={tree}")
+    good = {"context": acceptance.ACTIONS_CONTEXT, "status": "success",
+            "description": description, "creator": None,
+            "created_at": "2026-12-07T08:27:35Z"}
+    commits = {merge: {"sha": merge, "parents": [{"sha": base}, {"sha": head}],
+                       "tree": {"sha": tree}}}
+    higher_id = {**good, "id": 9, "created_at": "2026-12-07T07:00:00Z"}
+    lower_id = {**good, "id": 2, "status": "failure", "created_at": "2026-12-07T12:00:00Z"}
+    display = {**good, "id": 99, "context": "delivery-ci / exact-candidate (pull_request)",
+               "status": "failure", "created_at": "2026-12-07T13:00:00Z"}
+    _gitea_receipt(monkeypatch, [lower_id, display, higher_id], commits)
+    assert acceptance.test_evidence(merge)["tested_merge"] == merge
+    losing = {**good, "id": 1, "created_at": "2026-12-07T12:00:00Z"}
+    winning_failure = {**good, "id": 8, "status": "failure", "created_at": "2026-12-07T07:00:00Z"}
+    _gitea_receipt(monkeypatch, [losing, winning_failure], commits)
     with pytest.raises(acceptance.AcceptanceError, match="精确候选成功回执"):
         acceptance.test_evidence(merge)
 
