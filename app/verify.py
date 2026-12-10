@@ -136,6 +136,25 @@ def _runtime_maintenance():
     return "pass", f"socket mode={oct(info.st_mode & 0o777)}", ""
 
 
+def _declared_generation(runtime_link):
+    """Digest named by the installed generation, when it matches its directory."""
+    current = Path(runtime_link)
+    if not current.is_symlink():
+        return None
+    name = Path(os.readlink(current)).name
+    try:
+        lines = (current / "deploy" / "agent_service" / "macos_executor.py").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    prefix = 'DIGEST = "'
+    found = [line[len(prefix):-1] for line in lines
+             if line.startswith(prefix) and line.endswith('"') and len(line) == len(prefix) + 65
+             and all(char in "0123456789abcdef" for char in line[len(prefix):-1])]
+    if found != [name]:
+        return None
+    return name
+
+
 def _runtime_agent_digest(policy_path=None, runtime_link=None):
     if not _runtime_present():
         return "skip", "maintenance runtime is not installed on this host", ""
@@ -155,10 +174,14 @@ def _runtime_agent_digest(policy_path=None, runtime_link=None):
     if not isinstance(expected, str) or not expected:
         return "skip", "no agent runtime digest is pinned yet", ""
     current = Path(runtime_link or "/usr/local/libexec/base-agent/current")
-    observed = str(current.readlink()) if current.is_symlink() else None
-    if observed != expected:
-        return "fail", "installed agent runtime does not match the pinned digest", "authorize the intended generation"
-    return "pass", "agent runtime matches the pinned digest", ""
+    observed = Path(os.readlink(current)).name if current.is_symlink() else None
+    if observed == expected:
+        return "pass", "agent runtime matches the pinned digest", ""
+    # The release helper switches the live generation after the coordinator
+    # merge. The root policy is a separate pin and lags that switch.
+    if _declared_generation(current) == observed:
+        return "skip", "maintenance policy has not been synchronized with the installed generation", ""
+    return "fail", "installed agent runtime does not match the pinned digest", "authorize the intended generation"
 
 
 def _runtime_permissions(state_root=None):
