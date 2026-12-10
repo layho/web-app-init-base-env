@@ -1681,11 +1681,24 @@ def trigger_update(request: Request, response: Response, db: Session = Depends(g
 @app.get("/api/version")
 def version(response: Response):
     response.headers["Cache-Control"] = "no-store"
-    return {
-        "version": app.version,
-        "running_sha": os.getenv("APP_RUNNING_SHA", "unknown"),
-        "manual_update_available": operations.updater_target() is not None,
-    }
+    snapshot = current_api_query_snapshot()
+    runtime = snapshot.get("runtime_version") if snapshot else None
+    valid_runtime = (isinstance(runtime, dict)
+                     and isinstance(runtime.get("version"), str)
+                     and isinstance(runtime.get("running_sha"), str)
+                     and type(runtime.get("manual_update_available")) is bool)
+    if not valid_runtime:
+        runtime = {"version": app.version, "running_sha": "unknown",
+                   "manual_update_available": False}
+    result = dict(runtime)
+    result.update(snapshot_state="ready" if snapshot else "initializing",
+                  stale=snapshot is None or snapshot.get("stale", True) or not valid_runtime,
+                  generation=snapshot.get("generation") if snapshot else None)
+    if result["stale"]:
+        result["manual_update_available"] = False
+        result["sanitized_error"] = ((snapshot.get("sanitized_error") if snapshot else None)
+                                     or ("RuntimeVersionProjectionMissing" if snapshot and not valid_runtime else None))
+    return result
 
 
 from .hostops import router as hostops_router

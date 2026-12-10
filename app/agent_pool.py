@@ -99,7 +99,7 @@ def capabilities(request: Request, response: Response, db: Session = Depends(get
     snapshot = api_query_snapshot.read_current()
     if snapshot is None:
         return {"host_management": False, "application_agent": False,
-                "host_diagnostics": host_diagnostics_available(), "available": False, "stale": True,
+                "host_diagnostics": False, "available": False, "stale": True,
                 "snapshot_state": "initializing"}
     stored = snapshot.get("capabilities")
     if not isinstance(stored, dict):

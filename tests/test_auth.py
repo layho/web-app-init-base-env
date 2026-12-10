@@ -202,12 +202,18 @@ def test_manual_update_uses_only_the_configured_launch_agent(client, monkeypatch
     assert response.status_code == 202
     assert response.json() == {"accepted": True}
     assert calls == [["/bin/launchctl", "kickstart", target]]
+    from app import main
+    runtime = {"version": main.app.version, "running_sha": "a" * 40,
+               "manual_update_available": True}
+    monkeypatch.setattr(main, "current_api_query_snapshot", lambda: {
+        "runtime_version": runtime, "stale": False, "generation": "b" * 32})
     version = client.get("/api/version")
     assert version.json()["version"] == app.version
     assert version.json()["manual_update_available"] is True
     assert version.headers["cache-control"] == "no-store"
 
     monkeypatch.setenv("APP_UPDATER_TARGET", "system/other")
+    runtime["manual_update_available"] = False
     assert client.get("/api/version").json()["manual_update_available"] is False
     assert client.post(path, headers=authorized).status_code == 503
     assert len(calls) == 1

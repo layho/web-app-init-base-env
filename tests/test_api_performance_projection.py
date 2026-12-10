@@ -19,6 +19,8 @@ def _publish(tmp_path, monkeypatch, *, stale=False, identity=None):
     payload = api_query_snapshot.write(folder, {
         **expected, "main_sha": "1" * 40, "preview_sha": "2" * 40,
         "running_sha": "2" * 40, "tasks": [{"number": 7}],
+        "runtime_version": {"version": "0.8.9", "running_sha": "2" * 40,
+                            "manual_update_available": True},
         "pr_tracking": {"prs": [{"number": 9}], "stale": False},
         "deploy_check": {"state": "current", "branch": "preview"},
         "deploy_status": {"state": "idle", "events": []},
@@ -136,6 +138,17 @@ def test_capabilities_and_notification_stats_gets_do_not_probe_agent_services(tm
     assert capabilities["snapshot_state"] == "ready"
     assert stats["unread"] == 1
     assert stats["stale"] is False
+
+
+def test_cold_capabilities_get_does_not_probe_host_configuration(monkeypatch):
+    from app import agent_pool, api_query_snapshot
+
+    monkeypatch.setattr(api_query_snapshot, "read_current", lambda: None)
+    monkeypatch.setattr(agent_pool, "host_diagnostics_available", lambda: (_ for _ in ()).throw(
+        AssertionError("cold GET read host configuration")))
+    result = agent_pool.capabilities(None, Response(), None)
+    assert result["snapshot_state"] == "initializing"
+    assert result["host_diagnostics"] is False
 
 
 def test_agent_projection_failure_retains_last_values_and_marks_them_stale(monkeypatch):
