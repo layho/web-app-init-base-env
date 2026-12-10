@@ -18,6 +18,12 @@ def issue(data=DATA):
             "body":p.MARKER+json.dumps(data)}
 
 class PublishTests(unittest.TestCase):
+    def test_unconfigured_publisher_does_not_read_a_github_token(self):
+        with patch.dict(os.environ, {"MACCI_FORGE_API": "", "MACCI_ISOLATED_REPO": ""}), \
+             patch.object(p.m, "read_token", side_effect=AssertionError("github token")):
+            with self.assertRaisesRegex(ValueError, "Gitea forge configuration is required"):
+                p._publish_locked(None)
+
     def test_skips_fetch_while_preview_coordinator_holds_the_lock(self):
         import fcntl
         import sys

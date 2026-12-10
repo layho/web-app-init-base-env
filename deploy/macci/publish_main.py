@@ -298,6 +298,8 @@ def main():
 
 
 def _publish_locked(args):
+    if m.forge_mode() == "github":
+        raise ValueError("Gitea forge configuration is required")
     token = m.read_token()
     with (m.ROOT / "main-publish.lock").open("a") as lock:
         try:

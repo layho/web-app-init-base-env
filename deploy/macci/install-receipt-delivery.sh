@@ -13,20 +13,15 @@ label="com.layho.macci-receipt-delivery"
 domain="gui/$(id -u)"
 plist="$HOME/Library/LaunchAgents/$label.plist"
 runner="$root/runner.py"
+forge_api="${MACCI_FORGE_API:-}"
+forge_repo="${MACCI_ISOLATED_REPO:-}"
+[[ "$forge_api" == "http://127.0.0.1:3000" && "$forge_repo" == "layho/web-app-init-base-env" ]] || { echo 'Gitea forge configuration is required'; exit 1; }
 [[ -f "$runner" ]] || { echo 'Install the reviewed MacCI runtime first'; exit 1; }
 "$python" - "$root" "$expected_hash" <<'PY'
 import hashlib, os, stat, sys
 from pathlib import Path
 root=Path(sys.argv[1])
-shared=Path.home()/".local/share/macmini-github"
-try:
-    shared_info=shared.lstat()
-except FileNotFoundError:
-    token=root/"github-token"
-else:
-    if not stat.S_ISDIR(shared_info.st_mode) or shared_info.st_uid != os.getuid() or shared_info.st_mode & 0o077:
-        raise SystemExit("Unsafe shared credential directory")
-    token=shared/"github-token"
+token=Path.home()/".config/v080-gitea/token"
 for path in (root, token, root/"runner.py"):
     info=path.lstat()
     if path == root:
@@ -52,14 +47,15 @@ if launchctl print "$domain/$label" >/dev/null 2>&1; then
     exit 1
 fi
 mkdir -p "$HOME/Library/LaunchAgents"
-"$python" - "$root" "$python" "$plist" <<'PY'
+"$python" - "$root" "$python" "$plist" "$forge_api" "$forge_repo" <<'PY'
 import plistlib, sys
 from pathlib import Path
-root, python, name = sys.argv[1:]
+root, python, name, forge_api, forge_repo = sys.argv[1:]
 job = {"Label": "com.layho.macci-receipt-delivery",
        "ProgramArguments": [python, root+"/runner.py", "--receipts-only"],
        "WorkingDirectory": root, "StartInterval": 60, "RunAtLoad": True,
-       "EnvironmentVariables": {"HOME": str(Path.home()), "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"},
+       "EnvironmentVariables": {"HOME": str(Path.home()), "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                                "TZ": "UTC", "MACCI_FORGE_API": forge_api, "MACCI_ISOLATED_REPO": forge_repo},
        "StandardOutPath": root+"/receipt-delivery.log", "StandardErrorPath": root+"/receipt-delivery.stderr.log"}
 path=Path(name)
 with path.open("xb") as f:
