@@ -213,7 +213,10 @@ def test_explicit_feedback_mirror_mapping_stays_in_project(service):
     assert mirror["task"] == opened["task"]
 
 
-def test_periodic_poll_retry_is_independent_and_resumes_after_failure(tmp_path):
+def test_periodic_poll_retry_is_independent_and_resumes_after_failure(tmp_path, monkeypatch):
+    monkeypatch.delenv("APP_FORGE_PROVIDER", raising=False)
+    monkeypatch.delenv("APP_GITEA_POLL_SECONDS", raising=False)
+    monkeypatch.delenv("APP_ISSUE_POLL_SECONDS", raising=False)
     from deploy.agent_service.polling import reconcile
 
     tokens = (tmp_path / "token1", tmp_path / "token2")
@@ -242,6 +245,70 @@ def test_periodic_poll_retry_is_independent_and_resumes_after_failure(tmp_path):
               clock=lambda: stop.ticks, poll_once=poll_once)
     assert calls == [(0, "token1"), (0, "token2"), (60, "token1"), (60, "token2"),
                      (120, "token1"), (120, "token2")]
+
+
+def test_gitea_poll_waits_ten_seconds_and_failures_still_start_at_sixty(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.delenv("APP_GITEA_POLL_SECONDS", raising=False)
+    from deploy.agent_service.polling import normal_interval, reconcile, schedule
+
+    assert normal_interval("gitea") == 10
+    monkeypatch.setenv("APP_GITEA_POLL_SECONDS", "15")
+    assert normal_interval("gitea") == 15
+    monkeypatch.setenv("APP_GITEA_POLL_SECONDS", "1")
+    assert normal_interval("gitea") == 10
+    monkeypatch.delenv("APP_GITEA_POLL_SECONDS", raising=False)
+    described = schedule("gitea", "2026-12-10T00:00:00Z")
+    assert described["interval_seconds"] == 10
+    assert described["last_polled_at"] == "2026-12-10T00:00:00Z"
+    assert "60" in described["next_trigger"] and "900" in described["next_trigger"]
+
+    tokens = (tmp_path / "token1", tmp_path / "token2")
+    for token in tokens:
+        token.touch(mode=0o600)
+        token.write_text(token.name)
+    calls = []
+
+    class Stop:
+        ticks = 0
+
+        def is_set(self):
+            return self.ticks > 60
+
+        def wait(self, _seconds):
+            self.ticks += 1
+
+    stop = Stop()
+
+    def poll_once(_socket, token, _github):
+        calls.append((stop.ticks, token))
+        if token == "token1" and stop.ticks == 0:
+            raise RuntimeError("upstream failed")
+
+    reconcile(tmp_path / "unused.sock", [(token, None) for token in tokens], stop,
+              clock=lambda: stop.ticks, poll_once=poll_once)
+    assert calls[0] == (0, "token1") and calls[1] == (0, "token2")
+    assert calls[2] == (10, "token2")
+    assert (60, "token1") in calls
+    assert (10, "token1") not in calls
+
+
+def test_gitea_watch_stays_in_process_and_backs_off(monkeypatch):
+    monkeypatch.delenv("APP_GITEA_POLL_SECONDS", raising=False)
+    from deploy.agent_service.github import watch
+
+    calls = []
+    delays = []
+
+    def poll_once(*_args):
+        calls.append(len(calls))
+        if len(calls) == 1:
+            raise RuntimeError("down")
+        return {"issues": 0}
+
+    watch(Path("/unused"), "app", None, poll_once=poll_once, sleep=delays.append,
+          stop=lambda: len(delays) >= 2)
+    assert delays == [60, 10]
 
 
 def test_mac_ci_results_require_runner_scope_and_keep_superseded_evidence(service):
@@ -1621,6 +1688,8 @@ def test_dispatch_priority_parallel_quota_dependency_and_queue(service):
     leading = ipc(socket, "/v1/execution/claim", token=tokens["deepseek"], data={})["assignment"]
     assert leading["task"] == earlier["task"]
     assert ipc(socket, "/v1/execution/claim", token=tokens["grok"], data={})["reason"] == "dependency_wait"
+    pending = next(row for row in call("execution/activity", token=app)["executions"] if row["task"] == blocked["task"])
+    assert pending["state"] == "pending" and pending["hold_reason"] == "dependency_wait"
     _finish(call, tokens["deepseek"], leading)
     assert ipc(socket, "/v1/execution/claim", token=tokens["grok"], data={})["reason"] == "priority_wait"
     followed = ipc(socket, "/v1/execution/claim", token=tokens["deepseek"], data={})["assignment"]

@@ -204,6 +204,50 @@ def test_failures(prs):
             for p in prs if (p.get("test") or {}).get("state") in {"failure", "error"}]
 
 
+def unclaimed_reason(task: dict, activity) -> str | None:
+    """Why an open task has no claim yet. None means it is already moving."""
+    if task.get("status") in {"已完成", "已关闭"}:
+        return None
+    state = activity.get("state") if isinstance(activity, dict) else None
+    if state in {"leased", "started", "completed"}:
+        return None
+    if state == "pending":
+        reason = activity.get("hold_reason") if isinstance(activity, dict) else None
+        return reason if isinstance(reason, str) and reason else "awaiting_claim"
+    if state in {"failed", "stopped"}:
+        return None
+    owner = task.get("owner")
+    # Only tasks the existing poll is expected to admit. Other issues stay quiet.
+    if owner in (None, "", "未指定") and (
+        task.get("origin") == "feedback" or task.get("status") == "待开发"
+    ):
+        return "not_queued"
+    return None
+
+
+def issue_poll_status():
+    """Last Gitea or GitHub issue poll visible to this application."""
+    from fastapi import HTTPException
+
+    from deploy.agent_service.polling import schedule
+
+    from . import agent_pool
+    try:
+        payload = agent_pool.call("application", "sources")
+    except HTTPException:
+        return None
+    sources = payload.get("sources") if isinstance(payload, dict) else None
+    if not isinstance(sources, list):
+        return None
+    tracked = [row for row in sources if isinstance(row, dict)
+               and row.get("kind") in {"github", "gitea"} and row.get("enabled", 1) != 0]
+    if not tracked:
+        return None
+    kind = "gitea" if any(row.get("kind") == "gitea" for row in tracked) else "github"
+    stamps = [row.get("since") for row in tracked if isinstance(row.get("since"), str)]
+    return schedule(kind, max(stamps) if stamps else None)
+
+
 def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | None = None) -> list[dict]:
     """Issue is primary; each PR belongs to an explicit Issue or its own record.
 
@@ -265,6 +309,10 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | No
                 stage, task = "Agent 已完成开发 · 等待提交 PR", {**task, "status": "开发完成"}
             elif executor_state in {"failed", "stopped"}:
                 stage, task = "Agent 执行未完成 · 待重新调度", {**task, "status": "受阻"}
+            elif executor_state == "pending":
+                stage = task.get("status") or "待开发"
+            else:
+                stage = task.get("status", "未记录开发状态")
         elif task.get("status") in {"已完成", "已关闭"}:
             stage = task["status"]
         elif task.get("status") == "受阻":
@@ -303,6 +351,7 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | No
             "prs": [pr_detail(p) for p in linked],
             "owner": (task.get("owner") if task.get("owner") not in (None, "", "未指定")
                       else executor_agent or "未指定"),
+            "unclaimed_reason": unclaimed_reason(task, activity),
             "executor_agent": executor_agent, "executor_state": executor_state,
             "delivery_status": stage,
             "test_failures": test_failures(active),

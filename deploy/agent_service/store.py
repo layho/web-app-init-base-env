@@ -662,13 +662,23 @@ class Store:
         resources["grants"] = [dict(row) for row in db.execute(
             "SELECT project, environment, agent FROM executor_grants ORDER BY project, environment, agent",
         )]
-        resources["sources"] = [dict(row) for row in db.execute(
-            """SELECT s.project, s.environment, s.id, s.kind, s.location, s.scope, s.enabled
+        from .polling import schedule
+        sources = []
+        for row in db.execute(
+            """SELECT s.project, s.environment, s.id, s.kind, s.location, s.scope, s.enabled, c.since
                FROM sources s JOIN applications a
                  ON a.project = s.project AND a.environment = s.environment
+               LEFT JOIN source_cursors c ON c.project = s.project AND c.source = s.id
                WHERE a.active = 1
                ORDER BY s.project, s.environment, s.id""",
-        )]
+        ):
+            item = dict(row)
+            info = schedule(item.get("kind"), item.get("since"))
+            if info is not None:
+                item["poll_interval_seconds"] = info["interval_seconds"]
+                item["next_trigger"] = info["next_trigger"]
+            sources.append(item)
+        resources["sources"] = sources
         resources["registration_audit"] = [dict(row) for row in db.execute(
             """SELECT at, project, environment, subject, action, detail FROM registration_audit
                ORDER BY id DESC LIMIT 20""",

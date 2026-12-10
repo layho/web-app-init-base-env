@@ -1358,6 +1358,7 @@ def list_development_tasks(response: Response, refresh: bool = False):
         result["tasks"] = development_tasks.unified_tasks(
             result.get("tasks", []), result["pr_tracking"],
             feedback_queue.execution_evidence())
+        result["issue_poll"] = development_tasks.issue_poll_status()
         result["unified"] = True
         result["stale"] = result["stale"] or result["pr_tracking"].get("stale", True) or result["active_refresh_status"].get("state") == "failed"
     return result
