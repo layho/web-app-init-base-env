@@ -20,15 +20,18 @@ from deploy.agent_service.github import event_from_issue
 from scripts import sync_feedback
 
 
-def build_pdf(content, *, flate=False, extra=b""):
+def build_pdf(content, *, flate=False, ascii85=False, extra=b"", fonts=b""):
     stream = zlib.compress(content) if flate else content
     filt = b"/Filter /FlateDecode " if flate else b""
+    if ascii85:
+        stream = base64.a85encode(stream) + b"~>"
+        filt = b"/Filter [/ASCII85Decode /FlateDecode] " if flate else b"/Filter /ASCII85Decode "
     return (
         b"%PDF-1.4\n" + extra +
         b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
         b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
         b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 144] "
-        b"/Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n"
+        b"/Contents 4 0 R /Resources << /Font << /F1 5 0 R " + fonts + b" >> >> >>\nendobj\n"
         b"4 0 obj\n<< " + filt + b"/Length " + str(len(stream)).encode() + b" >>\nstream\n"
         + stream + b"\nendstream\nendobj\n"
         b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n"
@@ -95,6 +98,32 @@ def test_pdf_text_covers_literal_flate_unicode_and_cmap():
     mapped = build_pdf(b"BT <0102> Tj ET") + b"6 0 obj\n<< /Length " + str(len(cmap)).encode() + b" >>\nstream\n" + cmap + b"\nendstream\nendobj\n"
     assert feedback_attachments.extract_pdf_text(mapped) == "架构"
     assert feedback_attachments.extract_pdf_text(build_pdf(b"BT ET")) == ""
+
+
+def test_pdf_excerpt_starts_with_ascii85_compressed_chinese_revision(monkeypatch, tmp_path):
+    monkeypatch.setattr(feedback_attachments, "DOC_ROOT", tmp_path / "docs")
+    heading = "修订基线与复核结论".encode("utf-16-be").hex().encode()
+    revision = build_pdf(
+        b"BT /F1 12 Tf (Architecture) Tj /F2 12 Tf <" + heading
+        + b"> Tj /F1 12 Tf (R04) Tj ET",
+        flate=True,
+        ascii85=True,
+        fonts=b"/F2 6 0 R",
+        extra=b"6 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light "
+        b"/Encoding /UniGB-UCS2-H /Name /F2 >>\nendobj\n",
+    )
+    appendix_text = b"BT (Appendix) Tj ET"
+    appendix = (
+        f"7 0 obj\n<< /Length {len(appendix_text)} >>\nstream\n".encode()
+        + appendix_text + b"\nendstream\nendobj\n"
+    )
+    pdf = revision.replace(b"trailer\n", appendix + b"trailer\n")
+    feedback_attachments.save_documents(18, feedback_attachments.normalize_documents([
+        {"name": "架构.pdf", "content": encode(pdf)},
+    ]))
+    _, block = feedback_attachments.development_document_parts("feedback", 18)
+    _, documents = feedback_attachments.split_development_documents(block)
+    assert documents[0]["text"] == "Architecture\n修订基线与复核结论\nR04\nAppendix"
 
 
 def test_feedback_accepts_pdf_and_html_and_serves_them_without_executing_html(client):

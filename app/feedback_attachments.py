@@ -400,6 +400,11 @@ def _inflate(raw):
     return bytes(out[:limit])
 
 
+_STREAM_FILTER = re.compile(br"/Filter\s*(\[[^\]]*\]|/[A-Za-z0-9]+)")
+_OBJECT_START = re.compile(br"(?:^|[\r\n])[ \t]*\d+[ \t]+\d+[ \t]+obj\b")
+_FONT_SELECTION = re.compile(br"/([^\s/()<>\[\]{}%]+)\s+[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s+Tf(?=\s|$)")
+
+
 def _iter_streams(data):
     pos = 0
     found = 0
@@ -419,13 +424,14 @@ def _iter_streams(data):
         else:
             pos = marker
             continue
-        header = data[max(0, start - 800):start]
+        header = _OBJECT_START.split(data[max(0, start - 800):start])[-1]
         if b"<<" not in header and b"/Length" not in header:
             pos = body
             continue
         length = None
-        for candidate in re.finditer(br"/Length\s+(\d+)", header):
-            length = int(candidate.group(1))
+        length_field = re.search(br"/Length\s+(\d{1,8})(?!\d)(?!\s+\d+\s+R\b)", header)
+        if length_field:
+            length = int(length_field.group(1))
         if length is not None and 0 <= length <= 8_000_000 and body + length <= len(data):
             raw = data[body:body + length]
             pos = body + length
@@ -440,7 +446,20 @@ def _iter_streams(data):
             elif raw.endswith((b"\n", b"\r")):
                 raw = raw[:-1]
             pos = end + len(b"endstream")
-        decoded = _inflate(raw) if b"FlateDecode" in header else raw
+        filter_field = _STREAM_FILTER.search(header)
+        filters = re.findall(br"/([A-Za-z0-9]+)", filter_field.group(1)) if filter_field else []
+        if filters and filters[0] in {b"ASCII85Decode", b"A85"}:
+            try:
+                raw = base64.a85decode(raw.rstrip(), adobe=True)
+            except (ValueError, OverflowError):
+                continue
+            filters = filters[1:]
+        if filters in ([b"FlateDecode"], [b"Fl"]):
+            decoded = _inflate(raw)
+        elif not filters:
+            decoded = raw
+        else:
+            continue
         if decoded is None:
             continue
         found += 1
@@ -559,9 +578,11 @@ def _read_hex(data, index):
     return raw, index
 
 
-def _as_text(raw, mapping):
+def _as_text(raw, mapping, ucs2=False):
     if not raw:
         return ""
+    if ucs2:
+        return raw.decode("utf-16-be", errors="replace")
     if mapping:
         width = len(next(iter(mapping)))
         hexed = raw.hex()
@@ -607,23 +628,30 @@ def _next_operator(data, index):
     return data[index:end], end
 
 
-def _showing_parts(content, mapping):
+def _showing_parts(content, mapping, ucs2_fonts):
     parts = []
     index = 0
     size = len(content)
+    ucs2 = False
     while index < size and len(parts) < 4000:
         char = content[index]
+        if char == 0x2F:
+            selection = _FONT_SELECTION.match(content, index)
+            if selection:
+                ucs2 = selection.group(1) in ucs2_fonts
+                index = selection.end()
+                continue
         if char == 0x28:
             raw, index = _read_literal(content, index)
             operator, _ = _next_operator(content, index)
             if operator in {b"Tj", b"'", b'"', b"TJ"}:
-                parts.append(_as_text(raw, mapping))
+                parts.append(_as_text(raw, mapping, ucs2))
             continue
         if char == 0x3C and index + 1 < size and content[index + 1] != 0x3C:
             raw, index = _read_hex(content, index)
             operator, _ = _next_operator(content, index)
             if operator in {b"Tj", b"'", b'"', b"TJ"}:
-                parts.append(_as_text(raw, mapping))
+                parts.append(_as_text(raw, mapping, ucs2))
             continue
         if char == 0x5B:
             index += 1
@@ -634,11 +662,11 @@ def _showing_parts(content, mapping):
                     continue
                 if content[index] == 0x28:
                     raw, index = _read_literal(content, index)
-                    pieces.append(_as_text(raw, mapping))
+                    pieces.append(_as_text(raw, mapping, ucs2))
                     continue
                 if content[index] == 0x3C and index + 1 < size and content[index + 1] != 0x3C:
                     raw, index = _read_hex(content, index)
-                    pieces.append(_as_text(raw, mapping))
+                    pieces.append(_as_text(raw, mapping, ucs2))
                     continue
                 if content[index] in b"+-.0123456789":
                     start = index
@@ -684,7 +712,13 @@ def extract_pdf_text(data):
     """Extract text operators and simple ToUnicode maps. Empty when none are readable."""
     if not isinstance(data, (bytes, bytearray)) or not bytes(data).startswith(b"%PDF-"):
         raise ValueError("仅支持 PDF 架构文稿或 HTML 原型")
-    streams = list(_iter_streams(bytes(data)))
+    data = bytes(data)
+    # Named Type 0 fonts with UniGB-UCS2 use big-endian Unicode character codes
+    # even when the text operands have no BOM or embedded ToUnicode map.
+    ucs2_fonts = set(re.findall(
+        br"/Encoding\s*/UniGB-UCS2-[HV]\s*/Name\s*/([^\s/<>\[\]()]+)", data
+    ))
+    streams = list(_iter_streams(data))
     mapping = {}
     for decoded in streams:
         for key, value in _cmap(decoded).items():
@@ -693,7 +727,7 @@ def extract_pdf_text(data):
     for decoded in streams:
         if b"Tj" not in decoded and b"TJ" not in decoded and b"'" not in decoded:
             continue
-        chunk = _showing_parts(decoded, mapping)
+        chunk = _showing_parts(decoded, mapping, ucs2_fonts)
         if chunk:
             chunks.append(chunk)
     text = "\n".join(chunks).strip()
