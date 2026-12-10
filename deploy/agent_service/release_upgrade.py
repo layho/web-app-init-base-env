@@ -229,9 +229,14 @@ def _identity(checkout):
     head = _run([*base, "rev-parse", "HEAD"], timeout=20).stdout.strip()
     branch = _run([*base, "rev-parse", "refs/heads/preview"], timeout=20).stdout.strip()
     committer = _run([*base, "log", "-1", "--format=%cn"], timeout=20).stdout.strip()
-    dirty = _run([*base, "status", "--porcelain", "--untracked-files=normal"], timeout=30).stdout
+    # .verify holds Quality Guard evidence written by the project bridge.
+    # Those untracked files must not block a coordinator commit. A change to
+    # a tracked file still refuses the switch.
+    dirty = _run([*base, "status", "--porcelain", "--untracked-files=no"], timeout=30).stdout.strip()
     commit_is_preview(head, branch)
-    return not dirty.strip(), committer
+    if dirty:
+        raise UpgradeRefused("preview checkout has a tracked change: " + dirty.splitlines()[0][:160])
+    return True, committer
 
 
 def _busy():
