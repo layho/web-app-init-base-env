@@ -6,7 +6,8 @@ cd "$(dirname "$0")"
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 root="$HOME/.local/share/macmini-pr-tests"
 python="$(command -v python3)"
-label="com.layho.macci-preview-merge"
+label="com.layho.delivery.preview-merge"
+legacy="com.layho.macci-preview-merge"
 domain="gui/$(id -u)"
 plist="$HOME/Library/LaunchAgents/$label.plist"
 forge_api="${MACCI_FORGE_API:-}"
@@ -17,6 +18,10 @@ launchctl print "$domain" >/dev/null || { echo 'No active Mac GUI login session 
 export MACCI_FORGE_API="$forge_api" MACCI_ISOLATED_REPO="$forge_repo"
 "$python" -m unittest -v test_merge_preview test_preview_journal
 "$python" merge_preview.py --dry-run
+if launchctl print "$domain/$legacy" >/dev/null 2>&1; then
+    launchctl bootout "$domain/$legacy"
+fi
+launchctl disable "$domain/$legacy"
 if launchctl print "$domain/$label" >/dev/null 2>&1; then
     echo 'Coordinator already installed; do not replace a running process.'
     exit 1
@@ -28,7 +33,7 @@ install -m 600 preview_journal.py "$root/preview_journal.py"
 import plistlib, sys
 from pathlib import Path
 root, python, name, forge_api, forge_repo = sys.argv[1:]
-job = {"Label": "com.layho.macci-preview-merge", "ProgramArguments": [python, root+"/merge_preview.py"],
+job = {"Label": "com.layho.delivery.preview-merge", "ProgramArguments": [python, root+"/merge_preview.py"],
        "WorkingDirectory": root, "StartInterval": 60, "RunAtLoad": True,
        "EnvironmentVariables": {"HOME": str(Path.home()), "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
                                 "TZ": "UTC", "MACCI_FORGE_API": forge_api, "MACCI_ISOLATED_REPO": forge_repo},

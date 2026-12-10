@@ -28,8 +28,8 @@ MACCI = HOME / ".local/share/macmini-pr-tests"
 REPO = "layho/web-app-init-base-env"
 ORIGIN = "http://127.0.0.1:3000"
 LOCKS = ("worker.lock", "preview-merge.lock", "main-publish.lock", "receipt-delivery.lock")
-GUI = ("com.layho.macci", "com.layho.macci-main-publish",
-       "com.layho.macci-preview-merge", "com.layho.macci-receipt-delivery")
+GUI = ("com.layho.macci", "com.layho.delivery.main-publish",
+       "com.layho.delivery.preview-merge", "com.layho.delivery.receipts")
 SYSTEM = ("com.layho.basepreview.feedback", "com.layho.basepreview.updater", "com.layho.basepreview.web",
           "com.layho.base-agent.preview-poll", "com.layho.base-agent.project", "com.layho.base-agent.executor.codex")
 # Keep the legacy test executor and Main publisher paused through initial verification.
@@ -418,7 +418,7 @@ def freeze(host, *, reconcile=False):
 def restore(host, plan, directory, record):
     if record["phase"] == "draining":
         for label in record["registered"]:
-            if label != "com.layho.macci-main-publish":
+            if label != "com.layho.delivery.main-publish":
                 host.start(label)
         record["phase"] = "restored"
         save_state(directory, record)
@@ -439,7 +439,7 @@ def restore(host, plan, directory, record):
         host.start(WEB_JOB)
         host.web_health(plan["preview_sha"])
     for label in record["registered"]:
-        if label not in {WEB_JOB, "com.layho.macci-main-publish"}:
+        if label not in {WEB_JOB, "com.layho.delivery.main-publish"}:
             host.start(label)
     record["phase"] = "restored"
     save_state(directory, record)

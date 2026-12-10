@@ -590,7 +590,7 @@ def test_unverified_receipt_success_is_not_a_passed_active_task():
                                  "reason": "test_receipt_creator_missing"}}}
     row = development_tasks.unified_tasks([], {"prs": [pr]})[0]
     assert row["test_state"] == "unknown"
-    assert row["delivery_status"] == "MacCI 回执待核实"
+    assert row["delivery_status"] == "历史测试回执待核实"
     assert row["prs"][0]["test"]["state"] == "success"
     issue = development_tasks.parse_issue(ISSUE, "owner/repo")
     linked = development_tasks.unified_tasks([issue], {"prs": [{**pr, "linked_issues": [42]}]})[0]

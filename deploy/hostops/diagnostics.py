@@ -15,9 +15,16 @@ from datetime import datetime, timezone
 SERVICES = {
     "web": "com.layho.basepreview.web",
     "tunnel": "com.cloudflare.cloudflared",
-    "macci.preview": "com.layho.macci-preview-merge",
-    "macci.publish": "com.layho.macci-main-publish",
-    "macci.receipts": "com.layho.macci-receipt-delivery",
+    "macci.preview": "com.layho.delivery.preview-merge",
+    "macci.publish": "com.layho.delivery.main-publish",
+    "macci.receipts": "com.layho.delivery.receipts",
+}
+# The second name is the retired launchd label. Inventory accepts either so a
+# rename does not report a running coordinator as missing.
+SERVICE_ALIASES = {
+    "macci.preview": ("com.layho.delivery.preview-merge", "com.layho.macci-preview-merge"),
+    "macci.publish": ("com.layho.delivery.main-publish", "com.layho.macci-main-publish"),
+    "macci.receipts": ("com.layho.delivery.receipts", "com.layho.macci-receipt-delivery"),
 }
 OPERATIONS = frozenset({"host.health", "service.inventory", "agent.snapshot"})
 
@@ -53,16 +60,23 @@ def services():
             raise ValueError("inventory unavailable")
     except (OSError, subprocess.SubprocessError, ValueError):
         return [{"service_id": key, "state": "unknown"} for key in SERVICES]
+    alias_of = {}
+    for key, label in SERVICES.items():
+        for name in SERVICE_ALIASES.get(key, (label,)):
+            alias_of.setdefault(name, key)
     rows = {}
     for line in result.stdout.splitlines():
         fields = line.split()
-        if len(fields) == 3 and fields[2] in SERVICES.values():
+        if len(fields) == 3 and fields[2] in alias_of:
             pid, status, label = fields
             if re.fullmatch(r"(?:-|[0-9]{1,10})", pid) and re.fullmatch(r"-?[0-9]{1,10}", status):
-                rows[label] = (pid, int(status))
+                key = alias_of[label]
+                # Prefer the current label when the retired plist is also loaded.
+                if key not in rows or label == SERVICES[key]:
+                    rows[key] = (pid, int(status))
     output = []
     for key, label in SERVICES.items():
-        row = rows.get(label)
+        row = rows.get(key)
         if row is None:
             state = "not_visible"
         elif row[0] != "-":

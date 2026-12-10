@@ -25,6 +25,17 @@ def test_fixed_service_inventory_ignores_environment_and_distinguishes_idle(monk
     assert console.probe(("com.layho.macci-main-publish",))["target"] == f"gui/{uid}/com.layho.macci-main-publish"
 
 
+def test_delivery_services_show_the_current_label_before_the_legacy_name():
+    assert console.SERVICES["preview"][1] == (
+        "com.layho.delivery.preview-merge", "com.layho.macci-preview-merge")
+    assert console.SERVICES["publish"][1] == (
+        "com.layho.delivery.main-publish", "com.layho.macci-main-publish")
+    assert console.SERVICES["receipts"][1] == (
+        "com.layho.delivery.receipts", "com.layho.macci-receipt-delivery")
+    shown = [label for row in console.SERVICES.values() for label in row[1]]
+    assert "com.layho.macci" not in shown
+
+
 def test_fixed_actions_no_shell_no_force_for_periodic_jobs(monkeypatch):
     monkeypatch.setattr(console, "enabled", lambda: True)
     target = f"gui/{os.getuid()}/com.layho.macci-main-publish"

@@ -52,9 +52,9 @@ SYSTEM_SERVICES = {
     "agent": "com.layho.base-agent",
     "codex-executor": "com.layho.base-agent.executor.codex",
     "macci": "com.layho.macci",
-    "preview-merge": "com.layho.macci-preview-merge",
-    "main-publish": "com.layho.macci-main-publish",
-    "receipts": "com.layho.macci-receipt-delivery",
+    "preview-merge": "com.layho.delivery.preview-merge",
+    "main-publish": "com.layho.delivery.main-publish",
+    "receipts": "com.layho.delivery.receipts",
     "hostops": "com.layho.hostops.agent",
 }
 # Host services the agent layer runs as the operator's LaunchAgents live in

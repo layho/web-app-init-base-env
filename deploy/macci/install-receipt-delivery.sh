@@ -9,7 +9,8 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 root="$HOME/.local/share/macmini-pr-tests"
 python="$(command -v python3)"
 "$python" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else "Python 3.10+ required")'
-label="com.layho.macci-receipt-delivery"
+label="com.layho.delivery.receipts"
+legacy="com.layho.macci-receipt-delivery"
 domain="gui/$(id -u)"
 plist="$HOME/Library/LaunchAgents/$label.plist"
 runner="$root/runner.py"
@@ -51,7 +52,7 @@ mkdir -p "$HOME/Library/LaunchAgents"
 import plistlib, sys
 from pathlib import Path
 root, python, name, forge_api, forge_repo = sys.argv[1:]
-job = {"Label": "com.layho.macci-receipt-delivery",
+job = {"Label": "com.layho.delivery.receipts",
        "ProgramArguments": [python, root+"/runner.py", "--receipts-only"],
        "WorkingDirectory": root, "StartInterval": 60, "RunAtLoad": True,
        "EnvironmentVariables": {"HOME": str(Path.home()), "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
@@ -62,6 +63,10 @@ with path.open("xb") as f:
     plistlib.dump(job,f)
 path.chmod(0o600)
 PY
+if launchctl print "$domain/$legacy" >/dev/null 2>&1; then
+    launchctl bootout "$domain/$legacy"
+fi
+launchctl disable "$domain/$legacy"
 if ! plutil -lint "$plist" || ! launchctl bootstrap "$domain" "$plist"; then
     if ! launchctl print "$domain/$label" >/dev/null 2>&1; then
         rm -f -- "$plist"
