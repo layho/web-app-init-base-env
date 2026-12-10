@@ -2,6 +2,7 @@
 
 import argparse
 from datetime import datetime, timedelta, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -248,11 +249,55 @@ def event_from_issue(repo, source, issue):
 _STATUS_DIR = Path("/Users/Shared/base-agent-runtime-status")
 _STATUS_NAMES = {"poll", "project"}
 _STATUS_KEEP = {"watch", "handoff", "feedback", "executions", "state", "error",
-                "counts", "cursors", "issues"}
+                "counts", "cursors", "issues", "repositories"}
+_PROJECT_KEYS = {"watch", "handoff", "feedback", "executions"}
+_POLL_KEYS = {"state", "error", "counts", "cursors", "issues"}
 _STATUS_DROP = {"text", "body", "token", "password", "secret", "authorization",
                 "cookie", "note", "prompt", "progress", "progress_summary",
                 "summary", "repair", "instruction"}
 _STATUS_MAX = 48_000
+
+
+def _status_repository(value):
+    """Repository key for a shared status file. One file must not mix apps."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip().lower()
+    if len(value) > 200 or not re.fullmatch(r"[a-z0-9_.-]+/[a-z0-9_.-]+", value):
+        return None
+    if any(part in {".", ".."} for part in value.split("/")):
+        return None
+    return value
+
+
+def _stored_repositories(previous, allowed):
+    found = {}
+    stored = previous.get("repositories") if isinstance(previous, dict) else None
+    if not isinstance(stored, dict):
+        return found
+    for key, value in stored.items():
+        repo = _status_repository(key)
+        if repo is None or not isinstance(value, dict):
+            continue
+        found[repo] = {name: item for name, item in value.items() if name in allowed}
+        if len(found) == 8:
+            break
+    return found
+
+
+def _cap_repositories(repos, preferred):
+    if len(repos) <= 8:
+        return repos
+    ordered = {}
+    for key in preferred:
+        if key in repos:
+            ordered[key] = repos[key]
+    for key, value in repos.items():
+        if key not in ordered:
+            ordered[key] = value
+        if len(ordered) == 8:
+            break
+    return ordered
 
 
 def runtime_status_directory():
@@ -299,7 +344,8 @@ def _status_file(path):
 
 
 def _redact_status(value, depth=0):
-    if depth > 6:
+    # repositories → one app → handoff → documents → sha256 needs eight levels.
+    if depth > 8:
         return None
     if isinstance(value, dict):
         cleaned = {}
@@ -317,9 +363,12 @@ def _redact_status(value, depth=0):
     return None
 
 
-def publish_runtime_status(name, payload):
-    """Atomically publish redacted runtime status. Never raises into the caller."""
-    partial = None
+def publish_runtime_status(name, payload, *, repository=None):
+    """Atomically publish redacted runtime status. Never raises into the caller.
+
+    Project and poll records are stored under the repository. A second bridge
+    can update its own key and cannot replace the other application's handoff.
+    """
     try:
         if name not in _STATUS_NAMES or not isinstance(payload, dict):
             return False
@@ -330,14 +379,48 @@ def publish_runtime_status(name, payload):
         directory = runtime_status_directory()
         if directory is None:
             return False
-        body = {key: value for key, value in payload.items() if key in _STATUS_KEEP}
+        # Two bridges share each status file. The lock keeps one merge from
+        # dropping the other application's record.
+        lock_fd = os.open(directory / ".status.lock",
+                          os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o640)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            return _write_runtime_status(directory, name, payload, repository)
+        finally:
+            os.close(lock_fd)
+    except Exception:
+        return False
+
+
+def _write_runtime_status(directory, name, payload, repository):
+    partial = None
+    try:
+        target = directory / f"{name}.json"
         if name == "project":
-            previous = _status_file(directory / "project.json")
-            if isinstance(previous, dict):
-                kept = {key: value for key, value in previous.items()
-                        if key in _STATUS_KEEP and key not in body}
-                kept.update(body)
-                body = kept
+            repo = _status_repository(repository)
+            if repo is None:
+                return False
+            incoming = {key: value for key, value in payload.items() if key in _PROJECT_KEYS}
+            repos = _stored_repositories(_status_file(target), _PROJECT_KEYS)
+            current = {key: value for key, value in repos.get(repo, {}).items() if key not in incoming}
+            current.update(incoming)
+            repos[repo] = current
+            body = {"repositories": _cap_repositories(repos, (repo,))}
+        elif name == "poll" and isinstance(payload.get("repositories"), dict):
+            repos = _stored_repositories(_status_file(target), _POLL_KEYS)
+            preferred = []
+            for key, value in payload["repositories"].items():
+                repo = _status_repository(key)
+                if repo is None or not isinstance(value, dict):
+                    continue
+                preferred.append(repo)
+                repos[repo] = {item: value[item] for item in _POLL_KEYS if item in value}
+            body = {"repositories": _cap_repositories(repos, preferred)}
+        else:
+            body = {key: value for key, value in payload.items()
+                    if key in _STATUS_KEEP and key != "repositories"}
+            if name == "poll":
+                body["repositories"] = _stored_repositories(_status_file(target), _POLL_KEYS)
         body = _redact_status(body)
         if not isinstance(body, dict):
             return False
@@ -397,10 +480,22 @@ def poll(socket, application_token, github_token=None, *, fetch=github_page, clo
     def call(path, **kwargs):
         return request(socket, "/v1/" + path, token=application_token, **kwargs)
 
-    sources = call("sources")["sources"]
+    seen = []
     counts = {}
-    cursors = {}
-    noticed = []
+    by_repo = {}
+    try:
+        return _poll_sources(call, fetch, socket, application_token, github_token, clock, seen, counts, by_repo)
+    except (OSError, RuntimeError, ValueError) as error:
+        if by_repo:
+            publish_runtime_status("poll", {"repositories": by_repo})
+        failed = tuple(dict.fromkeys(repo for repo in seen if repo not in by_repo))
+        if failed:
+            error.runtime_repositories = failed
+        raise
+
+
+def _poll_sources(call, fetch, socket, application_token, github_token, clock, seen, counts, by_repo):
+    sources = call("sources")["sources"]
     for source in sources:
         if source["kind"] not in {"github", "gitea"} or not source.get("enabled", 1):
             continue
@@ -413,6 +508,10 @@ def poll(socket, application_token, github_token=None, *, fetch=github_page, clo
             cursor = datetime.fromisoformat(source["since"].replace("Z", "+00:00"))
             query["since"] = utc_stamp(cursor - timedelta(minutes=2))
         count = 0
+        noticed = []
+        repo = _status_repository(source.get("location"))
+        if repo is not None:
+            seen.append(repo)
         for page in range(1, MAX_PAGES + 1):
             parameters = {**query, "page": page}
             if fetch is github_page:
@@ -440,10 +539,14 @@ def poll(socket, application_token, github_token=None, *, fetch=github_page, clo
         written = utc_stamp(started)
         call("sources/cursor", data={"source": source["id"], "since": written})
         counts[source["id"]] = count
-        cursors[source["id"]] = written
-    publish_runtime_status("poll", {
-        "state": "polled", "counts": counts, "cursors": cursors, "issues": noticed[:40],
-    })
+        if repo is None:
+            continue
+        bucket = by_repo.setdefault(repo, {"state": "polled", "counts": {}, "cursors": {}, "issues": []})
+        bucket["counts"][source["id"]] = count
+        bucket["cursors"][source["id"]] = written
+        bucket["issues"].extend(noticed)
+        bucket["issues"] = bucket["issues"][:40]
+    publish_runtime_status("poll", {"repositories": by_repo})
     return counts
 
 
@@ -462,7 +565,13 @@ def watch(socket, application_token, github_token=None, *, poll_once=poll, sleep
             counts = poll_once(socket, application_token, github_token)
         except (OSError, RuntimeError, ValueError) as error:
             delay, nxt = failure_wait(delay)
-            publish_runtime_status("poll", {"state": "retrying", "error": type(error).__name__})
+            repos = getattr(error, "runtime_repositories", None)
+            if isinstance(repos, tuple) and repos:
+                publish_runtime_status("poll", {"repositories": {
+                    repo: {"state": "retrying", "error": type(error).__name__} for repo in repos
+                }})
+            else:
+                publish_runtime_status("poll", {"state": "retrying", "error": type(error).__name__})
             print(json.dumps({"state": "retrying", "error": type(error).__name__, "next_in": delay},
                              sort_keys=True), flush=True)
             sleep(delay)

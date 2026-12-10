@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 import pytest
 
 from deploy.agent_service.github import publish_runtime_status, watch
-from deploy.agent_service.project import Project, ProjectError
+from deploy.agent_service.project import Project, ProjectError, _handoff_code
 
 
 def _allow(path):
@@ -104,9 +104,11 @@ def test_poll_records_file_identity_without_document_text(tmp_path, monkeypatch)
     assert "SECRET-PAGE-TEXT" not in text
     assert "\\u8bf7" not in text
     status = json.loads(text)
-    assert status["schema"] == 1 and status["state"] == "polled"
-    assert status["cursors"] == {"issues": "2026-12-10T09:00:00Z"}
-    document = status["issues"][0]["documents"][0]
+    assert status["schema"] == 1
+    repo = status["repositories"]["example/a"]
+    assert repo["state"] == "polled"
+    assert repo["cursors"] == {"issues": "2026-12-10T09:00:00Z"}
+    document = repo["issues"][0]["documents"][0]
     assert document["sha256"] == digest
     assert document["id"] == "ab" * 16
     assert document["bytes"] == 9
@@ -148,6 +150,9 @@ def test_failed_handoff_stays_unacked_and_readable(tmp_path, monkeypatch):
     calls = []
 
     class Bridge:
+        repo = "example/app"
+        identity = {"project": "base", "environment": "preview"}
+
         def prepare(self, task):
             checkout.mkdir(parents=True, exist_ok=True)
             return checkout
@@ -168,8 +173,9 @@ def test_failed_handoff_stays_unacked_and_readable(tmp_path, monkeypatch):
     text = (tmp_path / "project.json").read_text(encoding="ascii")
     assert "SECRET-PAGE-TEXT" not in text
     status = json.loads(text)
-    handoff = status["handoff"][0]
+    handoff = status["repositories"]["example/app"]["handoff"][0]
     assert handoff["external_id"] == "198"
+    assert handoff["project"] == "base"
     assert handoff["handoff"] == "failed"
     assert handoff["reason"] == "checksum_mismatch"
     assert handoff["acked"] is False
@@ -181,8 +187,9 @@ def test_failed_handoff_stays_unacked_and_readable(tmp_path, monkeypatch):
     assert Project.consume_sources(Bridge()) == 1
     assert calls == ["events", "execution/request", "events/ack"]
     status = json.loads((tmp_path / "project.json").read_text(encoding="ascii"))
-    assert status["handoff"][0]["handoff"] == "copied"
-    assert status["handoff"][0]["checksum_match"] is True
+    copied = status["repositories"]["example/app"]["handoff"][0]
+    assert copied["handoff"] == "copied"
+    assert copied["checksum_match"] is True
 
 
 def test_later_watch_state_keeps_the_handoff_result(tmp_path, monkeypatch):
@@ -191,13 +198,156 @@ def test_later_watch_state_keeps_the_handoff_result(tmp_path, monkeypatch):
     assert publish_runtime_status("project", {
         "handoff": [{"external_id": "198", "handoff": "failed", "reason": "missing",
                      "text": "SECRET-PAGE-TEXT"}],
-    })
+    }, repository="layho/web-app-init-base-env")
     assert publish_runtime_status("project", {
         "watch": {"state": "blocked", "category": "project_blocked", "attempts": 2},
-    })
+    }, repository="layho/web-app-init-base-env")
     text = (tmp_path / "project.json").read_text(encoding="ascii")
     assert "SECRET-PAGE-TEXT" not in text
-    status = json.loads(text)
+    status = json.loads(text)["repositories"]["layho/web-app-init-base-env"]
     assert status["handoff"][0]["reason"] == "missing"
     assert status["watch"]["state"] == "blocked"
     assert status["watch"]["attempts"] == 2
+
+
+def test_handoff_codes_match_the_full_message_only():
+    assert _handoff_code(ProjectError("development document root is unavailable")) == "root_unavailable"
+    assert _handoff_code(ProjectError("development document root is not configured")) == "root_unavailable"
+    assert _handoff_code(ProjectError("project git credential is not configured")) == "credential_unconfigured"
+    assert _handoff_code(ProjectError("forge token is not configured")) == "forge_unconfigured"
+    assert _handoff_code(ProjectError("forge rejected request: 401")) == "forge_rejected"
+    assert _handoff_code(ProjectError("forge rejected request: 401 token super-secret")) == "blocked"
+    assert _handoff_code(ProjectError("Quality Guard blocked Ready: token super-secret")) == "blocked"
+
+
+def test_credential_failure_is_not_labeled_as_the_document_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_RUNTIME_STATUS_DIR", str(tmp_path))
+    _allow(tmp_path)
+
+    class Bridge:
+        repo = "layho/web-app-init-base-env"
+        identity = {"project": "base", "environment": "preview"}
+
+        def prepare(self, _task):
+            raise ProjectError("project git credential is not configured")
+
+        def call(self, endpoint, payload=None):
+            if endpoint == "events":
+                return {"events": [{
+                    "sequence": 32, "task": "e" * 32, "external_id": "198",
+                    "payload": {"documents": [], "body": "SECRET-PAGE-TEXT"},
+                }]}
+            return {}
+
+    with pytest.raises(ProjectError, match="credential"):
+        Project.consume_sources(Bridge())
+    text = (tmp_path / "project.json").read_text(encoding="ascii")
+    assert "SECRET-PAGE-TEXT" not in text
+    assert "super-secret" not in text
+    handoff = json.loads(text)["repositories"]["layho/web-app-init-base-env"]["handoff"][0]
+    assert handoff["reason"] == "credential_unconfigured"
+    assert handoff["acked"] is False
+    assert handoff["project"] == "base"
+
+
+def test_unknown_project_error_stays_blocked_and_omits_the_message(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_RUNTIME_STATUS_DIR", str(tmp_path))
+    _allow(tmp_path)
+
+    class Bridge:
+        repo = "layho/web-app-init-base-env"
+
+        def prepare(self, _task):
+            raise ProjectError("Quality Guard blocked Ready: token super-secret")
+
+        def call(self, endpoint, payload=None):
+            if endpoint == "events":
+                return {"events": [{"sequence": 1, "task": "f" * 32, "external_id": "7", "payload": {}}]}
+            return {}
+
+    with pytest.raises(ProjectError):
+        Project.consume_sources(Bridge())
+    text = (tmp_path / "project.json").read_text(encoding="ascii")
+    assert "super-secret" not in text
+    handoff = json.loads(text)["repositories"]["layho/web-app-init-base-env"]["handoff"][0]
+    assert handoff["reason"] == "blocked"
+    assert handoff["acked"] is False
+
+
+def test_a_second_repository_cannot_replace_the_foundation_handoff(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_RUNTIME_STATUS_DIR", str(tmp_path))
+    _allow(tmp_path)
+    assert publish_runtime_status("project", {
+        "handoff": [{"external_id": "198", "handoff": "failed", "reason": "credential_unconfigured"}],
+        "watch": {"state": "blocked"},
+    }, repository="layho/web-app-init-base-env")
+    assert publish_runtime_status("project", {
+        "watch": {"state": "running"},
+        "feedback": [{"external_id": "4", "state": "completed"}],
+    }, repository="layho/xz-ti-hunter")
+    status = json.loads((tmp_path / "project.json").read_text(encoding="ascii"))
+    foundation = status["repositories"]["layho/web-app-init-base-env"]
+    hunter = status["repositories"]["layho/xz-ti-hunter"]
+    assert foundation["handoff"][0]["reason"] == "credential_unconfigured"
+    assert foundation["watch"]["state"] == "blocked"
+    assert hunter["watch"]["state"] == "running"
+    assert hunter["feedback"][0]["external_id"] == "4"
+    assert "handoff" not in hunter
+
+
+def test_status_lock_symlink_is_not_followed(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_RUNTIME_STATUS_DIR", str(tmp_path))
+    _allow(tmp_path)
+    (tmp_path / "poll.json").write_text('{"schema":1,"kind":"poll","state":"polled"}', encoding="ascii")
+    os.chmod(tmp_path / "poll.json", 0o640)
+    (tmp_path / ".status.lock").symlink_to(tmp_path / "poll.json")
+    assert publish_runtime_status("poll", {"state": "retrying", "error": "RuntimeError"}) is False
+    assert json.loads((tmp_path / "poll.json").read_text(encoding="ascii"))["state"] == "polled"
+
+
+def test_poll_failure_is_recorded_on_that_repository_only(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_RUNTIME_STATUS_DIR", str(tmp_path))
+    _allow(tmp_path)
+
+    def fake_request(_socket, path, token=None, data=None, **_kwargs):
+        if path == "/v1/sources":
+            return {"sources": [
+                {"id": "a", "kind": "gitea", "enabled": 1, "scope": "preview-demand",
+                 "location": "example/a", "since": None},
+                {"id": "b", "kind": "gitea", "enabled": 1, "scope": "preview-demand",
+                 "location": "example/b", "since": None},
+            ]}
+        if path == "/v1/sources/cursor":
+            return {"source": data["source"]}
+        raise AssertionError(path)
+
+    def fetch(location, *_args, **_kwargs):
+        if location == "example/b":
+            raise RuntimeError("token super-secret")
+        return [], False
+
+    monkeypatch.setattr("deploy.agent_service.github.request", fake_request)
+    from deploy.agent_service.github import poll
+
+    now = datetime(2026, 12, 10, 11, 30, tzinfo=timezone.utc)
+    with pytest.raises(RuntimeError, match="super-secret") as caught:
+        poll("sock", "token", fetch=fetch, clock=lambda: now)
+    assert caught.value.runtime_repositories == ("example/b",)
+    text = (tmp_path / "poll.json").read_text(encoding="ascii")
+    assert "super-secret" not in text
+    status = json.loads(text)
+    assert status["repositories"]["example/a"]["state"] == "polled"
+    assert "example/b" not in status["repositories"]
+
+    slept = []
+
+    def poll_once(*_args, **_kwargs):
+        raise caught.value
+
+    watch("sock", "token", poll_once=poll_once,
+          sleep=lambda delay: slept.append(delay), stop=lambda: len(slept) >= 1)
+    text = (tmp_path / "poll.json").read_text(encoding="ascii")
+    assert "super-secret" not in text
+    status = json.loads(text)
+    assert status["repositories"]["example/a"]["state"] == "polled"
+    assert status["repositories"]["example/b"] == {"state": "retrying", "error": "RuntimeError"}
