@@ -582,7 +582,8 @@ class Project:
         # deterministic merge, but Preview has not absorbed it. Recording the
         # check as delivered here would skip a later baseline refresh.
         # preview_outcome records the same quadruple once that merge is Preview.
-        if self.forge.forge_provider == "gitea" and not valid_sha(pr.get("merge_commit_sha")):
+        provider = getattr(self.forge, "forge_provider", "")
+        if provider == "gitea" and not valid_sha(pr.get("merge_commit_sha")):
             return None
         return candidate
 
