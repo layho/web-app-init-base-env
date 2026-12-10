@@ -54,6 +54,7 @@ export type ProjectInfo = {
   development_loop?: LoopStage[]
   operating_guide?: OperatingGuide
   tasks: TaskModule[]
+  refresh_status?: { state: string; task_id?: string }
 }
 
 function DevelopmentLoop({ stages }: { stages: LoopStage[] }) {
@@ -103,7 +104,7 @@ function safeRepository(value?: string | null) {
   } catch { return undefined }
 }
 
-export function FoundationVersionPanel({ info, loading, onRefresh, repositoryUrl }: { info?: FoundationVersion; loading: boolean; onRefresh: () => void; repositoryUrl?: string | null }) {
+export function FoundationVersionPanel({ info, loading, onRefresh, repositoryUrl, refreshState }: { info?: FoundationVersion; loading: boolean; onRefresh: () => void; repositoryUrl?: string | null; refreshState?: string }) {
   const renderVersion = (ref: VersionRef | null | undefined) => ref
     ? <Flex vertical gap={4}><Typography.Text strong>v{ref.version}</Typography.Text><Typography.Text copyable style={{ wordBreak: 'break-all' }}>{ref.sha}</Typography.Text></Flex>
     : <Typography.Text type="secondary">未登记或未取得</Typography.Text>
@@ -111,6 +112,7 @@ export function FoundationVersionPanel({ info, loading, onRefresh, repositoryUrl
     : info?.status === 'different' ? '基座版本 / SHA 不同，待核对升级'
     : info?.status === 'unknown' ? '正式版本暂未核实' : '基座来源待登记'
   return <Flex vertical gap="middle">
+    {refreshState === 'queued' || refreshState === 'running' ? <Alert type="info" showIcon message="版本状态正在后台刷新" description="继续显示最近一次成功结果；刷新完成后页面会自动更新。" /> : null}
     <Alert showIcon type={info?.status === 'current' ? 'success' : 'info'} message={label}
       description={info?.role==='foundation'?'当前运行的是基座验收环境；正式发布以 Main 实际提交为准，通过更新记录完成验收。' : '应用自身版本与基座版本独立。正式基座来源固定为 main，preview 不作为下游升级目标。'} />
     <Descriptions bordered column={1} size="small" items={[
@@ -193,7 +195,7 @@ export function ProjectInfoPage({ data, loading, issueBase, onOpenTasks, onRefre
       {
         key: 'foundation-version',
         label: '基座版本',
-        children: <FoundationVersionPanel info={data.foundation_version} repositoryUrl={data.repository_url} loading={loading} onRefresh={onRefresh} />,
+        children: <FoundationVersionPanel info={data.foundation_version} repositoryUrl={data.repository_url} loading={loading} onRefresh={onRefresh} refreshState={data.refresh_status?.state} />,
       },
       {
         key: 'breakdown',

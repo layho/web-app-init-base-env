@@ -7,7 +7,6 @@ import subprocess
 import tempfile
 import threading
 import time
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -26,9 +25,6 @@ _cache = {"latest": None, "checked_at": None, "stale": True, "expires": 0.0,
           "attempted_at": None, "source": None, "error": None, "last_attempt": None}
 _lock = threading.Lock()
 _cache_loaded = False
-_refresh_thread = None
-_refresh_lock = threading.Lock()
-_refresh_id = None
 CACHE_PATH = ROOT / "logs" / "foundation-version.json"
 
 
@@ -86,23 +82,6 @@ def refresh_if_due():
     if saved["stale"]:
         return latest_status(force=True)
     return saved
-
-
-def request_refresh():
-    """Queue one bounded official-version refresh and return immediately."""
-    global _refresh_thread, _refresh_id
-    with _refresh_lock:
-        if _refresh_thread is not None and _refresh_thread.is_alive():
-            return {"accepted": True, "state": "running", "task_id": _refresh_id}
-        _refresh_id = uuid.uuid4().hex
-        task_id = _refresh_id
-
-        def run():
-            latest_status(force=True)
-
-        _refresh_thread = threading.Thread(target=run, name="foundation-version-refresh", daemon=True)
-        _refresh_thread.start()
-        return {"accepted": True, "state": "queued", "task_id": task_id}
 
 
 def version_info(version, sha):

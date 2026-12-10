@@ -179,7 +179,7 @@ function apiReadTtl(path: string) {
   if (path.startsWith('/api/v1/development-tasks')) return 1000
   if (path === '/api/release-notes') return 3000
   if (path === '/api/v1/deploy/status') return 1000
-  if (path === '/api/v1/project-info') return 10000
+  if (path === '/api/v1/project-info') return 1000
   if (path === '/api/version') return 60000
   if (path === '/api/hostops/v1/agent-pool/capabilities') return 60000
   return 0
@@ -563,9 +563,10 @@ function App({preference,onThemeChange}:AppearanceProps) {
       } finally { pending = false }
     }
     void refreshOverview()
-    const timer = window.setInterval(() => void refreshOverview(), 30000)
+    const refreshPending = ['queued','running'].includes(projectInfo?.refresh_status?.state ?? '')
+    const timer = window.setInterval(() => void refreshOverview(), refreshPending ? 3000 : 30000)
     return () => { active = false; window.clearInterval(timer) }
-  }, [signedIn, page])
+  }, [signedIn, page, projectInfo?.refresh_status?.state])
 
   async function loadOperations(key: 'releases' | 'logs' | 'tasks' | 'notifications' | 'network' | 'project', refresh = false) {
     const generation = (operationRead.current[key] ?? 0) + 1
@@ -761,7 +762,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
           <Form.Item name="workspace_name" label="工作台名称" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Form.Item name="reference_name" label="引用名称（浏览器 Title）" rules={[{required:true,whitespace:true,max:80}]}><Input maxLength={80}/></Form.Item>
           <Button type="primary" htmlType="submit" loading={settingsSaving}>保存</Button>
-        </Form></Card> : settingsTab === 'foundation' ? <FoundationVersionPanel info={projectInfo?.foundation_version} repositoryUrl={projectInfo?.repository_url} loading={loadingOperations === 'project'} onRefresh={() => void loadOperations('project', true)} /> : settingsTab === 'credentials' ? <Space direction="vertical" size="middle" style={{width:'100%'}}>
+        </Form></Card> : settingsTab === 'foundation' ? <FoundationVersionPanel info={projectInfo?.foundation_version} repositoryUrl={projectInfo?.repository_url} refreshState={projectInfo?.refresh_status?.state} loading={loadingOperations === 'project'} onRefresh={() => void loadOperations('project', true)} /> : settingsTab === 'credentials' ? <Space direction="vertical" size="middle" style={{width:'100%'}}>
           <Card title="可信凭据"><Alert type="info" showIcon message="独立可信入口未接入本页" description="秘密只在独立可信入口经标准输入进入受保护服务。本页不提供录入、粘贴或上传。"/>
             <Descriptions style={{marginTop:12}} size="small" column={1} items={credentialEntry().slots.map(slot => ({key:slot.slot, label:slot.label, children:'未知'}))}/>
             <Typography.Paragraph type="secondary" style={{marginBottom:0}}>槽位代次、来源和校验状态未从维护服务投影到这个站点，所以保持未知。</Typography.Paragraph>

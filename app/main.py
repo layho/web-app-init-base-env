@@ -1463,6 +1463,9 @@ def project_info(response: Response, refresh: bool = False):
                                                    "state": "initializing"}
     data["snapshot_state"] = "ready" if snapshot else "initializing"
     data["snapshot_stale"] = snapshot is None or snapshot.get("stale", True)
+    if snapshot is not None:
+        from scripts.sync_development_tasks import refresh_status
+        data["refresh_status"] = refresh_status()
     repository_url = forge_repository_url()
     if repository_url:
         data["repository_url"] = repository_url
@@ -1472,7 +1475,12 @@ def project_info(response: Response, refresh: bool = False):
 @app.post("/api/v1/project-info/refresh", status_code=202, dependencies=[Depends(authorize)])
 def request_project_info_refresh(response: Response):
     response.headers["Cache-Control"] = "no-store"
-    return foundation_version.request_refresh()
+    from scripts.sync_development_tasks import enqueue_refresh
+    state = enqueue_refresh(full=False)
+    if state.get("state") == "failed" and state.get("phase") == "rate_limit":
+        raise HTTPException(429, "Gitea API 处于限流冷却期；已有版本信息仍可查看")
+    return {"accepted": state.get("state") in {"queued", "running"},
+            "state": state.get("state", "unknown"), "task_id": state.get("task_id")}
 
 
 @app.get("/api/v1/development-tasks", dependencies=[Depends(authorize)])
