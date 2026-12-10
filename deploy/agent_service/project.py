@@ -20,7 +20,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from .client import RequestError, ServiceUnavailable, request
 from .macci import SHA
 from .store import identifier, repository
-from .github import read_token
+from .github import publish_runtime_status, read_token, status_documents
 
 
 class ProjectError(RuntimeError):
@@ -795,16 +795,33 @@ class Project:
     def consume_sources(self):
         processed = 0
         root = os.environ.get("APP_FEEDBACK_DOCUMENT_ROOT")
+        handoffs = []
         for event in self.call("events")["events"]:
-            checkout = self.prepare(event["task"])
             payload = event.get("payload") if isinstance(event, dict) else None
             documents = payload.get("documents") if isinstance(payload, dict) else None
-            if _document_refs(documents):
-                if not root:
-                    raise ProjectError("development document root is not configured")
-                install_task_documents(checkout, documents, root)
-            self.call("execution/request", {"sequence": event["sequence"]})
-            self.call("events/ack", {"sequence": event["sequence"]})
+            record = _handoff_record(event, documents)
+            try:
+                checkout = self.prepare(event["task"])
+                if _document_refs(documents):
+                    if not root:
+                        raise ProjectError("development document root is not configured")
+                    install_task_documents(checkout, documents, root)
+                    record["handoff"] = "copied"
+                    record["checksum_match"] = True
+                else:
+                    record["handoff"] = "no_files"
+                self.call("execution/request", {"sequence": event["sequence"]})
+                self.call("events/ack", {"sequence": event["sequence"]})
+                record["acked"] = True
+            except ProjectError as error:
+                record["handoff"] = "failed"
+                record["reason"] = _handoff_code(error)
+                record["acked"] = False
+                handoffs.append(record)
+                _remember_handoff(handoffs)
+                raise
+            handoffs.append(record)
+            _remember_handoff(handoffs)
             processed += 1
         return processed
 
@@ -920,6 +937,95 @@ class Project:
             return None
 
 
+def _handoff_code(error):
+    text = str(error)
+    if "not configured" in text or "root is unavailable" in text:
+        return "root_unavailable"
+    if "checksum" in text:
+        return "checksum_mismatch"
+    if "version changed" in text:
+        return "version_changed"
+    if "missing" in text:
+        return "missing"
+    if "invalid" in text:
+        return "invalid_reference"
+    if "unsafe" in text:
+        return "unsafe_path"
+    if "not delivered" in text:
+        return "not_delivered"
+    return "blocked"
+
+
+def _clip(value, limit):
+    return value if isinstance(value, str) and len(value) <= limit else None
+
+
+def _handoff_record(event, documents):
+    external = event.get("external_id") if isinstance(event, dict) else None
+    task = event.get("task") if isinstance(event, dict) else None
+    sequence = event.get("sequence") if isinstance(event, dict) else None
+    return {
+        "external_id": external if isinstance(external, str) and len(external) <= 40 else None,
+        "task": task if isinstance(task, str) and len(task) <= 80 else None,
+        "sequence": sequence if type(sequence) is int else None,
+        "documents": status_documents(documents),
+        "handoff": "pending",
+        "acked": False,
+    }
+
+
+def _remember_handoff(items):
+    try:
+        publish_runtime_status("project", {"handoff": list(items[-20:])})
+    except Exception:
+        return
+
+
+def _public_feedback(item):
+    if not isinstance(item, dict):
+        return None
+    execution, pr = item.get("execution"), item.get("pr")
+    head = item.get("head")
+    return {
+        "external_id": _clip(item.get("external_id"), 40),
+        "execution": execution if type(execution) is int else None,
+        "state": _clip(item.get("state"), 40),
+        "hold_reason": _clip(item.get("hold_reason"), 80),
+        "pr": pr if type(pr) is int else None,
+        "head": head if valid_sha(head) else None,
+    }
+
+
+def _public_execution(item):
+    if not isinstance(item, dict):
+        return None
+    execution = item.get("id")
+    return {
+        "id": execution if type(execution) is int else None,
+        "task": _clip(item.get("task"), 80),
+        "state": _clip(item.get("state"), 40),
+        "reason": _clip(item.get("reason"), 120),
+        "hold_reason": _clip(item.get("hold_reason"), 80),
+        "title": _clip(item.get("title"), 160),
+    }
+
+
+def publish_project_activity(project):
+    """Publish task and execution rows from the existing application endpoints."""
+    try:
+        feedback = project.call("execution/feedback")
+        activity = project.call("execution/activity")
+    except Exception:
+        return
+    if not isinstance(feedback, dict) or not isinstance(activity, dict):
+        return
+    rows = [item for item in (_public_feedback(row) for row in (feedback.get("feedback") or [])[:40])
+            if item is not None]
+    executions = [item for item in (_public_execution(row) for row in (activity.get("executions") or [])[:40])
+                  if item is not None]
+    publish_runtime_status("project", {"feedback": rows, "executions": executions})
+
+
 def watch_problem(error):
     from app.github_budget import BudgetDeferred, classify
 
@@ -993,6 +1099,14 @@ def watch_project(cycle, diagnostics, *, sleep=time.sleep):
                         staging.unlink(missing_ok=True)
         except OSError:
             print("project watcher diagnostics could not be persisted", file=sys.stderr, flush=True)
+        watch = {"state": record.get("state")}
+        if isinstance(record.get("category"), str):
+            watch["category"] = record["category"]
+        if type(record.get("attempts")) is int:
+            watch["attempts"] = record["attempts"]
+        if type(record.get("retry_at")) is int:
+            watch["retry_at"] = record["retry_at"]
+        publish_runtime_status("project", {"watch": watch})
         sleep(delay)
 
 def main():
@@ -1043,11 +1157,14 @@ def main():
             release = None
         if args.release_state and release is None:
             release = IsolatedRelease(project, args.release_state, deploy, observe)
-        delivery = release.tick(accept_sha=args.accept_sha) if release else None
-        candidate = None
-        if not args.accept_sha:
-            candidate = project.tick(admit_only=delivery is not None and delivery["state"] != "complete")
-        return {"candidate": candidate, "delivery": delivery}
+        try:
+            delivery = release.tick(accept_sha=args.accept_sha) if release else None
+            candidate = None
+            if not args.accept_sha:
+                candidate = project.tick(admit_only=delivery is not None and delivery["state"] != "complete")
+            return {"candidate": candidate, "delivery": delivery}
+        finally:
+            publish_project_activity(project)
 
     if args.watch:
         key = hashlib.sha256(repo.encode()).hexdigest()

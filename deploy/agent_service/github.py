@@ -242,12 +242,165 @@ def event_from_issue(repo, source, issue):
     return {"source": source["id"], "event_id": identity, "external_id": str(number), "payload": payload}
 
 
+# Installing and upgrading the agent remains a root helper. Daily diagnosis
+# reads this directory instead, and a missing or world-writable directory is
+# ignored so status publishing cannot stall polling or document handoff.
+_STATUS_DIR = Path("/Users/Shared/base-agent-runtime-status")
+_STATUS_NAMES = {"poll", "project"}
+_STATUS_KEEP = {"watch", "handoff", "feedback", "executions", "state", "error",
+                "counts", "cursors", "issues"}
+_STATUS_DROP = {"text", "body", "token", "password", "secret", "authorization",
+                "cookie", "note", "prompt", "progress", "progress_summary",
+                "summary", "repair", "instruction"}
+_STATUS_MAX = 48_000
+
+
+def runtime_status_directory():
+    """Return the staff status directory, or None when it is missing or unsafe."""
+    raw = os.environ.get("APP_RUNTIME_STATUS_DIR", "").strip()
+    path = Path(raw) if raw else _STATUS_DIR
+    try:
+        if not path.is_absolute():
+            return None
+        info = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o002:
+        return None
+    if not os.access(path, os.W_OK):
+        return None
+    return path
+
+
+def _status_file(path):
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    mode = stat.S_IMODE(info.st_mode)
+    if (not stat.S_ISREG(info.st_mode) or mode & 0o007 or not mode & 0o040
+            or info.st_size > _STATUS_MAX):
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        data = os.read(fd, _STATUS_MAX + 1)
+    finally:
+        os.close(fd)
+    if len(data) > _STATUS_MAX:
+        return None
+    try:
+        parsed = json.loads(data.decode("ascii"))
+    except (UnicodeError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _redact_status(value, depth=0):
+    if depth > 6:
+        return None
+    if isinstance(value, dict):
+        cleaned = {}
+        for key, item in value.items():
+            if not isinstance(key, str) or key.lower() in _STATUS_DROP:
+                continue
+            cleaned[key] = _redact_status(item, depth + 1)
+        return cleaned
+    if isinstance(value, list):
+        return [_redact_status(item, depth + 1) for item in value[:40]]
+    if isinstance(value, str):
+        return value if len(value) <= 240 else None
+    if type(value) is int or type(value) is bool or value is None:
+        return value
+    return None
+
+
+def publish_runtime_status(name, payload):
+    """Atomically publish redacted runtime status. Never raises into the caller."""
+    partial = None
+    try:
+        if name not in _STATUS_NAMES or not isinstance(payload, dict):
+            return False
+        # Pytest sets this variable. A suite must opt in with an explicit
+        # directory so it cannot write the machine status files.
+        if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("APP_RUNTIME_STATUS_DIR"):
+            return False
+        directory = runtime_status_directory()
+        if directory is None:
+            return False
+        body = {key: value for key, value in payload.items() if key in _STATUS_KEEP}
+        if name == "project":
+            previous = _status_file(directory / "project.json")
+            if isinstance(previous, dict):
+                kept = {key: value for key, value in previous.items()
+                        if key in _STATUS_KEEP and key not in body}
+                kept.update(body)
+                body = kept
+        body = _redact_status(body)
+        if not isinstance(body, dict):
+            return False
+        record = {"schema": 1, "kind": name,
+                  "observed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        record.update(body)
+        encoded = json.dumps(record, sort_keys=True, ensure_ascii=True,
+                             separators=(",", ":"), allow_nan=False).encode("ascii")
+        if len(encoded) > _STATUS_MAX:
+            encoded = json.dumps(
+                {"schema": 1, "kind": name, "state": "omitted", "reason": "too_large",
+                 "observed_at": record["observed_at"]},
+                sort_keys=True, separators=(",", ":")).encode("ascii")
+        partial = directory / f".{name}.{os.getpid()}.json.partial"
+        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o640)
+        try:
+            os.write(fd, encoded)
+            os.fchmod(fd, 0o640)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(partial, directory / f"{name}.json")
+        partial = None
+        return True
+    except Exception:
+        if partial is not None:
+            try:
+                partial.unlink()
+            except OSError:
+                pass
+        return False
+
+
+def status_documents(documents):
+    """File identities only. Document text, notes and tokens are not status."""
+    if not isinstance(documents, list):
+        return []
+    rows = []
+    for item in documents[:3]:
+        if not isinstance(item, dict):
+            continue
+        digest = item.get("sha256")
+        ident, key, name, kind, size = (item.get("id"), item.get("key"), item.get("name"),
+                                         item.get("kind"), item.get("bytes"))
+        rows.append({
+            "name": name if isinstance(name, str) and len(name) <= 180 and "\n" not in name else None,
+            "kind": kind if kind in {"pdf", "html"} else None,
+            "id": ident if isinstance(ident, str) and _DOC_ID.fullmatch(ident) else None,
+            "key": key if isinstance(key, str) and _DOC_KEY.fullmatch(key) else None,
+            "sha256": digest if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) else None,
+            "bytes": size if type(size) is int else None,
+        })
+    return rows
+
+
 def poll(socket, application_token, github_token=None, *, fetch=github_page, clock=None):
     def call(path, **kwargs):
         return request(socket, "/v1/" + path, token=application_token, **kwargs)
 
     sources = call("sources")["sources"]
     counts = {}
+    cursors = {}
+    noticed = []
     for source in sources:
         if source["kind"] not in {"github", "gitea"} or not source.get("enabled", 1):
             continue
@@ -273,12 +426,24 @@ def poll(socket, application_token, github_token=None, *, fetch=github_page, clo
                 if event is not None:
                     call("events", data=event)
                     count += 1
+                    payload = event.get("payload") if isinstance(event, dict) else None
+                    documents = payload.get("documents") if isinstance(payload, dict) else None
+                    external = event.get("external_id")
+                    noticed.append({
+                        "external_id": external if isinstance(external, str) and len(external) <= 40 else None,
+                        "documents": status_documents(documents),
+                    })
             if not has_next:
                 break
         else:
             raise RuntimeError("GitHub Issues scan exceeded its page limit; cursor remains unchanged")
-        call("sources/cursor", data={"source": source["id"], "since": utc_stamp(started)})
+        written = utc_stamp(started)
+        call("sources/cursor", data={"source": source["id"], "since": written})
         counts[source["id"]] = count
+        cursors[source["id"]] = written
+    publish_runtime_status("poll", {
+        "state": "polled", "counts": counts, "cursors": cursors, "issues": noticed[:40],
+    })
     return counts
 
 
@@ -297,6 +462,7 @@ def watch(socket, application_token, github_token=None, *, poll_once=poll, sleep
             counts = poll_once(socket, application_token, github_token)
         except (OSError, RuntimeError, ValueError) as error:
             delay, nxt = failure_wait(delay)
+            publish_runtime_status("poll", {"state": "retrying", "error": type(error).__name__})
             print(json.dumps({"state": "retrying", "error": type(error).__name__, "next_in": delay},
                              sort_keys=True), flush=True)
             sleep(delay)
