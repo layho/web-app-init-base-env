@@ -200,6 +200,53 @@ def test_readable_agent_policy_still_rejects_a_different_runtime(tmp_path, monke
     assert repair
 
 
+def test_missing_agent_runtime_link_still_fails_with_a_pinned_policy(tmp_path, monkeypatch):
+    monkeypatch.setattr(verify, "_runtime_present", lambda: True)
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"trusted_digests": {"agent-runtime": "a" * 64}}))
+
+    state, detail, repair = verify._runtime_agent_digest(policy, tmp_path / "current")
+
+    assert state == "fail" and "does not match" in detail
+    assert repair
+
+
+def test_policy_lag_does_not_fail_a_self_consistent_generation(tmp_path, monkeypatch):
+    import app.verify as verify
+
+    digest = "b" * 64
+    generation = tmp_path / digest
+    source = generation / "deploy" / "agent_service"
+    source.mkdir(parents=True)
+    (source / "macos_executor.py").write_text(f'DIGEST = "{digest}"\n')
+    link = tmp_path / "current"
+    link.symlink_to(digest)
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"trusted_digests": {"agent-runtime": "a" * 64}}))
+    monkeypatch.setattr(verify, "_runtime_present", lambda *args, **kwargs: True)
+    state, detail, repair = verify._runtime_agent_digest(policy, link)
+    assert state == "skip"
+    assert "has not been synchronized" in detail
+    assert repair == ""
+
+
+def test_inconsistent_generation_still_fails_when_policy_differs(tmp_path, monkeypatch):
+    import app.verify as verify
+
+    generation = tmp_path / ("b" * 64)
+    source = generation / "deploy" / "agent_service"
+    source.mkdir(parents=True)
+    (source / "macos_executor.py").write_text('DIGEST = "' + "c" * 64 + '"\n')
+    link = tmp_path / "current"
+    link.symlink_to("b" * 64)
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"trusted_digests": {"agent-runtime": "a" * 64}}))
+    monkeypatch.setattr(verify, "_runtime_present", lambda *args, **kwargs: True)
+    state, detail, repair = verify._runtime_agent_digest(policy, link)
+    assert state == "fail" and "does not match" in detail
+    assert repair
+
+
 def test_readable_agent_policy_accepts_the_pinned_runtime(tmp_path, monkeypatch):
     import app.verify as verify
 
