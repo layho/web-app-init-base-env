@@ -50,9 +50,11 @@ def test_foundation_diagnostics_restore_overview_without_controller(client, monk
     monkeypatch.setenv("APP_BASE_PREVIEW", "1")
     assert client.get(prefix + "/hosts").status_code == 401
     monkeypatch.setattr(auth, "authorize_session", lambda *args: "admin")
-    assert client.get(prefix + "/agent-pool/capabilities").json() == {
+    capabilities = client.get(prefix + "/agent-pool/capabilities").json()
+    assert {key: capabilities[key] for key in ("host_management", "application_agent", "host_diagnostics")} == {
         "host_management": False, "application_agent": False, "host_diagnostics": True,
     }
+    assert capabilities["available"] is False and capabilities["snapshot_state"] == "initializing"
     assert client.post(prefix + "/agent/heartbeat", json=payload(),
                        headers={"Authorization": "Bearer " + "a" * 40}).status_code == 200
     snapshot = client.get(prefix + "/hosts")

@@ -44,6 +44,40 @@ def feedback_issue_state_projection(main, prior):
     return {**fresh, "states": states, "synced_at": now.isoformat()}
 
 
+def agent_service_projection(prior):
+    """Refresh the existing Agent service's small page-summary projections."""
+    from app import agent_pool
+    from fastapi import HTTPException
+    from app.agent_service_client import RequestError, ServiceUnavailable
+
+    now = datetime.now(timezone.utc).isoformat()
+    old = prior if isinstance(prior, dict) else {}
+    try:
+        capabilities = {
+            "host_management": agent_pool.scope_available("controller"),
+            "application_agent": agent_pool.scope_available("application"),
+            "host_diagnostics": agent_pool.host_diagnostics_available(),
+            "available": True, "stale": False, "synced_at": now,
+        }
+    except (HTTPException, RequestError, ServiceUnavailable, OSError, ValueError, TypeError):
+        previous = old.get("capabilities") if isinstance(old.get("capabilities"), dict) else {}
+        capabilities = {**previous, "available": False, "stale": True,
+                        "sanitized_error": "AgentCapabilitiesUnavailable"}
+    try:
+        values = agent_pool.call("application", "notifications/stats")
+        if not isinstance(values, dict) or any(type(values.get(key)) is not int or values[key] < 0
+                                               for key in ("today", "delivered", "abnormal", "unread")):
+            raise ValueError("Invalid notification statistics")
+        stats = {key: values[key] for key in ("today", "delivered", "abnormal", "unread")}
+        stats.update(available=True, stale=False, synced_at=now)
+    except (HTTPException, RequestError, ServiceUnavailable, OSError, ValueError, TypeError):
+        previous = old.get("notification_stats") if isinstance(old.get("notification_stats"), dict) else {}
+        stats = {**{key: previous.get(key, 0) for key in ("today", "delivered", "abnormal", "unread")},
+                 "available": False, "stale": True,
+                 "sanitized_error": "NotificationStatsUnavailable"}
+    return capabilities, stats
+
+
 def _is_pull_request(issue):
     from app.forge_provider import ForgeError, is_pull_request_row
     try:
@@ -525,6 +559,7 @@ def _run_refresh(force=False, immediate=False):
             query_identity = api_query_snapshot.identity(target[0])
             previous_api = api_query_snapshot.read(folder, expected=query_identity)
             feedback_states = feedback_issue_state_projection(main, previous_api)
+            capabilities, notification_stats = agent_service_projection(previous_api)
             if os.getenv("APP_BASE_PREVIEW") == "1":
                 try:
                     foundation_version.refresh_if_due()
@@ -555,6 +590,8 @@ def _run_refresh(force=False, immediate=False):
                 "issue_poll": development_tasks.issue_poll_status(),
                 "release_notes": release_projection,
                 "feedback_issue_states": feedback_states,
+                "capabilities": capabilities,
+                "notification_stats": notification_stats,
                 "foundation_version": version_status,
                 "last_attempt_at": state.get("started_at"),
                 "stale": projection_stale,

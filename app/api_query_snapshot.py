@@ -6,7 +6,7 @@ Forge/Git work to reconstruct a missing projection.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -24,6 +24,44 @@ MAX_AGE_SECONDS = 600
 
 def cache_path(folder: Path) -> Path:
     return folder / "api-query-snapshot.json"
+
+
+def read_current() -> dict | None:
+    """Read the current environment generation without upstream requests."""
+    from . import development_tasks
+    try:
+        expected = identity()
+    except (release_acceptance.AcceptanceError, OSError, ValueError, TypeError):
+        return None
+    snapshot = read(development_tasks.CACHE_PATH.parent, expected=expected)
+    if snapshot is None:
+        return None
+    if _sync_state(development_tasks.CACHE_PATH.parent) in {"failed", "interrupted"}:
+        snapshot["stale"] = True
+        snapshot["sync_state"] = "degraded"
+        snapshot["sanitized_error"] = "BackgroundSyncFailed"
+    return snapshot
+
+
+def _sync_state(folder: Path) -> str:
+    """Read the worker's tiny status file without importing or waiting on it."""
+    try:
+        path = folder / "task-sync-status.json"
+        if path.stat().st_size > 65536:
+            return "unknown"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return "unknown"
+        state = data.get("state")
+        if state in {"queued", "running"}:
+            stamp = datetime.fromisoformat(data["updated_at"])
+            if stamp.tzinfo is None:
+                return "unknown"
+            if datetime.now(timezone.utc) - stamp > timedelta(minutes=15):
+                return "interrupted"
+        return state if isinstance(state, str) else "unknown"
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return "unknown"
 
 
 def identity(repository: str | None = None) -> dict:

@@ -22,6 +22,10 @@ def _publish(tmp_path, monkeypatch, *, stale=False, identity=None):
         "pr_tracking": {"prs": [{"number": 9}], "stale": False},
         "deploy_check": {"state": "current", "branch": "preview"},
         "deploy_status": {"state": "idle", "events": []},
+        "capabilities": {"host_management": True, "application_agent": True,
+                         "host_diagnostics": False, "available": True, "stale": False},
+        "notification_stats": {"today": 3, "delivered": 2, "abnormal": 1,
+                                "unread": 1, "available": True, "stale": False},
         "foundation_version": {"latest": {"version": "0.8.9", "sha": "1" * 40},
                                "stale": False},
         "issue_poll": {"state": "success"},
@@ -111,3 +115,46 @@ def test_version_and_deploy_gets_are_snapshot_only(tmp_path, monkeypatch):
     assert info["foundation_version"]["latest"]["version"] == "0.8.9"
     assert version["version"] == main.app.version
     assert folder.joinpath("api-query-snapshot.json").exists()
+
+
+def test_capabilities_and_notification_stats_gets_do_not_probe_agent_services(tmp_path, monkeypatch):
+    from app import agent_pool, main
+    from scripts import sync_development_tasks
+
+    _publish(tmp_path, monkeypatch)
+    monkeypatch.setattr(sync_development_tasks, "refresh_status", lambda: {"state": "success"})
+    monkeypatch.setattr(agent_pool.auth, "authorize_session", lambda *_a, **_k: "admin")
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("GET probed an Agent service")
+
+    monkeypatch.setattr(agent_pool, "scope_available", forbidden)
+    monkeypatch.setattr(agent_pool, "call", forbidden)
+    capabilities = agent_pool.capabilities(None, Response(), None)
+    stats = main.notifications_stats(Response())
+    assert capabilities["application_agent"] is True
+    assert capabilities["snapshot_state"] == "ready"
+    assert stats["unread"] == 1
+    assert stats["stale"] is False
+
+
+def test_agent_projection_failure_retains_last_values_and_marks_them_stale(monkeypatch):
+    from app import agent_pool
+    from scripts.sync_development_tasks import agent_service_projection
+
+    old = {
+        "capabilities": {"host_management": True, "application_agent": False,
+                         "host_diagnostics": True, "stale": False},
+        "notification_stats": {"today": 4, "delivered": 3, "abnormal": 1,
+                                "unread": 2, "stale": False},
+    }
+
+    def unavailable(*_args, **_kwargs):
+        raise OSError("service unavailable")
+
+    monkeypatch.setattr(agent_pool, "scope_available", unavailable)
+    monkeypatch.setattr(agent_pool, "call", unavailable)
+    capabilities, stats = agent_service_projection(old)
+    assert capabilities["host_management"] is True and capabilities["stale"] is True
+    assert stats["unread"] == 2 and stats["stale"] is True
+    assert capabilities["sanitized_error"] == "AgentCapabilitiesUnavailable"

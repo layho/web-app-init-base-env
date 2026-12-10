@@ -491,17 +491,21 @@ def notifications_query(body: NotificationQuery, response: Response):
 
 @app.get("/api/notifications/stats", dependencies=[Depends(authorize)])
 def notifications_stats(response: Response):
-    from . import agent_pool
     response.headers["Cache-Control"] = "no-store"
-    if not agent_pool.scope_available("application"):
-        return {"today": 0, "delivered": 0, "abnormal": 0, "unread": 0, "available": False}
-    try:
-        return {**agent_pool.call("application", "notifications/stats"), "available": True}
-    except HTTPException:
-        raise
-    except (RequestError, ServiceUnavailable) as error:
+    snapshot = current_api_query_snapshot()
+    if snapshot is None:
         return {"today": 0, "delivered": 0, "abnormal": 0, "unread": 0,
-                "available": False, "reason": type(error).__name__}
+                "available": False, "stale": True, "snapshot_state": "initializing"}
+    stored = snapshot.get("notification_stats")
+    if not isinstance(stored, dict):
+        stored = {"today": 0, "delivered": 0, "abnormal": 0, "unread": 0,
+                  "available": False, "stale": True,
+                  "sanitized_error": "NotificationStatsProjectionMissing"}
+    stats = dict(stored)
+    stats.update(snapshot_state="ready", generation=snapshot.get("generation"))
+    if snapshot.get("stale"):
+        stats.update(available=False, stale=True, sanitized_error="BackgroundSyncFailed")
+    return stats
 
 
 @app.post("/api/notifications/detail", dependencies=[Depends(authorize)])
@@ -1324,20 +1328,7 @@ def deployed_version_metadata(shas):
 
 
 def current_api_query_snapshot():
-    try:
-        expected = api_query_snapshot.identity()
-    except (release_acceptance.AcceptanceError, OSError, ValueError, TypeError):
-        return None
-    snapshot = api_query_snapshot.read(development_tasks.CACHE_PATH.parent, expected=expected)
-    if snapshot is None:
-        return None
-    from scripts.sync_development_tasks import refresh_status
-    status = refresh_status()
-    if status.get("state") in {"failed", "interrupted"}:
-        snapshot["stale"] = True
-        snapshot["sync_state"] = "degraded"
-        snapshot["sanitized_error"] = "BackgroundSyncFailed"
-    return snapshot
+    return api_query_snapshot.read_current()
 
 
 def build_release_notes_projection(running_sha, releases, deployments, tracking_data):

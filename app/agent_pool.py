@@ -95,8 +95,22 @@ def host_diagnostics_available():
 @router.get("/capabilities")
 def capabilities(request: Request, response: Response, db: Session = Depends(get_db)):
     verify(request, response, db)
-    return {"host_management": scope_available("controller"), "application_agent": scope_available("application"),
-            "host_diagnostics": host_diagnostics_available()}
+    from . import api_query_snapshot
+    snapshot = api_query_snapshot.read_current()
+    if snapshot is None:
+        return {"host_management": False, "application_agent": False,
+                "host_diagnostics": host_diagnostics_available(), "available": False, "stale": True,
+                "snapshot_state": "initializing"}
+    stored = snapshot.get("capabilities")
+    if not isinstance(stored, dict):
+        stored = {"host_management": False, "application_agent": False,
+                  "host_diagnostics": False, "available": False, "stale": True,
+                  "sanitized_error": "CapabilitiesProjectionMissing"}
+    result = dict(stored)
+    result.update(snapshot_state="ready", generation=snapshot.get("generation"))
+    if snapshot.get("stale"):
+        result.update(available=False, stale=True, sanitized_error="BackgroundSyncFailed")
+    return result
 
 
 @router.get("/github-budget")
