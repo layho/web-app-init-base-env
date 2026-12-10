@@ -280,6 +280,37 @@ def _manifest(folder):
     return checked
 
 
+def _handoff_state(record):
+    """What the agent prompt actually contains. The stored file is still complete."""
+    if record.get("note") or not record.get("text"):
+        return "no_text"
+    if record.get("truncated") is True:
+        return "excerpt"
+    return "complete"
+
+
+def _listing_handoff(key, files):
+    records = []
+    for item in files:
+        try:
+            meta, data = read_document("feedback", key, item["id"])
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        record = {"id": meta["id"], "text": ""}
+        if meta["kind"] == "html":
+            record["text"] = data.decode("utf-8", "replace")
+        else:
+            try:
+                record["text"] = extract_pdf_text(data)
+            except (ValueError, OSError, zlib.error):
+                record["text"] = ""
+            if not record["text"]:
+                record["note"] = "no text"
+        records.append(record)
+    _bound_excerpts(records)
+    return {record["id"]: _handoff_state(record) for record in records}
+
+
 def document_listing(scope, key):
     if scope != "feedback":
         return []
@@ -293,9 +324,11 @@ def document_listing(scope, key):
         files = _manifest(folder)
     except (OSError, ValueError, json.JSONDecodeError, UnicodeError):
         return []
+    states = _listing_handoff(key, files)
     return [{
         "id": item["id"], "name": item["name"], "kind": item["kind"], "bytes": item["bytes"],
         "url": f"/api/v1/development-documents/{scope}/{key}/{item['id']}",
+        "handoff": states.get(item["id"], "unreadable"),
     } for item in files]
 
 

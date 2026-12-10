@@ -223,6 +223,24 @@ def test_agent_reads_documents_before_the_long_requirement(monkeypatch, tmp_path
     assert "requirement.documents" not in bare
 
 
+def test_document_listing_reports_real_handoff(monkeypatch, tmp_path):
+    monkeypatch.setattr(feedback_attachments, "DOC_ROOT", tmp_path / "docs")
+    small = b"<!DOCTYPE html><html><body><p>short prototype</p></body></html>"
+    feedback_attachments.save_documents(21, feedback_attachments.normalize_documents([
+        {"name": "short.html", "content": encode(small)},
+    ]))
+    assert feedback_attachments.document_listing("feedback", 21)[0]["handoff"] == "complete"
+    huge = ("<!DOCTYPE html><html><body><div>" + ("card" * 20000) + "</div></body></html>").encode()
+    feedback_attachments.save_documents(22, feedback_attachments.normalize_documents([
+        {"name": "long.html", "content": encode(huge)},
+    ]))
+    assert feedback_attachments.document_listing("feedback", 22)[0]["handoff"] == "excerpt"
+    feedback_attachments.save_documents(23, feedback_attachments.normalize_documents([
+        {"name": "scan.pdf", "content": encode(build_pdf(b"q 0 0 0 rg Q"))},
+    ]))
+    assert feedback_attachments.document_listing("feedback", 23)[0]["handoff"] == "no_text"
+
+
 def test_scanned_pdf_keeps_a_note_and_huge_text_stays_inside_the_prompt(monkeypatch, tmp_path):
     monkeypatch.setattr(feedback_attachments, "DOC_ROOT", tmp_path / "docs")
     scanned = build_pdf(b"q 0 0 0 rg Q")
