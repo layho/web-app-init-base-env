@@ -162,6 +162,57 @@ def test_runtime_rules_skip_without_installed_runtime(monkeypatch, tmp_path):
         assert result.state == "skip" and "not installed" in result.detail
 
 
+def test_unreadable_agent_policy_does_not_fail_the_candidate(monkeypatch):
+    import app.verify as verify
+
+    monkeypatch.setattr(verify, "_runtime_present", lambda *args, **kwargs: True)
+
+    def denied(self, *args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(verify.Path, "read_text", denied)
+    state, detail, repair = verify._runtime_agent_digest()
+    assert state == "skip"
+    assert detail == "maintenance policy is not readable by this process"
+    assert repair == ""
+
+
+def test_missing_agent_policy_still_fails(tmp_path, monkeypatch):
+    import app.verify as verify
+
+    monkeypatch.setattr(verify, "_runtime_present", lambda *args, **kwargs: True)
+    state, detail, repair = verify._runtime_agent_digest(tmp_path / "missing.json")
+    assert state == "fail"
+    assert "unreadable" in detail
+    assert repair
+
+
+def test_readable_agent_policy_still_rejects_a_different_runtime(tmp_path, monkeypatch):
+    import app.verify as verify
+
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"trusted_digests": {"agent-runtime": "a" * 64}}))
+    link = tmp_path / "current"
+    link.symlink_to("b" * 64)
+    monkeypatch.setattr(verify, "_runtime_present", lambda *args, **kwargs: True)
+    state, detail, repair = verify._runtime_agent_digest(policy, link)
+    assert state == "fail" and "does not match" in detail
+    assert repair
+
+
+def test_readable_agent_policy_accepts_the_pinned_runtime(tmp_path, monkeypatch):
+    import app.verify as verify
+
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"trusted_digests": {"agent-runtime": "a" * 64}}))
+    link = tmp_path / "current"
+    link.symlink_to("a" * 64)
+    monkeypatch.setattr(verify, "_runtime_present", lambda *args, **kwargs: True)
+    state, detail, repair = verify._runtime_agent_digest(policy, link)
+    assert state == "pass"
+    assert repair == ""
+
+
 def test_runtime_permissions_reflect_real_state(tmp_path):
     import app.verify as verify
     state_root = tmp_path / "state"
