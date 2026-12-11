@@ -911,7 +911,7 @@ def read_snapshot(data=None):
     return {**data, "stale": stale}
 
 
-def project_snapshot(data=None):
+def project_snapshot(data=None, *, running_sha=None):
     """Derive expensive publication/deployment evidence in a sync worker.
 
     This function may consult the Forge or execute bounded local Git commands.
@@ -924,7 +924,7 @@ def project_snapshot(data=None):
     if current is None or dt is None or not isinstance(data.get("prs"), list):
         return data
     events = operations.recent_operations(operations.OPERATIONS_LOG)
-    running = os.getenv("APP_RUNNING_SHA", "unknown")
+    running = running_sha if isinstance(running_sha, str) else os.getenv("APP_RUNNING_SHA", "unknown")
     from app import release_acceptance
     evidence = data.get("release_evidence", {}) if current == (REPO, "preview") else {}
     published = data.get("published_commits", {}) if current == (REPO, "preview") else {}

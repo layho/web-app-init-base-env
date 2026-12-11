@@ -575,16 +575,29 @@ def contains(ancestor, descendant):
                 ["git", "-C", str(Path(__file__).resolve().parents[1]), "merge-base", "--is-ancestor",
                  ancestor, descendant], capture_output=True, timeout=15)
         except (OSError, subprocess.SubprocessError):
-            raise AcceptanceError("GH-ANCESTRY：无法确认提交祖先关系") from None
+            result = None
         finally:
             api_performance.record("git_ms", (time.perf_counter() - started) * 1000)
-        if result.returncode == 1:
+        if result is not None and result.returncode == 1:
             _ancestry_cache_write(key, False)
             return False
-        if result.returncode != 0:
-            raise AcceptanceError("GH-ANCESTRY：无法确认提交祖先关系")
-        _ancestry_cache_write(key, True)
-        return True
+        if result is not None and result.returncode == 0:
+            _ancestry_cache_write(key, True)
+            return True
+        # The local checkout may not contain old Preview/Main objects. Ask the
+        # configured Gitea instance for the same exact relation; only a valid
+        # determinate response is cacheable.
+        comparison = api(f"/compare/{ancestor}...{descendant}")
+        state = comparison.get("status") if isinstance(comparison, dict) else None
+        # Gitea's compare response intentionally omits merge_base_commit; the
+        # status is the authoritative relation for the requested base...head.
+        if state in {"ahead", "identical"}:
+            _ancestry_cache_write(key, True)
+            return True
+        if state in {"behind", "diverged"}:
+            _ancestry_cache_write(key, False)
+            return False
+        raise AcceptanceError("GH-ANCESTRY：无法确认提交祖先关系")
     comparison = api(f"/compare/{ancestor}...{descendant}")
     state = comparison.get("status")
     if state in {"ahead", "identical"}:

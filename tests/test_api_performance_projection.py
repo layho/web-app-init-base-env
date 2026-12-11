@@ -113,6 +113,36 @@ def test_identity_mismatch_returns_explicit_initialization_and_no_authority(tmp_
     assert result["snapshot_state"] == "initializing"
     assert result["tasks"] == []
     assert result["stale"] is True
+
+
+def test_runtime_sha_change_stales_only_runtime_bound_modules(tmp_path, monkeypatch):
+    import os
+    from app import api_query_snapshot, development_tasks
+
+    folder = _publish(tmp_path, monkeypatch)
+    api_query_snapshot.publish_runtime_state(folder, running_sha="3" * 40,
+                                            version="0.8.8", pid=os.getpid())
+    snapshot = api_query_snapshot.read_current()
+    assert snapshot["runtime_sha_mismatch"] is True
+    assert api_query_snapshot.module_status(snapshot, "release_notes")["sanitized_error"] == "RuntimeShaMismatch"
+    assert api_query_snapshot.module_status(snapshot, "deployment")["stale"] is True
+    assert api_query_snapshot.module_status(snapshot, "tasks")["stale"] is False
+    assert api_query_snapshot.module_status(snapshot, "capabilities")["stale"] is False
+
+
+def test_worker_failure_marks_only_its_module_family(tmp_path):
+    from app import api_query_snapshot
+
+    snapshot = {"module_statuses": {
+        "tasks": {"state": "success", "stale": False},
+        "capabilities": {"state": "success", "stale": False},
+        "release_notes": {"state": "success", "stale": False},
+    }}
+    degraded = api_query_snapshot._mark_worker_failure(
+        snapshot, {"state": "failed", "phase": "agent_capabilities"})
+    assert api_query_snapshot.module_status(degraded, "capabilities")["stale"] is True
+    assert api_query_snapshot.module_status(degraded, "tasks")["stale"] is False
+    assert api_query_snapshot.module_status(degraded, "release_notes")["stale"] is False
     notes = main.release_notes(Response())
     assert notes["snapshot_state"] == "initializing"
     assert notes["acceptance"]["ready"] is False
