@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import event, select, update
 from sqlalchemy.orm import Session
+from starlette.middleware.gzip import GZipMiddleware
 
 from . import admin_settings, auth, api_query_snapshot, development_tasks, feedback_progress, feedback_delivery, foundation_version, operations, pr_tracking, pr_conflict_controls, manual_pr_actions, release_acceptance, pr_draft_controls
 from .db import engine, get_db
@@ -73,6 +74,7 @@ RELEASE_NOTES = Path(__file__).with_name("release_notes.json")
 VERSION_METADATA_CACHE = Path(__file__).resolve().parents[1] / "logs" / "deployed-version-metadata.json"
 app = FastAPI(title="Web App Foundation", version=json.loads(RELEASE_NOTES.read_text(encoding="utf-8"))[0]["version"], docs_url="/docs" if os.getenv("APP_ENABLE_DOCS") == "true" else None, openapi_url="/openapi.json" if os.getenv("APP_ENABLE_DOCS") == "true" else None, lifespan=app_lifespan)
 app.add_middleware(RequestBodyLimits)
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
 
 
 @app.middleware("http")

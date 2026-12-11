@@ -3,6 +3,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 from fastapi import Response
+from fastapi.testclient import TestClient
 
 
 def _publish(tmp_path, monkeypatch, *, stale=False, identity=None):
@@ -69,6 +70,30 @@ def test_task_and_release_gets_read_one_local_generation_without_forge_or_git(tm
     assert tasks["generation"] == notes["generation"]
     assert notes["acceptance"]["ready"] is True
     assert notes["snapshot_state"] == "ready"
+
+
+def test_large_task_get_is_compressed_without_changing_snapshot_data(monkeypatch):
+    from app import main
+    from scripts import sync_development_tasks
+
+    tasks = [{"number": n, "title": f"Historical task {n}", "status": "open"}
+             for n in range(1, 1001)]
+    snapshot = {"tasks": tasks, "synced_at": "2026-12-12T00:00:00+00:00",
+                "generation": "gzip-test", "module_statuses": {"tasks": {
+                    "state": "success", "stale": False}},
+                "pr_tracking": {"prs": [], "stale": False}}
+    monkeypatch.setattr(main, "current_api_query_snapshot", lambda: snapshot)
+    monkeypatch.setattr(sync_development_tasks, "refresh_status", lambda: {"state": "success"})
+    monkeypatch.setattr(sync_development_tasks, "active_refresh_status", lambda: {"state": "success"})
+    monkeypatch.setitem(main.app.dependency_overrides, main.authorize, lambda: None)
+
+    with TestClient(main.app) as client:
+        response = client.get("/api/v1/development-tasks", headers={"Accept-Encoding": "gzip"})
+
+    assert response.status_code == 200
+    assert response.headers["content-encoding"] == "gzip"
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["tasks"] == tasks
 
 
 def test_task_get_uses_persisted_retry_time_without_live_budget_probe(tmp_path, monkeypatch):
