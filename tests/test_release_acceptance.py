@@ -81,7 +81,7 @@ def test_local_submission_projection_survives_web_restart_and_stays_sha_bound(gi
     acceptance.submit(RUNNING, "0.1.2", True)
     after_restart = acceptance.local_submission(RUNNING)
     assert after_restart == {
-        "state": "queued", "issue": 91,
+        "decision": "accepted", "state": "queued", "issue": 91,
         "accepted_at": acceptance.load_receipt(RUNNING)["at"],
         "authorization_recorded": True,
     }
@@ -90,6 +90,7 @@ def test_local_submission_projection_survives_web_restart_and_stays_sha_bound(gi
     github[0]["main"] = RUNNING
     acceptance.save_receipt(RUNNING, {**acceptance.load_receipt(RUNNING), "issue": None})
     assert acceptance.local_submission(RUNNING)["state"] == "published"
+    assert acceptance.local_submission(RUNNING)["decision"] == "accepted"
 
 
 def test_duplicate_acceptance_submit_keeps_durable_success_when_forge_is_temporarily_unavailable(github, monkeypatch):

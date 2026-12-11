@@ -1410,6 +1410,8 @@ def reconcile_local_acceptance(acceptance, running_sha, snapshot_sha, projection
     submission = release_acceptance.local_submission(running_sha)
     if not submission:
         return value
+    value.update(decision="accepted", authorization_recorded=True,
+                 accepted_at=submission.get("accepted_at"))
     same_issue = (submission.get("issue") is not None
                   and submission.get("issue") == value.get("issue"))
     current_snapshot_published = (snapshot_sha == running_sha
@@ -1466,6 +1468,16 @@ def release_notes(response: Response):
     acceptance = reconcile_local_acceptance(
         result.get("acceptance"), current_running_sha, snapshot_running_sha,
         release_status.get("last_success_at"))
+    result["acceptance"] = acceptance
+    # Queue state remains queued until publication completes; the owner's
+    # durable decision is already accepted. Project it only onto this version's
+    # current history row, without mutating release_notes.json.
+    if (acceptance.get("decision") == "accepted"
+            and acceptance.get("authorization_recorded") is True
+            and isinstance(result.get("releases"), list) and result["releases"]
+            and isinstance(result["releases"][0], dict)
+            and result["releases"][0].get("version") == result.get("version")):
+        result["releases"][0] = {**result["releases"][0], "acceptance_status": "accepted"}
     if stale:
         if release_status.get("sanitized_error") == "SnapshotExpired":
             stale_reason = "发布状态快照已过期；已保留上次结果，等待后台同步"
