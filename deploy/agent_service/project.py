@@ -1541,6 +1541,15 @@ def _public_execution(item):
         delivered = bool(delivered)
     elif type(delivered) is not bool:
         delivered = None
+    from .execution import POSTURES, execution_posture
+    posture = item.get("posture")
+    if posture not in POSTURES:
+        posture = execution_posture(
+            item.get("state"), item.get("reason"), item.get("hold_reason"),
+            recovery=item.get("recovery") is True)
+    count = item.get("recovery_count")
+    if type(count) is not int or not 0 <= count <= 1000:
+        count = 0
     return {
         "id": execution if type(execution) is int else None,
         "task": _clip(item.get("task"), 80),
@@ -1550,6 +1559,9 @@ def _public_execution(item):
         "title": _clip(item.get("title"), 160),
         "checked_head": head if valid_sha(head) else None,
         "delivered": delivered,
+        "posture": posture,
+        "recovery": item.get("recovery") is True,
+        "recovery_count": count,
         "documents": item.get("documents") is True,
         "timeline": _public_stages(item),
     }

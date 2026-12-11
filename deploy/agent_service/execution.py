@@ -124,6 +124,14 @@ DEFERRAL_REASONS = frozenset({
     "provider_quota", "executor_interrupted", "local_regression", "no_commit", "no_evidence",
 })
 REPAIRABLE = {"pytest-failed", "compile-failed", "frontend-failed"}
+# The installed service artifact does not include app/stop_loss.py. These
+# helpers stay here so a CI failure can still open a repair execution.
+STOP_AFTER = 2
+MAX_SIGNATURE_ENTRIES = 12
+POSTURES = frozenset({
+    "waiting", "developing", "turn_finished", "waiting_commit",
+    "recovering", "waiting_retry", "blocked", "stopped",
+})
 
 
 def valid_no_change_reason(value):
@@ -558,6 +566,64 @@ def admit_development(db, principal, source_sequence):
     return {"execution": job["id"]}
 
 
+def failure_signature(failures):
+    """Canonical, order-independent key for a MacCI failure list.
+
+    pytest rows contribute (file, test); other rows contribute
+    (file-or-empty, category). Nothing outside those fixed fields can shape
+    the key, so run ids and timestamps never reset the retry account.
+    """
+    entries = []
+    for item in failures or []:
+        if not isinstance(item, dict):
+            continue
+        file_value = item.get("file")
+        test_value = item.get("test")
+        if isinstance(file_value, str) and isinstance(test_value, str) and file_value and test_value:
+            entries.append((file_value, test_value))
+            continue
+        category = item.get("category")
+        if isinstance(category, str) and category:
+            entries.append((file_value if isinstance(file_value, str) else "", category))
+    return tuple(sorted(set(entries)))[:MAX_SIGNATURE_ENTRIES]
+
+
+def retry_decision(prior_signatures, signature, limit=STOP_AFTER):
+    """'retry' until the same root cause reached the limit, then stop.
+
+    An empty signature fails closed: unknown causes stop after the limit too,
+    and an unclassifiable failure is treated as its own cause ('unknown').
+    """
+    signature = tuple(signature or ()) or ("unknown",)
+    prior = [tuple(item or ()) or ("unknown",) for item in (prior_signatures or [])]
+    if sum(1 for item in prior if item == signature) >= limit:
+        return "stop_diagnose"
+    return "retry"
+
+
+def execution_posture(state, reason, hold_reason, *, recovery=False):
+    """Name the execution the operator can see. A finished turn is not delivery."""
+    if state == "leased":
+        return "developing"
+    if state == "pending":
+        if reason == "provider_quota":
+            return "waiting_retry"
+        if reason == "no_commit":
+            return "waiting_commit"
+        if recovery or reason in {"executor_interrupted", "local_regression", "no_evidence"}:
+            return "recovering"
+        if hold_reason:
+            return "blocked"
+        return "waiting"
+    if state == "failed":
+        return "blocked"
+    if state == "stopped":
+        return "stopped"
+    if state == "completed":
+        return "turn_finished"
+    return "waiting"
+
+
 def request_repair(db, receipt, candidate):
     if receipt["state"] != "failure" or receipt["phase"] not in REPAIRABLE:
         return
@@ -570,7 +636,6 @@ def request_repair(db, receipt, candidate):
         detail = json.dumps({key: receipt[key] for key in (
             "run_id", "pr", "head", "base", "merge", "tree", "phase", "failures",
         )})
-        from app.stop_loss import failure_signature, retry_decision
         signature = failure_signature(receipt.get("failures"))
         prior = db.execute(
             """SELECT repair FROM executions WHERE project=? AND environment=? AND task=?
@@ -586,7 +651,7 @@ def request_repair(db, receipt, candidate):
                 continue
         decision = retry_decision(prior_signatures, signature)
         trigger = ("repair-" if decision == "retry" else "stop-loss-") + receipt["run_id"]
-        db.execute(
+        created = db.execute(
             """INSERT OR IGNORE INTO executions
                (project, environment, task, source_sequence, trigger, repair, candidate, preferred_agent,
                 state, reason)
@@ -595,6 +660,8 @@ def request_repair(db, receipt, candidate):
              "pending" if decision == "retry" else "failed",
              None if decision == "retry" else "stop_loss_same_root_cause"),
         )
+        if created.rowcount:
+            record(db, created.lastrowid, "repair_queued" if decision == "retry" else "stop_loss")
 
 
 _FAILURE_FILE = re.compile(r"tests/[A-Za-z0-9_./]{1,160}\.py\Z")
@@ -1371,11 +1438,16 @@ def hold_reason(db, execution_id):
 
 def activity(db, principal):
     rows = db.execute(
-        """SELECT e.id, e.task, e.state, e.agent, e.session, e.reason,
+        """SELECT e.id, e.task, e.state, e.agent, e.session, e.reason, e.trigger,
                   e.generation, e.expires, c.head AS checked_head, c.delivered,
                   presence.seen AS heartbeat_at, cooldown.until_epoch AS quota_retry_at,
                   quota.observed AS quota_observed_at, quota.windows AS quota_windows_json,
-                  event.document AS event_document
+                  event.document AS event_document,
+                  (SELECT COUNT(*) FROM executions earlier
+                   WHERE earlier.project=e.project AND earlier.environment=e.environment
+                     AND earlier.task=e.task
+                     AND (earlier.trigger LIKE 'repair-%' OR earlier.trigger LIKE 'stop-loss-%')
+                  ) AS recovery_count
            FROM executions e LEFT JOIN execution_checks c ON c.execution=e.id
            LEFT JOIN executor_presence presence ON presence.agent=e.agent
            LEFT JOIN agents a ON a.id=e.agent
@@ -1414,6 +1486,11 @@ def activity(db, principal):
         ).fetchall()
         item["timeline"] = [{"stage": event["stage"], "timestamp": event["timestamp"]} for event in timeline]
         item["hold_reason"] = hold_reason(db, item["id"]) if item["state"] == "pending" else None
+        trigger = item.pop("trigger", None)
+        item["recovery"] = isinstance(trigger, str) and trigger.startswith("repair-")
+        item["recovery_count"] = int(item.get("recovery_count") or 0)
+        item["posture"] = execution_posture(
+            item["state"], item["reason"], item["hold_reason"], recovery=item["recovery"])
         executions.append(item)
     return {"executions": executions, "logs": [dict(row) for row in logs]}
 

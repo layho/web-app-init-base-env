@@ -389,5 +389,7 @@ def test_execution_status_keeps_the_checked_head_and_drops_progress(tmp_path, mo
     row = json.loads(text)["repositories"]["layho/web-app-init-base-env"]["executions"][0]
     assert row["checked_head"] == head
     assert row["delivered"] is False
+    assert row["posture"] == "turn_finished"
+    assert row["recovery"] is False
     assert row["documents"] is True
     assert row["timeline"] == ["claimed", "local_checks_passed"]

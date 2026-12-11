@@ -187,9 +187,35 @@ def test_projection_binds_transitions_without_duplicates(tmp_path):
     first = n.projection(db, "web", "preview", now=now)
     second = n.projection(db, "web", "preview", now=now)
     assert first >= 1 and second == 0
-    row = db.execute("""SELECT transition FROM notification_messages
+    row = db.execute("""SELECT transition, body FROM notification_messages
                         WHERE event='task_completed'""").fetchone()
     assert row is not None and row["transition"] == "completed"
+    assert "已完成交付" not in row["body"]
+    assert "精确候选回执" in row["body"]
+
+
+def test_projection_reads_delivery_state_from_the_projection_table(tmp_path):
+    db = make_db(tmp_path)
+    head = "ab" * 20
+    base = "cd" * 20
+    merge = "ef" * 20
+    tree = "12" * 20
+    db.execute(
+        """INSERT INTO macci_candidates
+           (project, environment, task, pr, head, base, merge, tree, current)
+           VALUES ('web', 'preview', 't1', 214, ?, ?, ?, ?, 1)""",
+        (head, base, merge, tree),
+    )
+    sequence = db.execute("SELECT sequence FROM macci_candidates").fetchone()["sequence"]
+    db.execute("INSERT INTO macci_delivery_slots VALUES ('web', 'preview', 't1', ?)", (sequence,))
+    db.execute("INSERT INTO delivery_projection VALUES ('web', 'preview', ?, 'preview')", (merge,))
+    db.commit()
+    n.set_subscription(db, Principal("web", "preview"), "preview_deployed", enabled=True)
+    assert n.projection(db, "web", "preview", now=int(time.time())) >= 1
+    row = db.execute(
+        "SELECT event FROM notification_messages WHERE event='preview_deployed'"
+    ).fetchone()
+    assert row is not None
 
 
 def test_daily_digest_respects_local_hour_and_is_idempotent(tmp_path):
