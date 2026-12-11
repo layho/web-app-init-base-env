@@ -5,6 +5,7 @@ positive and negative cases do not call GitHub or the production site.
 """
 import json
 import re
+import time
 
 import pytest
 
@@ -90,7 +91,8 @@ def stop(process):
 def test_browser_shows_cumulative_features_and_confirms_them(browser, tmp_path):
     page, process = logged_in(browser, tmp_path)
     try:
-        open_releases(page, payload(), "累计验收功能聚合")
+        release_body = payload()
+        open_releases(page, release_body, "累计验收功能聚合")
         assert page.get_by_text("自 Main 起的累计功能").count() >= 1
         link = page.get_by_role("link", name="PR #445")
         assert link.get_attribute("href") == "https://github.com/layho/web-app-init-base-env/pull/445"
@@ -104,9 +106,67 @@ def test_browser_shows_cumulative_features_and_confirms_them(browser, tmp_path):
         dialog = page.get_by_role("dialog")
         dialog.get_by_text("累计验收功能聚合").wait_for()
         assert dialog.get_by_role("link", name="PR #445").get_attribute("href").endswith("/pull/445")
-        page.get_by_role("button", name=re.compile(r"^取\s*消$")).click()
+        post_payloads = []
+        release_reads = []
+        page.on("request", lambda request: post_payloads.append(request.post_data_json)
+                if request.url.endswith("/api/v1/releases/accept") and request.method == "POST" else None)
+        page.on("request", lambda request: release_reads.append(request.url)
+                if request.url.endswith("/api/release-notes") and request.method == "GET" else None)
+        assert post_payloads == []  # The first click opens explicit confirmation; it does not authorize a publish.
+        def accept(route):
+            release_body["acceptance"]["state"] = "queued"
+            route.fulfill(status=200, content_type="application/json",
+                          body=json.dumps({"state": "queued", "issue": 91,
+                                           "projection_refresh": {"state": "queued"}}))
+        page.route("**/api/v1/releases/accept", accept)
+        page.get_by_role("button", name=re.compile(r"验收通过，提交发布")).click()
+        page.get_by_text("发布状态正在主动刷新").wait_for(timeout=10000)
+        assert post_payloads == [{"sha": RUNNING, "version": "0.8.0"}]
+        assert len(release_reads) == 1  # The post-submit read must bypass the previous 3-second GET cache.
+        assert page.get_by_text("验收已提交", exact=False).count() >= 1
         page.set_viewport_size({"width": 390, "height": 844})
         assert page.get_by_text("累计验收功能聚合").count() >= 1
+    finally:
+        stop(process)
+
+
+def test_browser_surfaces_acceptance_submission_failure(browser, tmp_path):
+    page, process = logged_in(browser, tmp_path)
+    try:
+        open_releases(page, payload(), "累计验收功能聚合")
+        page.route("**/api/v1/releases/accept", lambda route: route.fulfill(
+            status=409, content_type="application/json", body=json.dumps({"detail": "候选 SHA 已变化，请刷新"})))
+        page.get_by_role("button", name=re.compile(r"^验\s*收\s*通\s*过$")).click()
+        dialog = page.get_by_role("dialog")
+        dialog.get_by_role("button", name=re.compile(r"验收通过，提交发布")).click()
+        dialog.get_by_text("候选 SHA 已变化，请刷新").wait_for(timeout=10000)
+        assert dialog.is_visible()
+        assert page.get_by_text("验收已提交", exact=False).count() == 0
+    finally:
+        stop(process)
+
+
+def test_browser_coalesces_capabilities_refresh_and_surfaces_real_failure(browser, tmp_path):
+    origin, process = boot_instance(tmp_path)
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    capability_calls = []
+    page.add_init_script("setInterval(() => { window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange')) }, 10)")
+    def capabilities(route):
+        capability_calls.append(route.request.url)
+        time.sleep(0.4)  # Keep the first request in flight while focus events fire.
+        route.fulfill(status=503, content_type="application/json",
+                      body=json.dumps({"detail": "upstream secret detail"}))
+    page.route("**/api/hostops/v1/agent-pool/capabilities", capabilities)
+    try:
+        page.goto(origin + "/", wait_until="domcontentloaded", timeout=30000)
+        page.fill("#login-password", ADMIN_PASSWORD)
+        page.click("button.login-submit")
+        page.wait_for_selector("text=工作台", timeout=20000)
+        page.get_by_role("navigation", name="主导航").get_by_text("Agent 管理", exact=True).click()
+        page.get_by_text("Agent 权限状态暂不可用").wait_for(timeout=10000)
+        page.get_by_text("CapabilitiesRequestFailed").wait_for(timeout=10000)
+        assert len(capability_calls) == 1
+        assert page.get_by_text("upstream secret detail").count() == 0
     finally:
         stop(process)
 

@@ -6,7 +6,7 @@ import { Alert, Badge, Button, Card, ConfigProvider, Descriptions, Drawer, Empty
 import zhCN from 'antd/locale/zh_CN'
 import 'antd/dist/reset.css'
 import { ReleasePage, SystemLogPage } from './OperationsPage'
-import type { ReleaseHistory, SystemLogs } from './OperationsPage'
+import type { AcceptanceSubmission, ReleaseHistory, SystemLogs } from './OperationsPage'
 import { DevelopmentTasksPage, workspaceDisplayMetrics } from './DevelopmentTasksPage'
 import { NotificationCenter } from './NotificationCenter'
 import type { TaskSnapshot } from './DevelopmentTasksPage'
@@ -193,6 +193,7 @@ async function api<T>(path: string, init: RequestInit = {}, csrf?: string): Prom
   const key = `${window.location.origin}\0${apiSessionScope}\0${path}`
   if (method !== 'GET') {
     const invalidated = path === '/api/v1/project-info/refresh' ? '/api/v1/project-info' :
+      path === '/api/v1/releases/accept' || path === '/api/v1/releases/reject' ? '/api/release-notes' :
       path.startsWith('/api/v1/development-tasks/') ? '/api/v1/development-tasks' : null
     if (invalidated) {
       const staleKey = `${window.location.origin}\0${apiSessionScope}\0${invalidated}`
@@ -324,13 +325,26 @@ function App({preference,onThemeChange}:AppearanceProps) {
     let active = true
     let pending: AbortController | undefined
     const refresh = () => {
-      if (document.visibilityState !== 'visible') return
-      pending?.abort()
+      if (document.visibilityState !== 'visible' || pending) return
       const controller = new AbortController()
       pending = controller
       void api<AgentCapabilities>('/api/hostops/v1/agent-pool/capabilities', {signal: controller.signal})
         .then(data => { if (active && !controller.signal.aborted) setCapabilities(data) })
-        .catch(() => {})
+        .catch(error => {
+          if (!active || controller.signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) return
+          setCapabilities(previous => ({
+            host_management: previous?.host_management ?? false,
+            application_agent: previous?.application_agent ?? false,
+            host_diagnostics: previous?.host_diagnostics ?? false,
+            ...previous,
+            stale: true,
+            sync_status: {
+              ...previous?.sync_status,
+              state: 'failed', stale: true, sanitized_error: 'CapabilitiesRequestFailed',
+            },
+          }))
+        })
+        .finally(() => { if (pending === controller) pending = undefined })
     }
     refresh()
     const timer = window.setInterval(refresh, 60000)
@@ -815,8 +829,9 @@ function App({preference,onThemeChange}:AppearanceProps) {
             await loadOperations('releases')
           }}
           onAccept={async (sha, version) => {
-            await api('/api/v1/releases/accept', { method: 'POST', body: JSON.stringify({ sha, version }) }, session.csrf_token)
+            const result = await api<AcceptanceSubmission>('/api/v1/releases/accept', { method: 'POST', body: JSON.stringify({ sha, version }) }, session.csrf_token)
             await loadOperations('releases')
+            return result
           }} />
       ) : page === 'agents' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>

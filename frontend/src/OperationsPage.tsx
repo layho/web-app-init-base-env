@@ -16,6 +16,7 @@ export type ReleaseHistory = {
   stale?: boolean
   sync_status?: {state:string;stale:boolean;last_attempt_at?:string|null;last_success_at?:string|null;sanitized_error?:string|null}
 }
+export type AcceptanceSubmission = { state: 'queued' | 'published'; issue?: number | null; projection_refresh?: { state: string } }
 type QueueJob = { id:string; state:string; head:string|null; base:string|null; created:number|null; expires:number|null }
 type QueueEvent = { seq:number; job:string; event:string; at:number|null }
 type QueueDiagnostics = { state:string; version:string|null; jobs:QueueJob[]; events:QueueEvent[]; truncated:boolean }
@@ -257,12 +258,13 @@ function FeatureInventory({data}:{data:ReleaseHistory}) {
   </Card>
 }
 
-export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: RefreshProps & { data: ReleaseHistory | null; onAccept: (sha: string, version: string) => Promise<void>; onReject:(sha:string,version:string,reason:string,screenshots:string[])=>Promise<void> }) {
+export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: RefreshProps & { data: ReleaseHistory | null; onAccept: (sha: string, version: string) => Promise<AcceptanceSubmission>; onReject:(sha:string,version:string,reason:string,screenshots:string[])=>Promise<void> }) {
   const [releaseQuery,setReleaseQuery] = useState('')
   const [deployment, setDeployment] = useState<Operation | null>(null)
   const [accepting, setAccepting] = useState(false)
   const [confirm, setConfirm] = useState<{sha: string; version: string} | null>(null)
   const [acceptError, setAcceptError] = useState<string | null>(null)
+  const [acceptSuccess, setAcceptSuccess] = useState<string | null>(null)
   const [rejecting,setRejecting]=useState(false)
   const [rejectTarget,setRejectTarget]=useState<{sha:string;version:string}|null>(null)
   const [reason,setReason]=useState('')
@@ -274,6 +276,7 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
   function requestAcceptance() {
     if (!data || !canAccept) return
     setAcceptError(null)
+    setAcceptSuccess(null)
     setConfirm({ sha: data.running_sha, version: data.version })
   }
   async function confirmAcceptance() {
@@ -286,7 +289,12 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
     setAccepting(true)
     setAcceptError(null)
     try {
-      await onAccept(confirm.sha, confirm.version)
+      const result = await onAccept(confirm.sha, confirm.version)
+      setAcceptSuccess(result.state === 'published'
+        ? '验收记录已提交；该 SHA 已在 Main，页面已请求刷新发布状态。'
+        : result.projection_refresh?.state === 'queued' || result.projection_refresh?.state === 'running'
+          ? `验收已提交${result.issue ? `（任务 #${result.issue}）` : ''}；发布状态正在主动刷新。`
+          : `验收已提交${result.issue ? `（任务 #${result.issue}）` : ''}；状态刷新未能启动，请使用“刷新”重新读取。`)
       setConfirm(null)
     } catch (error) {
       setAcceptError(error instanceof Error ? error.message : '验收提交失败，请重试')
@@ -302,7 +310,7 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
     if (acceptance.state === 'blocked') return <Tag color="error">发布受阻，请查看验收任务</Tag>
     if (acceptance.state === 'unknown') return <Tag color="warning">发布状态待刷新</Tag>
     if (!canAccept) return <Button size="small" disabled title={acceptance.reason || '候选未就绪'}>验收通过</Button>
-    return <Button size="small" type="primary" onClick={requestAcceptance} disabled={accepting || loading}>验收通过</Button>
+    return <Button size="small" type="primary" onClick={requestAcceptance} disabled={accepting || loading} aria-haspopup="dialog" title="打开验收确认；需在确认窗口再次提交">验收通过</Button>
   }
   const [releaseFilter,setReleaseFilter]=useState('all')
   const [selectedKey,setSelectedKey]=useState<string|null>(null)
@@ -323,6 +331,7 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
     </div>
     {gateWarning&&<Alert type="warning" showIcon message={'当前页面暂不可验收：'+(acceptance?.reason||'正在核对运行候选，请刷新')} />}
     {acceptError&&<Alert type="error" showIcon message={acceptError} />}
+    {acceptSuccess&&<Alert type="success" showIcon message={acceptSuccess} />}
     {data?.acceptance?.enabled && <FeatureInventory data={data} />}
     <Modal title="提交验收不通过" open={rejectTarget!==null} onCancel={()=>{if(!rejecting)setRejectTarget(null)}} confirmLoading={rejecting} okText="提交不通过" cancelText="取消"
       okButtonProps={{danger:true,disabled:!canReject||reason.trim().length<5}} onOk={async()=>{
@@ -339,6 +348,7 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
       </Space>
     </Modal>
     <Modal title={acceptance?.is_published ? "补录功能验收" : "确认验收并正式发布"} open={confirm !== null} onCancel={() => { if (!accepting) setConfirm(null) }} onOk={() => void confirmAcceptance()} okText={acceptance?.is_published ? "确认验收通过" : "验收通过，提交发布"} cancelText="取消" confirmLoading={accepting} okButtonProps={{ disabled: !canAccept || loading }} closable={!accepting} maskClosable={!accepting} cancelButtonProps={{ disabled: accepting }}>
+      {accepting && <Alert type="info" showIcon message="正在提交验收并刷新发布状态…" />}
       <Typography.Paragraph>{acceptance?.is_published ? "确认已体验当前正式运行版本，仅补录功能验收，不重复发布。" : "确认已体验以下候选版本，授权将该版本发布至正式 main 分支。系统会再次核验测试结果和分支 SHA。"}</Typography.Paragraph>
       <Typography.Paragraph strong>v{confirm?.version}</Typography.Paragraph>
       <Typography.Paragraph code style={{ overflowWrap: 'anywhere' }}>{confirm?.sha}</Typography.Paragraph>
