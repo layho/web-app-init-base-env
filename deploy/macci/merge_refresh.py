@@ -40,9 +40,12 @@ def deterministic_merge(folder, base, head):
         return None
     if not when.isdigit():
         return None
+    # Pin UTC. A host offset such as +0800 changes the commit SHA, so a Mac
+    # rebuild would no longer match the merge recorded by the UTC CI job.
+    stamp = when + " +0000"
     env = dict(os.environ)
-    env.update(GIT_AUTHOR_NAME=NAME, GIT_AUTHOR_EMAIL=EMAIL, GIT_AUTHOR_DATE=when,
-               GIT_COMMITTER_NAME=NAME, GIT_COMMITTER_EMAIL=EMAIL, GIT_COMMITTER_DATE=when)
+    env.update(GIT_AUTHOR_NAME=NAME, GIT_AUTHOR_EMAIL=EMAIL, GIT_AUTHOR_DATE=stamp,
+               GIT_COMMITTER_NAME=NAME, GIT_COMMITTER_EMAIL=EMAIL, GIT_COMMITTER_DATE=stamp)
     try:
         sha = subprocess.check_output(
             ["git", "-C", str(folder), "commit-tree", tree, "-p", base, "-p", head,
