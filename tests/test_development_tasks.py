@@ -187,6 +187,18 @@ def test_feedback_issue_projection_persists_confirmed_missing_issue(monkeypatch)
     assert result["states"]["213"] == {"state": "closed"}
 
 
+def test_recent_missing_pr_linked_issues_are_bounded_and_scoped():
+    now = datetime(2026, 12, 11, 15, tzinfo=timezone.utc)
+    snapshot = {"missing_linked_issue_refs": [
+        {"issue_number": 5, "checked_at": (now - timedelta(minutes=1)).isoformat()},
+        {"issue_number": 13, "checked_at": (now - timedelta(minutes=5)).isoformat()},
+        {"issue_number": 42, "checked_at": (now + timedelta(seconds=1)).isoformat()},
+        {"issue_number": "bad", "checked_at": now.isoformat()},
+    ]}
+    assert sync_development_tasks.recent_missing_linked_issues(snapshot, {5, 13, 42}, now) == {
+        5: {"issue_number": 5, "checked_at": (now - timedelta(minutes=1)).isoformat()}}
+
+
 def test_legacy_feedback_issue_404_is_cached_for_duplicate_rows(monkeypatch):
     from urllib.error import HTTPError
     from scripts import sync_feedback

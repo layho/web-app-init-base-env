@@ -110,6 +110,24 @@ def feedback_issue_state_projection(main, prior):
             "consecutive_failures": 0, "next_retry_at": None}
 
 
+def recent_missing_linked_issues(snapshot, linked_numbers, now):
+    """Reuse short-lived 404s for unchanged linked Issue numbers in this snapshot."""
+    rows = snapshot.get("missing_linked_issue_refs") if isinstance(snapshot, dict) else None
+    if not isinstance(rows, list):
+        return {}
+    linked = set(linked_numbers)
+    result = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        number = row.get("issue_number")
+        checked = pr_tracking.instant(row.get("checked_at"))
+        if (type(number) is int and number in linked and checked is not None
+                and checked <= now and now - checked < timedelta(minutes=5)):
+            result[number] = {"issue_number": number, "checked_at": checked.isoformat()}
+    return result
+
+
 def agent_service_projection(prior):
     """Refresh the existing Agent service's small page-summary projections."""
     from app import agent_pool
@@ -584,15 +602,26 @@ def _run_refresh(force=False, immediate=False):
             state["token_health_checked_at"] = stamp
             state["phase"] = "reconcile"
             write_status(state)
+            from app import api_query_snapshot
+            query_identity = api_query_snapshot.identity(target[0])
+            previous_api = api_query_snapshot.read(folder, expected=query_identity)
             known = {t["number"] for t in issues["tasks"]}
             missing = {n for p in prs for n in development_tasks.pr_linked_issues(p)} - known
+            missing_linked_refs = recent_missing_linked_issues(
+                previous_api, missing, datetime.now(timezone.utc))
             for n in sorted(missing):
+                if n in missing_linked_refs:
+                    continue
                 try:
                     issue = request("GET", f"/repos/{target[0]}/issues/{n}")
                 except release_acceptance.AcceptanceError as exc:
                     if str(exc).startswith("GH-REST-404"):
+                        missing_linked_refs[n] = {"issue_number": n,
+                                                  "checked_at": datetime.now(timezone.utc).isoformat()}
+                        print(f"PR linked Issue missing in current Forge: issue={n}", flush=True)
                         continue
                     raise
+                missing_linked_refs.pop(n, None)
                 if issue.get("number") != n or _is_pull_request(issue):
                     continue
                 task = fetch_task(issue, target[0], request)
@@ -631,7 +660,7 @@ def _run_refresh(force=False, immediate=False):
             # Expensive publication/deployment/release evidence is derived only
             # in this worker. The API snapshot is the single generation read by
             # ordinary task and release-note GETs.
-            from app import api_query_snapshot, feedback_queue, foundation_version, main, operations
+            from app import feedback_queue, foundation_version, main, operations
             with api_performance.measure("aggregation_ms"):
                 projected_tracking = pr_tracking.project_snapshot(pr_data, running_sha=running_sha)
                 tasks = development_tasks.unified_tasks(
@@ -647,8 +676,6 @@ def _run_refresh(force=False, immediate=False):
             with api_performance.measure("aggregation_ms"):
                 release_projection = main.build_release_notes_projection(
                     running_sha, releases, deployments, projected_tracking)
-            query_identity = api_query_snapshot.identity(target[0])
-            previous_api = api_query_snapshot.read(folder, expected=query_identity)
             state["phase"] = "feedback_states"
             write_status(state)
             feedback_states = feedback_issue_state_projection(main, previous_api)
@@ -726,6 +753,8 @@ def _run_refresh(force=False, immediate=False):
                 **query_identity, "main_sha": main_sha,
                 "preview_sha": ref_shas.get("preview"),
                 "running_sha": running_sha, "tasks": tasks,
+                "missing_linked_issue_refs": sorted(missing_linked_refs.values(),
+                                                     key=lambda row: row["issue_number"]),
                 "runtime_version": {"version": main.app.version,
                                     "running_sha": running_sha,
                                     "manual_update_available": operations.updater_target() is not None},
