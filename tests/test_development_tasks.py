@@ -613,7 +613,9 @@ def test_force_request_survives_cooldown_and_recovery(tmp_path, monkeypatch, ori
     assert sync_development_tasks.refresh_status()["force_requested"] is False
     second_result = sync_development_tasks.run_refresh()
     assert second_result == 0, sync_development_tasks.refresh_status()
-    assert calls == ["health", False, False]
+    # A recovered forced refresh consumes the queued force exactly once;
+    # the following scheduled retry uses the incremental path.
+    assert calls == ["health", False, True]
 
 
 def test_unverified_receipt_success_is_not_a_passed_active_task():
