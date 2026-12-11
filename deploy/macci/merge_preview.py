@@ -53,7 +53,7 @@ ACTIONS_CONTEXT = "delivery-ci/exact-candidate"
 ACTIONS_JOB = "exact-candidate"
 # sha256 of .gitea/workflows/delivery-ci.yml.
 # Prepare and receipt use v080-ci-container. exact-candidate uses v080-ci-offline.
-TRUSTED_WORKFLOW_SHA256 = "e110b6e77c3ef8f3d7df8ef241574c20eff934c7fe7a9c3509e2f0443b721f61"
+TRUSTED_WORKFLOW_SHA256 = "87522d088cd40f5f0806a5d9cfc59c27b046a454480b23d653a96e3373ebb4d7"
 _WORKFLOW_FILE = ".gitea/workflows/delivery-ci.yml"
 _REF_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,100}\Z")
 # Gitea 28.4 keeps the draft flag false. #504 marks those pulls with a title prefix.

@@ -47,6 +47,7 @@
     "result = subprocess.run(command, cwd=checkout, env=env, timeout=600,",
     "return subprocess.check_output(",
     "return subprocess.run([\"/usr/bin/git\", \"-c\", \"core.hooksPath=/dev/null\", \"-c\", \"safe.directory=\" + str(checkout), *args],",
+    "subprocess.run(command, check=True, timeout=600, cwd=checkout, env=env, pass_fds=inherited)",
     "subprocess.run(command, check=True, timeout=600, cwd=checkout, env=env, pass_fds=inherited)"
   ],
   "deploy/agent_service/executors.py": [
@@ -130,7 +131,7 @@
     "subprocess.run([sys.executable, \"-m\", \"venv\", venv], check=True)",
     "subprocess.run([sys.executable, str(source), \"register\", \"--repo\", meta[\"repository\"], \"--mode\", \"create\"],",
     "subprocess.run(command, check=True)",
-    "wait_for(\"\u6570\u636e\u5e93\u542f\u52a8\", lambda: subprocess.run("
+    "wait_for(\"数据库启动\", lambda: subprocess.run("
   ],
   "deploy/app-init/credentials.py": [
     "result = subprocess.run(item[\"restart_command\"].split(), capture_output=True,"
@@ -206,8 +207,13 @@
     "proc = subprocess.Popen("
   ],
   "deploy/macci/merge_refresh.py": [
+    "blob = subprocess.check_output([\"git\", \"-C\", str(folder), \"hash-object\", \"-w\", \"--stdin\"],",
     "parents = subprocess.check_output(",
+    "raw = subprocess.check_output(",
+    "result = subprocess.check_output([\"git\", \"-C\", str(folder), \"write-tree\"], env=env,",
     "sha = subprocess.check_output(",
+    "subprocess.run([\"git\", \"-C\", str(folder), \"read-tree\", tree], env=env,",
+    "subprocess.run([\"git\", \"-C\", str(folder), \"update-index\", \"--add\", \"--cacheinfo\",",
     "tree = subprocess.check_output(",
     "when = subprocess.check_output("
   ],

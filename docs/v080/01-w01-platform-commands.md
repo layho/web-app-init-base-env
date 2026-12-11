@@ -36,7 +36,7 @@ tests/test_platform_registry.py 强制：新增未登记的 subprocess/os 调用
 | id -G | macos_ipc_probe | Darwin 专用；已登记 |
 | codesign / sysctl | agent_service/install、preview_observer、app/host_resources.py | Darwin 专用；已登记。资源采样只用 hw.memsize、hw.ncpu、kern.boottime |
 | docker info / docker buildx ls | app/network_center.py | 固定 argv、无 shell、超时 4 秒；只读查询本地 daemon 与 builder。缺失或退出码 127 记为未配置，不创建 builder，不改 daemon 代理，命令输出正文不入库 |
-| git merge-tree / commit-tree / rev-parse | deploy/macci/merge_refresh.py | 固定 argv，仅在 GitHub merge ref 与当前 preview 不一致时重建精确提交；冲突返回空，不把祖先当作成功 |
+| git merge-tree / commit-tree / rev-parse / show / hash-object / read-tree / update-index / write-tree | deploy/macci/merge_refresh.py | 固定 argv、单项超时；候选阶段从精确 base+head tree 投影 PR 的规范目标版本到 release_notes.json，再生成带双亲的确定性 commit/tree；临时 GIT_INDEX_FILE 与原子临时文件，错误、版本跳跃或缺失对象失败关闭；不在 GET 路径执行 |
 | dig +short @1.1.1.1 | `deploy/app-init/app_init.py` | 新建域名首次验收时绕过本机负缓存；仅解析 hostname，curl 仍固定 argv 且使用 HTTPS，不关闭证书校验 |
 | launchctl bootstrap/bootout/kickstart | `deploy/app-init/app_automation_install.py` | 每应用轮询器、project 桥、精确候选协调器的固定 LaunchDaemon 安装；root-only，输入不是浏览器参数 |
 | chmod +a / `chmod -R +a` | `deploy/app-init/app_automation_install.py` | 仅对应用工作区授予 `_basepreview` 与 `_basecodex` 最小 ACL；路径来自固定 project id |
