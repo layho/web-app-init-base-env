@@ -613,7 +613,7 @@ def _run_refresh(force=False, immediate=False):
             version_status = foundation_version.snapshot()
             projection_stale = (projected_tracking.get("projection_stale") is True
                                 or feedback_states.get("stale") is True
-                                or release_stale
+                                or release_stale)
             projection_error = ("PublicationEvidenceUnknown" if projected_tracking.get("projection_stale") is True
                                 else feedback_states.get("sanitized_error") if feedback_states.get("stale") is True
                                 else "ReleaseEvidenceUnknown" if release_stale else None)
