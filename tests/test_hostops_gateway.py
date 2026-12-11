@@ -160,7 +160,8 @@ def test_resources_requires_session_and_returns_cache(client, monkeypatch):
 
     def current():
         calls.append("sampled")
-        return {"schema": 1, "source": "darwin-host", "observed_at": "2026-12-07T00:00:00Z", "blocked": None}
+        return {"schema": 1, "source": "darwin-host", "observed_at": "2026-12-07T00:00:00Z",
+                "blocked": None, "local_ip": "192.168.0.141", "public_ip": "8.8.4.4"}
 
     monkeypatch.setattr(hostops.host_resources.sampler, "current", current)
     denied = client.get("/api/hostops/v1/resources")
@@ -171,4 +172,6 @@ def test_resources_requires_session_and_returns_cache(client, monkeypatch):
     assert body.status_code == 200
     assert body.headers["cache-control"] == "no-store"
     assert body.json()["source"] == "darwin-host"
+    assert body.json()["local_ip"] == "192.168.0.141"
+    assert body.json()["public_ip"] == "8.8.4.4"
     assert calls == ["sampled"]

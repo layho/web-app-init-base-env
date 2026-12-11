@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import pytest
@@ -71,6 +72,24 @@ def test_login_and_csrf(client):
 def test_cross_origin_denied(client):
     response=client.post("/api/login",json={"username":"admin","password":"A-very-strong-passphrase-123"},headers={"Origin":"https://evil.example"})
     assert response.status_code==403
+
+
+def test_login_session_expires_after_ten_days(client, monkeypatch):
+    from app import auth
+
+    issued_at = datetime(2026, 12, 11, tzinfo=timezone.utc)
+    now = issued_at
+    monkeypatch.setattr(auth, "utcnow", lambda: now)
+    response = client.post("/api/login", json={
+        "username": "admin", "password": "A-very-strong-passphrase-123",
+    }, headers={"Origin": "https://webapp.example"})
+    assert response.status_code == 200
+    assert "Max-Age=864000" in response.headers["set-cookie"]
+    assert response.json()["expires_in"] == 864000
+    now = issued_at + timedelta(days=10, seconds=-1)
+    assert client.get("/api/session").status_code == 200
+    now += timedelta(seconds=1)
+    assert client.get("/api/session").status_code == 401
 
 
 def test_login_rate_limit_is_per_client_with_global_cap(client, monkeypatch):

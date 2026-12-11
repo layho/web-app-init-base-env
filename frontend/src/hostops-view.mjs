@@ -51,6 +51,8 @@ function rate(value) {
 export function resourceCards(sample) {
   const reading = sample == null
   const blocked = typeof sample?.blocked === 'string' && sample.blocked ? sample.blocked : ''
+  const address = value => reading ? '正在读取' : blocked ||
+    (typeof value === 'string' && value ? value : '暂不可用')
   function card(label, part, accept) {
     const fieldError = typeof part?.error === 'string' && part.error ? part.error : ''
     const error = reading ? '正在读取宿主资源' : (fieldError || blocked)
@@ -61,6 +63,8 @@ export function resourceCards(sample) {
   }
   return {
     observedAt: typeof sample?.observed_at === 'string' ? sample.observed_at : null,
+    localIp: address(sample?.local_ip),
+    publicIp: address(sample?.public_ip),
     note: '采集来自本机 macOS 接口，不是 Docker',
     cards: [
       card('CPU 使用率', sample?.cpu, cpu => {
