@@ -606,6 +606,7 @@ def test_force_request_survives_cooldown_and_recovery(tmp_path, monkeypatch, ori
         ref_shas["preview"] = "a" * 40
         return []
     monkeypatch.setattr(pr_tracking, "collect", collect_no_prs)
+    monkeypatch.setattr(pr_tracking, "list_updated_prs", lambda *_args, **_kwargs: [])
     _stub_api_projection(monkeypatch)
     assert sync_development_tasks.run_refresh() == 0
     assert calls == ["health", False]
