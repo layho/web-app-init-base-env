@@ -146,6 +146,22 @@ def test_browser_surfaces_acceptance_submission_failure(browser, tmp_path):
         stop(process)
 
 
+def test_browser_does_not_report_unsubmitted_200_as_acceptance_success(browser, tmp_path):
+    page, process = logged_in(browser, tmp_path)
+    try:
+        open_releases(page, payload(), "累计验收功能聚合")
+        page.route("**/api/v1/releases/accept", lambda route: route.fulfill(
+            status=200, content_type="application/json", body=json.dumps({"enabled": True, "state": "not_requested"})))
+        page.get_by_role("button", name=re.compile(r"^验\s*收\s*通\s*过$")).click()
+        dialog = page.get_by_role("dialog")
+        dialog.get_by_role("button", name=re.compile(r"验收通过，提交发布")).click()
+        dialog.get_by_text("验收未确认提交：服务端状态为“not_requested”", exact=False).wait_for(timeout=10000)
+        assert dialog.is_visible()
+        assert page.get_by_text("验收已提交", exact=False).count() == 0
+    finally:
+        stop(process)
+
+
 def test_browser_coalesces_capabilities_refresh_and_surfaces_real_failure(browser, tmp_path):
     origin, process = boot_instance(tmp_path)
     page = browser.new_page(viewport={"width": 1440, "height": 900})

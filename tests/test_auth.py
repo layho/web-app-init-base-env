@@ -335,6 +335,12 @@ def test_release_acceptance_requires_admin_session_csrf_origin_and_current_versi
     assert refresh_calls == [False]
     assert response.json()["state"] == "queued"
     assert calls == [(sha, app.version, True)]
+    monkeypatch.setattr(release_acceptance, "submit",
+                        lambda candidate, version, deployed: {"enabled": True, "state": "not_requested"})
+    unchanged = client.post(path, json=payload, headers=headers)
+    assert unchanged.status_code == 200
+    assert unchanged.json() == {"enabled": True, "state": "not_requested"}
+    assert refresh_calls == [False]
 
 
 def test_deploy_status_requires_login_and_reports_unacknowledged(client, monkeypatch, tmp_path):
