@@ -266,6 +266,7 @@ def refresh_progress():
                 # Pre-migration rows point at GitHub issue numbers that the
                 # Gitea forge never had. Keep them visible as legacy records
                 # and never retry them against the new forge.
+                print(f"Feedback progress marked legacy: issue={issue_number}", flush=True)
                 cache[str(issue_number)] = {
                     "feedback_id": feedback_id,
                     "checked_at": utcnow().isoformat(),

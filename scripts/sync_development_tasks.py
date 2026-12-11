@@ -94,6 +94,11 @@ def feedback_issue_state_projection(main, prior):
         # for an old GitHub Issue number. Keep its previous projected status,
         # but stop treating it as a live Gitea Issue on subsequent refreshes.
         fresh = {**fresh, "stale": False, "sanitized_error": None}
+    if missing_numbers or fresh.get("stale") is True:
+        print("Feedback Issue projection: checked=" + str(len(numbers))
+              + " missing_gitea_404=" + ",".join(map(str, sorted(missing_numbers)))
+              + " stale=" + str(fresh.get("stale") is True)
+              + " error=" + str(fresh.get("sanitized_error") or "none"), flush=True)
     fresh = {key: value for key, value in fresh.items()
              if key not in {"failed_numbers", "missing_numbers"}}
     if fresh.get("stale") is True:
