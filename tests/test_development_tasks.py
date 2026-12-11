@@ -610,7 +610,8 @@ def test_force_request_survives_cooldown_and_recovery(tmp_path, monkeypatch, ori
     assert sync_development_tasks.run_refresh() == 0
     assert calls == ["health", False]
     assert sync_development_tasks.refresh_status()["force_requested"] is False
-    assert sync_development_tasks.run_refresh() == 0
+    second_result = sync_development_tasks.run_refresh()
+    assert second_result == 0, sync_development_tasks.refresh_status()
     assert calls == ["health", False, False]
 
 
