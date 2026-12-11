@@ -563,6 +563,27 @@ def test_removed_issue_referenced_only_by_closed_history_leaves_no_phantom_task(
     assert [row["issue_missing"] for row in rows if row.get("issue_missing")] == [True]
 
 
+def test_unified_tasks_indexes_pr_issue_links_once(monkeypatch):
+    original = development_tasks.pr_linked_issues
+    calls = []
+
+    def counted(pr):
+        calls.append(pr["number"])
+        return original(pr)
+
+    monkeypatch.setattr(development_tasks, "pr_linked_issues", counted)
+    issues = [{"number": n, "title": f"Issue {n}", "status": "待开发"}
+              for n in range(1, 101)]
+    prs = [{"number": 1000 + n, "linked_issues": [n + 1], "merge_state": "open"}
+           for n in range(50)]
+
+    rows = development_tasks.unified_tasks(issues, {"prs": prs})
+
+    assert len(rows) == 100
+    assert all(len(row["pr_numbers"]) == 1 for row in rows[:50])
+    assert len(calls) == len(prs)
+
+
 def test_token_health_uses_read_queries_and_sanitized_results(monkeypatch):
     from app import release_acceptance
     def request(method, path):
