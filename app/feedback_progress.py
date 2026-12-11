@@ -36,6 +36,7 @@ def parse_time(value):
 
 def blank_progress():
     return {
+        "legacy": False,
         **{field: None for field in STAGES.values()},
         "overall_status": "awaiting_claim",
         "developer_reply": "",
@@ -175,6 +176,9 @@ def feedback_details(cache, feedback_id, issue_number, now=None):
     if issue_number is None:
         result["overall_status"] = "pending_sync"
     entry = current_entry(cache, feedback_id, issue_number)
+    # Keep migration provenance in the public projection. The task sync worker
+    # uses this bit to avoid resolving historical GitHub numbers against Gitea.
+    result["legacy"] = entry.get("legacy") is True
     at = parse_time(entry.get("checked_at"))
     for key in result:
         if key in entry:

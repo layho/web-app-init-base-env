@@ -76,6 +76,14 @@ def test_cache_staleness_and_feedback_id_isolation(tmp_path):
     assert progress.load_cache(path) == {}
 
 
+def test_legacy_provenance_survives_feedback_details_projection():
+    cache = {"323": {"feedback_id": 19, "checked_at": "2026-12-11T00:00:00+00:00",
+                     "legacy": True, "overall_status": "legacy_migration_record"}}
+    detail = progress.feedback_details(cache, 19, 323)
+    assert detail["legacy"] is True
+    assert detail["overall_status"] == "legacy_migration_record"
+
+
 def test_same_actor_status_preserves_agent_but_other_actor_does_not():
     first = {**event(1, "claimed", agent="Codex"), "user": {"login": "layho"}}
     second = {**event(2, "in_progress"), "user": {"login": "layho"}}
