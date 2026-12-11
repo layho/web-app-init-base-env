@@ -114,7 +114,8 @@ def test_browser_shows_cumulative_features_and_confirms_them(browser, tmp_path):
                 if request.url.endswith("/api/release-notes") and request.method == "GET" else None)
         assert post_payloads == []  # The first click opens explicit confirmation; it does not authorize a publish.
         def accept(route):
-            release_body["acceptance"]["state"] = "queued"
+            # Keep the immediate GET stale to ensure the local submitted state
+            # prevents a duplicate click before the async projection catches up.
             route.fulfill(status=200, content_type="application/json",
                           body=json.dumps({"state": "queued", "issue": 91,
                                            "projection_refresh": {"state": "queued"}}))
@@ -123,6 +124,8 @@ def test_browser_shows_cumulative_features_and_confirms_them(browser, tmp_path):
         page.get_by_text("发布状态正在主动刷新").wait_for(timeout=10000)
         assert post_payloads == [{"sha": RUNNING, "version": "0.8.0"}]
         assert len(release_reads) == 1  # The post-submit read must bypass the previous 3-second GET cache.
+        submitted = page.get_by_role("button", name="验收已提交")
+        assert submitted.is_disabled()
         assert page.get_by_text("验收已提交", exact=False).count() >= 1
         page.set_viewport_size({"width": 390, "height": 844})
         assert page.get_by_text("累计验收功能聚合").count() >= 1
@@ -158,6 +161,17 @@ def test_browser_does_not_report_unsubmitted_200_as_acceptance_success(browser, 
         dialog.get_by_text("验收未确认提交：服务端状态为“not_requested”", exact=False).wait_for(timeout=10000)
         assert dialog.is_visible()
         assert page.get_by_text("验收已提交", exact=False).count() == 0
+    finally:
+        stop(process)
+
+
+def test_browser_queued_acceptance_renders_a_disabled_gray_button(browser, tmp_path):
+    page, process = logged_in(browser, tmp_path)
+    try:
+        queued = payload(state="queued")
+        open_releases(page, queued, "累计验收功能聚合")
+        submitted = page.get_by_role("button", name="验收已提交")
+        assert submitted.is_disabled()
     finally:
         stop(process)
 
