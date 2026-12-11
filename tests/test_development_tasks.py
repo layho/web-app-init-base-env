@@ -126,6 +126,52 @@ def test_feedback_issue_projection_backoff_preserves_last_success(monkeypatch):
     assert recovered["consecutive_failures"] == 0
     assert recovered["next_retry_at"] is None
 
+
+def test_legacy_feedback_issue_404_is_cached_for_duplicate_rows(monkeypatch):
+    from urllib.error import HTTPError
+    from scripts import sync_feedback
+
+    rows = [
+        type("Feedback", (), {"id": 19, "github_issue_number": 5, "category": "bug",
+                              "task_name": "old task", "version": "0.1"})(),
+        type("Feedback", (), {"id": 23, "github_issue_number": 5, "category": "bug",
+                              "task_name": "old task copy", "version": "0.1"})(),
+    ]
+
+    class Result:
+        def all(self):
+            return rows
+
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def scalars(self, _query):
+            return Result()
+
+    cache = {}
+    monkeypatch.setattr(sync_feedback, "REPO", "layho/web-app-init-base-env")
+    monkeypatch.setattr(sync_feedback, "SessionLocal", Session)
+    monkeypatch.setattr(sync_feedback, "feedback_token", lambda: "configured")
+    monkeypatch.setattr(sync_feedback.feedback_progress, "load_cache", lambda: dict(cache))
+    monkeypatch.setattr(sync_feedback.feedback_progress, "save_cache", lambda value: cache.update(value))
+    monkeypatch.setattr(sync_feedback.release_acceptance, "forge_provider", lambda: "gitea")
+    requests = []
+
+    def missing(path):
+        requests.append(path)
+        raise HTTPError(path, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(sync_feedback, "read_progress", missing)
+    assert sync_feedback.refresh_progress() == 0
+    assert requests == ["/repos/layho/web-app-init-base-env/issues/5"]
+    assert cache["5"]["legacy"] is True
+    assert sync_feedback.refresh_progress() == 0
+    assert requests == ["/repos/layho/web-app-init-base-env/issues/5"]
+
 ISSUE = {
     "number": 42,
     "title": "模块联调",

@@ -84,6 +84,15 @@ def test_legacy_provenance_survives_feedback_details_projection():
     assert detail["overall_status"] == "legacy_migration_record"
 
 
+def test_legacy_cache_covers_duplicate_feedback_rows_for_one_issue():
+    cache = {"5": {"feedback_id": 19,
+                    "checked_at": "2026-12-11T00:00:00+00:00",
+                    "legacy": True, "overall_status": "legacy_migration_record"}}
+    assert progress.current_entry(cache, 19, 5)["legacy"] is True
+    assert progress.current_entry(cache, 23, 5)["legacy"] is True
+    assert progress.current_entry(cache, 24, 5)["legacy"] is True
+
+
 def test_same_actor_status_preserves_agent_but_other_actor_does_not():
     first = {**event(1, "claimed", agent="Codex"), "user": {"login": "layho"}}
     second = {**event(2, "in_progress"), "user": {"login": "layho"}}

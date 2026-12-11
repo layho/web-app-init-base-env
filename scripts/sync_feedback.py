@@ -223,7 +223,14 @@ def refresh_progress():
         return feedback_progress.parse_time(entry.get("checked_at")) or now - timedelta(days=36500)
     due = [link for link in linked if now - checked_at(link) >= feedback_progress.REFRESH_INTERVAL]
     failed = False
-    for feedback_id, issue_number, category, task_name, version in sorted(due, key=checked_at)[:15]:
+    processed_issue_numbers = set()
+    for feedback_id, issue_number, category, task_name, version in sorted(due, key=checked_at):
+        issue_key = str(issue_number)
+        if issue_key in processed_issue_numbers:
+            continue
+        if len(processed_issue_numbers) >= 15:
+            break
+        processed_issue_numbers.add(issue_key)
         try:
             issue = read_progress(f"/repos/{REPO}/issues/{issue_number}")
             entry = SimpleNamespace(id=feedback_id, category=category, task_name=task_name, version=version)
