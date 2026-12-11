@@ -3,10 +3,10 @@
 ## 当前 Gitea 交付事实（2026-12-11）
 
 - Gitea Main 当前运行/发布记录为 V0.8.8，代码 SHA `9c95ee9490e005f60978c63b2697cdc619801722`。
-- Gitea Preview 已通过精确 Actions 候选推进并由 updater 部署到 `72fa161ca83d6c690146c537691937dd05ccf3de`；本机 `/api/version` 返回版本 V0.8.9、同一运行 SHA，快照 `ready` 且 `stale=false`。这是 Preview 候选部署，不代表 Main 发布。
+- Gitea Preview 已通过精确 Actions #481 候选推进并由 updater 部署到 `9a8ce10d86e773687febe24281ff0434313c57bf`；本机 `/api/version` 返回版本 V0.8.9、同一运行 SHA，快照 `ready` 且 `stale=false`。候选 head 为 `bd1a8da7eba2a51c7e80a6d58ed61e740118860d`，精确 base 为 `d7080208a460febbd6b40ac35cb8619839f692d4`。这是 Preview 候选部署，不代表 Main 发布。
 - 当前目标 V0.8.9 已存在于 Gitea 需求/PR 标题（例如 #213、#162、#208、#170、#164、#214）。这些旧 head 已在 Preview 提交祖先中，但此前候选的 `release_notes.json` 仍为 V0.8.8，证明目标只存在于任务标签而没有传入候选。
-- #512 在 Preview 的候选构树器已修复这段传递：新 PR 标题 `[V0.8.9] ...` 在 base+head 精确候选生成时写入候选 `release_notes.json`；同版本修复只增加对应变更描述并由完整 SHA 区分。版本跳跃、旧快照或无效标签不会生成候选。精确 Actions #472 通过后，该候选已部署到 Preview；验收及 Main 发布门禁保持原样。
-- 当前待完成项：真实登录后的 Preview 验收页面/Network 验证及完整 API 性能验收。下方 V0.8.0 内容是历史迁移计划，不代表当前版本或交付队列。
+- #512 在 Preview 的候选构树器已修复版本传递：新 PR 标题 `[V0.8.9] ...` 在 base+head 精确候选生成时写入候选 `release_notes.json`；同版本修复只增加对应变更描述并由完整 SHA 区分。版本跳跃、旧快照或无效标签不会生成候选。源分支的旧 release notes 不被手动改写；候选树在精确合并校验阶段生成版本元数据。验收操作不改变版本号，Main 发布门禁保持原样。
+- 当前 Preview 版本投影为 V0.8.9。验收决定在隔离 SQLite/真实 FastAPI 的 Playwright 流程中验证了持久化、立即灰显、刷新及服务重启后恢复；未对实际 Preview 执行发布授权。完整 API 性能验收仍未完成：10,000 条合成任务的 10 并发 P95 为 817 ms，且缺少同条件整改前受保护接口数据及真实 Preview 登录 Network 证据。下方 V0.8.0 内容是历史迁移计划，不代表当前版本或交付队列。
 
 ## V0.8.0 — 历史计划快照（2026-12-05；非当前运行版本）
 - 总计划 #279；工作包 #298–#313 与 #124（W04）。当前 main = preview = `5060570`（合并态一致）。
