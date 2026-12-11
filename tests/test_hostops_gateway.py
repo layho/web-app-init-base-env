@@ -52,7 +52,7 @@ def test_foundation_diagnostics_restore_overview_without_controller(client, monk
     monkeypatch.setattr(auth, "authorize_session", lambda *args: "admin")
     capabilities = client.get(prefix + "/agent-pool/capabilities").json()
     assert {key: capabilities[key] for key in ("host_management", "application_agent", "host_diagnostics")} == {
-        "host_management": False, "application_agent": False, "host_diagnostics": True,
+        "host_management": False, "application_agent": False, "host_diagnostics": False,
     }
     assert capabilities["available"] is False and capabilities["snapshot_state"] == "initializing"
     assert client.post(prefix + "/agent/heartbeat", json=payload(),

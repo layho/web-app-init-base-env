@@ -41,7 +41,6 @@ def _publish(tmp_path, monkeypatch, *, stale=False, identity=None):
     if stale:
         payload["synced_at"] = (now - timedelta(seconds=700)).isoformat()
         (folder / "api-query-snapshot.json").write_text(json.dumps(payload))
-    monkeypatch.setattr(main, "core_retry_at", lambda: None)
     return folder
 
 
@@ -61,6 +60,7 @@ def test_task_and_release_gets_read_one_local_generation_without_forge_or_git(tm
     monkeypatch.setattr(release_acceptance, "contains", forbidden)
     monkeypatch.setattr(pr_tracking, "project_snapshot", forbidden)
     monkeypatch.setattr(main.subprocess, "run", forbidden)
+    monkeypatch.setattr("app.github_budget.local_core_window", forbidden)
 
     tasks = main.list_development_tasks(Response())
     notes = main.release_notes(Response())
@@ -69,6 +69,25 @@ def test_task_and_release_gets_read_one_local_generation_without_forge_or_git(tm
     assert tasks["generation"] == notes["generation"]
     assert notes["acceptance"]["ready"] is True
     assert notes["snapshot_state"] == "ready"
+
+
+def test_task_get_uses_persisted_retry_time_without_live_budget_probe(tmp_path, monkeypatch):
+    from app import main
+    from scripts import sync_development_tasks
+
+    _publish(tmp_path, monkeypatch)
+    retry_at = "2099-01-01T00:00:00+00:00"
+    monkeypatch.setattr(sync_development_tasks, "refresh_status", lambda: {
+        "state": "failed", "retry_at": retry_at})
+    monkeypatch.setattr(sync_development_tasks, "active_refresh_status", lambda: {"state": "success"})
+    monkeypatch.setattr("app.github_budget.local_core_window", lambda: (_ for _ in ()).throw(
+        AssertionError("task GET probed live GitHub budget")))
+
+    result = main.list_development_tasks(Response())
+
+    assert result["github_retry_at"] == int(datetime.fromisoformat(retry_at).timestamp())
+    assert result["sync_state"] == "failed"
+    assert result["stale"] is True
 
 
 def test_stale_release_snapshot_preserves_data_but_disables_acceptance(tmp_path, monkeypatch):
@@ -115,7 +134,7 @@ def test_version_and_deploy_gets_are_snapshot_only(tmp_path, monkeypatch):
     assert deploy["state"] == "idle"
     assert check["state"] == "current"
     assert info["foundation_version"]["latest"]["version"] == "0.8.9"
-    assert version["version"] == main.app.version
+    assert version["version"] == "0.8.9"
     assert folder.joinpath("api-query-snapshot.json").exists()
 
 
@@ -144,9 +163,10 @@ def test_cold_capabilities_get_does_not_probe_host_configuration(monkeypatch):
     from app import agent_pool, api_query_snapshot
 
     monkeypatch.setattr(api_query_snapshot, "read_current", lambda: None)
+    monkeypatch.setattr(agent_pool, "verify", lambda *_args: None)
     monkeypatch.setattr(agent_pool, "host_diagnostics_available", lambda: (_ for _ in ()).throw(
         AssertionError("cold GET read host configuration")))
-    result = agent_pool.capabilities(None, Response(), None)
+    result = agent_pool.capabilities(object(), Response(), object())
     assert result["snapshot_state"] == "initializing"
     assert result["host_diagnostics"] is False
 

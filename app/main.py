@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import time
+from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from pathlib import Path
 import subprocess
@@ -16,7 +17,6 @@ from sqlalchemy import event, select, update
 from sqlalchemy.orm import Session
 
 from . import admin_settings, auth, api_query_snapshot, development_tasks, feedback_progress, feedback_delivery, foundation_version, operations, pr_tracking, pr_conflict_controls, manual_pr_actions, release_acceptance, pr_draft_controls
-from .github_budget import core_retry_at
 from .db import engine, get_db
 from . import api_performance
 from . import feedback_attachments, feedback_queue, feedback_tasks
@@ -1494,7 +1494,6 @@ def list_development_tasks(response: Response, refresh: bool = False):
     stale = snapshot.get("stale", True) or tracking.get("stale", True) or failed
     if failed:
         tracking["stale"] = True
-    retry = core_retry_at()
     result = {"tasks": snapshot.get("tasks", []), "synced_at": snapshot.get("synced_at"),
               "stale": stale, "unified": True, "snapshot_state": "ready",
               "generation": snapshot.get("generation"),
@@ -1502,17 +1501,20 @@ def list_development_tasks(response: Response, refresh: bool = False):
               "sanitized_error": "BackgroundSyncFailed" if failed else snapshot.get("sanitized_error"),
               "refresh_status": refresh_state, "active_refresh_status": active_state,
               "issue_poll": snapshot.get("issue_poll", {}), "pr_tracking": tracking}
-    if retry is not None:
-        result["github_retry_at"] = retry
+    retry_at = refresh_state.get("retry_at")
+    if isinstance(retry_at, str):
+        try:
+            parsed_retry = datetime.fromisoformat(retry_at)
+            if parsed_retry.tzinfo is not None and parsed_retry.timestamp() > time.time():
+                result["github_retry_at"] = int(parsed_retry.timestamp())
+        except (ValueError, OverflowError):
+            pass
     return result
 
 
 @app.post("/api/v1/development-tasks/active-refresh", status_code=202)
 def request_active_refresh(request: Request, db: Session = Depends(get_db)):
     auth.authorize_session(request, db)
-    retry = core_retry_at()
-    if retry is not None:
-        raise HTTPException(429, {"retry_at": retry, "reason": "github_budget"})
     if not pr_tracking.enabled():
         raise HTTPException(503, "No verified repository")
     from scripts.sync_development_tasks import enqueue_active_refresh
@@ -1524,9 +1526,6 @@ def request_active_refresh(request: Request, db: Session = Depends(get_db)):
 @app.post("/api/v1/development-tasks/refresh", status_code=202)
 def request_task_refresh(request: Request, db: Session = Depends(get_db), full: bool = False):
     auth.authorize_session(request, db)
-    retry = core_retry_at()
-    if retry is not None:
-        raise HTTPException(429, {"retry_at": retry, "reason": "github_budget"})
     if not pr_tracking.enabled():
         raise HTTPException(503, "No verified repository")
     from scripts.sync_development_tasks import enqueue_refresh

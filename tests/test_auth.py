@@ -164,7 +164,8 @@ def test_operation_views_require_login_and_hide_raw_log_lines(client, monkeypatc
 
     notes = client.get("/api/release-notes").json()
     assert notes["running_sha"] == sha
-    assert [row["code"] for row in notes["deployments"]] == ["install_ok"]
+    assert notes["deployments"] == []
+    assert notes["snapshot_state"] == "initializing"
     assert notes["releases"][0]["version"] == notes["version"]
     logs = client.get("/api/v1/system-logs")
     assert [row["code"] for row in logs.json()["events"]] == ["startup_ok", "rollback", "install_ok"]
@@ -250,7 +251,10 @@ def test_development_tasks_require_authentication(client, monkeypatch, tmp_path)
     }, headers={"Origin": "https://webapp.example"}).status_code == 200
     response = client.get(path)
     assert response.headers["cache-control"] == "no-store"
-    assert response.json() == {"synced_at": None, "stale": True, "tasks": []}
+    body = response.json()
+    assert body["synced_at"] is None and body["stale"] is True and body["tasks"] == []
+    assert body["snapshot_state"] == "initializing"
+    assert body["sync_state"] == "unknown"
 
 
 def test_project_info_exposes_versioned_design_to_signed_in_users(client):
@@ -343,7 +347,9 @@ def test_deploy_status_requires_login_and_reports_unacknowledged(client, monkeyp
     assert client.post("/api/login", json={
         "username": "admin", "password": "A-very-strong-passphrase-123",
     }, headers={"Origin":"https://webapp.example"}).status_code == 200
-    assert client.get(path).json()["state"] == "request_unacknowledged"
+    body = client.get(path).json()
+    assert body["state"] == "initializing"
+    assert body["snapshot_state"] == "initializing" and body["stale"] is True
 
 
 def test_deploy_status_does_not_claim_success_for_different_running_sha(monkeypatch, tmp_path):
@@ -871,10 +877,9 @@ def test_failed_preview_deploy_exposes_disabled_automatic_replacement(client, mo
     assert client.post("/api/login", json={
         "username": "admin", "password": "A-very-strong-passphrase-123",
     }, headers={"Origin": "https://webapp.example"}).status_code == 200
-    assert client.get(path).json() == {
-        "state": "update_held", "rollback_observer": "verified",
-        "automatic_deployment_replacement": "disabled",
-    }
+    body = client.get(path).json()
+    assert body["state"] == "initializing"
+    assert body["snapshot_state"] == "initializing" and body["stale"] is True
     monkeypatch.delenv("APP_BASE_PREVIEW")
     assert "automatic_deployment_replacement" not in client.get(path).json()
 

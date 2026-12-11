@@ -353,11 +353,11 @@ def test_candidate_update_details_never_reuses_unrelated_pr(monkeypatch):
     from app import main, pr_tracking, release_acceptance
     sha, previous = "a"*40, "b"*40
     monkeypatch.setenv("APP_BASE_PREVIEW","1")
-    monkeypatch.setattr(pr_tracking,"snapshot",lambda: {})
-    monkeypatch.setattr(pr_tracking,"active_snapshot",lambda data: {"prs":[
+    monkeypatch.setattr(pr_tracking,"read_snapshot",lambda: {"prs":[
         {"number":259,"merge_state":"merged","merge_sha":sha,"title":"actual candidate","test":{"state":"success"}},
         {"number":258,"merge_state":"merged","merge_sha":previous,"title":"old candidate"},
     ]})
+    monkeypatch.setattr(pr_tracking,"snapshot",lambda data=None: data or {})
     monkeypatch.setattr(release_acceptance,"enabled",lambda: True)
     def api(path):
         assert path == f"/commits/{sha}/pulls?per_page=100"
@@ -381,13 +381,13 @@ def test_gitea_update_record_uses_tested_merge_of_an_open_delivery(monkeypatch):
     monkeypatch.setenv("APP_BASE_PREVIEW", "1")
     monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
     monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
-    monkeypatch.setattr(pr_tracking, "snapshot", lambda: {})
-    monkeypatch.setattr(pr_tracking, "active_snapshot", lambda data: {"prs": [
+    monkeypatch.setattr(pr_tracking, "read_snapshot", lambda: {"prs": [
         {"number": 183, "merge_state": "open", "merge_sha": None, "delivered_preview": True,
          "title": "receipt judgment", "test": {"state": "success", "tested_merge": sha}},
         {"number": 170, "merge_state": "open", "delivered_preview": False,
          "title": "not this running sha", "test": {"state": "success", "tested_merge": other}},
     ]})
+    monkeypatch.setattr(pr_tracking, "snapshot", lambda data=None: data or {})
     monkeypatch.setattr(release_acceptance, "enabled", lambda: True)
     calls = []
 
@@ -442,7 +442,9 @@ def test_missing_candidate_metadata_does_not_block_acceptance_page(github, monke
     result = _release_projection(main)
     assert result["candidate_updates"] == {}
     assert result["acceptance"]["state"] == "not_requested"
-    assert result["acceptance"]["ready"] is True
+    # Missing publication proof keeps acceptance disabled even when optional
+    # candidate-description metadata is unavailable.
+    assert result["acceptance"]["ready"] is False
     assert result["acceptance"]["preview_sha"] == RUNNING
 
 

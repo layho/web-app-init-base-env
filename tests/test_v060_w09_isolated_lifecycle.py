@@ -67,7 +67,7 @@ RESERVED_SHA256 = {
     "deploy/app-init/bootstrap.sh": "ae24e7122bf6f07b2a326ba93f387efc08ac7387df76db5988b005bcd6608ca8",
     # Reviewed W07/W11 host preflight, isolated adapter, and generated helper files.
     # Host service console regression tests stay in generated apps. The host resource sampler is copied because hostops imports it.
-    "deploy/app-init/app_init.py": "2e74d98f4b7d4d56557567c08f3fde4867715309599de93a0fc598f249f1a2ff",
+    "deploy/app-init/app_init.py": "df29ca6c2d193a5a94f8a844fa1704580d9817f0ba0097ff5ec419231f4056cf",
     "deploy/app-init/upgrade_plan.py": "b68ec6d46dadd6996e82e7e5dabef9496e36569466e5c69c7d92a410ca949dd5",
     "deploy/app-init/upgrade_pr.py": "00995d827bd6630c153ed0ce1fe0125ea5bd9e90a94340eb876a84001cb4d02f",
     "deploy/app-init/upgrade_scheduler.py": "d50c19b99873d2b6083ed70e24640f29094c18976e7d7fc0a08ce7a9769d334c",
@@ -77,11 +77,13 @@ RESERVED_SHA256 = {
     # 2026-12-10: the three delivery labels are com.layho.delivery.*.
     "deploy/app-init/maintenance.py": "afb61aea9fcca89834fe59dd04702c9db4f1df3d7c8466ddb773471d52cefca3",
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
-    "app/foundation_version.py": "dadffa7cee79380c721e32f0542b6b810068002ca4bcfda40898434d50a54ff5",
+    # #512 moves version refresh I/O to the existing worker and persists status for GET reads.
+    "app/foundation_version.py": "b4c13bcff32cc86aa13a5b0ffb582c0b45901fd257e703fb7e87478beb89e1e7",
     # Direct browser origins share one allowlist. Password hash, session and CSRF stay.
     "app/auth.py": "0214425911cb03a16546c933b39892dbdc83798c2cce7893216c063452da61e7",
     # #236 adds an allowlisted TypeScript diagnostic event; W09 isolation assertions still apply.
-    "app/operations.py": "95bc3cd77348d835928aa97de9aa367b78a7652ea2196f80b22a7601fb132d67",
+    # #512 instruments the existing remote version check for API timing.
+    "app/operations.py": "bfe508b12032bb7575f1642a1ab8c6fd02f693c6fe578103fd640acdf9f7559a",
 }
 INIT_NAMES = [
     "README.md",

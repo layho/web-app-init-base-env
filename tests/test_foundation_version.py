@@ -56,6 +56,7 @@ def test_api_failure_uses_pinned_git_fallback(monkeypatch):
     from types import SimpleNamespace
     sha = "c" * 40
     monkeypatch.setattr(fv, "_cache", {"latest":None, "checked_at":None, "stale":True, "expires":0})
+    monkeypatch.setattr(fv, "_cache_loaded", True)
     def limited():
         raise HTTPError("https://api.github.com", 403, "limited", None, None)
     monkeypatch.setattr(fv, "fetch_latest", limited)
@@ -76,6 +77,7 @@ def test_api_failure_uses_pinned_git_fallback(monkeypatch):
 
 def test_manual_refresh_bypasses_cache_but_throttles(monkeypatch):
     monkeypatch.setattr(fv, "_cache", {"latest":None, "checked_at":None, "stale":True, "expires":0})
+    monkeypatch.setattr(fv, "_cache_loaded", True)
     clock = [100]
     monkeypatch.setattr(fv.time, "monotonic", lambda: clock[0])
     calls = []

@@ -12,8 +12,7 @@
     "return subprocess.run([\"/bin/launchctl\", *args], stdin=subprocess.DEVNULL,"
   ],
   "app/main.py": [
-    "entry = subprocess.run(",
-    "raw = subprocess.run("
+    "return subprocess.run(args, capture_output=True, text=True, timeout=2, check=True)"
   ],
   "app/manual_pr_actions.py": [
     "subprocess.Popen(command + [\"--lock-fd\", str(lock.fileno())],",

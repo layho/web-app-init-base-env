@@ -18,9 +18,9 @@ def test_active_refresh_starts_one_worker_and_releases_lock(monkeypatch, tmp_pat
         inherited.append(os.dup(pass_fds[0]))
 
     monkeypatch.setattr(sync_development_tasks.subprocess, "Popen", launch)
-    assert sync_development_tasks.enqueue_active_refresh() == {"state": "requested"}
+    assert sync_development_tasks.enqueue_active_refresh()["state"] == "queued"
     try:
-        assert sync_development_tasks.enqueue_active_refresh() == {"state": "running"}
+        assert sync_development_tasks.enqueue_active_refresh()["state"] == "running"
         assert len(inherited) == 1
     finally:
         os.close(inherited.pop())
@@ -36,7 +36,7 @@ def test_active_refresh_starts_one_worker_and_releases_lock(monkeypatch, tmp_pat
     assert failure["reason"] == "WorkerStartFailed"
     assert failure["first_failed_at"] == failure["updated_at"]
     monkeypatch.setattr(sync_development_tasks.subprocess, "Popen", launch)
-    assert sync_development_tasks.enqueue_active_refresh() == {"state": "requested"}
+    assert sync_development_tasks.enqueue_active_refresh()["state"] == "queued"
     os.close(inherited.pop())
 
 ISSUE = {
@@ -53,6 +53,25 @@ ISSUE = {
 - [x] 不计入进度
 """,
 }
+
+
+def _stub_api_projection(monkeypatch):
+    from app import api_query_snapshot, foundation_version, main, operations
+
+    monkeypatch.setattr(api_query_snapshot, "identity", lambda repository=None: {
+        "provider": "gitea", "instance": "http://gitea.test/api/v1",
+        "repository": repository or "owner/repo", "environment": "main", "public_origin": ""})
+    monkeypatch.setattr(main, "build_release_notes_projection", lambda *_args: {
+        "acceptance": {"state": "unknown", "ready": False}})
+    monkeypatch.setattr(sync_development_tasks, "feedback_issue_state_projection",
+                        lambda *_args: {"states": {}, "stale": False})
+    monkeypatch.setattr(sync_development_tasks, "agent_service_projection",
+                        lambda *_args: ({"available": False, "stale": True},
+                                        {"available": False, "stale": True}))
+    monkeypatch.setattr(foundation_version, "refresh_if_due", lambda: {})
+    monkeypatch.setattr(foundation_version, "snapshot", lambda: {"latest": None, "stale": True})
+    monkeypatch.setattr(operations, "deploy_status", lambda _sha: {"state": "idle"})
+    monkeypatch.setattr(operations, "check_available_update", lambda _sha: {"state": "current"})
 
 
 def test_explicit_development_progress():
@@ -516,9 +535,15 @@ def test_refresh_recovers_despite_fresh_snapshot(tmp_path, monkeypatch, prior):
         calls.append(kwargs["incremental"])
         return {"tasks": []}
     monkeypatch.setattr(sync_development_tasks, "sync", collect_issues)
-    monkeypatch.setattr(pr_tracking, "collect", lambda *args, **kwargs: [])
+    def collect_no_prs(*_args, ref_shas=None, **_kwargs):
+        ref_shas["preview"] = "a" * 40
+        return []
+    monkeypatch.setattr(pr_tracking, "collect", collect_no_prs)
+    _stub_api_projection(monkeypatch)
     assert sync_development_tasks.run_refresh() == 0
-    assert calls == ([] if prior == "success" else [True])
+    # The task snapshot is fresh, but the PR tracking cache is absent; sync it
+    # instead of treating the status record alone as proof of a complete view.
+    assert calls == [True]
     status = sync_development_tasks.refresh_status()
     assert status["state"] == "success"
     if prior != "success":
@@ -576,7 +601,11 @@ def test_force_request_survives_cooldown_and_recovery(tmp_path, monkeypatch, ori
         return {"tasks": []}
     monkeypatch.setattr(sync_development_tasks, "token_health", health)
     monkeypatch.setattr(sync_development_tasks, "sync", collect_issues)
-    monkeypatch.setattr(pr_tracking, "collect", lambda *args, **kwargs: [])
+    def collect_no_prs(*_args, ref_shas=None, **_kwargs):
+        ref_shas["preview"] = "a" * 40
+        return []
+    monkeypatch.setattr(pr_tracking, "collect", collect_no_prs)
+    _stub_api_projection(monkeypatch)
     assert sync_development_tasks.run_refresh() == 0
     assert calls == ["health", False]
     assert sync_development_tasks.refresh_status()["force_requested"] is False

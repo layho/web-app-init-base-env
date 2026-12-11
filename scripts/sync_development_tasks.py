@@ -278,7 +278,8 @@ def enqueue_refresh(*, full=True):
             held = cooldown()
             if held:
                 write_status({**refresh_status(), "state": "failed", "phase": "rate_limit", "requests": 0,
-                              "force_requested": full, "reason": held["reason"] + "；下次重试 " + held["retry_at"]})
+                              "force_requested": full, "retry_at": held["retry_at"],
+                              "reason": held["reason"] + "；下次重试 " + held["retry_at"]})
                 return refresh_status()
             write_status({"state": "queued", "requests": 0, "force_requested": full,
                           "task_id": uuid.uuid4().hex,
@@ -408,7 +409,8 @@ def _run_refresh(force=False, immediate=False):
         held = cooldown()
         if held:
             write_status({**prior_status, "state": "failed", "phase": "rate_limit", "requests": 0,
-                          "force_requested": force, "reason": held["reason"] + "；下次重试 " + held["retry_at"]})
+                          "force_requested": force, "retry_at": held["retry_at"],
+                          "reason": held["reason"] + "；下次重试 " + held["retry_at"]})
             return 1
         target = pr_tracking.target()
         previous = development_tasks.snapshot()
@@ -609,6 +611,7 @@ def _run_refresh(force=False, immediate=False):
             state["reason"] = str(exc) if isinstance(exc, release_acceptance.AcceptanceError) else type(exc).__name__
             held = cooldown() if isinstance(exc, LocalCooldown) else cooldown(state["reason"])
             if held:
+                state["retry_at"] = held["retry_at"]
                 state["reason"] = held["reason"] + "；下次重试 " + held["retry_at"]
             if state["phase"] in {"issues", "pulls"} and isinstance(exc, release_acceptance.AcceptanceError):
                 stamp = datetime.now(timezone.utc).isoformat()
