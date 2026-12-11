@@ -24,4 +24,15 @@ Forge 超时、拒绝或 Git 对象缺失时，GET 继续快速返回最后一�
 
 代码或 Gitea Actions 成功本身不代表性能验收完成。Mac mini 上应在同一硬件、数据集和运行 SHA 条件下，分别记录本地认证 API 的冷启动、至少 100 次热请求及 10 并发 P50/P95/P99 和错误率；公网 TTFB 单独报告。记录任务数量、Forge 地址类型、运行 SHA、候选 SHA、精确测试回执和制品摘要。
 
-本次整改的实测前后数据、运行 SHA 与浏览器证据待 Preview 部署后补录。Issue #512 的目标值见其验收清单；没有实测数据时不得标记为达标。
+### 2026-12-11 Preview 部分实测
+
+环境：Apple M4、16 GiB、macOS 15.6；本机直连 `127.0.0.1:18000`，Preview Gitea 地址为本机直连。运行 SHA 与前端 build SHA 均为 `51eb07b9d5c88d08cbff27be21801446db8a1da3`，Actions run #436 的候选 head 为 `f17dbfbc7da2db45129710b21dd44c261d0fe84d`。请求通过 HTTP，不经过公网代理。
+
+| 路由 | 认证 | 样本 | P50 | P95 | P99 | 错误率 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `GET /api/version` 热请求 | 无需登录 | 100 | 3.570 ms | 4.624 ms | 7.325 ms | 0% |
+| `GET /api/version`，10 并发 | 无需登录 | 100 | 29.226 ms | 57.887 ms | 62.024 ms | 0% |
+
+单独观测的首个请求为 12.639 ms；Preview 已运行，不能视为冷启动数据。测量时 `/api/version` 的快照状态为 stale，错误为 `PublicationEvidenceUnknown`；实际运行 SHA 仍正确，手动更新能力保持关闭。该公开路由结果不代表受保护的 release-notes 或任务 API 达标。
+
+用户整改前报告的 `release-notes` 为总耗时 8.42 s、TTFB 8.36 s、传输 49.56 ms。受保护的 release-notes 和 development-tasks 在本次未认证请求返回 401，因此本文件不提供其整改后数据，也不据此判定达标。认证的 100 热请求、冷启动和 10 并发数据、10,000 条任务分页、公网浏览器 TTFB 及 Network/验收流程仍待补录。Issue #512 的目标值见验收清单；剩余实测与真实浏览器证据完成前，不标记为整体达标。
