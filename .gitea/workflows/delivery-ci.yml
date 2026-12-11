@@ -67,8 +67,11 @@ jobs:
               release = None
           else:
               release = parser(pr.get("title"))
-          merge = merge_refresh.deterministic_merge(
-              folder, sys.argv[2], sys.argv[3], release=release)
+          if parser is None:
+              merge = merge_refresh.deterministic_merge(folder, sys.argv[2], sys.argv[3])
+          else:
+              merge = merge_refresh.deterministic_merge(
+                  folder, sys.argv[2], sys.argv[3], release=release)
           if not merge:
               print("the exact candidate pair does not merge cleanly")
               sys.exit(1)
