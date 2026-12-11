@@ -77,6 +77,57 @@ def test_acceptance_records_tested_exact_version_once(github):
     assert acceptance.state(RUNNING)["state"] == "published"
 
 
+def test_local_submission_projection_survives_web_restart_and_stays_sha_bound(github):
+    acceptance.submit(RUNNING, "0.1.2", True)
+    after_restart = acceptance.local_submission(RUNNING)
+    assert after_restart == {
+        "state": "queued", "issue": 91,
+        "accepted_at": acceptance.load_receipt(RUNNING)["at"],
+        "authorization_recorded": True,
+    }
+    assert acceptance.local_submission("f" * 40) is None
+
+    github[0]["main"] = RUNNING
+    acceptance.save_receipt(RUNNING, {**acceptance.load_receipt(RUNNING), "issue": None})
+    assert acceptance.local_submission(RUNNING)["state"] == "published"
+
+
+def test_duplicate_acceptance_submit_keeps_durable_success_when_forge_is_temporarily_unavailable(github, monkeypatch):
+    acceptance.submit(RUNNING, "0.1.2", True)
+    monkeypatch.setattr(acceptance, "api", lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        acceptance.AcceptanceError("upstream unavailable")))
+
+    result = acceptance.submit(RUNNING, "0.1.2", True)
+
+    assert result == {"enabled": True, "state": "queued", "issue": 91,
+                      "authorization_recorded": True}
+
+
+def test_accept_endpoint_persists_exact_sha_before_refresh(github, monkeypatch):
+    from types import SimpleNamespace
+    from fastapi import Response
+    from app import main
+    from scripts import sync_development_tasks
+
+    monkeypatch.setattr(main.auth, "authorize_session", lambda *_args: None)
+    monkeypatch.setattr(main.operations, "recent_operations", lambda *_args, **_kwargs: [
+        {"code": "update_ok", "sha": RUNNING}])
+    monkeypatch.setattr(main, "deployment_block_reason", lambda _sha: "")
+    monkeypatch.setattr(sync_development_tasks, "enqueue_refresh", lambda **_kwargs: {
+        "state": "queued", "task_id": "refresh-1"})
+    request = SimpleNamespace(headers={"origin": "https://base.layho.com"})
+
+    result = main.accept_release(
+        main.ReleaseAcceptanceIn(sha=RUNNING, version=main.app.version),
+        request, Response(), None)
+
+    assert result["state"] == "queued"
+    assert result["projection_refresh"]["state"] == "queued"
+    assert acceptance.load_receipt(RUNNING)["decision"] == "accepted"
+    assert acceptance.local_submission(RUNNING)["authorization_recorded"] is True
+    assert len(github[2]) == 1
+
+
 @pytest.mark.parametrize(("creator", "reason"), [(None, "缺少创建者身份"), ({"login": "other"}, "创建者不可信")])
 def test_acceptance_rejects_latest_status_with_invalid_creator(github, creator, reason):
     _, statuses, issues, _ = github

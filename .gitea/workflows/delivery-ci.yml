@@ -1,7 +1,7 @@
 name: delivery-ci
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, edited]
 
 jobs:
   prepare:
@@ -45,12 +45,30 @@ jobs:
         run: |
           set -euo pipefail
           git -C /tmp/ci/repo.git worktree add -q /tmp/ci/base refs/ci/base
-          python - /tmp/ci "$BASE_SHA" "$HEAD_SHA" <<'PY'
-          import subprocess, sys
+          python - /tmp/ci "$BASE_SHA" "$HEAD_SHA" "${GITHUB_EVENT_PATH:?}" <<'PY'
+          import json, subprocess, sys
           sys.path.insert(0, sys.argv[1] + "/base")
           from deploy.macci import merge_refresh
           folder = sys.argv[1] + "/repo.git"
-          merge = merge_refresh.deterministic_merge(folder, sys.argv[2], sys.argv[3])
+          with open(sys.argv[4], encoding="utf-8") as stream:
+              event = json.load(stream)
+          pr = event.get("pull_request")
+          if (not isinstance(pr, dict)
+                  or (pr.get("head") or {}).get("sha") != sys.argv[3]
+                  or (pr.get("base") or {}).get("ref") != "preview"):
+              print("the pull request event does not match the fetched candidate")
+              sys.exit(1)
+          parser = getattr(merge_refresh, "release_metadata", None)
+          if parser is None:
+              title = pr.get("title")
+              if isinstance(title, str) and title.lstrip().startswith("[V"):
+                  print("the trusted Preview base does not yet support versioned candidates")
+                  sys.exit(1)
+              release = None
+          else:
+              release = parser(pr.get("title"))
+          merge = merge_refresh.deterministic_merge(
+              folder, sys.argv[2], sys.argv[3], release=release)
           if not merge:
               print("the exact candidate pair does not merge cleanly")
               sys.exit(1)

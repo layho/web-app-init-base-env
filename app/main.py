@@ -814,7 +814,23 @@ class FeedbackIn(BaseModel):
 def feedback_identity(req):
     """Validate the optional human task identity and return stored fields."""
     try:
-        name, version, enabled = feedback_tasks.task_identity(req.task_name, req.version_enabled)
+        target_version = None
+        if (req.version_enabled and isinstance(req.task_name, str) and req.task_name.strip()
+                and os.getenv("APP_BASE_PREVIEW") == "1"):
+            snapshot = current_api_query_snapshot()
+            running_sha = os.getenv("APP_RUNNING_SHA", "")
+            release = snapshot.get("release_notes") if isinstance(snapshot, dict) else None
+            status = api_query_snapshot.module_status(snapshot, "release_notes") if snapshot else {}
+            if (not isinstance(snapshot, dict) or snapshot.get("running_sha") != running_sha
+                    or status.get("stale") is True):
+                raise HTTPException(503, "版本目标同步暂不可用，请稍后重试")
+            target_version = feedback_tasks.target_version_from_projection(release)
+            if target_version is None:
+                raise HTTPException(503, "无法根据 Main 与 Preview 的版本记录确定任务目标版本")
+        name, version, enabled = feedback_tasks.task_identity(
+            req.task_name, req.version_enabled, target_version=target_version)
+    except HTTPException:
+        raise
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     return name, version, enabled
@@ -1375,17 +1391,67 @@ def build_release_notes_projection(running_sha, releases, deployments, tracking_
             "candidate_updates": updates, "acceptance": acceptance_body}
 
 
+def reconcile_local_acceptance(acceptance, running_sha, snapshot_sha, projection_success_at=None):
+    """Bind projected acceptance state to the serving SHA and durable receipt.
+
+    A task-sync snapshot can race a submit or a Preview deployment. Never carry
+    a prior SHA's decision onto the current runtime, and let the exact local
+    receipt win over a projection that predates (or missed) its Gitea issue.
+    This helper is intentionally local-only for the GET path.
+    """
+    value = dict(acceptance) if isinstance(acceptance, dict) else {}
+    if pr_tracking.valid_sha(running_sha) and snapshot_sha != running_sha:
+        value.update(state="unknown", ready=False, is_published=False,
+                     reason="当前运行候选已变化，等待该 SHA 的发布状态快照重建",
+                     features=[], features_unavailable=True,
+                     snapshot_candidate_mismatch=True)
+        value.pop("issue", None)
+        value.pop("issue_url", None)
+    submission = release_acceptance.local_submission(running_sha)
+    if not submission:
+        return value
+    same_issue = (submission.get("issue") is not None
+                  and submission.get("issue") == value.get("issue"))
+    current_snapshot_published = (snapshot_sha == running_sha
+                                  and value.get("state") == "published"
+                                  and value.get("is_published") is True)
+    projection_is_newer = False
+    if isinstance(projection_success_at, str):
+        try:
+            projected_at = datetime.fromisoformat(projection_success_at.replace("Z", "+00:00"))
+            accepted_at = datetime.fromisoformat(submission["accepted_at"].replace("Z", "+00:00"))
+            projection_is_newer = (projected_at.tzinfo is not None and accepted_at.tzinfo is not None
+                                   and projected_at > accepted_at)
+        except ValueError:
+            pass
+    terminal_for_issue = (current_snapshot_published
+                          or (same_issue and value.get("state") == "blocked" and projection_is_newer))
+    if terminal_for_issue or value.get("baseline_carried") is True:
+        return value
+    if submission["state"] == "published":
+        value.update(submission, enabled=True, state="published", is_published=True,
+                     ready=False, reason="该运行 SHA 已有持久化验收记录")
+    else:
+        value.update(submission, enabled=True, state="queued", is_published=False,
+                     ready=False, reason="验收记录已持久化，正式发布正在处理")
+    return value
+
+
 @app.get("/api/release-notes", dependencies=[Depends(authorize)])
 def release_notes(response: Response):
     response.headers["Cache-Control"] = "no-store"
     snapshot = current_api_query_snapshot()
     if snapshot is None:
         releases = json.loads(RELEASE_NOTES.read_text(encoding="utf-8"))
-        return {"version": app.version, "running_sha": os.getenv("APP_RUNNING_SHA", "unknown"),
+        running_sha = os.getenv("APP_RUNNING_SHA", "unknown")
+        acceptance = reconcile_local_acceptance(
+            {"enabled": release_acceptance.enabled(), "state": "unknown", "ready": False,
+             "stale": True, "reason": "发布状态快照正在初始化"},
+            running_sha, None)
+        return {"version": app.version, "running_sha": running_sha,
                 "versions_by_sha": {}, "releases": releases, "deployments": [],
                 "candidate_mode": os.getenv("APP_BASE_PREVIEW") == "1", "candidate_updates": {},
-                "acceptance": {"enabled": False, "state": "unknown", "ready": False,
-                               "stale": True, "reason": "发布状态快照正在初始化"},
+                "acceptance": acceptance,
                 "snapshot_state": "initializing", "stale": True}
     result = dict(snapshot.get("release_notes") or {})
     release_status = api_query_snapshot.module_status(snapshot, "release_notes")
@@ -1397,7 +1463,9 @@ def release_notes(response: Response):
         result["running_sha"] = current_running_sha
     result["version"] = app.version
     stale = release_status.get("stale", True)
-    acceptance = dict(result.get("acceptance") or {})
+    acceptance = reconcile_local_acceptance(
+        result.get("acceptance"), current_running_sha, snapshot_running_sha,
+        release_status.get("last_success_at"))
     if stale:
         if release_status.get("sanitized_error") == "SnapshotExpired":
             stale_reason = "发布状态快照已过期；已保留上次结果，等待后台同步"

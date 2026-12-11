@@ -101,6 +101,98 @@ def test_stale_release_snapshot_preserves_data_but_disables_acceptance(tmp_path,
     assert "过期" in result["acceptance"]["reason"]
 
 
+def test_release_get_uses_durable_acceptance_receipt_when_projection_missed_it(tmp_path, monkeypatch):
+    from app import main, release_acceptance
+
+    _publish(tmp_path, monkeypatch)
+    running = "2" * 40
+    receipt_dir = tmp_path / "acceptance-receipts"
+    receipt_dir.mkdir()
+    monkeypatch.setattr(release_acceptance, "RECEIPTS", receipt_dir)
+    monkeypatch.setenv("APP_BASE_PREVIEW", "1")
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://base.layho.com")
+    monkeypatch.setenv("APP_GITHUB_TOKEN", "isolated-test-token")
+    monkeypatch.setenv("APP_RUNNING_SHA", running)
+    (receipt_dir / f"{running}.json").write_text(json.dumps({
+        "decision": "accepted", "issue": 91,
+        "at": (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat(),
+    }))
+
+    first = main.release_notes(Response())
+    # Re-reading models a Web restart: state comes from the durable receipt,
+    # not the old not_requested API snapshot or React component memory.
+    second = main.release_notes(Response())
+    for result in (first, second):
+        assert result["acceptance"]["state"] == "queued"
+        assert result["acceptance"]["issue"] == 91
+        assert result["acceptance"]["authorization_recorded"] is True
+        assert result["acceptance"]["ready"] is False
+
+
+def test_release_get_does_not_carry_acceptance_across_runtime_sha_change(tmp_path, monkeypatch):
+    from app import main, release_acceptance
+
+    _publish(tmp_path, monkeypatch)
+    monkeypatch.setenv("APP_RUNNING_SHA", "f" * 40)
+    monkeypatch.setenv("APP_BASE_PREVIEW", "1")
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://base.layho.com")
+    monkeypatch.setenv("APP_GITHUB_TOKEN", "isolated-test-token")
+    monkeypatch.setattr(release_acceptance, "local_submission", lambda _sha: None)
+
+    result = main.release_notes(Response())
+
+    assert result["running_sha"] == "f" * 40
+    assert result["snapshot_running_sha"] == "2" * 40
+    assert result["acceptance"]["state"] == "unknown"
+    assert result["acceptance"]["ready"] is False
+    assert result["acceptance"]["snapshot_candidate_mismatch"] is True
+
+
+def test_release_initialization_keeps_acceptance_after_restart_without_snapshot(tmp_path, monkeypatch):
+    from app import main, release_acceptance
+
+    running = "c" * 40
+    receipt_dir = tmp_path / "acceptance-receipts"
+    receipt_dir.mkdir()
+    monkeypatch.setattr(release_acceptance, "RECEIPTS", receipt_dir)
+    monkeypatch.setattr(main, "current_api_query_snapshot", lambda: None)
+    monkeypatch.setenv("APP_BASE_PREVIEW", "1")
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://base.layho.com")
+    monkeypatch.setenv("APP_GITHUB_TOKEN", "isolated-test-token")
+    monkeypatch.setenv("APP_RUNNING_SHA", running)
+    (receipt_dir / f"{running}.json").write_text(json.dumps({
+        "decision": "accepted", "issue": 92,
+        "at": datetime.now(timezone.utc).isoformat(),
+    }))
+
+    result = main.release_notes(Response())
+
+    assert result["snapshot_state"] == "initializing"
+    assert result["acceptance"]["state"] == "queued"
+    assert result["acceptance"]["issue"] == 92
+    assert result["acceptance"]["authorization_recorded"] is True
+
+
+def test_old_snapshot_cannot_replace_durable_acceptance_with_blocked_state(monkeypatch):
+    from app import main, release_acceptance
+
+    running = "d" * 40
+    monkeypatch.setattr(release_acceptance, "local_submission", lambda _sha: {
+        "state": "queued", "issue": 93, "accepted_at": "2026-12-11T12:00:00+00:00",
+        "authorization_recorded": True,
+    })
+    old = main.reconcile_local_acceptance({
+        "state": "blocked", "issue": 93, "enabled": True, "ready": False,
+    }, running, running, "2026-12-11T11:59:00+00:00")
+    assert old["state"] == "queued"
+    assert old["authorization_recorded"] is True
+
+    fresh = main.reconcile_local_acceptance({
+        "state": "blocked", "issue": 93, "enabled": True, "ready": False,
+    }, running, running, "2026-12-11T12:01:00+00:00")
+    assert fresh["state"] == "blocked"
+
+
 def test_identity_mismatch_returns_explicit_initialization_and_no_authority(tmp_path, monkeypatch):
     from app import api_query_snapshot, development_tasks, main
 

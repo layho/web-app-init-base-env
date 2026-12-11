@@ -715,7 +715,7 @@ def isolated_publish_evidence(token, data):
     return _isolated_pr_integrated(token, candidate, data["test_head"])
 
 
-def _isolated_merge(number, preview, base, head):
+def _isolated_merge(number, preview, base, head, release=None):
     """Rebuild the pair locally. The forge's claimed merge object is not evidence."""
     with TemporaryDirectory(prefix="macci-isolated-") as folder:
         git(folder, "init", "--bare")
@@ -725,7 +725,7 @@ def _isolated_merge(number, preview, base, head):
         if (git(folder, "rev-parse", "refs/macci/base") != base
                 or git(folder, "rev-parse", "refs/macci/head") != head):
             return None
-        merge = _sibling("merge_refresh").deterministic_merge(folder, base, head)
+        merge = _sibling("merge_refresh").deterministic_merge(folder, base, head, release=release)
         if not valid(merge):
             return None
         tree = git(folder, "rev-parse", merge + "^{tree}")
@@ -820,9 +820,13 @@ def _isolated_authorization(token, number):
     base = branch_commit_sha(api(token, "/branches/" + preview))
     if not valid(base):
         return gate_block(number, "invalid_preview_sha")
+    try:
+        release = _sibling("merge_refresh").release_metadata(pr.get("title"))
+    except ValueError:
+        return gate_block(number, "invalid_release_version_title")
     if _preview_contains(token, head):
         return gate_block(number, "head_already_in_preview")
-    built = _isolated_merge(number, preview, base, head)
+    built = _isolated_merge(number, preview, base, head, release=release)
     if built is None:
         return gate_block(number, "candidate_parents_mismatch")
     merge, tree = built
@@ -837,6 +841,7 @@ def _isolated_authorization(token, number):
         return gate_block(number, reason)
     if branch_commit_sha(api(token, "/branches/" + preview)) != base:
         return gate_block(number, "preview_changed")
+    _remember_candidate_release(number, head, base, merge, release)
     return head, base, merge, "owner-continuous-preview"
 
 
@@ -1237,6 +1242,13 @@ _GIT_VERBS = {"cat-file", "diff", "fetch", "init", "ls-tree", "merge-base", "pus
               "rev-parse", "show", "update-ref"}
 _advance_deadline = None
 _git_groups = []
+_CANDIDATE_RELEASES = {}
+
+
+def _remember_candidate_release(number, head, base, merge, release):
+    _CANDIDATE_RELEASES[(number, head, base, merge)] = release
+    while len(_CANDIDATE_RELEASES) > 64:
+        _CANDIDATE_RELEASES.pop(next(iter(_CANDIDATE_RELEASES)))
 
 
 def _safe_output_line(exc):
@@ -1530,6 +1542,7 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
     if gate is None:
         return False
     head, base, merge, required = gate
+    release = _CANDIDATE_RELEASES.pop((number, head, base, merge), None) if mode != "github" else None
     with TemporaryDirectory(prefix="macci-preview-") as folder:
         git(folder, "init", "--bare")
         if mode != "github":
@@ -1541,7 +1554,7 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
                     or git(folder, "rev-parse", "refs/macci/head") != head):
                 print(f"PR #{number}: candidate or dependency changed; no push", flush=True)
                 return False
-            built = _sibling("merge_refresh").deterministic_merge(folder, base, head)
+            built = _sibling("merge_refresh").deterministic_merge(folder, base, head, release=release)
             if built != merge:
                 print(f"PR #{number}: candidate or dependency changed; no push", flush=True)
                 return False
