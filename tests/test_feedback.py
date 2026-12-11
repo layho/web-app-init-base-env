@@ -458,3 +458,5 @@ def test_issue_state_sync_exposes_sanitized_gitea_http_failure(monkeypatch):
     assert result["states"] == {}
     assert result["stale"] is True
     assert result["sanitized_error"] == "GiteaIssueStatusUnavailable (HTTP404)"
+    assert result["missing_numbers"] == [323]
+    assert result["failed_numbers"] == {"323": "HTTP404"}

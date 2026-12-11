@@ -979,6 +979,7 @@ def gitea_issue_states(numbers, *, include_status=False):
     result = {}
     failed = False
     failure_codes = set()
+    failed_numbers = {}
     if not release_acceptance.enabled():
         return {"states": result, "stale": True, "sanitized_error": "ForgeUnavailable"} if include_status else result
     for number in list(dict.fromkeys(numbers))[:100]:
@@ -993,15 +994,19 @@ def gitea_issue_states(numbers, *, include_status=False):
             code = next((status for status in (401, 403, 404, 408, 429, 500, 502, 503, 504)
                          if f"GH-REST-{status}" in message), None)
             failure_codes.add(f"HTTP{code}" if code else "ForgeUnavailable")
+            failed_numbers[str(number)] = f"HTTP{code}" if code else "ForgeUnavailable"
             continue
         except (OSError, ValueError, KeyError, TypeError):
             failed = True
             failure_codes.add("ForgeUnavailable")
+            failed_numbers[str(number)] = "ForgeUnavailable"
             continue
         if isinstance(row, dict) and row.get("number") == number:
             result[number] = {"state": row.get("state"),
                              "closed_at": row.get("closed_at")}
-    return ({"states": result, "stale": failed,
+    missing_numbers = [int(number) for number, code in failed_numbers.items() if code == "HTTP404"]
+    return ({"states": result, "stale": failed, "failed_numbers": failed_numbers,
+             "missing_numbers": missing_numbers,
              "sanitized_error": ("GiteaIssueStatusUnavailable (" + ", ".join(sorted(failure_codes)) + ")")
              if failed else None}
             if include_status else result)
