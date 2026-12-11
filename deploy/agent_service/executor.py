@@ -29,8 +29,8 @@ from .sessions import (
 from .github import read_token
 from .grok import invoke as invoke_grok
 from .project import (
-    ProjectError, ancestor, integration_ref, task_branch,
-    task_document_directory, verify_task_documents,
+    ProjectError, ancestor, diff_has_effective_path, effective_change_args,
+    integration_ref, task_branch, task_document_directory, verify_task_documents,
 )
 from .store import TOKEN, identifier
 
@@ -295,7 +295,9 @@ def integration_context(checkout, repair, command, home, guard_fd):
     options = {"cwd": checkout, "env": env, "timeout": 120, "pass_fds": (guard_fd,) if guard_fd else ()}
 
     def git(*args, check=True):
-        return subprocess.run(["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+        # The project user owns the checkout. The executor is a different
+        # account, so Git must be told this exact directory is safe.
+        return subprocess.run(["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "safe.directory=" + str(checkout), *args],
                               capture_output=True, text=True, check=check, **options)
 
     base, checked_head = repair["base"], repair["head"]
@@ -323,6 +325,7 @@ def integration_context(checkout, repair, command, home, guard_fd):
 
 
 _NO_CHANGE_NAME = "AGENT_NO_CHANGE.json"
+_VERIFY_DIR = ".verify"
 _TERMINAL_PERMANENT = {400, 403, 404, 409}
 # The model runs under a sandbox that can write the worktree and cannot write
 # .git. This wrapper is installed in the provider home, outside the worktree.
@@ -351,7 +354,8 @@ for arg in "$@"; do
 done
 case "$verb" in
   status|diff|log|show|rev-parse|ls-files|blame|grep|version)
-    exec /usr/bin/git -c core.hooksPath=/dev/null --no-optional-locks "$@"
+    checkout=$(pwd -P) || exit 1
+    exec /usr/bin/git -c core.hooksPath=/dev/null -c "safe.directory=$checkout" --no-optional-locks "$@"
     ;;
 esac
 echo "git metadata is read-only; the executor commits" >&2
@@ -438,12 +442,38 @@ def _discard_marker(checkout):
         raise TurnError("no-change marker could not be removed", category="no_evidence") from error
 
 
+def _work_status(git):
+    """Porcelain of the task, excluding Quality Guard copies.
+
+    Older runs left those copies inside the checkout. They are not the
+    development result, even when a previous commit already tracked them.
+    """
+    return git("status", "--porcelain", "--", ":!" + _VERIFY_DIR)
+
+
+def _unstage_non_result(git):
+    """Take guard copies and the no-change marker back out of the index.
+
+    `git add --all` with an exclude pathspec does not drop a path that an
+    older turn already staged. Leaving it staged would commit it with the
+    next real change.
+    """
+    for path in (_VERIFY_DIR, _NO_CHANGE_NAME):
+        if git("diff", "--cached", "--name-only", "--", path):
+            git("reset", "-q", "--", path)
+        if git("diff", "--cached", "--name-only", "--", path):
+            raise TurnError("non-result path remained staged", category="no_evidence")
+
+
 def check_and_commit(checkout, task, command, home, cancelled, guard_fd=None):
     """Commit only a real change, then run the evidence command.
 
-    Every development task uses refs/agent/baseline. A missing baseline or a
-    missing evidence command cannot complete. A legal no-change raises NoChange
-    and is not committed.
+    Every development task uses refs/agent/baseline. Completion compares the
+    trees, not only the two SHAs: a commit whose only paths are Quality Guard
+    copies or the no-change marker is not a development result. A missing
+    baseline or a missing evidence command cannot complete. A legal no-change
+    raises NoChange and is not committed. Those paths are removed from the
+    index before the executor commits. Published history is not rewritten.
     """
     env = {"PATH": ENV_PATH, "HOME": str(home), "GIT_TERMINAL_PROMPT": "0"}
     inherited = (guard_fd,) if guard_fd is not None else ()
@@ -464,28 +494,34 @@ def check_and_commit(checkout, task, command, home, cancelled, guard_fd=None):
     if not _sha40(baseline):
         raise TurnError("development baseline is missing", category="no_evidence")
     head = git("rev-parse", "HEAD")
-    status = git("status", "--porcelain")
-    legal = _no_change_reason(checkout) if head == baseline and _porcelain_is_only_marker(status) else None
+    status = _work_status(git)
+    # SHA inequality is not a result. Only a path outside the guard copies and
+    # the no-change marker counts, including commits already on this branch.
+    effective = diff_has_effective_path(git(*effective_change_args(baseline, head)))
+    legal = _no_change_reason(checkout) if not effective and _porcelain_is_only_marker(status) else None
     if legal is not None:
         if not command:
             raise TurnError("development evidence command is missing", category="no_evidence")
         subprocess.run(command, check=True, timeout=600, cwd=checkout, env=env, pass_fds=inherited)
         if (not cancelled.is_set() and git("rev-parse", "HEAD") == head
-                and _porcelain_is_only_marker(git("status", "--porcelain"))):
+                and not diff_has_effective_path(git(*effective_change_args(baseline, head)))
+                and _porcelain_is_only_marker(_work_status(git))):
             raise NoChange(legal)
     _discard_marker(checkout)
-    git("add", "--all", "--", ":!" + _NO_CHANGE_NAME)
+    _unstage_non_result(git)
+    git("add", "--all", "--", ":!" + _NO_CHANGE_NAME, ":!" + _VERIFY_DIR)
+    _unstage_non_result(git)
     git("diff", "--cached", "--check")
-    if git("status", "--porcelain") or (checkout / ".git/MERGE_HEAD").is_file():
+    if _work_status(git) or (checkout / ".git/MERGE_HEAD").is_file():
         git("-c", "user.name=Agent Service", "-c", "user.email=agent@localhost",
             "-c", "commit.gpgsign=false", "commit", "-m", "Implement development task " + task)
     head = git("rev-parse", "HEAD")
-    if head == baseline:
+    if not diff_has_effective_path(git(*effective_change_args(baseline, head))):
         raise TurnError("development produced no commit", category="no_commit")
     if not command:
         raise TurnError("development evidence command is missing", category="no_evidence")
     subprocess.run(command, check=True, timeout=600, cwd=checkout, env=env, pass_fds=inherited)
-    if cancelled.is_set() or git("rev-parse", "HEAD") != head or git("status", "--porcelain"):
+    if cancelled.is_set() or git("rev-parse", "HEAD") != head or _work_status(git):
         raise TurnError("local test evidence no longer matches the checked branch")
     return head
 

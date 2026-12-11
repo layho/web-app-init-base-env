@@ -259,15 +259,32 @@ print(json.dumps({"blockers": blockers, "record": record}, ensure_ascii=False))
         if payload.get("blockers"):
             raise ProjectError("Quality Guard blocked Ready: " + " | ".join(payload["blockers"]))
         record = payload["record"]
-        # The decision is the blocker list. A private worktree must not turn a
-        # passed guard into a tick failure by refusing the local evidence file.
+        # The decision is the blocker list. The copy sits beside the checkout
+        # so a later git add cannot deliver it as the task result. A refused
+        # copy does not turn a passed guard into a tick failure.
         try:
-            evidence_root = checkout / ".verify"
+            evidence_root = guard_evidence_directory(checkout)
+            evidence_root.parent.mkdir(mode=0o700, exist_ok=True)
             evidence_root.mkdir(mode=0o700, exist_ok=True)
             (evidence_root / f"evidence-{head}.json").write_text(json.dumps(record, indent=1))
-        except PermissionError:
+        except (OSError, ProjectError):
             pass
         return record
+
+
+def guard_evidence_directory(checkout):
+    """Directory for one task's Quality Guard copy, outside its git worktree."""
+    name = checkout.name
+    if name in {"", ".", ".."} or "/" in name or "\\" in name or name.startswith("."):
+        raise ProjectError("evidence directory is unsafe")
+    parent = checkout.parent
+    if parent.is_symlink():
+        raise ProjectError("evidence parent is a symlink")
+    root = parent / ".verify"
+    target = root / name
+    if root.is_symlink() or target.is_symlink():
+        raise ProjectError("evidence directory is a symlink")
+    return target
 
 
 def task_branch(task):
@@ -365,8 +382,29 @@ def pin_baseline(checkout):
     return base
 
 
+def effective_change_args(baseline, head):
+    """Diff args for a development result between two commits.
+
+    Quality Guard copies and the legal no-change marker are not that result,
+    including when an older commit already recorded them. Callers pass commits
+    they already resolved; this does not rewrite published history.
+    """
+    return (
+        "diff", "--name-only", baseline, head, "--",
+        ".", ":!.verify", ":!AGENT_NO_CHANGE.json",
+    )
+
+
+def diff_has_effective_path(text):
+    return any(line.strip() for line in (text or "").splitlines())
+
+
 def development_is_unproven(checkout, task):
-    """True when this worktree has no commit past a trusted baseline."""
+    """True when this worktree has no development result past a trusted baseline.
+
+    A commit that only records Quality Guard copies or the no-change marker
+    is not that result. The commits themselves stay in the branch.
+    """
     try:
         if (not checkout.is_dir() or checkout.is_symlink() or checkout.resolve() != checkout
                 or git(checkout, "branch", "--show-current") != task_branch(task)):
@@ -374,8 +412,11 @@ def development_is_unproven(checkout, task):
         baseline = pin_baseline(checkout)
         if not valid_sha(baseline):
             return True
-        return git(checkout, "rev-parse", "HEAD") == baseline
-    except (OSError, subprocess.CalledProcessError, ServiceError):
+        head = git(checkout, "rev-parse", "HEAD")
+        if not valid_sha(head) or head == baseline:
+            return True
+        return not diff_has_effective_path(git(checkout, *effective_change_args(baseline, head)))
+    except (OSError, subprocess.CalledProcessError, ServiceError, ProjectError):
         return True
 
 
@@ -420,7 +461,9 @@ def integration_ref(base):
 
 
 def ancestor(checkout, older, newer):
-    result = subprocess.run(["/usr/bin/git", "-C", str(checkout), "merge-base", "--is-ancestor", older, newer],
+    # Same ownership rule as the executor commit: the checkout may belong to
+    # the project user while this process does not.
+    result = subprocess.run(["/usr/bin/git", "-C", str(checkout), "-c", "safe.directory=" + str(checkout), "merge-base", "--is-ancestor", older, newer],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
     return result.returncode == 0
 
@@ -561,6 +604,27 @@ class Forge:
             raise ProjectError("multiple open PRs for task branch")
         return rows[0] if rows else None
 
+    def open_pulls(self):
+        """Every open pull request.
+
+        Gitea ignores the head filter and per_page. The default page is 30
+        pulls, while limit is honored, so the scan walks pages of 50.
+        """
+        if self.forge_provider != "gitea":
+            raise ProjectError("open pull scan is only defined for gitea")
+        found = []
+        for page in range(1, 11):
+            rows = self.api(f"repos/{self.repo}/pulls", "--method", "GET", "-f", "state=open",
+                            "-f", "limit=50", "-f", f"page={page}")
+            if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                raise ProjectError("unexpected pull list")
+            found.extend(rows)
+            if len(rows) < 50:
+                break
+        else:
+            raise ProjectError("open pull scan exceeded its page limit")
+        return found
+
     def _same_repository(self, pr):
         return all(((pr.get(key) or {}).get("repo") or {}).get("full_name", "").lower() == self.repo
                    for key in ("head", "base"))
@@ -662,6 +726,19 @@ class Forge:
     def preview_head(self):
         commit = self.api(f"repos/{self.repo}/branches/preview")["commit"]
         return commit.get("sha") or commit.get("id")
+
+    def commit_in_preview(self, preview, commit):
+        """Whether Preview already contains this commit.
+
+        None means the compare answer cannot be used. A caller must not treat
+        that as permission to deliver the same commit again.
+        """
+        if not valid_sha(preview) or not valid_sha(commit):
+            return None
+        compared = self.api(f"repos/{self.repo}/compare/{preview}...{commit}")
+        if not isinstance(compared, dict) or type(compared.get("total_commits")) is not int:
+            return None
+        return compared["total_commits"] == 0
 
     def candidate(self, pr):
         base = self.preview_head()
@@ -985,15 +1062,142 @@ class Project:
     def queue_integration(self, checkout, job, base):
         # Fetch into a clean repository with the trusted credential. The task
         # checkout receives only a local Git object and an immutable ref.
+        # A ref that already names this Preview is left untouched so a running
+        # executor is not fetched over.
         ref = integration_ref(base)
-        with TemporaryDirectory(prefix="agent-base-") as staging:
-            git(staging, "init", "--bare")
-            git(staging, *self.credential_args(), "fetch", "--no-tags", "--",
-                self.forge.remote, "refs/heads/preview:" + ref)
-            if git(staging, "rev-parse", ref) != base:
-                return
-            git(checkout, "fetch", "--no-tags", "--", staging, ref + ":" + ref)
+        try:
+            already = git(checkout, "rev-parse", ref) == base
+        except (OSError, subprocess.CalledProcessError):
+            already = False
+        if not already:
+            with TemporaryDirectory(prefix="agent-base-") as staging:
+                git(staging, "init", "--bare")
+                git(staging, *self.credential_args(), "fetch", "--no-tags", "--",
+                    self.forge.remote, "refs/heads/preview:" + ref)
+                if git(staging, "rev-parse", ref) != base:
+                    return
+                git(checkout, "fetch", "--no-tags", "--", staging, ref + ":" + ref)
         self.call("execution/integrate", {"id": job["id"], "base": base})
+
+    def _queue_successor_outside_preview(self, execution_id, task, checked, pr_sha, preview):
+        """Integrate a later commit that missed the current Preview.
+
+        The recorded check stays the ancestor. A ready pull request is left
+        alone while its head is still that check. Once the branch has moved
+        and this Preview is not inside the new head, the old receipt cannot
+        match, so the current Preview is queued. The local commit stays.
+        """
+        checkout = self.root / task
+        if not valid_sha(pr_sha):
+            return
+        try:
+            if not ancestor(checkout, checked, pr_sha):
+                return
+            contained = self.forge.commit_in_preview(preview, pr_sha)
+        except (OSError, subprocess.CalledProcessError, ProjectError):
+            return
+        if contained is not False:
+            return
+        try:
+            if ancestor(checkout, preview, pr_sha):
+                return
+        except (OSError, subprocess.CalledProcessError):
+            return
+        try:
+            self.queue_integration(checkout, {"id": execution_id}, preview)
+        except RequestError as error:
+            if error.status != 409:
+                raise
+        except (OSError, subprocess.CalledProcessError, ProjectError):
+            return
+
+    def _refresh_unmerged_drafts(self):
+        """Queue integration for a delivered commit Preview has not absorbed.
+
+        A draft whose checked commit is still the pull request head is refreshed
+        as before. A ready pull request whose head is that same commit stays
+        with CI. A later commit that still contains the check is integrated
+        when the current Preview is outside that commit. The local commit is
+        not deleted.
+        """
+        payload = self.call("execution/activity")
+        rows = payload.get("executions") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            return
+        try:
+            preview = self.forge.preview_head()
+        except (ProjectError, AttributeError):
+            return
+        if not valid_sha(preview):
+            return
+        pending = []
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            if item.get("state") != "completed" or not item.get("delivered") or item.get("reason") == "no_change":
+                continue
+            execution_id = item.get("id")
+            head = item.get("checked_head")
+            if type(execution_id) is not int or not valid_sha(head):
+                continue
+            try:
+                task = identifier(item.get("task"))
+            except ServiceError:
+                continue
+            checkout = self.root / task
+            if (not checkout.is_dir() or checkout.is_symlink()
+                    or checkout.resolve() != checkout):
+                continue
+            try:
+                if ancestor(checkout, head, preview):
+                    continue
+            except (OSError, subprocess.CalledProcessError):
+                continue
+            pending.append((execution_id, task, head))
+        if not pending:
+            return
+        try:
+            pulls = self.forge.open_pulls()
+        except (ProjectError, AttributeError):
+            return
+        if not isinstance(pulls, list):
+            return
+        by_branch = {}
+        for pr in pulls:
+            if not isinstance(pr, dict):
+                continue
+            ref = (pr.get("head") or {}).get("ref")
+            repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
+            if not isinstance(ref, str) or repo != getattr(self.forge, "repo", repo):
+                continue
+            by_branch.setdefault(ref, []).append(pr)
+        for execution_id, task, head in pending:
+            matches = by_branch.get(task_branch(task)) or []
+            if len(matches) != 1:
+                continue
+            pr = matches[0]
+            pr_sha = (pr.get("head") or {}).get("sha")
+            if pr_sha != head:
+                self._queue_successor_outside_preview(execution_id, task, head, pr_sha, preview)
+                continue
+            title = pr.get("title") if isinstance(pr.get("title"), str) else ""
+            if pr.get("draft") is not True and re.match(r"(?i)^(?:draft|wip)\b", title.strip()) is None:
+                continue
+            # merge-base is false when the Preview object is missing locally.
+            # Queue only when the forge compare says the commit is still outside.
+            try:
+                contained = self.forge.commit_in_preview(preview, head)
+            except ProjectError:
+                continue
+            if contained is not False:
+                continue
+            try:
+                self.queue_integration(self.root / task, {"id": execution_id}, preview)
+            except RequestError as error:
+                if error.status != 409:
+                    raise
+            except (OSError, subprocess.CalledProcessError, ProjectError):
+                continue
 
     def _reopen_empty_documents(self):
         """Requeue a completed development task that cannot prove a local result.
@@ -1200,6 +1404,7 @@ class Project:
                     raise handoff_error
                 return None
             self._reopen_empty_documents()
+            self._refresh_unmerged_drafts()
             jobs = self._checked_queue()
             if not jobs:
                 if handoff_error is not None:
@@ -1460,6 +1665,24 @@ def watch_project(cycle, diagnostics, *, sleep=time.sleep, repository=None):
         publish_runtime_status("project", {"watch": watch}, repository=repository)
         sleep(delay)
 
+def run_delivery_cycle(project, release, *, accept_sha=None):
+    """Advance an isolated release, then let the bridge record the checked delivery.
+
+    ``absorbed`` means Preview already contains the tested merge and the
+    Actions receipt still has to be stored. That pass must not be skipped.
+    A following pass stores the receipt, and the release then deploys it.
+    """
+    delivery = release.tick(accept_sha=accept_sha) if release else None
+    candidate = None
+    if not accept_sha:
+        block = delivery is not None and delivery.get("state") not in {"complete", "absorbed"}
+        candidate = project.tick(admit_only=block)
+        if isinstance(delivery, dict) and delivery.get("state") == "absorbed":
+            project.tick(admit_only=False)
+            delivery = release.tick()
+    return {"candidate": candidate, "delivery": delivery}
+
+
 def main():
     import argparse
 
@@ -1509,11 +1732,7 @@ def main():
         if args.release_state and release is None:
             release = IsolatedRelease(project, args.release_state, deploy, observe)
         try:
-            delivery = release.tick(accept_sha=args.accept_sha) if release else None
-            candidate = None
-            if not args.accept_sha:
-                candidate = project.tick(admit_only=delivery is not None and delivery["state"] != "complete")
-            return {"candidate": candidate, "delivery": delivery}
+            return run_delivery_cycle(project, release, accept_sha=args.accept_sha)
         finally:
             publish_project_activity(project)
 

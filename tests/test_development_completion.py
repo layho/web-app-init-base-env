@@ -1,8 +1,10 @@
 """Completion is one contract for every development task.
 
-A task is complete only with a commit past the trusted baseline plus a passing
-evidence command, or with a legal no-change record. An unconfirmed IPC reply
-is not success, and an older lease cannot write onto a newer one.
+A task is complete only with an effective tree change past the trusted baseline
+plus a passing evidence command, or with a legal no-change record. Guard copies
+and the no-change marker do not count, even when an older commit already
+recorded them or they were staged ahead of the executor. An unconfirmed IPC
+reply is not success, and an older lease cannot write onto a newer one.
 """
 
 import json
@@ -18,18 +20,20 @@ from deploy.agent_service import execution, hosts
 from deploy.agent_service.client import RequestError, ServiceUnavailable
 from deploy.agent_service.codex import provider_path
 from deploy.agent_service.executor import (
+    NoChange,
     TurnError,
     acknowledge_execution,
     check_and_commit,
     execute_job,
     flush_terminal_acknowledgements,
     install_provider_git,
+    integration_context,
     run_once,
     session_spool,
     task_prompt,
     terminal_ack_directory,
 )
-from deploy.agent_service.project import Project, development_is_unproven
+from deploy.agent_service.project import Project, development_is_unproven, guard_evidence_directory
 from deploy.agent_service.store import SCHEMA as STORE_SCHEMA
 from deploy.agent_service.store import Principal, ServiceError, digest
 from deploy.agent_service import macci, sessions
@@ -255,6 +259,136 @@ def test_no_change_marker_with_a_real_diff_is_committed_without_the_marker(tmp_p
     assert names == ["b.txt"]
 
 
+def test_guard_evidence_in_the_worktree_is_not_the_commit(tmp_path):
+    checkout = tmp_path / "task1"
+    base = _seed(checkout, "task1")
+    (checkout / "b.txt").write_text("work\n")
+    evidence = checkout / ".verify"
+    evidence.mkdir()
+    (evidence / "evidence-abc.json").write_text("{}\n")
+    # An older integration already tracked one copy. A later edit stays out.
+    _git(checkout, "add", "--", ".verify/evidence-abc.json")
+    _git(checkout, "commit", "-m", "tracked guard copy")
+    (evidence / "evidence-abc.json").write_text('{"changed": true}\n')
+    (evidence / "evidence-new.json").write_text("{}\n")
+    head = check_and_commit(checkout, "task1", [sys.executable, "-c", "raise SystemExit(0)"], tmp_path, Event())
+    assert head != base
+    names = _git(checkout, "show", "--name-only", "--format=", "HEAD").split()
+    assert names == ["b.txt"]
+    net = _git(checkout, "diff", "--name-only", base, "HEAD", "--", ".", ":!.verify", ":!AGENT_NO_CHANGE.json")
+    assert net.split() == ["b.txt"]
+    assert _git(checkout, "diff", "--cached", "--name-only", "--", ".verify") == ""
+    assert development_is_unproven(checkout, "task1") is False
+    assert (evidence / "evidence-new.json").is_file()
+
+
+def test_guard_evidence_alone_is_not_a_development_result(tmp_path):
+    checkout = tmp_path / "task1"
+    _seed(checkout, "task1")
+    evidence = checkout / ".verify"
+    evidence.mkdir()
+    (evidence / "evidence-abc.json").write_text("{}\n")
+    with pytest.raises(TurnError, match="no commit") as caught:
+        check_and_commit(checkout, "task1", [sys.executable, "-c", "raise SystemExit(0)"], tmp_path, Event())
+    assert caught.value.category == "no_commit"
+
+
+def test_guard_evidence_does_not_block_a_legal_no_change(tmp_path):
+    checkout = tmp_path / "task1"
+    base = _seed(checkout, "task1")
+    evidence = checkout / ".verify"
+    evidence.mkdir()
+    (evidence / "evidence-abc.json").write_text("{}\n")
+    (checkout / "AGENT_NO_CHANGE.json").write_text(
+        json.dumps({"outcome": "no_change", "reason": "requirement already implemented"}))
+    with pytest.raises(NoChange):
+        check_and_commit(checkout, "task1", [sys.executable, "-c", "raise SystemExit(0)"], tmp_path, Event())
+    assert _git(checkout, "rev-parse", "HEAD") == base
+
+
+def _commit_guard_only(checkout):
+    evidence = checkout / ".verify"
+    evidence.mkdir()
+    (evidence / "evidence-old.json").write_text("{}\n")
+    _git(checkout, "add", "--", ".verify/evidence-old.json")
+    _git(checkout, "commit", "-m", "tracked guard copy")
+    return _git(checkout, "rev-parse", "HEAD")
+
+
+def test_historical_guard_only_commit_is_not_a_development_result(tmp_path):
+    checkout = tmp_path / "task1"
+    base = _seed(checkout, "task1")
+    evidence_head = _commit_guard_only(checkout)
+    assert evidence_head != base
+    with pytest.raises(TurnError, match="no commit") as caught:
+        check_and_commit(checkout, "task1", [sys.executable, "-c", "raise SystemExit(0)"], tmp_path, Event())
+    assert caught.value.category == "no_commit"
+    assert _git(checkout, "rev-parse", "HEAD") == evidence_head
+    assert development_is_unproven(checkout, "task1") is True
+
+
+def test_historical_guard_only_commit_can_record_a_legal_no_change(tmp_path):
+    checkout = tmp_path / "task1"
+    _seed(checkout, "task1")
+    evidence_head = _commit_guard_only(checkout)
+    (checkout / "AGENT_NO_CHANGE.json").write_text(
+        json.dumps({"outcome": "no_change", "reason": "requirement already implemented"}))
+    with pytest.raises(NoChange):
+        check_and_commit(checkout, "task1", [sys.executable, "-c", "raise SystemExit(0)"], tmp_path, Event())
+    assert _git(checkout, "rev-parse", "HEAD") == evidence_head
+    assert _git(checkout, "status", "--porcelain", "--", ":!.verify") == "?? AGENT_NO_CHANGE.json"
+
+
+def test_prestaged_guard_evidence_does_not_enter_the_commit(tmp_path):
+    checkout = tmp_path / "task1"
+    base = _seed(checkout, "task1")
+    evidence = checkout / ".verify"
+    evidence.mkdir()
+    (evidence / "evidence-staged.json").write_text("{}\n")
+    _git(checkout, "add", "--", ".verify/evidence-staged.json")
+    (checkout / "b.txt").write_text("work\n")
+    (checkout / "AGENT_NO_CHANGE.json").write_text(
+        json.dumps({"outcome": "no_change", "reason": "requirement already implemented"}))
+    _git(checkout, "add", "--", "AGENT_NO_CHANGE.json")
+    head = check_and_commit(checkout, "task1", [sys.executable, "-c", "raise SystemExit(0)"], tmp_path, Event())
+    assert head != base
+    names = _git(checkout, "show", "--name-only", "--format=", "HEAD").split()
+    assert names == ["b.txt"]
+    net = _git(checkout, "diff", "--name-only", base, "HEAD", "--", ".", ":!.verify", ":!AGENT_NO_CHANGE.json")
+    assert net.split() == ["b.txt"]
+    assert _git(checkout, "diff", "--cached", "--name-only") == ""
+    assert (evidence / "evidence-staged.json").is_file()
+    assert development_is_unproven(checkout, "task1") is False
+
+
+def test_evidence_only_completion_is_reopened(tmp_path):
+    project = Project.__new__(Project)
+    project.root = tmp_path
+    checkout = tmp_path / "task1"
+    _seed(checkout, "task1")
+    evidence_head = _commit_guard_only(checkout)
+    calls = []
+
+    def call(endpoint, data=None):
+        calls.append((endpoint, data))
+        return {"executions": [{
+            "id": 7, "state": "completed", "documents": False, "delivered": 0,
+            "task": "task1", "checked_head": evidence_head, "reason": None,
+        }]}
+
+    project.call = call
+    project._reopen_empty_documents()
+    assert ("execution/reopen-uncommitted", {"id": 7}) in calls
+
+
+def test_guard_evidence_directory_is_outside_the_checkout(tmp_path):
+    checkout = tmp_path / "task1"
+    checkout.mkdir()
+    target = guard_evidence_directory(checkout)
+    assert target == tmp_path / ".verify" / "task1"
+    assert checkout not in target.parents
+
+
 def test_checked_replay_is_idempotent_and_an_old_generation_cannot_write(tmp_path):
     db = _database()
     job = _job_id(db)
@@ -362,6 +496,53 @@ def test_old_terminal_file_cannot_check_a_newer_lease(tmp_path):
     row = db.execute("SELECT generation, state FROM executions WHERE id=?", (job,)).fetchone()
     assert (row["generation"], row["state"]) == (2, "leased")
     assert db.execute("SELECT 1 FROM execution_checks WHERE execution=?", (job,)).fetchone() is None
+
+
+def test_integration_git_pins_the_project_owned_checkout(tmp_path, monkeypatch):
+    """The executor integrates a checkout it does not own.
+
+    Commit already pins safe.directory. The integration merge and the ancestry
+    check must use the same pin, or Git rejects the worktree before the model
+    starts and the bridge queues that failure again.
+    """
+    from deploy.agent_service.project import integration_ref
+
+    checkout = tmp_path / "work"
+    checkout.mkdir()
+
+    def g(*args):
+        subprocess.run(["/usr/bin/git", "-C", str(checkout), *args], check=True, capture_output=True, text=True)
+
+    g("init", "-b", "agent/task")
+    for key, value in (("user.name", "Fixture"), ("user.email", "fixture@localhost"), ("commit.gpgsign", "false")):
+        g("config", key, value)
+    (checkout / "note.txt").write_text("task\n")
+    g("add", "note.txt")
+    g("commit", "-m", "task")
+    head = subprocess.check_output(["/usr/bin/git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip()
+    g("switch", "-c", "preview")
+    (checkout / "other.txt").write_text("preview\n")
+    g("add", "other.txt")
+    g("commit", "-m", "preview")
+    base = subprocess.check_output(["/usr/bin/git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip()
+    g("update-ref", integration_ref(base), base)
+    g("switch", "agent/task")
+    recorded = []
+    real_run = subprocess.run
+
+    def record(args, **kwargs):
+        if isinstance(args, (list, tuple)) and args and str(args[0]).endswith("git"):
+            recorded.append(list(args))
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr("deploy.agent_service.executor.subprocess.run", record)
+    monkeypatch.setattr("deploy.agent_service.project.subprocess.run", record)
+    observed = integration_context(
+        checkout, {"base": base, "head": head}, [sys.executable, "-c", "pass"], tmp_path, None)
+    pin = "safe.directory=" + str(checkout)
+    assert observed["conflicts"] == []
+    assert recorded
+    assert all(pin in command for command in recorded)
 
 
 def test_provider_git_wrapper_reads_history_and_refuses_metadata_writes(tmp_path):

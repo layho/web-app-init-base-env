@@ -46,7 +46,7 @@
   "deploy/agent_service/executor.py": [
     "result = subprocess.run(command, cwd=checkout, env=env, timeout=600,",
     "return subprocess.check_output(",
-    "return subprocess.run([\"/usr/bin/git\", \"-c\", \"core.hooksPath=/dev/null\", *args],",
+    "return subprocess.run([\"/usr/bin/git\", \"-c\", \"core.hooksPath=/dev/null\", \"-c\", \"safe.directory=\" + str(checkout), *args],",
     "subprocess.run(command, check=True, timeout=600, cwd=checkout, env=env, pass_fds=inherited)"
   ],
   "deploy/agent_service/executors.py": [
@@ -85,7 +85,7 @@
   "deploy/agent_service/project.py": [
     "proc = subprocess.run(",
     "raw = subprocess.check_output([str(adapter), \"observe\", environment], text=True, timeout=20)",
-    "result = subprocess.run([\"/usr/bin/git\", \"-C\", str(checkout), \"merge-base\", \"--is-ancestor\", older, newer],",
+    "result = subprocess.run([\"/usr/bin/git\", \"-C\", str(checkout), \"-c\", \"safe.directory=\" + str(checkout), \"merge-base\", \"--is-ancestor\", older, newer],",
     "return subprocess.check_output(",
     "return subprocess.check_output(",
     "subprocess.run([str(adapter), \"deploy\", environment, sha], check=True, timeout=300)"

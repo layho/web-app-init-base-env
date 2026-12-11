@@ -136,23 +136,41 @@ def _runtime_maintenance():
     return "pass", f"socket mode={oct(info.st_mode & 0o777)}", ""
 
 
-def _declared_generation(runtime_link):
-    """Digest named by the installed generation, when it matches its directory."""
-    current = Path(runtime_link)
-    if not current.is_symlink():
-        return None
-    name = Path(os.readlink(current)).name
-    try:
-        lines = (current / "deploy" / "agent_service" / "macos_executor.py").read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return None
-    prefix = 'DIGEST = "'
-    found = [line[len(prefix):-1] for line in lines
-             if line.startswith(prefix) and line.endswith('"') and len(line) == len(prefix) + 65
-             and all(char in "0123456789abcdef" for char in line[len(prefix):-1])]
-    if found != [name]:
-        return None
-    return name
+# Same inventory the release installer hashes. The generation directory is not
+# a checkout, and macos_executor.py is not one of the installed files.
+_RELEASE_FILES = (
+    "app/__init__.py", "app/agent_service_client.py", "app/github_budget.py",
+    *("deploy/agent_service/" + name for name in (
+        "__init__.py", "budget.py", "client.py", "codex.py", "codex_quota.py", "enrollment.py", "execution.py", "executor.py", "hosts.py", "notifications.py", "notify_channels.py", "sessions.py",
+        "github.py", "grok.py", "macci.py", "polling.py", "project.py", "release.py", "server.py", "store.py",
+        "service/base-agent.service", "service/com.layho.base-agent.plist",
+    )),
+)
+
+
+def _installed_artifact(root):
+    """Artifact of one installed generation. None when the tree is not that inventory."""
+    files = {}
+    for name in _RELEASE_FILES:
+        try:
+            fd = os.open(Path(root) / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            return None
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024:
+                return None
+            data = stream.read(1024 * 1024 + 1)
+        if len(data) > 1024 * 1024:
+            return None
+        if name.endswith(".py"):
+            try:
+                compile(data, name, "exec")
+            except (SyntaxError, ValueError):
+                return None
+        files[name] = data
+    manifest = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def _runtime_agent_digest(policy_path=None, runtime_link=None):
@@ -177,9 +195,11 @@ def _runtime_agent_digest(policy_path=None, runtime_link=None):
     observed = Path(os.readlink(current)).name if current.is_symlink() else None
     if observed == expected:
         return "pass", "agent runtime matches the pinned digest", ""
-    # The release helper switches the live generation after the coordinator
-    # merge. The root policy is a separate pin and lags that switch.
-    if _declared_generation(current) == observed:
+    # The release helper names the generation directory with its artifact and
+    # switches the symlink after the coordinator merge. The root policy is a
+    # separate pin and lags that switch. A directory whose bytes do not hash
+    # to its name still fails.
+    if observed is not None and _installed_artifact(current) == observed:
         return "skip", "maintenance policy has not been synchronized with the installed generation", ""
     return "fail", "installed agent runtime does not match the pinned digest", "authorize the intended generation"
 

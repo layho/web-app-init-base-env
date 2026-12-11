@@ -105,7 +105,7 @@ test_platform_registry.py 失败。
 
 - `deploy/agent_service/release_upgrade.py`：已审 Preview 制品的根切换任务。唯一外部命令入口是 `_run` 里的 `subprocess.run(args, ...)`，argv 为列表，不经 shell。它只调用固定的 `launchctl print/bootout/bootstrap/kickstart`、带本次 checkout `safe.directory` 的 `git`，以及摘要核对后的 `/usr/bin/python3 -I` 安装器。执行器正忙、摘要不符或提交者不是协调器时拒绝切换。
 
-- 执行器 hardening（PR #93）：`check_and_commit` 与后置检查脚本均 pin `safe.directory=<task checkout>`；检查脚本位于固定代次目录 `/usr/local/libexec/base-agent/<digest>/check.py`（root 0555），执行器用户可读执行。Grok 执行器使用 `workspace` sandbox profile，避免 `strict` 在 `/var/run/docker.sock` 指向其它用户 home 时拒绝启动；工具白名单/禁 web-search/禁 subagents/MCP deny 保持不变。
+- 执行器 hardening（PR #93）：`check_and_commit`、集成合并、祖先判断与后置检查脚本均 pin `safe.directory=<task checkout>`；检查脚本位于固定代次目录 `/usr/local/libexec/base-agent/<digest>/check.py`（root 0555），执行器用户可读执行。Grok 执行器使用 `workspace` sandbox profile，避免 `strict` 在 `/var/run/docker.sock` 指向其它用户 home 时拒绝启动；工具白名单/禁 web-search/禁 subagents/MCP deny 保持不变。
 
 ## App-init Gitea installation (W09 app-init)
 

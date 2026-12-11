@@ -1299,6 +1299,8 @@ def main():
         need(re.fullmatch(DOMAIN_PATTERN, domain), "域名格式不正确")
         label = "com.appinit." + hashlib.sha256(repo_name.lower().encode()).hexdigest()[:12]
         title = repo_name.split("/")[1]
+        # Seed-only still records a free local port. It does not map DNS or enroll the host.
+        port = find_port(18000 + int(label.rsplit(".", 1)[-1], 16) % 8000)
         apps.mkdir(parents=True, exist_ok=True)
         if not args.seed_only and (root / "frontend/dist/index.html").is_file():
             if input("已有构建，仅补验公网登录和反馈？[Y/n]：").strip().lower() in ("", "y", "yes"):
@@ -1323,7 +1325,6 @@ def main():
             # Detect domain/tunnel conflicts before creating a repository or
             # prompting for credentials. A used domain must fail cleanly while
             # the host is still untouched.
-            port = find_port(18000 + int(label.rsplit(".", 1)[-1], 16) % 8000)
             map_domain(config, domain, port)
             username = prompt("管理员用户名：", "APP_INIT_USERNAME").strip()
             need(0 < len(username) <= 128, "管理员用户名不能为空")

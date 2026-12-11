@@ -1391,9 +1391,11 @@ def test_publish_adopts_existing_pr_without_opening_another(tmp_path):
                     "commit", "--allow-empty", "-m", "base"], check=True)
     forge.base = git(checkout, "rev-parse", "HEAD")
     git(checkout, "update-ref", "refs/agent/baseline", forge.base)
+    (checkout / "work.txt").write_text("work\n")
+    git(checkout, "add", "--", "work.txt")
     subprocess.run(["/usr/bin/git", "-C", str(checkout), "-c", "user.name=Test",
                     "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
-                    "commit", "--allow-empty", "-m", "head"], check=True)
+                    "commit", "-m", "head"], check=True)
     forge.head = git(checkout, "rev-parse", "HEAD")
     candidate = project.publish({"task": task, "checked_head": forge.head})
     assert candidate == {"pr": 314, "head": forge.head, "base": forge.base,
