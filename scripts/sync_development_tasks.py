@@ -681,6 +681,8 @@ def _run_refresh(force=False, immediate=False):
             })
             pr_data = projected_tracking
             state["state"] = "degraded" if projection_stale else "success"
+            if projection_stale:
+                state["reason"] = projection_error or "ModuleProjectionDegraded"
             state["force_requested"] = False
         except (release_acceptance.AcceptanceError, OSError, ValueError, TypeError, KeyError) as exc:
             state["state"] = "failed"

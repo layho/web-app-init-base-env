@@ -1399,10 +1399,14 @@ def release_notes(response: Response):
     stale = release_status.get("stale", True)
     acceptance = dict(result.get("acceptance") or {})
     if stale:
+        if release_status.get("sanitized_error") == "SnapshotExpired":
+            stale_reason = "发布状态快照已过期；已保留上次结果，等待后台同步"
+        elif release_status.get("sanitized_error"):
+            stale_reason = "发布证据同步异常；已保留上次验收状态"
+        else:
+            stale_reason = "发布状态快照已过期；已保留上次结果，等待后台同步"
         acceptance.update(ready=False, stale=True,
-                          reason=("发布证据同步异常；已保留上次验收状态"
-                                  if release_status.get("sanitized_error") else
-                                  "发布状态快照已过期；已保留上次结果，等待后台同步"))
+                          reason=stale_reason)
     result.update(snapshot_state="ready", stale=stale,
                   sync_state=release_status.get("state", snapshot.get("sync_state")),
                   sanitized_error=release_status.get("sanitized_error"),
@@ -1501,7 +1505,8 @@ def list_development_tasks(response: Response, refresh: bool = False):
     snapshot = current_api_query_snapshot()
     refresh_state = refresh_status()
     active_state = active_refresh_status()
-    failed = refresh_state.get("state") in {"failed", "interrupted"} or active_state.get("state") == "failed"
+    task_failed = (refresh_state.get("state") in {"failed", "interrupted"}
+                   and refresh_state.get("phase") in {None, "issues", "pulls"})
     if snapshot is None:
         return {"tasks": [], "synced_at": None, "stale": True, "unified": True,
                 "snapshot_state": "initializing", "sync_state": refresh_state.get("state", "unknown"),
@@ -1512,13 +1517,18 @@ def list_development_tasks(response: Response, refresh: bool = False):
     tracking = dict(snapshot.get("pr_tracking") or {"prs": [], "stale": True})
     tracking["manual_actions_available"] = manual_pr_actions.configured()
     task_status = api_query_snapshot.module_status(snapshot, "tasks")
+    task_status = dict(task_status)
+    if task_failed:
+        task_status.update(state="failed", stale=True,
+                           sanitized_error=task_status.get("sanitized_error") or "BackgroundSyncFailed")
     stale = task_status.get("stale", True)
-    if failed and refresh_state.get("phase") == "issues":
+    if active_state.get("state") == "failed" or (refresh_state.get("state") in {"failed", "interrupted"}
+                                                  and refresh_state.get("phase") in {None, "pulls"}):
         tracking["stale"] = True
     result = {"tasks": snapshot.get("tasks", []), "synced_at": snapshot.get("synced_at"),
               "stale": stale, "unified": True, "snapshot_state": "ready",
               "generation": snapshot.get("generation"),
-              "sync_state": "failed" if failed and task_status.get("stale") else task_status.get("state", snapshot.get("sync_state", "unknown")),
+              "sync_state": "failed" if task_failed and task_status.get("stale") else task_status.get("state", snapshot.get("sync_state", "unknown")),
               "sanitized_error": task_status.get("sanitized_error"), "sync_status": task_status,
               "refresh_status": refresh_state, "active_refresh_status": active_state,
               "issue_poll": snapshot.get("issue_poll", {}), "pr_tracking": tracking}
