@@ -235,6 +235,35 @@ def _shrink_documents(source):
     return True
 
 
+def local_test_note(importable=None):
+    """Tell the model what this interpreter can actually run.
+
+    The Codex sandbox has no network, and the executor account does not carry
+    the operator's user-site pytest. Creating a private virtualenv then fails
+    the download and is not a test result.
+    """
+    if importable is None:
+        try:
+            import pytest  # noqa: F401
+        except Exception:
+            importable = False
+        else:
+            importable = True
+    if not importable:
+        return (
+            "The interpreter running this turn cannot import pytest. "
+            "The sandbox has no network. Do not create a virtualenv and do not download or install dependencies. "
+            "Report that local pytest is unavailable. Do not describe the suite as passed. "
+            "A missing local test is not a finished delivery. "
+            "The required suite is the offline exact-candidate run.\n"
+        )
+    return (
+        "The sandbox has no network. Do not create a virtualenv and do not download or install dependencies. "
+        "Use the interpreter already on PATH. A failed or missing required test is not a finished delivery. "
+        "The required suite is the offline exact-candidate run.\n"
+    )
+
+
 def task_prompt(assignment, integration=None, *, documents_directory=None):
     source = assignment["event"]["payload"]
     repair = assignment["repair"]
@@ -248,6 +277,7 @@ def task_prompt(assignment, integration=None, *, documents_directory=None):
         "The executor commits the worktree and runs the local checks. "
         "If no code change is required, write only AGENT_NO_CHANGE.json at the worktree root "
         "and do not change any other file.\n"
+        + local_test_note()
     )
     if assignment.get("recovered_from"):
         instruction += "Continue the interrupted assignment. Inspect and keep relevant changes in the existing checkout.\n"

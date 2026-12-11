@@ -16,7 +16,7 @@ type Audit = { at: string; project: string; environment: string; subject: string
 type Pool = { concurrency: number; accounts: Account[]; agents: Agent[]; applications: Application[]; scheduling: SchedulingPolicy;
   grants: Grant[]; sources: Source[]; cooldowns: { account: string; until_epoch: number }[]; registration_audit?: Audit[] }
 type TimelineEvent = { stage: string; timestamp: number; sequence?: number }
-type Execution = { id: number; task: string; title?: string | null; progress?: string | null; progress_summary?: string | null; state: string; agent: string | null; session: string | null; reason: string | null; hold_reason?: string | null; heartbeat_at?: number | null; quota_retry_at?: number | null; quota_observed_at?: number | null; quota_windows?: {used_percent:number;window_minutes:number;resets_at:number}[]; timeline?: TimelineEvent[] }
+type Execution = { id: number; task: string; title?: string | null; progress?: string | null; progress_summary?: string | null; state: string; agent: string | null; session: string | null; reason: string | null; hold_reason?: string | null; heartbeat_at?: number | null; quota_retry_at?: number | null; quota_observed_at?: number | null; quota_windows?: {used_percent:number;window_minutes:number;resets_at:number}[]; timeline?: TimelineEvent[]; delivered?: boolean | number | null; checked_head?: string | null; generation?: number | null; recovery_count?: number | null; posture?: string | null; recovery?: boolean | null }
 type Project = { project: string; repository: string; environment: Environment; sources: Source[]; executions: Execution[]; grants: Grant[];
   delivery: {merge: string; state: string} | null;
   logs: {sequence: number; execution: number; stage: string; timestamp: number}[] }
@@ -40,7 +40,50 @@ const commandLabels: Record<string, string> = {
   github_budget: '接口凭据绑定', scheduling: '调度策略',
 }
 const states: Record<string, string> = {
-  pending: '待领取', leased: '执行中', completed: '已完成执行', failed: '执行失败', stopped: '已停止',
+  pending: '待领取', leased: '执行中', completed: '本轮执行结束', failed: '执行失败', stopped: '已停止',
+}
+const postureLabels: Record<string, string> = {
+  waiting: '等待任务', developing: '正在开发', turn_finished: '本轮执行结束',
+  waiting_commit: '等待提交', recovering: '自动恢复中', waiting_retry: '等待重试', blocked: '执行阻塞',
+  stopped: '已停止',
+}
+function postureOf(row: Execution) {
+  if (row.posture && postureLabels[row.posture]) return row.posture
+  const reason = row.reason || ''
+  if (row.state === 'leased') return 'developing'
+  if (row.state === 'pending') {
+    if (reason === 'provider_quota') return 'waiting_retry'
+    if (reason === 'no_commit') return 'waiting_commit'
+    if (row.recovery || reason === 'executor_interrupted' || reason === 'local_regression' || reason === 'no_evidence') return 'recovering'
+    if (row.hold_reason) return 'blocked'
+    return 'waiting'
+  }
+  if (row.state === 'failed') return 'blocked'
+  if (row.state === 'stopped') return 'stopped'
+  if (row.state === 'completed') return 'turn_finished'
+  return 'waiting'
+}
+function postureText(row: Execution) {
+  return postureLabels[postureOf(row)] || states[row.state] || row.state
+}
+function postureColor(row: Execution) {
+  const posture = postureOf(row)
+  if (posture === 'developing') return 'processing'
+  if (posture === 'blocked') return 'error'
+  if (posture === 'recovering' || posture === 'waiting_retry' || posture === 'waiting_commit') return 'warning'
+  return 'default'
+}
+function ExecutionFacts({row}: {row: Execution}) {
+  const next = row.quota_retry_at ? new Date(row.quota_retry_at * 1000).toLocaleString('zh-CN', {hour12: false}) : '未安排'
+  const tree = row.checked_head ? '已检查提交 ' + row.checked_head.slice(0, 12) : '尚无检查提交'
+  const reason = reasons[row.reason || ''] || row.reason || reasons[row.hold_reason || ''] || row.hold_reason || '无'
+  return <Space direction="vertical" size={0}>
+    <Typography.Text>本轮执行结束不等于开发交付完成。交付要看到提交、PR、精确候选回执和部署。</Typography.Text>
+    <Typography.Text>工作树：{tree}</Typography.Text>
+    <Typography.Text>恢复次数：{row.recovery_count ?? 0}{row.generation != null ? ' · 执行代次 ' + row.generation : ''}</Typography.Text>
+    <Typography.Text>下次重试：{next}</Typography.Text>
+    <Typography.Text>原因：{reason}</Typography.Text>
+  </Space>
 }
 const reasons: Record<string, string> = {
   claimed: '执行已领取', session_opened: '会话已开启', local_checks_passed: '本地检查通过',
@@ -52,6 +95,7 @@ const reasons: Record<string, string> = {
   agent_has_active_or_unfenced_execution: '实例已有执行中任务', workspace_guard_busy: '工作区围栏占用中',
   host_identity_required: '缺少宿主身份', fenced_to_other_host: '已围栏给其他宿主',
   reassigned: '任务已转派', session_restored: '原会话已恢复', dependency_wait: '等待前置任务',
+  repair_queued: '已排队自动恢复', stop_loss: '同根因止损', stop_loss_same_root_cause: '同根因已停止自动恢复',
   conflict_wait: '等待无冲突的执行顺序', claim_conflict: '重复领取已拒绝',
   awaiting_claim: '等待执行实例领取', not_queued: '尚未进入领取队列',
 }
@@ -120,10 +164,10 @@ export function AgentProjectStatus({load}: {load: ApplicationAgentApi['project']
       <Typography.Text>{project.repository}</Typography.Text>
       <Space wrap><Typography.Text type="secondary">已授权实例</Typography.Text>{project.grants?.length ? project.grants.map(grant => <Tag key={grant.agent} color={grant.agent === project.executions.find(execution => execution.state === 'leased')?.agent ? 'processing' : 'default'}>{grant.agent}</Tag>) : <Tag>未授权</Tag>}</Space>
       {project.delivery && <Space wrap><Tag>交付状态：{project.delivery.state}</Tag><Typography.Text code>{project.delivery.merge}</Typography.Text></Space>}
-      <div className="foundation-agent-grid">{cards.map(({agent,executions})=>{const e=executions[0];return <Card key={agent} className="foundation-agent-card"><div className="foundation-agent-card-head"><span className="foundation-agent-symbol"><RobotOutlined/></span><strong>{agent}</strong><Tag color={e.state==='leased'?'processing':e.state==='failed'?'error':e.state==='completed'?'success':'default'}>{states[e.state]??e.state}</Tag></div><div className="foundation-agent-meta"><span>任务 / 最近执行</span><strong title={e.task}>{e.title || e.task}</strong><span>Session</span><strong title={e.session??undefined}>{e.session??'未记录'}</strong><span>最近执行事件</span><strong>{project.logs.filter(l=>executions.some(run=>run.id===l.execution)).reduce((last,l)=>Math.max(last,l.timestamp),0) ? new Date(project.logs.filter(l=>executions.some(run=>run.id===l.execution)).reduce((last,l)=>Math.max(last,l.timestamp),0)*1000).toLocaleString('zh-CN',{hour12:false}) : '暂无记录'}</strong><span>最近心跳</span><strong>{e.heartbeat_at ? new Date(e.heartbeat_at*1000).toLocaleString('zh-CN',{hour12:false}) : '暂无心跳记录'}</strong><span>剩余额度</span><strong>{e.agent==='foundation-check'?'不适用':!e.quota_observed_at?'暂无额度记录':Date.now()-e.quota_observed_at*1000>600000?'额度记录已过期':e.quota_windows?.length?e.quota_windows.map(w=>(w.window_minutes===300?'5小时':w.window_minutes===10080?'7天':w.window_minutes+'分钟')+' '+(Math.round((100-w.used_percent)*10)/10)+'% · 恢复 '+new Date(w.resets_at*1000).toLocaleString('zh-CN',{hour12:false})).join('；'):'额度查询暂不可用'}{e.quota_retry_at && e.quota_retry_at*1000>Date.now() ? ' · 冷却至 '+new Date(e.quota_retry_at*1000).toLocaleString('zh-CN',{hour12:false}) : ''}</strong><span>执行记录</span><strong>{executions.length}</strong></div><Space wrap><Button size="small" onClick={()=>setSelectedExecution(e.id)}>会话与日志</Button></Space></Card>})}</div>
+      <div className="foundation-agent-grid">{cards.map(({agent,executions})=>{const e=executions[0];return <Card key={agent} className="foundation-agent-card"><div className="foundation-agent-card-head"><span className="foundation-agent-symbol"><RobotOutlined/></span><strong>{agent}</strong><Tag color={postureColor(e)}>{postureText(e)}</Tag></div><div className="foundation-agent-meta"><span>任务 / 最近执行</span><strong title={e.task}>{e.title || e.task}</strong><span>Session</span><strong title={e.session??undefined}>{e.session??'未记录'}</strong><span>最近执行事件</span><strong>{project.logs.filter(l=>executions.some(run=>run.id===l.execution)).reduce((last,l)=>Math.max(last,l.timestamp),0) ? new Date(project.logs.filter(l=>executions.some(run=>run.id===l.execution)).reduce((last,l)=>Math.max(last,l.timestamp),0)*1000).toLocaleString('zh-CN',{hour12:false}) : '暂无记录'}</strong><span>最近心跳</span><strong>{e.heartbeat_at ? new Date(e.heartbeat_at*1000).toLocaleString('zh-CN',{hour12:false}) : '暂无心跳记录'}</strong><span>剩余额度</span><strong>{e.agent==='foundation-check'?'不适用':!e.quota_observed_at?'暂无额度记录':Date.now()-e.quota_observed_at*1000>600000?'额度记录已过期':e.quota_windows?.length?e.quota_windows.map(w=>(w.window_minutes===300?'5小时':w.window_minutes===10080?'7天':w.window_minutes+'分钟')+' '+(Math.round((100-w.used_percent)*10)/10)+'% · 恢复 '+new Date(w.resets_at*1000).toLocaleString('zh-CN',{hour12:false})).join('；'):'额度查询暂不可用'}{e.quota_retry_at && e.quota_retry_at*1000>Date.now() ? ' · 冷却至 '+new Date(e.quota_retry_at*1000).toLocaleString('zh-CN',{hour12:false}) : ''}</strong><span>执行记录</span><strong>{executions.length}</strong></div><Space wrap><Button size="small" onClick={()=>setSelectedExecution(e.id)}>会话与日志</Button></Space></Card>})}</div>
       {!cards.length&&<Empty description="当前应用暂无执行记录"/>}
     </Space>
-  </Card><Drawer title="Agent 会话与执行事件" width="min(460px,100vw)" open={selectedExecution!==null} onClose={()=>setSelectedExecution(null)}>{current?<Space direction="vertical" size="middle" style={{width:'100%'}}><Typography.Text strong>{current.title || current.task}</Typography.Text><Typography.Text>执行 ID：{current.id}</Typography.Text><Typography.Text>Agent：{current.agent??'未分配'}</Typography.Text><Typography.Text copyable={Boolean(current.session)}>Session：{current.session??'未记录'}</Typography.Text><Tag>{states[current.state]??current.state}</Tag><Typography.Text type="secondary">仅展示当前应用实际执行事件，不等同于 CLI 完整日志。</Typography.Text>{current.progress_summary&&<Typography.Text>开发检查点：{current.progress_summary}</Typography.Text>}{(current.timeline?.length?current.timeline:project.logs.filter(l=>l.execution===current.id)).length?(current.timeline?.length?current.timeline:project.logs.filter(l=>l.execution===current.id)).map((l,index)=><Card key={(l.sequence??index)+'-'+l.timestamp} size="small"><Typography.Text>{reasons[l.stage]??l.stage}</Typography.Text><div><Typography.Text type="secondary">{new Date(l.timestamp*1000).toLocaleString('zh-CN',{hour12:false})}</Typography.Text></div></Card>):<Empty description="暂无本次执行事件"/>}</Space>:<Empty description="当前快照未包含该执行记录"/>}</Drawer></div>
+  </Card><Drawer title="Agent 会话与执行事件" width="min(460px,100vw)" open={selectedExecution!==null} onClose={()=>setSelectedExecution(null)}>{current?<Space direction="vertical" size="middle" style={{width:'100%'}}><Typography.Text strong>{current.title || current.task}</Typography.Text><Typography.Text>执行 ID：{current.id}</Typography.Text><Typography.Text>Agent：{current.agent??'未分配'}</Typography.Text><Typography.Text copyable={Boolean(current.session)}>Session：{current.session??'未记录'}</Typography.Text><Tag color={postureColor(current)}>{postureText(current)}</Tag><ExecutionFacts row={current}/><Typography.Text type="secondary">仅展示当前应用实际执行事件，不等同于 CLI 完整日志。</Typography.Text>{current.progress_summary&&<Typography.Text>开发检查点：{current.progress_summary}</Typography.Text>}{(current.timeline?.length?current.timeline:project.logs.filter(l=>l.execution===current.id)).length?(current.timeline?.length?current.timeline:project.logs.filter(l=>l.execution===current.id)).map((l,index)=><Card key={(l.sequence??index)+'-'+l.timestamp} size="small"><Typography.Text>{reasons[l.stage]??l.stage}</Typography.Text><div><Typography.Text type="secondary">{new Date(l.timestamp*1000).toLocaleString('zh-CN',{hour12:false})}</Typography.Text></div></Card>):<Empty description="暂无本次执行事件"/>}</Space>:<Empty description="当前快照未包含该执行记录"/>}</Drawer></div>
 }
 
 export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
@@ -435,7 +479,7 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
       {projectMessage && <Typography.Paragraph role="status">{projectMessage}</Typography.Paragraph>}
       <Space wrap>{project.sources.map(source => <Tag key={source.id}>{source.id} · {source.scope}</Tag>)}</Space>
       <Table<Execution> size="small" rowKey="id" dataSource={project.executions} columns={[
-        {title: '任务', render: (_, row) => row.title || row.task}, {title: '状态', dataIndex: 'state', render: value => states[value] || value},
+        {title: '任务', render: (_, row) => row.title || row.task}, {title: '状态', dataIndex: 'state', render: (_, row) => postureText(row)},
         {title: '实例', dataIndex: 'agent'}, {title: '会话', dataIndex: 'session'},
         {title: '诊断', render: (_, row) => reasons[row.hold_reason || ''] || reasons[row.reason || ''] || (row.state === 'pending' ? '等待执行实例领取' : '—')},
         {title: '操作', render: (_, row) => <Space>
@@ -471,7 +515,7 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
           <Typography.Text strong>{detail.title || detail.task}</Typography.Text>
           <Typography.Text>执行 ID：{detail.id}</Typography.Text>
           <Typography.Text>Agent：{detail.agent ?? '未分配'}</Typography.Text>
-          <Tag>{states[detail.state] ?? detail.state}</Tag>
+          <Tag color={postureColor(detail)}>{postureText(detail)}</Tag><ExecutionFacts row={detail}/>
           {detail.progress_summary && <Typography.Text>开发检查点：{detail.progress_summary}</Typography.Text>}
           <Typography.Text type="secondary">领取、执行、恢复、转派和完成按实际记录展示。</Typography.Text>
           {executionEvents(detail, project.logs).length ? executionEvents(detail, project.logs).map(item => <Card key={item.sequence + '-' + item.timestamp} size="small">

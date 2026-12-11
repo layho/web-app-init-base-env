@@ -423,8 +423,8 @@ def projection(db, project, environment, *, now=None):
                                         task=row["task"], transition="claimed")) or 0
             elif state == "completed":
                 recorded += bool(record(db, project, environment, "task_completed",
-                                        f"任务 {row['task']} 完成",
-                                        f"任务 {row['task']} 已完成交付",
+                                        f"任务 {row['task']} 本轮执行结束",
+                                        f"任务 {row['task']} 本轮执行已结束，交付仍取决于提交、PR 和精确候选回执",
                                         f"task:{row['task']}:completed", now=now,
                                         task=row["task"], transition="completed")) or 0
             elif state == "failed" and row["reason"] == "stop_loss_same_root_cause":
@@ -464,9 +464,14 @@ def projection(db, project, environment, *, now=None):
                                         f"run:{run_id}:{signature}", now=now,
                                         task=task, transition="failed")) or 0
         slots = db.execute(
-            """SELECT d.state, c.task FROM macci_delivery_slots d
+            """SELECT p.state AS state, c.task AS task
+               FROM macci_delivery_slots d
+               JOIN delivery_projection p
+                 ON p.project = d.project AND p.environment = d.environment
                JOIN macci_candidates c ON c.sequence = d.candidate
-               WHERE c.project=? AND c.environment=? ORDER BY c.sequence DESC LIMIT 4""",
+                 AND c.project = d.project AND c.environment = d.environment
+               WHERE d.project=? AND d.environment=?
+               ORDER BY c.sequence DESC LIMIT 4""",
             (project, environment),
         ).fetchall()
         for row in slots:

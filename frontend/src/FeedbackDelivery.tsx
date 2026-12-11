@@ -23,6 +23,12 @@ export type Delivery = {
   phase_text?: string | null
 }
 const failureLabels: Record<string,string> = {'setup-failed':'环境准备失败','fetch-failed':'拉取失败','context-failed':'构建上下文失败','dependencies-failed':'依赖安装失败','pytest-failed':'后端测试失败','compile-failed':'Python 编译失败','frontend-failed':'前端构建失败','test-failed':'容器测试失败','ref-changed':'分支变更'}
+function pendingMark(delivery: Delivery, step: DeliveryStep) {
+  const managed = delivery.managed_execution?.state
+  if (managed === 'completed' && (step.key === 'pr' || step.key === 'tests')) return ' · 本轮执行已结束，等待提交回执'
+  if (managed === 'failed') return ' · 执行阻塞'
+  return ' · 等待证据'
+}
 const date = (input: string | null | undefined) => input
   ? new Date(input).toLocaleString('zh-CN', {hour12: false})
   : '尚无可信回执'
@@ -54,7 +60,7 @@ export function FeedbackDelivery({delivery, issueBase}: {delivery?: Delivery; is
         color: step.state === 'complete' ? 'green' : step.state === 'failed' ? 'red' : step.state === 'unrecorded' ? 'orange' : 'gray',
         children: <Space direction="vertical" size={0}>
           <Typography.Text strong={step.key === delivery.current_stage}>{step.label}
-            {step.state === 'complete' ? ' · 已完成' : step.state === 'failed' ? ' · 失败' : step.state === 'unrecorded' ? ' · 历史回执缺失' : ' · 等待证据'}
+            {step.state === 'complete' ? ' · 已完成' : step.state === 'failed' ? ' · 失败' : step.state === 'unrecorded' ? ' · 历史回执缺失' : pendingMark(delivery, step)}
           </Typography.Text>
           <Typography.Text type="secondary" style={{fontSize: 12}}>{date(step.at)}</Typography.Text>
         </Space>
