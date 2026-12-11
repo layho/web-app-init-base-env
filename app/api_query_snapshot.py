@@ -20,6 +20,9 @@ from . import api_performance
 
 SCHEMA_VERSION = 1
 MAX_AGE_SECONDS = 600
+RUNTIME_STATE = "runtime-state.json"
+MODULE_NAMES = ("tasks", "pr_tracking", "release_notes", "deployment",
+                "capabilities", "notifications", "feedback_issue_states", "version")
 
 
 def cache_path(folder: Path) -> Path:
@@ -36,10 +39,185 @@ def read_current() -> dict | None:
     snapshot = read(development_tasks.CACHE_PATH.parent, expected=expected)
     if snapshot is None:
         return None
-    if _sync_state(development_tasks.CACHE_PATH.parent) in {"failed", "interrupted"}:
-        snapshot["stale"] = True
-        snapshot["sync_state"] = "degraded"
-        snapshot["sanitized_error"] = "BackgroundSyncFailed"
+    folder = development_tasks.CACHE_PATH.parent
+    if snapshot.get("age_seconds", 0) > MAX_AGE_SECONDS:
+        statuses = dict(snapshot.get("module_statuses") or {})
+        for name in MODULE_NAMES:
+            prior = dict(statuses.get(name) or {})
+            statuses[name] = {**prior, "state": "degraded", "stale": True,
+                              "sanitized_error": prior.get("sanitized_error") or "SnapshotExpired"}
+        snapshot.update(module_statuses=statuses, stale=True, sync_state="degraded",
+                        sanitized_error="SnapshotExpired")
+    else:
+        snapshot = _initialize_module_statuses(snapshot)
+    snapshot = _apply_runtime_binding(snapshot, folder)
+    worker = _worker_status(folder)
+    if worker.get("state") in {"failed", "interrupted"}:
+        snapshot = _mark_worker_failure(snapshot, worker)
+    return snapshot
+
+
+def _initialize_module_statuses(snapshot: dict) -> dict:
+    """Upgrade pre-module snapshots using each projection's own validity flags."""
+    if isinstance(snapshot.get("module_statuses"), dict) and snapshot["module_statuses"]:
+        return snapshot
+    stamp = snapshot.get("synced_at")
+    root_error = snapshot.get("sanitized_error")
+    tracking = snapshot.get("pr_tracking") if isinstance(snapshot.get("pr_tracking"), dict) else {}
+    release = snapshot.get("release_notes") if isinstance(snapshot.get("release_notes"), dict) else {}
+    acceptance = release.get("acceptance") if isinstance(release.get("acceptance"), dict) else {}
+    capabilities = snapshot.get("capabilities") if isinstance(snapshot.get("capabilities"), dict) else {}
+    notifications = snapshot.get("notification_stats") if isinstance(snapshot.get("notification_stats"), dict) else {}
+    feedback = snapshot.get("feedback_issue_states") if isinstance(snapshot.get("feedback_issue_states"), dict) else {}
+    issue_poll = snapshot.get("issue_poll") if isinstance(snapshot.get("issue_poll"), dict) else {}
+    runtime_version = snapshot.get("runtime_version") if isinstance(snapshot.get("runtime_version"), dict) else {}
+    deploy_status = snapshot.get("deploy_status") if isinstance(snapshot.get("deploy_status"), dict) else {}
+    publication_unknown = root_error == "PublicationEvidenceUnknown" or tracking.get("projection_stale") is True
+    statuses = {
+        "tasks": {"stale": bool(issue_poll.get("state") in {"failed", "interrupted"}
+                                      or root_error == "IssueSyncUnavailable")},
+        "pr_tracking": {"stale": bool(tracking.get("stale", True) or publication_unknown)},
+        "release_notes": {"stale": bool(publication_unknown or root_error == "ReleaseEvidenceUnknown"
+                                             or acceptance.get("state") == "unknown"
+                                             or acceptance.get("stale") is True)},
+        "deployment": {"stale": (not bool(snapshot.get("running_sha"))
+                                    or deploy_status.get("running_sha") not in (None, snapshot.get("running_sha")))},
+        "version": {"stale": (not bool(runtime_version)
+                                or runtime_version.get("running_sha") not in (None, snapshot.get("running_sha")))},
+        "capabilities": {"stale": bool(capabilities.get("stale", True))},
+        "notifications": {"stale": bool(notifications.get("stale", True))},
+        "feedback_issue_states": {"stale": bool(feedback.get("stale", True))},
+    }
+    output = {}
+    for name, status in statuses.items():
+        stale = status["stale"]
+        output[name] = {"state": "degraded" if stale else "success", "stale": stale,
+                        "last_attempt_at": snapshot.get("last_attempt_at"),
+                        "last_success_at": None if stale else stamp,
+                        "sanitized_error": "PublicationEvidenceUnknown" if publication_unknown
+                        and name in {"pr_tracking", "release_notes"} else None}
+    return {**snapshot, "module_statuses": output}
+
+
+def runtime_state_path(folder: Path) -> Path:
+    return folder / RUNTIME_STATE
+
+
+def publish_runtime_state(folder: Path | None = None, *, running_sha: str | None = None,
+                          version: str | None = None, pid: int | None = None) -> dict:
+    """Persist identity from the serving Web process for its sibling workers."""
+    if folder is None:
+        from . import development_tasks
+        folder = development_tasks.CACHE_PATH.parent
+    sha = running_sha if running_sha is not None else os.getenv("APP_RUNNING_SHA", "")
+    data = {"schema": 1, "running_sha": sha, "version": version or "",
+            "pid": os.getpid() if pid is None else pid,
+            "started_at": datetime.now(timezone.utc).isoformat()}
+    if not re.fullmatch(r"[0-9a-f]{40}", sha) or type(data["pid"]) is not int or data["pid"] <= 0:
+        raise ValueError("Invalid runtime identity")
+    folder.mkdir(parents=True, exist_ok=True)
+    path = runtime_state_path(folder)
+    fd, temp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, path)
+    finally:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
+    return data
+
+
+def active_runtime(folder: Path | None = None) -> dict | None:
+    """Return the live Web process identity; a dead PID cannot authorize sync output."""
+    if folder is None:
+        from . import development_tasks
+        folder = development_tasks.CACHE_PATH.parent
+    try:
+        data = json.loads(runtime_state_path(folder).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        pid = data.get("pid")
+        if (data.get("schema") != 1 or not isinstance(data.get("running_sha"), str)
+                or not re.fullmatch(r"[0-9a-f]{40}", data["running_sha"])
+                or type(pid) is not int or pid <= 0):
+            return None
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return None
+        return data
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def module_status(snapshot: dict, name: str) -> dict:
+    statuses = snapshot.get("module_statuses") if isinstance(snapshot, dict) else None
+    value = statuses.get(name) if isinstance(statuses, dict) else None
+    if isinstance(value, dict):
+        return value
+    legacy_stale = bool(snapshot.get("stale", True)) if isinstance(snapshot, dict) else True
+    return {"state": "degraded" if legacy_stale else "success", "stale": legacy_stale,
+            "sanitized_error": snapshot.get("sanitized_error") if legacy_stale else None}
+
+
+def _apply_runtime_binding(snapshot: dict, folder: Path) -> dict:
+    active = active_runtime(folder)
+    current_sha = (active or {}).get("running_sha") or os.getenv("APP_RUNNING_SHA", "")
+    observed_sha = snapshot.get("running_sha")
+    if not re.fullmatch(r"[0-9a-f]{40}", current_sha) or observed_sha == current_sha:
+        return snapshot
+    statuses = dict(snapshot.get("module_statuses") or {})
+    # Task, Agent, feedback and PR source snapshots remain usable. Only
+    # projections whose meaning is tied to the executing build are stale.
+    for name in ("release_notes", "deployment", "version"):
+        prior = dict(statuses.get(name) or {})
+        statuses[name] = {**prior, "state": "degraded", "stale": True,
+                          "sanitized_error": "RuntimeShaMismatch"}
+    snapshot.update(module_statuses=statuses, runtime_sha_mismatch=True,
+                    stale=True, sync_state="degraded", sanitized_error="RuntimeShaMismatch")
+    return snapshot
+
+
+def _worker_status(folder: Path) -> dict:
+    try:
+        path = folder / "task-sync-status.json"
+        if path.stat().st_size > 65536:
+            return {"state": "unknown"}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {"state": "unknown"}
+        if data.get("state") in {"queued", "running"}:
+            stamp = datetime.fromisoformat(data["updated_at"])
+            if stamp.tzinfo is not None and datetime.now(timezone.utc) - stamp > timedelta(minutes=15):
+                return {**data, "state": "interrupted"}
+        return data
+    except (OSError, ValueError, TypeError):
+        return {"state": "unknown"}
+
+
+def _mark_worker_failure(snapshot: dict, worker: dict) -> dict:
+    phase = worker.get("phase")
+    affected = {
+        "issues": ("tasks",), "pulls": ("tasks",),
+        "publication_history": ("pr_tracking", "release_notes", "deployment"),
+        "feedback_states": ("feedback_issue_states",),
+        "agent_capabilities": ("capabilities", "notifications"),
+        "release_projection": ("release_notes",), "deployment": ("deployment",),
+        "version": ("version",), "runtime_identity": ("release_notes", "deployment", "version"),
+    }.get(phase, ("tasks", "pr_tracking", "release_notes"))
+    statuses = dict(snapshot.get("module_statuses") or {})
+    for name in affected:
+        prior = dict(statuses.get(name) or {})
+        statuses[name] = {**prior, "state": "degraded", "stale": True,
+                          "sanitized_error": "BackgroundSyncFailed", "failure_phase": phase}
+    snapshot.update(module_statuses=statuses, stale=True, sync_state="degraded",
+                    sanitized_error="BackgroundSyncFailed", worker_state=worker.get("state"),
+                    worker_phase=phase)
     return snapshot
 
 
@@ -121,7 +299,8 @@ def read(folder: Path, *, expected: dict | None = None) -> dict | None:
 def write(folder: Path, data: dict) -> dict:
     """Atomically publish a complete API generation from the sync worker."""
     folder.mkdir(parents=True, exist_ok=True)
-    payload = {**data, "schema_version": SCHEMA_VERSION,
+    modules = data.get("module_statuses") if isinstance(data.get("module_statuses"), dict) else {}
+    payload = {**data, "module_statuses": modules, "schema_version": SCHEMA_VERSION,
                "generation": uuid.uuid4().hex,
                "synced_at": datetime.now(timezone.utc).isoformat(),
                "last_attempt_at": data.get("last_attempt_at") or datetime.now(timezone.utc).isoformat(),

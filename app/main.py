@@ -47,6 +47,17 @@ def start_host_resources():
 async def app_lifespan(_app):
     start_network_center()
     start_host_resources()
+    if not os.getenv("PYTEST_CURRENT_TEST"):
+        running_sha = os.getenv("APP_RUNNING_SHA", "")
+        if pr_tracking.valid_sha(running_sha):
+            api_query_snapshot.publish_runtime_state(running_sha=running_sha, version=app.version)
+            try:
+                snapshot = api_query_snapshot.read_current()
+                if snapshot is None or snapshot.get("runtime_sha_mismatch"):
+                    from scripts.sync_development_tasks import enqueue_refresh
+                    enqueue_refresh(full=False)
+            except (OSError, ValueError, TypeError):
+                pass
     try:
         yield
     finally:
@@ -502,8 +513,9 @@ def notifications_stats(response: Response):
                   "available": False, "stale": True,
                   "sanitized_error": "NotificationStatsProjectionMissing"}
     stats = dict(stored)
-    stats.update(snapshot_state="ready", generation=snapshot.get("generation"))
-    if snapshot.get("stale"):
+    notification_status = api_query_snapshot.module_status(snapshot, "notifications")
+    stats.update(snapshot_state="ready", generation=snapshot.get("generation"), sync_status=notification_status)
+    if notification_status.get("stale", True):
         stats.update(available=False, stale=True, sanitized_error="BackgroundSyncFailed")
     return stats
 
@@ -986,10 +998,10 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
     task_sync = refresh_status()
     feedback_status = snapshot.get("feedback_issue_states", {}) if snapshot else {}
     issue_states = feedback_status.get("states", {}) if isinstance(feedback_status, dict) else {}
-    feedback_states_stale = (snapshot is None or snapshot.get("stale", True)
+    feedback_states_stale = (snapshot is None
                              or not isinstance(feedback_status, dict)
                              or feedback_status.get("stale", True)
-                             or task_sync.get("state") in {"failed", "interrupted"})
+                             or api_query_snapshot.module_status(snapshot, "feedback_issue_states").get("stale", True))
     if isinstance(issue_states, dict):
         issue_states = {int(key): value for key, value in issue_states.items() if str(key).isdigit()}
     result = []
@@ -1375,21 +1387,31 @@ def release_notes(response: Response):
                 "acceptance": {"enabled": False, "state": "unknown", "ready": False,
                                "stale": True, "reason": "发布状态快照正在初始化"},
                 "snapshot_state": "initializing", "stale": True}
-    from scripts.sync_development_tasks import refresh_status, active_refresh_status
-    refresh = refresh_status()
-    active_refresh = active_refresh_status()
-    failed = refresh.get("state") in {"failed", "interrupted"} or active_refresh.get("state") == "failed"
     result = dict(snapshot.get("release_notes") or {})
-    stale = snapshot.get("stale", True) or snapshot.get("sync_state") != "success" or failed
+    release_status = api_query_snapshot.module_status(snapshot, "release_notes")
+    current_running_sha = os.getenv("APP_RUNNING_SHA", "unknown")
+    snapshot_running_sha = result.get("running_sha")
+    if pr_tracking.valid_sha(current_running_sha):
+        if snapshot_running_sha != current_running_sha:
+            result["snapshot_running_sha"] = snapshot_running_sha
+        result["running_sha"] = current_running_sha
+    result["version"] = app.version
+    stale = release_status.get("stale", True)
     acceptance = dict(result.get("acceptance") or {})
     if stale:
+        if release_status.get("sanitized_error") == "SnapshotExpired":
+            stale_reason = "发布状态快照已过期；已保留上次结果，等待后台同步"
+        elif release_status.get("sanitized_error"):
+            stale_reason = "发布证据同步异常；已保留上次验收状态"
+        else:
+            stale_reason = "发布状态快照已过期；已保留上次结果，等待后台同步"
         acceptance.update(ready=False, stale=True,
-                          reason=("后台同步失败；已保留上次验收状态" if failed else None)
-                                  or "发布状态快照已过期；已保留上次结果，等待后台同步")
+                          reason=stale_reason)
     result.update(snapshot_state="ready", stale=stale,
-                  sync_state="failed" if failed else snapshot.get("sync_state"),
-                  sanitized_error=("BackgroundSyncFailed" if failed else snapshot.get("sanitized_error")),
-                  generation=snapshot.get("generation"), acceptance=acceptance)
+                  sync_state=release_status.get("state", snapshot.get("sync_state")),
+                  sanitized_error=release_status.get("sanitized_error"),
+                  generation=snapshot.get("generation"), acceptance=acceptance,
+                  sync_status=release_status)
     return result
 
 
@@ -1453,8 +1475,10 @@ def project_info(response: Response, refresh: bool = False):
     data["foundation_version"] = version_state or {"latest": None, "stale": True,
                                                    "state": "initializing"}
     data["snapshot_state"] = "ready" if snapshot else "initializing"
-    data["snapshot_stale"] = snapshot is None or snapshot.get("stale", True)
+    data["snapshot_stale"] = (snapshot is None or
+                               api_query_snapshot.module_status(snapshot, "version").get("stale", True))
     if snapshot is not None:
+        data["sync_statuses"] = snapshot.get("module_statuses", {})
         from scripts.sync_development_tasks import refresh_status
         data["refresh_status"] = refresh_status()
     repository_url = forge_repository_url()
@@ -1481,7 +1505,8 @@ def list_development_tasks(response: Response, refresh: bool = False):
     snapshot = current_api_query_snapshot()
     refresh_state = refresh_status()
     active_state = active_refresh_status()
-    failed = refresh_state.get("state") in {"failed", "interrupted"} or active_state.get("state") == "failed"
+    task_failed = (refresh_state.get("state") in {"failed", "interrupted"}
+                   and refresh_state.get("phase") in {None, "issues", "pulls"})
     if snapshot is None:
         return {"tasks": [], "synced_at": None, "stale": True, "unified": True,
                 "snapshot_state": "initializing", "sync_state": refresh_state.get("state", "unknown"),
@@ -1491,14 +1516,20 @@ def list_development_tasks(response: Response, refresh: bool = False):
                                 "manual_actions_available": manual_pr_actions.configured()}}
     tracking = dict(snapshot.get("pr_tracking") or {"prs": [], "stale": True})
     tracking["manual_actions_available"] = manual_pr_actions.configured()
-    stale = snapshot.get("stale", True) or tracking.get("stale", True) or failed
-    if failed:
+    task_status = api_query_snapshot.module_status(snapshot, "tasks")
+    task_status = dict(task_status)
+    if task_failed:
+        task_status.update(state="failed", stale=True,
+                           sanitized_error=task_status.get("sanitized_error") or "BackgroundSyncFailed")
+    stale = task_status.get("stale", True)
+    if active_state.get("state") == "failed" or (refresh_state.get("state") in {"failed", "interrupted"}
+                                                  and refresh_state.get("phase") in {None, "pulls"}):
         tracking["stale"] = True
     result = {"tasks": snapshot.get("tasks", []), "synced_at": snapshot.get("synced_at"),
               "stale": stale, "unified": True, "snapshot_state": "ready",
               "generation": snapshot.get("generation"),
-              "sync_state": "failed" if failed else snapshot.get("sync_state", "unknown"),
-              "sanitized_error": "BackgroundSyncFailed" if failed else snapshot.get("sanitized_error"),
+              "sync_state": "failed" if task_failed and task_status.get("stale") else task_status.get("state", snapshot.get("sync_state", "unknown")),
+              "sanitized_error": task_status.get("sanitized_error"), "sync_status": task_status,
               "refresh_status": refresh_state, "active_refresh_status": active_state,
               "issue_poll": snapshot.get("issue_poll", {}), "pr_tracking": tracking}
     retry_at = refresh_state.get("retry_at")
@@ -1639,10 +1670,18 @@ def deployment_status(response: Response):
         return {"state": "initializing", "stale": True,
                 "snapshot_state": "initializing", "reason": "部署状态快照正在初始化"}
     status = dict(snapshot.get("deploy_status") or {"state": "unavailable"})
-    status.update(stale=snapshot.get("stale", True), generation=snapshot.get("generation"),
-                  snapshot_state="ready", sanitized_error=snapshot.get("sanitized_error"))
+    deployment_status = api_query_snapshot.module_status(snapshot, "deployment")
+    current_running_sha = os.getenv("APP_RUNNING_SHA", "unknown")
+    if pr_tracking.valid_sha(current_running_sha):
+        status["runtime_sha"] = current_running_sha
+        if status.get("running_sha") != current_running_sha:
+            status["snapshot_running_sha"] = status.get("running_sha")
+        status["running_sha"] = current_running_sha
+    status.update(stale=deployment_status.get("stale", True), generation=snapshot.get("generation"),
+                  snapshot_state="ready", sanitized_error=deployment_status.get("sanitized_error"),
+                  sync_status=deployment_status)
     if status["stale"]:
-        status["reason"] = "部署状态同步异常；已保留上次结果" if snapshot.get("sanitized_error") == "BackgroundSyncFailed" else "部署状态快照已过期；等待后台同步"
+        status["reason"] = "部署状态同步异常；已保留上次结果" if deployment_status.get("sanitized_error") else "部署状态快照已过期；等待后台同步"
     return status
 
 
@@ -1654,10 +1693,11 @@ def check_deploy_update(response: Response):
         return {"state": "unavailable", "stale": True,
                 "reason": "更新状态快照正在初始化", "snapshot_state": "initializing"}
     result = dict(snapshot.get("deploy_check") or {"state": "unavailable"})
-    result.update(stale=snapshot.get("stale", True),
+    deploy_module = api_query_snapshot.module_status(snapshot, "deployment")
+    result.update(stale=deploy_module.get("stale", True),
                   generation=snapshot.get("generation"),
-                  sanitized_error=snapshot.get("sanitized_error"))
-    if snapshot.get("stale"):
+                  sanitized_error=deploy_module.get("sanitized_error"), sync_status=deploy_module)
+    if result["stale"]:
         result["state"] = "unavailable"
         result["reason"] = "更新状态快照已过期；等待后台同步"
     return result
@@ -1694,16 +1734,18 @@ def version(response: Response):
     if not pr_tracking.valid_sha(running_sha):
         running_sha = "unknown"
     result = {
-        "version": runtime["version"] if valid_runtime else app.version,
+        "version": app.version,
         "running_sha": running_sha,
         "manual_update_available": (runtime["manual_update_available"] if valid_runtime else False),
     }
+    version_module = api_query_snapshot.module_status(snapshot, "version") if snapshot else {"stale": True}
     result.update(snapshot_state="ready" if snapshot else "initializing",
-                  stale=snapshot is None or snapshot.get("stale", True) or not valid_runtime,
-                  generation=snapshot.get("generation") if snapshot else None)
+                  stale=snapshot is None or version_module.get("stale", True) or not valid_runtime,
+                  generation=snapshot.get("generation") if snapshot else None,
+                  sync_status=version_module)
     if result["stale"]:
         result["manual_update_available"] = False
-        result["sanitized_error"] = ((snapshot.get("sanitized_error") if snapshot else None)
+        result["sanitized_error"] = ((version_module.get("sanitized_error") if snapshot else None)
                                      or ("RuntimeVersionProjectionMissing" if snapshot and not valid_runtime else None))
     return result
 

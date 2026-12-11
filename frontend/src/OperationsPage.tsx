@@ -13,6 +13,8 @@ export type ReleaseHistory = {
   releases: ReleaseNote[]
   deployments: Operation[]
   acceptance?: { enabled: boolean; state: 'unavailable' | 'not_requested' | 'queued' | 'published' | 'blocked' | 'unknown' | 'rejected'; attachments?: {id:string;url:string}[]; issue?: number | null; issue_url?: string | null; ready?: boolean; reason?: string; preview_sha?: string; main_sha?: string; is_published?: boolean; features?: {pr?: unknown; title?: unknown; source?: unknown; url?: unknown}[]; features_unavailable?: boolean; baseline_carried?: boolean }
+  stale?: boolean
+  sync_status?: {state:string;stale:boolean;last_attempt_at?:string|null;last_success_at?:string|null;sanitized_error?:string|null}
 }
 type QueueJob = { id:string; state:string; head:string|null; base:string|null; created:number|null; expires:number|null }
 type QueueEvent = { seq:number; job:string; event:string; at:number|null }
@@ -313,6 +315,8 @@ export function ReleasePage({ data, loading, onRefresh, onAccept, onReject }: Re
   const statusTag=(row:ReleaseListRow)=>row.current&&acceptance?.enabled?<Tag color={acceptance.state==='rejected'||acceptance.state==='blocked'?'error':acceptance.state==='published'?'success':'warning'}>{acceptance.state==='published'?'验收通过 · 已发布 main':acceptance.state==='queued'?'验收已提交':acceptance.state==='rejected'?'验收不通过':acceptance.state==='blocked'?'发布受阻':acceptance.is_published?'已发布 · 待补验收':canAccept?'待验收':'待核验'}</Tag>:row.update?.acceptance_decision==='accepted'?<Tag color="success">验收通过</Tag>:row.update?.acceptance_decision==='rejected'?<Tag color="error">验收不通过</Tag>:<Tag>{row.state==='published'?'已发布 · 验收未核实':row.note?'历史说明 · 非验收记录':'未取得验收记录'}</Tag>
   return <Flex vertical gap={10}>
     <Flex align="center" justify="space-between"><Typography.Title level={3} style={{margin:0}}>更新记录</Typography.Title><Button onClick={onRefresh} loading={loading}>刷新</Button></Flex>
+    {data?.stale && <Alert type="warning" showIcon message="发布与部署投影同步异常，以下保留最近有效数据；验收已禁用。" description={data.sync_status?.sanitized_error ? `原因：${data.sync_status.sanitized_error}` : undefined} />}
+    {data?.sync_status?.last_success_at && <Typography.Text type="secondary">发布数据最近成功同步：{new Date(data.sync_status.last_success_at).toLocaleString('zh-CN',{hour12:false})}{data.stale && data.sync_status.last_attempt_at ? ` · 最近尝试 ${new Date(data.sync_status.last_attempt_at).toLocaleString('zh-CN',{hour12:false})}` : ''}</Typography.Text>}
     <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(min(230px,100%),1fr))',gap:8}}>
       <Card size="small"><Typography.Text type="secondary">当前运行版本</Typography.Text><Flex align="center" gap={8}><Typography.Title level={4} style={{margin:'4px 0'}}>v{data?.version??'未记录'}</Typography.Title><Tag color="blue">运行 SHA</Tag></Flex><Typography.Text code copyable={evidence.running!=='未记录'}>{evidence.running}</Typography.Text></Card>
       <Card size="small"><Typography.Text type="secondary">Main 正式发布</Typography.Text><Typography.Title level={4} style={{margin:'4px 0'}}>{evidence.main===evidence.running&&data?'v'+data.version:data?.versions_by_sha?.[evidence.main]?'v'+data.versions_by_sha[evidence.main]:'正式 SHA'}</Typography.Title><Typography.Text code copyable={evidence.main!=='未记录'}>{evidence.main}</Typography.Text></Card>

@@ -1001,6 +1001,7 @@ def test_gitea_ancestry_uses_the_local_history(monkeypatch, tmp_path):
         return subprocess.CompletedProcess(args=args, returncode=128)
 
     monkeypatch.setattr(acceptance.subprocess, "run", missing)
+    monkeypatch.setattr(acceptance, "api", lambda *_args, **_kwargs: {})
     with pytest.raises(acceptance.AcceptanceError, match="ANCESTRY"):
         acceptance.contains("a" * 40, "b" * 40)
 
@@ -1017,6 +1018,28 @@ def test_gitea_ancestry_uses_the_local_history(monkeypatch, tmp_path):
     monkeypatch.setattr(acceptance.subprocess, "run", refused)
     with pytest.raises(acceptance.AcceptanceError, match="ANCESTRY"):
         acceptance.contains("not-a-sha", "b" * 40)
+
+
+def test_gitea_ancestry_falls_back_to_exact_compare_and_caches_only_proven_results(monkeypatch, tmp_path):
+    import subprocess
+    monkeypatch.setattr(acceptance, "ANCESTRY_CACHE", tmp_path / "ancestry-cache.json")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setattr(acceptance.subprocess, "run", lambda args, **kwargs:
+                       subprocess.CompletedProcess(args=args, returncode=128))
+    calls = []
+
+    def compare(path, **kwargs):
+        calls.append(path)
+        return {"status": "ahead"}
+
+    monkeypatch.setattr(acceptance, "api", compare)
+    assert acceptance.contains("a" * 40, "b" * 40) is True
+    assert calls == [f"/compare/{'a' * 40}...{'b' * 40}"]
+    monkeypatch.setattr(acceptance, "api", lambda *_args, **_kwargs: {"status": "diverged"})
+    assert acceptance.contains("c" * 40, "d" * 40) is False
+    monkeypatch.setattr(acceptance, "api", lambda *_args, **_kwargs: {"status": "ahead"})
+    assert acceptance.contains("e" * 40, "f" * 40) is True
 
 
 def _acceptance_body():

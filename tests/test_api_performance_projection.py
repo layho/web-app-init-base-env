@@ -118,6 +118,36 @@ def test_identity_mismatch_returns_explicit_initialization_and_no_authority(tmp_
     assert notes["acceptance"]["ready"] is False
 
 
+def test_runtime_sha_change_stales_only_runtime_bound_modules(tmp_path, monkeypatch):
+    import os
+    from app import api_query_snapshot, development_tasks
+
+    folder = _publish(tmp_path, monkeypatch)
+    api_query_snapshot.publish_runtime_state(folder, running_sha="3" * 40,
+                                            version="0.8.8", pid=os.getpid())
+    snapshot = api_query_snapshot.read_current()
+    assert snapshot["runtime_sha_mismatch"] is True
+    assert api_query_snapshot.module_status(snapshot, "release_notes")["sanitized_error"] == "RuntimeShaMismatch"
+    assert api_query_snapshot.module_status(snapshot, "deployment")["stale"] is True
+    assert api_query_snapshot.module_status(snapshot, "tasks")["stale"] is False
+    assert api_query_snapshot.module_status(snapshot, "capabilities")["stale"] is False
+
+
+def test_worker_failure_marks_only_its_module_family(tmp_path):
+    from app import api_query_snapshot
+
+    snapshot = {"module_statuses": {
+        "tasks": {"state": "success", "stale": False},
+        "capabilities": {"state": "success", "stale": False},
+        "release_notes": {"state": "success", "stale": False},
+    }}
+    degraded = api_query_snapshot._mark_worker_failure(
+        snapshot, {"state": "failed", "phase": "agent_capabilities"})
+    assert api_query_snapshot.module_status(degraded, "capabilities")["stale"] is True
+    assert api_query_snapshot.module_status(degraded, "tasks")["stale"] is False
+    assert api_query_snapshot.module_status(degraded, "release_notes")["stale"] is False
+
+
 def test_version_and_deploy_gets_are_snapshot_only(tmp_path, monkeypatch):
     from app import main, release_acceptance
 
@@ -135,7 +165,7 @@ def test_version_and_deploy_gets_are_snapshot_only(tmp_path, monkeypatch):
     assert deploy["state"] == "idle"
     assert check["state"] == "current"
     assert info["foundation_version"]["latest"]["version"] == "0.8.9"
-    assert version["version"] == "0.8.9"
+    assert version["version"] == main.app.version
     assert folder.joinpath("api-query-snapshot.json").exists()
 
 
@@ -149,8 +179,8 @@ def test_version_reports_process_sha_when_fresh_snapshot_has_previous_deployment
     result = main.version(Response())
 
     assert result["running_sha"] == current_sha
-    assert result["manual_update_available"] is True
-    assert result["stale"] is False
+    assert result["manual_update_available"] is False
+    assert result["stale"] is True
 
 
 def test_capabilities_and_notification_stats_gets_do_not_probe_agent_services(tmp_path, monkeypatch):
