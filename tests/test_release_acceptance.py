@@ -1042,6 +1042,41 @@ def test_gitea_ancestry_falls_back_to_exact_compare_and_caches_only_proven_resul
     assert acceptance.contains("e" * 40, "f" * 40) is True
 
 
+def test_gitea_compare_without_status_uses_both_directional_counts(monkeypatch, tmp_path):
+    import subprocess
+    monkeypatch.setattr(acceptance, "ANCESTRY_CACHE", tmp_path / "ancestry-cache.json")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setattr(acceptance.subprocess, "run", lambda args, **kwargs:
+        subprocess.CompletedProcess(args=args, returncode=128))
+    ancestor, descendant = "a" * 40, "b" * 40
+    calls = []
+
+    def forward_only(path, **_kwargs):
+        calls.append(path)
+        if path == f"/compare/{ancestor}...{descendant}":
+            return {"total_commits": 7, "commits": []}
+        if path == f"/compare/{descendant}...{ancestor}":
+            return {"total_commits": 0, "commits": []}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(acceptance, "api", forward_only)
+    assert acceptance.contains(ancestor, descendant) is True
+    assert calls == [f"/compare/{ancestor}...{descendant}", f"/compare/{descendant}...{ancestor}"]
+    assert acceptance.contains(ancestor, descendant) is True
+    assert len(calls) == 2  # only the proven result was cached
+
+    other_ancestor, other_descendant = "c" * 40, "d" * 40
+    def diverged(path, **_kwargs):
+        if path == f"/compare/{other_ancestor}...{other_descendant}":
+            return {"total_commits": 5}
+        if path == f"/compare/{other_descendant}...{other_ancestor}":
+            return {"total_commits": 2}
+        raise AssertionError(path)
+    monkeypatch.setattr(acceptance, "api", diverged)
+    assert acceptance.contains(other_ancestor, other_descendant) is False
+
+
 def _acceptance_body():
     return "[BASE_ACCEPTANCE] " + json.dumps({
         "schema": 1, "candidate_sha": RUNNING, "expected_main_sha": MAIN,
