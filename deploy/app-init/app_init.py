@@ -611,6 +611,33 @@ def private_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def existing_admin_credentials():
+    """Read credentials for an existing-install resume without exposing secrets."""
+    username = os.getenv("APP_INIT_USERNAME", "").strip()
+    if not username:
+        username = input("已有管理员用户名：").strip()
+    need(0 < len(username) <= 128, "已有管理员用户名不能为空")
+
+    credential_file = os.getenv("APP_INIT_PASSWORD_FILE", "").strip()
+    if credential_file:
+        path = Path(credential_file).expanduser()
+        try:
+            info = path.lstat()
+        except OSError:
+            raise RuntimeError("管理员凭据文件不可用") from None
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+             and info.st_nlink == 1 and not stat.S_IMODE(info.st_mode) & 0o077
+             and info.st_size <= 512, "管理员凭据文件必须是当前用户持有的私有普通文件")
+        try:
+            password = path.read_text(encoding="ascii").rstrip("\r\n")
+        except (OSError, UnicodeError):
+            raise RuntimeError("管理员凭据文件不可读取") from None
+    else:
+        password = getpass("已有管理员密码（隐藏输入）：")
+    need(12 <= len(password) <= 256, "已有管理员密码长度无效")
+    return username, password
+
+
 def load_cloudflare_config(path):
     existing = path.exists() or path.is_symlink()
     if existing:
@@ -1699,8 +1726,7 @@ def main():
             if input("已有构建，仅补验公网登录和反馈？[Y/n]：").strip().lower() in ("", "y", "yes"):
                 meta = json.loads((root / ".app-init.json").read_text())
                 need(meta["repository"] == repo_name and meta["domain"] == domain, "输入与现有应用不一致")
-                username = input("已有管理员用户名：").strip()
-                password = getpass("已有管理员密码（隐藏输入）：")
+                username, password = existing_admin_credentials()
                 with initialization_lock(application_lock_path(apps, repo_name)):
                     token = configured_gitea_token() if gitea else ""
                     if gitea:
