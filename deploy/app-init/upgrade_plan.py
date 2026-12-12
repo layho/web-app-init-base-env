@@ -15,6 +15,8 @@ from tempfile import TemporaryDirectory
 
 MAX_FILE = 8 * 1024 * 1024
 PROTECTED = {".app-init.json", "README.md", "app/project_info.json", "app/release_notes.json"}
+GUIDE_KEYS = ("operating_guide", "development_loop")
+_ABSENT = object()
 ROOT_FILES = {".gitignore", "requirements.txt", "frontend/index.html", "frontend/package.json",
               "deploy/macci/preview_journal.py",
               "frontend/package-lock.json", "frontend/tsconfig.json", "frontend/vite.config.ts"}
@@ -37,6 +39,47 @@ def managed(path):
     if p.suffix in {".mjs", ".mts"}:
         return path.startswith(("frontend/src/", "frontend/tests/"))
     return path in ROOT_FILES or (path.startswith(PREFIXES) and p.suffix in {".py", ".ts", ".tsx", ".css", ".json", ".sql", ".sh", ".html", ".md"})
+
+
+def refresh_project_guide(current, old_rendered, new_rendered):
+    """Return updated bytes, the original bytes, or None.
+
+    A foundation-owned guide key is replaced only when that key changed in the
+    new render and the application still has the previous value. A key the
+    foundation did not change keeps the application's text, including a local
+    edit. A key the new template omits stays as the application left it.
+    Name, summary, tasks, and every other key stay. None means a changed guide
+    key was customized, or the documents are not safe to rewrite. The path
+    stays outside the managed planner set.
+    """
+    if not all(isinstance(item, (bytes, bytearray)) for item in (current, old_rendered, new_rendered)):
+        return None
+    try:
+        app = json.loads(current)
+        old = json.loads(old_rendered)
+        new = json.loads(new_rendered)
+    except (UnicodeError, json.JSONDecodeError, TypeError):
+        return None
+    if not all(isinstance(doc, dict) for doc in (app, old, new)):
+        return None
+    changed = False
+    for key in GUIDE_KEYS:
+        if key not in new:
+            continue
+        new_value = new[key]
+        old_value = old[key] if key in old else _ABSENT
+        if old_value == new_value:
+            continue
+        current_value = app[key] if key in app else _ABSENT
+        if current_value == new_value:
+            continue
+        if current_value != old_value:
+            return None
+        app[key] = new_value
+        changed = True
+    if not changed:
+        return bytes(current)
+    return (json.dumps(app, ensure_ascii=False, indent=2) + "\n").encode()
 
 
 def digest(data):

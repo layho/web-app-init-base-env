@@ -305,3 +305,247 @@ def test_repaired_control_packages_adopt_only_verified_old_source(path):
                                                       {path: new}, {path: local})
         assert before == {}
         assert u.planner.plan(before, {path: new}, {path: local})[0].action == "conflict"
+
+
+OLD_IDS = ("start", "feedback", "foundation", "restore")
+NEW_IDS = OLD_IDS + ("api-sync",)
+
+
+def _section(section_id, title=None):
+    return {"id": section_id, "title": title or section_id,
+            "steps": [{"detail": "check the service"}]}
+
+
+def _project(section_ids, loop_ids=("develop",), titles=None):
+    titles = titles or {}
+    body = {
+        "name": "Hunter",
+        "summary": "business summary",
+        "tasks": ["keep-me"],
+        "operating_guide": {
+            "scope": "application",
+            "sections": [_section(item, titles.get(item)) for item in section_ids],
+        },
+        "development_loop": [{"id": item, "title": item} for item in loop_ids],
+    }
+    return (json.dumps(body, ensure_ascii=False, indent=2) + "\n").encode()
+
+
+def _auth_source(section_ids):
+    quoted = ", ".join('"%s"' % item for item in section_ids)
+    return (
+        "def test_project_info_exposes_versioned_design_to_signed_in_users(client):\n"
+        "    data = client.get('/api/v1/project-info').json()\n"
+        "    guide = data['operating_guide']\n"
+        '    assert guide["scope"] == "application"\n'
+        '    assert len(guide["sections"]) == %d\n'
+        '    assert {%s} == {row["id"] for row in guide["sections"]}\n'
+        '    assert data["development_loop"] and all(row["id"] != "publish-main" for row in data["development_loop"])\n'
+        '    assert all(section["steps"] for section in guide["sections"])\n'
+        '    assert "app_development_loop" not in json.loads((Path(__file__).resolve().parents[1] / "app/project_info.json").read_text())\n'
+        % (len(section_ids), quoted)
+    )
+
+
+def _guide_dirs(tmp_path, old, new):
+    old_dir, new_dir = tmp_path / "old", tmp_path / "new"
+    for folder, payload in ((old_dir, old), (new_dir, new)):
+        (folder / "app").mkdir(parents=True)
+        (folder / "app/project_info.json").write_bytes(payload)
+    return old_dir, new_dir
+
+
+def _blob_map(mapping):
+    def read(_app, _sha, path):
+        if path not in mapping:
+            raise ValueError(path)
+        return mapping[path]
+    return read
+
+
+def _replace_test(current, proposed):
+    return u.planner.Decision("tests/test_auth.py", "replace", "rendered test changed",
+                              current, proposed, current, proposed)
+
+
+def test_auth_test_accepts_matching_guide_and_rejects_a_broken_shape():
+    info = _project(NEW_IDS)
+    source = _auth_source(NEW_IDS).encode()
+    assert u.auth_test_accepts_guide(source, info) is True
+    assert u.auth_test_accepts_guide(source, _project(OLD_IDS)) is False
+    assert u.auth_test_accepts_guide(source, _project(NEW_IDS, loop_ids=("develop", "publish-main"))) is False
+    unknown = _auth_source(NEW_IDS).replace(
+        '    assert guide["scope"] == "application"\n',
+        '    assert guide["scope"] == "application"\n    assert guide["title"] == "fixed"\n',
+    )
+    assert u.auth_test_accepts_guide(unknown.encode(), info) is None
+    assert u.auth_test_accepts_guide(b"def (\n", info) is None
+
+
+def _with_title(source, title):
+    return source.replace(
+        "    data = client.get('/api/v1/project-info').json()\n",
+        "    data = client.get('/api/v1/project-info').json()\n"
+        '    assert data["name"] == "%s"\n' % title,
+    )
+
+
+def test_title_that_is_the_project_info_path_is_not_a_guide_contract():
+    source = _with_title(_auth_source(NEW_IDS), "app/project_info.json").encode()
+    assert u.auth_test_accepts_guide(source, _project(NEW_IDS)) is True
+    assert u.auth_test_accepts_guide(source, _project(OLD_IDS)) is False
+    loop = _auth_source(NEW_IDS)
+    assert "app/project_info.json" in loop
+    assert u.auth_test_accepts_guide(loop.encode(), _project(NEW_IDS)) is True
+    present = json.loads(_project(NEW_IDS))
+    present["app_development_loop"] = []
+    present_bytes = (json.dumps(present, ensure_ascii=False, indent=2) + "\n").encode()
+    assert u.auth_test_accepts_guide(loop.encode(), present_bytes) is False
+
+
+def test_substituted_title_containing_guide_is_not_a_guide_contract():
+    source = _with_title(_auth_source(NEW_IDS), "Team guide").encode()
+    assert u.auth_test_accepts_guide(source, _project(NEW_IDS)) is True
+    assert u.auth_test_accepts_guide(source, _project(OLD_IDS)) is False
+    unknown = _with_title(_auth_source(NEW_IDS), "Team guide").replace(
+        '    assert guide["scope"] == "application"\n',
+        '    assert guide["scope"] == "application"\n    assert guide["title"] == "fixed"\n',
+    )
+    assert u.auth_test_accepts_guide(unknown.encode(), _project(NEW_IDS)) is None
+
+
+def test_title_containing_guide_still_stages_and_still_blocks(tmp_path):
+    old, new = _project(OLD_IDS), _project(NEW_IDS)
+    old_dir, new_dir = _guide_dirs(tmp_path, old, new)
+    current_test = _with_title(_auth_source(NEW_IDS), "Team guide").encode()
+    with patch.object(u, "blob", side_effect=_blob_map({
+            "app/project_info.json": old, "tests/test_auth.py": current_test})):
+        staged = u.foundation_guide("app", A, old_dir, new_dir, ())
+    assert json.loads(staged)["operating_guide"]["sections"][-1]["id"] == "api-sync"
+    custom = _project(("start", "billing"))
+    old_test = _with_title(_auth_source(OLD_IDS), "Team guide").encode()
+    proposed = _with_title(_auth_source(NEW_IDS), "Team guide").encode()
+    with patch.object(u, "blob", side_effect=_blob_map({
+            "app/project_info.json": custom, "tests/test_auth.py": old_test})):
+        assert u.foundation_guide("app", A, old_dir, new_dir,
+                                  (_replace_test(old_test, proposed),)) is False
+
+
+def test_foundation_guide_stages_the_shape_required_by_the_updated_test(tmp_path):
+    old, new = _project(OLD_IDS), _project(NEW_IDS)
+    old_dir, new_dir = _guide_dirs(tmp_path, old, new)
+    current_test = _auth_source(OLD_IDS).encode()
+    proposed = _auth_source(NEW_IDS).encode()
+    with patch.object(u, "blob", side_effect=_blob_map({
+            "app/project_info.json": old, "tests/test_auth.py": current_test})):
+        staged = u.foundation_guide("app", A, old_dir, new_dir,
+                                    (_replace_test(current_test, proposed),))
+    document = json.loads(staged)
+    assert document["operating_guide"]["sections"][-1]["id"] == "api-sync"
+    assert document["name"] == "Hunter"
+    assert document["tasks"] == ["keep-me"]
+    assert "app_development_loop" not in document
+
+
+def test_foundation_guide_stages_when_the_existing_test_already_requires_it(tmp_path):
+    old, new = _project(OLD_IDS), _project(NEW_IDS)
+    old_dir, new_dir = _guide_dirs(tmp_path, old, new)
+    current_test = _auth_source(NEW_IDS).encode()
+    with patch.object(u, "blob", side_effect=_blob_map({
+            "app/project_info.json": old, "tests/test_auth.py": current_test})):
+        staged = u.foundation_guide("app", A, old_dir, new_dir, ())
+    assert json.loads(staged)["operating_guide"]["sections"][-1]["id"] == "api-sync"
+
+
+def test_foundation_guide_does_not_stage_a_shape_the_current_test_rejects(tmp_path):
+    old, new = _project(OLD_IDS), _project(NEW_IDS)
+    old_dir, new_dir = _guide_dirs(tmp_path, old, new)
+    current_test = _auth_source(OLD_IDS).encode()
+    with patch.object(u, "blob", side_effect=_blob_map({
+            "app/project_info.json": old, "tests/test_auth.py": current_test})):
+        assert u.foundation_guide("app", A, old_dir, new_dir, ()) is None
+
+
+def test_customized_guide_blocks_only_when_the_same_commit_updates_the_test(tmp_path):
+    old, new = _project(OLD_IDS), _project(NEW_IDS)
+    custom = _project(("start", "billing"))
+    old_dir, new_dir = _guide_dirs(tmp_path, old, new)
+    current_test = _auth_source(OLD_IDS).encode()
+    proposed = _auth_source(NEW_IDS).encode()
+    with patch.object(u, "blob", side_effect=_blob_map({
+            "app/project_info.json": custom, "tests/test_auth.py": current_test})):
+        assert u.foundation_guide("app", A, old_dir, new_dir, ()) is None
+        blocked = u.foundation_guide("app", A, old_dir, new_dir,
+                                     (_replace_test(current_test, proposed),))
+    assert blocked is False
+
+
+def test_unchanged_foundation_guide_keeps_a_custom_edit(tmp_path):
+    old = _project(OLD_IDS)
+    parsed = json.loads(old)
+    parsed["summary"] = "template summary"
+    new = (json.dumps(parsed, ensure_ascii=False, indent=2) + "\n").encode()
+    custom = json.loads(old)
+    custom["operating_guide"]["sections"][0]["title"] = "App renamed this section"
+    custom = (json.dumps(custom, ensure_ascii=False, indent=2) + "\n").encode()
+    old_dir, new_dir = _guide_dirs(tmp_path, old, new)
+    with patch.object(u, "blob", side_effect=_blob_map({
+            "app/project_info.json": custom,
+            "tests/test_auth.py": _auth_source(OLD_IDS).encode()})):
+        assert u.foundation_guide("app", A, old_dir, new_dir, ()) is None
+
+
+def test_wording_only_guide_update_is_staged_when_ids_still_match(tmp_path):
+    old = _project(NEW_IDS)
+    new = _project(NEW_IDS, titles={"api-sync": "05 · API 同步异常与性能诊断"})
+    old_dir, new_dir = _guide_dirs(tmp_path, old, new)
+    with patch.object(u, "blob", side_effect=_blob_map({
+            "app/project_info.json": old,
+            "tests/test_auth.py": _auth_source(NEW_IDS).encode()})):
+        staged = u.foundation_guide("app", A, old_dir, new_dir, ())
+    sections = json.loads(staged)["operating_guide"]["sections"]
+    assert sections[-1]["title"] == "05 · API 同步异常与性能诊断"
+    assert [row["id"] for row in sections] == list(NEW_IDS)
+    assert json.loads(staged)["tasks"] == ["keep-me"]
+
+
+def test_foundation_guide_does_not_stage_publish_main(tmp_path):
+    old = _project(NEW_IDS)
+    new = _project(NEW_IDS, loop_ids=("develop", "publish-main"))
+    old_dir, new_dir = _guide_dirs(tmp_path, old, new)
+    with patch.object(u, "blob", side_effect=_blob_map({
+            "app/project_info.json": old,
+            "tests/test_auth.py": _auth_source(NEW_IDS).encode()})):
+        assert u.foundation_guide("app", A, old_dir, new_dir, ()) is None
+
+
+def test_invalid_project_info_does_not_block_the_upgrade(tmp_path):
+    old, new = _project(OLD_IDS), _project(NEW_IDS)
+    old_dir, new_dir = _guide_dirs(tmp_path, old, new)
+    proposed = _auth_source(NEW_IDS).encode()
+    current_test = _auth_source(OLD_IDS).encode()
+    with patch.object(u, "blob", side_effect=_blob_map({
+            "app/project_info.json": b"not-json",
+            "tests/test_auth.py": current_test})):
+        assert u.foundation_guide("app", A, old_dir, new_dir,
+                                  (_replace_test(current_test, proposed),)) is None
+
+
+def test_create_commit_writes_guide_without_touching_business_files(tmp_path):
+    app = tmp_path / "apprepo"
+    meta, sha = setup_repo(app)
+    decisions = u.planner.plan({"app/main.py": b"old\n"}, {"app/main.py": b"new\n"},
+                               {"app/main.py": b"old\n"})
+    target = {"schema": 1, "repository": u.FOUNDATION, "sha": B, "version": "0.8.9"}
+    guide = _project(NEW_IDS)
+    commit = u.create_commit(app, sha, decisions, meta, target, project_info=guide)
+    assert u.line(app, "rev-parse", "HEAD") == sha
+    assert u.blob(app, commit, "app/project_info.json") == guide
+    assert u.blob(app, commit, "app/business.py") == b"business\n"
+    assert u.blob(app, commit, "app/main.py") == b"new\n"
+    assert (app / "app/business.py").read_bytes() == b"business\n"
+    assert (app / "app/project_info.json").read_text() == '{"name":"Example"}'
+    with pytest.raises(ValueError, match="Unsafe project guide"):
+        u.create_commit(app, sha, decisions, meta, target, project_info=b"")
+    with pytest.raises(ValueError, match="Unsafe project guide"):
+        u.create_commit(app, sha, decisions, meta, target, project_info="text")

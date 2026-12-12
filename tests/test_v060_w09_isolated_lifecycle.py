@@ -69,9 +69,9 @@ RESERVED_SHA256 = {
     # Host service console regression tests stay in generated apps. The host resource sampler is copied because hostops imports it.
     # Includes #512 query paths, #513 app-scoped initialization, and the copied issue poll.
     "deploy/app-init/app_init.py": "38db44dcc567f9daef65b683ac3167dd5de5a92c15862251af18b253da6df5e1",
-    "deploy/app-init/upgrade_plan.py": "b68ec6d46dadd6996e82e7e5dabef9496e36569466e5c69c7d92a410ca949dd5",
-    "deploy/app-init/upgrade_pr.py": "8549cd04198a6a99234570154c02f0e77bf140ec6fa98d947c51ed72bb1670c5",
-    "deploy/app-init/upgrade_scheduler.py": "4586070c48319754818d86b1f26f41dbb467d61af5cc720ca78001d0c753ed4c",
+    "deploy/app-init/upgrade_plan.py": "1a971d19740aceaf453f9a3ddcef0e4f69b7e772edb3e013430d885b2cdf1bfa",
+    "deploy/app-init/upgrade_pr.py": "9df289af18d7acd2b174a0a8b5eda8e70ed01241c3cc7eb55e77a1dbb77c215c",
+    "deploy/app-init/upgrade_scheduler.py": "ffe9cf1c9f4de12276ece77d82e2f973eee6181ab48a73895e0b959c879359e6",
     "deploy/app-init/upgrade_auto_merge.py": "e10f26d1edd9372d9cf09a5df2fe247bda2c5676d515b09e4b568d3e79a80ad4",
     "deploy/app-init/upgrade_runtime_auto.py": "c216b1e6509c3b137f7f55e5b62fd008dda1b08838ae8c8c8565aef0860ec2f7",
     # Reviewed W09-A protected maintenance service entry point.
@@ -79,7 +79,7 @@ RESERVED_SHA256 = {
     "deploy/app-init/maintenance.py": "afb61aea9fcca89834fe59dd04702c9db4f1df3d7c8466ddb773471d52cefca3",
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
     # #512 moves version refresh I/O to the existing worker and persists status for GET reads.
-    "app/foundation_version.py": "b4c13bcff32cc86aa13a5b0ffb582c0b45901fd257e703fb7e87478beb89e1e7",
+    "app/foundation_version.py": "02c8288ca7f79aca45123025d06906a28715ff54eb180eabcfab2d92c2c8cba9",
     # #213 sets new admin sessions to expire after 10 days.
     "app/auth.py": "1e5052bbf634d00d1ba22bcde0ae07ef2336775a2d40fa33082c6b8409d57df0",
     # #236 adds an allowlisted TypeScript diagnostic event; W09 isolation assertions still apply.

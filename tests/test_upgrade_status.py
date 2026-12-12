@@ -95,20 +95,42 @@ def test_gitea_pr_and_scheduler_detail_match_the_status_file(tmp_path, monkeypat
     pending = "c" * 40
     save(root / filename, {
         "schema": 1, "repository": "example/demo-app", "mode": "create",
-        "state": "upgrade_replaced", "checked_at": datetime.now(timezone.utc).isoformat(),
-        "pr_url": "http://127.0.0.1:3000/example/demo-app/pulls/25",
+        "state": "draft_created", "checked_at": datetime.now(timezone.utc).isoformat(),
+        "pr_url": "http://127.0.0.1:3000/example/demo-app/pulls/28",
         "target_sha": "a" * 40, "app_sha": "b" * 40,
         "reason": "exact_candidate_terminal_failure",
-        "next_action": "plan_latest_on_next_tick",
+        "next_action": "wait_for_exact_candidate",
         "last_success_at": "2026-12-01T00:00:00+00:00",
-        "replaced_target_sha": pending,
+        "pending_target_sha": pending,
         "private_token": "NEVER_EXPOSE",
     })
     result = upgrade_status.snapshot(app)
-    assert result["state"] == "upgrade_replaced"
-    assert result["pr_url"].endswith("/pulls/25")
+    assert result["state"] == "draft_created"
+    assert result["pr_url"].endswith("/pulls/28")
+    assert upgrade_status.snapshot(app)["pr_url"] == result["pr_url"]
+    save(root / filename, {**json.loads((root / filename).read_text()),
+        "state": "upgrade_replaced", "pr_url": "http://127.0.0.1:3000/example/demo-app/pulls/25",
+        "replaced_target_sha": pending, "next_action": "plan_latest_on_next_tick"})
+    replaced = upgrade_status.snapshot(app)
+    assert replaced["state"] == "upgrade_replaced"
+    assert replaced["pr_url"] is None
+    save(root / filename, {**json.loads((root / filename).read_text()),
+        "state": "closed_pr", "pr_url": "https://github.com/example/demo-app/pull/4"})
+    assert upgrade_status.snapshot(app)["pr_url"] is None
+    save(root / filename, {**json.loads((root / filename).read_text()),
+        "state": "draft_created", "pr_url": None, "next_action": "wait_for_exact_candidate"})
+    missing = upgrade_status.snapshot(app)
+    assert missing["state"] == "upgrade_review_required"
+    assert missing["reason"] == "invalid_pr_url"
+    assert missing["pr_url"] is None
+    save(root / filename, {**json.loads((root / filename).read_text()),
+        "state": "draft_created", "pr_url": "http://127.0.0.1:3000/example/demo-app/pulls/28",
+        "reason": "exact_candidate_terminal_failure", "next_action": "wait_for_exact_candidate"})
+    result = upgrade_status.snapshot(app)
+    assert result["state"] == "draft_created"
+    assert result["pr_url"].endswith("/pulls/28")
     assert result["reason"] == "exact_candidate_terminal_failure"
-    assert result["next_action"] == "plan_latest_on_next_tick"
+    assert result["next_action"] == "wait_for_exact_candidate"
     assert result["last_success_at"] == "2026-12-01T00:00:00+00:00"
     assert result["pending_target_sha"] == pending
     assert result["target_sha"] == "a" * 40
@@ -117,7 +139,15 @@ def test_gitea_pr_and_scheduler_detail_match_the_status_file(tmp_path, monkeypat
         "pr_url": "http://127.0.0.1:3000/example/secret-app/pulls/25",
         "next_action": "shell", "reason": "Bad Reason"})
     hidden = upgrade_status.snapshot(app)
+    assert hidden["state"] == "upgrade_review_required"
     assert hidden["pr_url"] is None
+    assert hidden["reason"] == "invalid_pr_url"
+    assert hidden["next_action"] == "review"
+    save(root / filename, {**json.loads((root / filename).read_text()),
+        "state": "upgrade_pending", "pr_url": "https://github.com/example/demo-app/pull/17",
+        "next_action": "shell", "reason": "Bad Reason"})
+    hidden = upgrade_status.snapshot(app)
+    assert hidden["pr_url"].endswith("/17")
     assert hidden["next_action"] is None
     assert hidden["reason"] is None
     save(root / filename, {**json.loads((root / filename).read_text()),

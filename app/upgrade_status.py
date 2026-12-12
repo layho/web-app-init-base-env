@@ -116,6 +116,15 @@ def snapshot(app_root):
         return result
     checked, stale = checked_time(status.get("checked_at"))
     raw_url = allowed_pr_url(repo, status.get("pr_url"))
+    state_name = status["state"]
+    reason = safe_token(status.get("promotion_reason")) or safe_token(status.get("reason"))
+    next_action = status.get("next_action") if status.get("next_action") in ACTIONS else None
+    if state_name in {"upgrade_replaced", "closed_pr"}:
+        raw_url = None
+    elif state_name in {"draft_created", "upgrade_pending"} and raw_url is None:
+        state_name = "upgrade_review_required"
+        reason = "invalid_pr_url"
+        next_action = "review"
     review = status.get("review_count")
     files = []
     for entry in status.get("blocked_files", []) if isinstance(status.get("blocked_files"), list) else []:
@@ -133,12 +142,12 @@ def snapshot(app_root):
     issue = status.get("repair_issue")
     module = status.get("failure_module")
     exit_code = status.get("repair_exit")
-    result.update(state=status["state"], checked_at=checked, stale=stale,
+    result.update(state=state_name, checked_at=checked, stale=stale,
                   pr_url=raw_url, target_sha=safe_sha(status.get("target_sha")),
-                  app_sha=safe_sha(status.get("app_sha")), blocked_files=files if status["state"] == "blocked" else [],
+                  app_sha=safe_sha(status.get("app_sha")), blocked_files=files if state_name == "blocked" else [],
                   review_count=review if type(review) is int and 0 <= review <= 1000 else None,
-                  reason=safe_token(status.get("promotion_reason")) or safe_token(status.get("reason")),
-                  next_action=status.get("next_action") if status.get("next_action") in ACTIONS else None,
+                  reason=reason,
+                  next_action=next_action,
                   last_success_at=success_text, pending_target_sha=pending,
                   repair_owner=owner if owner in {"foundation", "application", "unknown"} else None,
                   repair_issue=issue if type(issue) is int and 0 < issue <= 1_000_000_000 else None,
