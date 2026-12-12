@@ -49,7 +49,7 @@ Cloudflare 的连接器运行令牌供 `cloudflared` 服务连接隧道。初始
 bash ~/bin/app-init
 ```
 
-准备空仓库、域名及目标 Mac 上的 Cloudflare Tunnel。脚本检查网络和权限（切换前 GitHub，切换后目标 Gitea），需要时提示代理及浏览器授权；输入管理员及仓库凭据。安装路径默认 `~/Projects/app-init/owner--repo`，旧安装路径继续保留。支持 Apple Silicon 与 Intel Mac，Python 3.10+、Node.js/npm、PostgreSQL 工具及所需系统服务。执行任何写入前可先只读生成计划并做冲突检测：`bash deploy/app-init/app-init --plan --repo OWNER/REPO --domain 域名`。详细操作见 [App-init 操作指南](docs/APP_INIT_GUIDE.md)、[技术规范](docs/APP_INIT_SPEC.md)、[验收标准](docs/APP_INIT_ACCEPTANCE.md) 与 [异常恢复](docs/APP_INIT_TROUBLESHOOTING.md)，安装参数与权限见 [macOS 安装说明](deploy/app-init/README.md)。
+准备空仓库、域名及目标 Mac 上的 Cloudflare Tunnel。脚本检查网络和权限（切换前 GitHub，切换后目标 Gitea），需要时提示代理及浏览器授权；输入管理员及仓库凭据。安装路径默认 `~/Projects/app-init/owner--repo`，旧安装路径继续保留。支持 Apple Silicon 与 Intel Mac，Python 3.10+、Node.js/npm、PostgreSQL 工具及所需系统服务。执行任何写入前可先只读生成计划并做冲突检测：`bash deploy/app-init/app-init --plan --repo OWNER/REPO --domain 域名`。卸载也必须先查看按应用资源登记生成的计划：`bash deploy/app-init/app-init --gitea --uninstall --repo OWNER/REPO`。详细操作见 [App-init 操作指南](docs/APP_INIT_GUIDE.md)、[技术规范](docs/APP_INIT_SPEC.md)、[验收标准](docs/APP_INIT_ACCEPTANCE.md) 与 [异常恢复](docs/APP_INIT_TROUBLESHOOTING.md)，安装参数与权限见 [macOS 安装说明](deploy/app-init/README.md)。
 
 新应用跟踪自己的 main；五分钟更新器及网页手动更新使用同一交付机制。检查更新只读，不等于部署。
 

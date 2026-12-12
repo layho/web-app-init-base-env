@@ -35,21 +35,12 @@
 
 ## 4. 卸载
 
-卸载需在当前用户与宿主授权下进行，按依赖顺序停止并回收：
-
-1. 停止 launchd 服务：
+先运行只读计划，按资源登记核对待停止、注销、删除、保留和未知项：
 
 ```bash
-sudo launchctl bootout system/<label>.web
-sudo launchctl bootout system/<label>.updater
-sudo launchctl bootout system/<label>.feedback
-sudo launchctl bootout system/<label>.db
-sudo rm -f /Library/LaunchDaemons/<label>.plist /Library/LaunchDaemons/<label>.db.plist
+bash deploy/app-init/app-init --gitea --uninstall --repo OWNER/REPO
 ```
 
-2. 释放端口预留：调用 `port_reservation.release(root, port, label)` 或删除对应预留文件（仅限本应用）。
-3. 移除 Cloudflare DNS 与 Tunnel 回源规则（只删本应用条目，不修改其他应用映射）。
-4. 删除应用目录（保留前先备份数据库与应用 `.env`，确认不再需要）。
-5. 删除 `~/.config/app-init/cloudflare.json` 仅当本机不再初始化任何应用。
+执行时必须将计划 SHA256 和精确仓库身份一并确认；普通卸载保留源码、数据库与应用凭据。彻底卸载还需显式输入 `DELETE OWNER/REPO`，删除范围限于清单登记的本机应用文件，不删除远程仓库。所有服务和共享目录都逐项验证所有权，管理员操作通过交互式 sudo。失败会保留卸载 journal，重复执行从未完成的资源继续。
 
-卸载不得影响其他应用的目录、端口、数据库、服务与域名映射。
+没有资源清单的旧版/部分安装不会自动按名称猜测资源；先用其 `.app-init.json` 做只读盘点，并将清单化迁移纳入初始化恢复。若公共升级调度器仍登记该仓库而安装版本未提供 `unregister`，卸载会在停服前中止；不要手动编辑共享 registry。主机 Cloudflare 凭据、公共 Agent Service、HostOps、Gitea、MacCI、Tunnel 守护进程及其他应用永远不由单个应用卸载。

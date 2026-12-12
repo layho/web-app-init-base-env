@@ -608,12 +608,15 @@ def _map_domain(config, domain, port, *, apply=False):
     if assigned:
         need(len(assigned) == 1 and assigned[0].get("service") == service and not assigned[0].get("path"),
              f"{domain} 已映射到其他回源")
-    if apply and not assigned:
+    ingress_created = not assigned
+    dns_created = not records
+    if apply and ingress_created:
         cloudflare(config, "PUT", tunnel_path, {"config": {
             **remote, "ingress": [{"hostname": domain, "service": service}, *ingress],
         }})
-    if apply and not records:
+    if apply and dns_created:
         cloudflare(config, "POST", dns_path, {"type": "CNAME", "name": domain, "content": alias, "proxied": True})
+    return {"dns_created": dns_created, "ingress_created": ingress_created}
 
 
 def private_json(path):
@@ -902,6 +905,23 @@ def deploy(root, meta, password, username, token, config, *, track="main"):
     need(track in ("main", "preview"), "不支持的部署分支")
     need(git(root, "branch", "--show-current") == track, f"本地应用必须位于 {track} 分支")
     need(not git(root, "status", "--porcelain", "--untracked-files=no"), "本地应用含未提交的修改")
+    sys.path.insert(0, str(APP_INIT_DIR))
+    try:
+        import port_reservation
+        resource_root = app_init_resource_root(Path.home())
+        reservation = port_reservation.reservation(resource_root, port)
+        if reservation is None:
+            try:
+                reservation = port_reservation.reserve(resource_root, port, meta["label"], track)
+            except port_reservation.PortError as error:
+                raise RuntimeError(f"{track} 端口未登记且不能安全恢复预留：{error}") from None
+        reservation_owned = (isinstance(reservation, dict) and reservation.get("app") == meta["label"]
+                             and reservation.get("environment") == track)
+    finally:
+        sys.path.pop(0)
+    if reservation_owned:
+        record_app_resource(root, meta, "port", {"port": port, "label": meta["label"],
+                                                    "environment": track})
     postgres = pg_bin()
     env = {**os.environ, "APP_INIT_SYSTEM_SERVICE": "1", "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
            "GIT_TERMINAL_PROMPT": "0", "TRACK_BRANCH": track}
@@ -913,7 +933,17 @@ def deploy(root, meta, password, username, token, config, *, track="main"):
                             env=env, capture_output=True, text=True)
     need(access.returncode == 0 and access.stdout,
          f"后台无法拉取 {track}，请检查仓库读权限和代理。HTTPS 模式的仓库令牌需要 Contents 读取权限")
-    map_domain(config, domain, port)
+    domain_probe = map_domain(config, domain, port)
+    dns_identity = {"hostname": domain, "zone_id": config.get("zone_id"),
+                    "tunnel_id": config.get("tunnel_id"),
+                    "target": f"{config.get('tunnel_id')}.cfargotunnel.com"}
+    ingress_identity = {"hostname": domain, "service": f"http://127.0.0.1:{port}",
+                        "account_id": config.get("account_id"), "tunnel_id": config.get("tunnel_id")}
+    if not domain_probe.get("dns_created") and app_resource_state(root, meta, "cloudflare_dns", dns_identity) == "planned":
+        record_app_resource(root, meta, "cloudflare_dns", dns_identity, "preserved", "external")
+    if not domain_probe.get("ingress_created") and app_resource_state(
+            root, meta, "cloudflare_ingress", ingress_identity) == "planned":
+        record_app_resource(root, meta, "cloudflare_ingress", ingress_identity, "preserved", "external")
     repository = meta["repository"]
     if _forge_provider() == "gitea":
         forge_api("GET", "/repos/" + repository + "/issues?limit=1", token)
@@ -940,6 +970,7 @@ def deploy(root, meta, password, username, token, config, *, track="main"):
     ]
     print("正在注册数据库系统服务。如出现 sudo 的 Password:，请输入当前 Mac 管理员的登录密码。", flush=True)
     install_job(root, f"{label}.db", start_db, keepalive=True, track=track)
+    record_app_resource(root, meta, "launchd", {"label": f"{label}.db", "environment": track})
     wait_for("数据库启动", lambda: subprocess.run(
         [postgres / "pg_isready", "-h", socket_dir, "-U", "app_owner", "-d", "postgres"], capture_output=True,
     ).returncode == 0, error_log=logs / f"{label}.db.err")
@@ -979,6 +1010,7 @@ def deploy(root, meta, password, username, token, config, *, track="main"):
             subprocess.run([sys.executable, "-m", "venv", venv], check=True)
         subprocess.run(["bash", manager, "prepare"], env=env, check=True)
     install_job(root, f"{label}.web", ["/bin/bash", manager, "serve"], keepalive=True, track=track)
+    record_app_resource(root, meta, "launchd", {"label": f"{label}.web", "environment": track})
     sha = git(root, "rev-parse", "HEAD")
     wait_for("本机服务", lambda: version_matches(f"http://127.0.0.1:{port}", sha))
     subprocess.run(["bash", manager, "verify"], env=env, check=True)
@@ -986,8 +1018,14 @@ def deploy(root, meta, password, username, token, config, *, track="main"):
     signal.touch(exist_ok=True)
     install_job(root, f"{label}.updater", ["/bin/bash", manager, "update"], interval=300, watch=signal,
                 track=track)
+    record_app_resource(root, meta, "launchd", {"label": f"{label}.updater", "environment": track})
     install_job(root, f"{label}.feedback", ["/bin/bash", manager, "feedback"], interval=60, track=track)
-    map_domain(config, domain, port, apply=True)
+    record_app_resource(root, meta, "launchd", {"label": f"{label}.feedback", "environment": track})
+    mapping = map_domain(config, domain, port, apply=True)
+    if mapping.get("dns_created"):
+        record_app_resource(root, meta, "cloudflare_dns", dns_identity)
+    if mapping.get("ingress_created"):
+        record_app_resource(root, meta, "cloudflare_ingress", ingress_identity)
     verify_public(root, domain, sha, username, password, repository)
 
 
@@ -1090,6 +1128,60 @@ def app_init_resource_root(home):
     return Path(home) / "Projects" / "app-init" / ".host-resources"
 
 
+def _resource_manifest_root(root, meta):
+    root = Path(root)
+    if meta.get("environment") == "preview" and root.name.endswith("-preview"):
+        return root.with_name(root.name[:-len("-preview")])
+    return root
+
+
+def record_app_resource(root, meta, kind, identity, state="present", disposition=None):
+    """Persist actual app-init side effects in the shared app resource registry."""
+    sys.path.insert(0, str(APP_INIT_DIR))
+    try:
+        import application_resources
+        manifest_root = _resource_manifest_root(root, meta)
+        if not application_resources.manifest_path(manifest_root).is_file():
+            return None
+        return application_resources.record(manifest_root, resource=identity, kind=kind,
+                                             resource_state=state, disposition=disposition)
+    finally:
+        sys.path.pop(0)
+
+
+def app_resource_state(root, meta, kind, identity):
+    sys.path.insert(0, str(APP_INIT_DIR))
+    try:
+        import application_resources
+        data = application_resources.load_manifest(_resource_manifest_root(root, meta))
+        row = next((item for item in data["resources"]
+                    if item["kind"] == kind and item["identity"] == identity), None)
+        return row.get("state") if row else None
+    finally:
+        sys.path.pop(0)
+
+
+def initialize_app_resource_manifest(root, meta, preview_meta, config):
+    sys.path.insert(0, str(APP_INIT_DIR))
+    try:
+        import application_resources
+        preview_meta = dict(preview_meta, root=str(preview_checkout_directory(root)))
+        return application_resources.create_manifest(
+            root, meta, provider=_forge_provider(), preview_meta=preview_meta,
+            cloudflare={key: config.get(key) for key in ("account_id", "zone_id", "tunnel_id")} if config else {})
+    finally:
+        sys.path.pop(0)
+
+
+def revise_app_resource_ports(root, main_port, preview_port):
+    sys.path.insert(0, str(APP_INIT_DIR))
+    try:
+        import application_resources
+        return application_resources.revise_planned_environment_ports(root, main_port, preview_port)
+    finally:
+        sys.path.pop(0)
+
+
 def find_environment_ports(start, *, home=None, repository=None, resource_root=None, label=None):
     """Find a free main/preview port pair while preserving the established gap."""
     from dual_environment import PORT_GAP
@@ -1125,7 +1217,7 @@ def reserve_environment_ports(home, repository, label, port, preview_port):
     return resource_root
 
 
-def select_and_reserve_environment_ports(home, repository, label, start, config, domain):
+def select_and_reserve_environment_ports(home, repository, label, start, config, domain, *, before_reserve=None):
     from port_reservation import release
 
     resource_root = app_init_resource_root(home)
@@ -1133,6 +1225,10 @@ def select_and_reserve_environment_ports(home, repository, label, start, config,
     while cursor < 26000:
         port, preview_port = find_environment_ports(
             cursor, home=home, repository=repository, resource_root=resource_root, label=label)
+        # Persist this exact candidate before creating its reservation entries;
+        # if a competing app wins the race, the next candidate is journaled first.
+        if before_reserve is not None:
+            before_reserve(port, preview_port)
         try:
             reserve_environment_ports(home, repository, label, port, preview_port)
         except RuntimeError:
@@ -1406,6 +1502,7 @@ def enroll_foundation_scheduler(root, meta):
         print("基座调度登记未完成；可使用本机调度器补登记。", flush=True)
         return False
     print("已登记基座自动升级检查（仅创建草稿 PR）。", flush=True)
+    record_app_resource(root, meta, "scheduler_registration", {"repository": meta["repository"]})
     return True
 
 
@@ -1490,6 +1587,10 @@ def enroll_agent_service(root, meta):
         })
         if meta.get("label"):
             run_sudo(["launchctl", "kickstart", "-k", f"system/{meta['label']}.web"])
+        record_app_resource(root, meta, "agent_application", {
+            "project": project, "environment": environment, "repository": repository})
+        record_app_resource(root, meta, "credential", {
+            "path": str(token_file), "purpose": "agent-service"})
         print(f"已登记公共 Agent Service：{project}/{environment}（可在基座页面授权实例）。", flush=True)
         return status or "registered"
     except (OSError, RuntimeError, UnicodeError) as error:
@@ -1497,14 +1598,19 @@ def enroll_agent_service(root, meta):
         return "not_configured"
 
 
-def register_app_source(repository, project, token):
+def register_app_source(repository, project, token, *, root=None, meta=None):
     """Register the app's Gitea request label and Agent Service task source."""
     if _forge_provider() != "gitea":
         return False
+    label_created = False
     try:
         forge_api("POST", "/repos/" + repository + "/labels", token, {
             "name": "preview-demand", "color": "#1f6feb",
             "description": "自动开发需求"})
+        label_created = True
+        if root is not None and meta is not None:
+            record_app_resource(root, meta, "forge_label", {
+                "repository": repository, "name": "preview-demand"})
     except HTTPError as error:
         if error.code != 409:
             raise RuntimeError(f"Gitea 应用标签创建失败（HTTP {error.code}）") from None
@@ -1514,6 +1620,9 @@ def register_app_source(repository, project, token):
         need(isinstance(existing, dict) and existing.get("color", "").lstrip("#").lower() == "1f6feb"
              and existing.get("description") == "自动开发需求",
              "Gitea 已有 preview-demand 标签定义不匹配；未覆盖现有配置")
+        if root is not None and meta is not None:
+            record_app_resource(root, meta, "forge_label", {
+                "repository": repository, "name": "preview-demand"}, "preserved", "external")
     controller_path = Path("/private/var/db/base-agent/config/controller-token")
     read = run_sudo(["cat", str(controller_path)], capture=True, noninteractive=True)
     if read.returncode != 0 or not read.stdout.strip():
@@ -1525,9 +1634,13 @@ def register_app_source(repository, project, token):
                     "project": project, "source": "preview-demand", "kind": "gitea",
                     "location": repository, "scope": "preview-demand",
                     "environment": "preview"})
+        if root is not None and meta is not None:
+            record_app_resource(root, meta, "agent_source", {
+                "project": project, "environment": "preview",
+                "repository": repository, "source": "preview-demand"})
     except (ImportError, OSError, RuntimeError, ValueError) as error:
         raise RuntimeError(f"公共 Agent Service 来源登记失败（{type(error).__name__}）") from None
-    return True
+    return {"source_registered": True, "label_created": label_created}
 
 
 def install_app_automation(root, meta, token):
@@ -1569,11 +1682,30 @@ def connect_application_automation(root, preview_root, meta, preview_meta, token
         need(scheduler, "应用基座升级调度登记未完成；保留 Preview 与检查点后重试")
         need(agent_state == "registered", "公共 Agent Service 未完成应用授权登记；应用仍可手动运行")
         record_init_progress(root, "gitea_task_source", "running")
-        need(register_app_source(meta["repository"], _agent_project(meta["repository"]), token),
+        registration = register_app_source(meta["repository"], _agent_project(meta["repository"]), token,
+                                           root=preview_root, meta=preview_meta)
+        need(registration and registration.get("source_registered"),
              "公共 Agent Service 任务来源登记未完成")
+        record_app_resource(preview_root, preview_meta, "agent_source", {
+            "project": _agent_project(meta["repository"]), "environment": "preview",
+            "repository": meta["repository"], "source": "preview-demand"})
+        if registration.get("label_created"):
+            record_app_resource(preview_root, preview_meta, "forge_label", {
+                "repository": meta["repository"], "name": "preview-demand"})
         need(install_app_automation(preview_root, preview_meta, token),
              "应用 Agent 自动化运行时未安装；保留当前环境与检查点后重试")
+        for service_label in (f"com.layho.base-agent.preview-poll.{_agent_project(meta['repository'])}",
+                              f"com.layho.base-agent.project.{_agent_project(meta['repository'])}",
+                              f"com.layho.base-agent.app-coordinator.{_agent_project(meta['repository'])}"):
+            record_app_resource(preview_root, preview_meta, "launchd", {
+                "label": service_label, "environment": "preview", "service_owner": "agent"})
         record_init_progress(root, "gitea_task_source", "complete")
+    sys.path.insert(0, str(APP_INIT_DIR))
+    try:
+        import application_resources
+        application_resources.record(root, state="ready")
+    finally:
+        sys.path.pop(0)
     record_init_progress(root, "initialization", "complete")
 
 
@@ -1587,6 +1719,487 @@ def application_directory(home: Path, repo_name: str) -> Path:
     if legacy.exists() and preferred.exists():
         raise RuntimeError(f"发现新旧两处应用目录，请先人工核查：{preferred} / {legacy}")
     return preferred
+
+
+def _retained_application_identity(root, repository):
+    """Return the immutable local identity after a full local purge.
+
+    The remote repository is intentionally retained. Its metadata is the source
+    of truth for reinstalling that same app; this prevents choosing a new port
+    pair and then failing against the still-existing remote checkout.
+    """
+    sys.path.insert(0, str(APP_INIT_DIR))
+    try:
+        import application_resources
+        path = application_resources.manifest_path(root)
+        if not path.is_file():
+            return None
+        manifest = application_resources.load_manifest(root, expected_repository=repository)
+    finally:
+        sys.path.pop(0)
+    if manifest["state"] not in {"uninstalled", "provisioning"}:
+        raise RuntimeError("本地资源登记显示服务已安装或卸载尚未完成；请从原检查点恢复")
+    identity = manifest["app_identity"]
+    preview = identity.get("preview")
+    if not isinstance(preview, dict):
+        raise RuntimeError("已卸载应用缺少 Preview 身份，拒绝生成新的本地安装身份")
+    return {"repository": repository, "label": identity["label"],
+            "domain": identity["main"]["domain"], "port": identity["main"]["port"],
+            "preview_domain": preview["domain"], "preview_port": preview["port"]}
+
+
+def _agent_project_name(repository):
+    name = str(repository).split("/")[-1].lower()
+    project = re.sub(r"[^a-z0-9-]+", "-", name).strip("-")[:40].strip("-")
+    return project or "app"
+
+
+def _manifest_resource_rows(manifest, kind):
+    return [row for row in manifest["resources"] if row.get("kind") == kind]
+
+
+def _observe_resource(resource, manifest):
+    kind, identity = resource["kind"], resource["identity"]
+    if kind == "launchd":
+        path = LAUNCH_DAEMONS / f"{identity.get('label', '')}.plist"
+        if not path.is_file() or path.is_symlink():
+            return "not-found"
+        active = subprocess.run(["launchctl", "print", "system/" + identity["label"]],
+                                capture_output=True, text=True)
+        return "loaded-and-plist-present" if active.returncode == 0 else "plist-present-not-loaded"
+    if kind == "port":
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("port_reservation", APP_INIT_DIR / "port_reservation.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        item = module.reservation(app_init_resource_root(Path.home()), identity["port"])
+        if item is None:
+            return "not-reserved"
+        return "owned-reservation" if item.get("app") == identity.get("label") else "foreign-reservation"
+    if kind == "path":
+        path = Path(identity["path"])
+        if path.is_symlink():
+            return "unsafe-symlink"
+        return "present" if path.exists() else "not-found"
+    return {"present": "registered-created", "preserved": "registered-preexisting",
+            "blocked": "ownership-unknown",
+            "removed": "already-removed", "planned": "partial-or-unobserved"}.get(
+                resource.get("state", "planned"), "unknown")
+
+
+def _decorate_uninstall_plan(plan):
+    for resource in plan.get("resources", []):
+        resource["observed"] = _observe_resource(resource, plan)
+    return plan
+
+
+def _verify_app_plist(path, label, repository, app_label):
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        payload = plistlib.loads(path.read_bytes())
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        raise RuntimeError(f"拒绝移除无法核验的 LaunchDaemon：{label}") from None
+    if payload.get("Label") != label:
+        raise RuntimeError(f"LaunchDaemon 标签与登记不一致：{label}")
+    args = payload.get("ProgramArguments")
+    if not isinstance(args, list) or any(not isinstance(item, str) for item in args):
+        raise RuntimeError(f"LaunchDaemon 命令不安全：{label}")
+    joined = "\n".join(args)
+    project = _agent_project_name(repository)
+    app_service = label.startswith(app_label + ".")
+    agent_service = label in {
+        f"com.layho.base-agent.preview-poll.{project}",
+        f"com.layho.base-agent.project.{project}",
+        f"com.layho.base-agent.app-coordinator.{project}",
+    }
+    if not (app_service and any(str(Path.home() / "Projects" / "app-init" / repository.replace("/", "--")) in arg
+                               or str(Path.home() / "Applications" / "app-init" / repository.replace("/", "--")) in arg
+                               for arg in args) or agent_service and project in joined):
+        raise RuntimeError(f"LaunchDaemon 不属于该应用，拒绝操作：{label}")
+    return payload
+
+
+def _uninstall_launchd(resource, manifest):
+    label = resource["identity"].get("label")
+    if not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,200}", label):
+        raise RuntimeError("应用服务标签无效")
+    app_label = "com.appinit." + hashlib.sha256(manifest["repository"].lower().encode()).hexdigest()[:12]
+    path = LAUNCH_DAEMONS / f"{label}.plist"
+    payload = _verify_app_plist(path, label, manifest["repository"], app_label)
+    active = subprocess.run(["launchctl", "print", f"system/{label}"], capture_output=True, text=True)
+    if payload is None:
+        if active.returncode == 0:
+            raise RuntimeError(f"LaunchDaemon 正在运行但缺少可核验配置，拒绝停止未知服务：{label}")
+        if not any(text in (active.stderr + active.stdout).lower()
+                   for text in ("could not find service", "service not found", "no such process")):
+            raise RuntimeError(f"无法确认 LaunchDaemon 状态，拒绝继续卸载：{label}")
+        return "removed"
+    if active.returncode == 0:
+        stopped = run_sudo(["launchctl", "bootout", f"system/{label}"], capture=True)
+        need(stopped.returncode == 0, f"无法停止应用服务 {label}")
+    elif not any(text in (active.stderr + active.stdout).lower()
+                 for text in ("could not find service", "service not found", "no such process")):
+        raise RuntimeError(f"无法确认应用服务状态，拒绝删除 LaunchDaemon：{label}")
+    # Re-read immediately before the privileged unlink to catch a replaced plist.
+    current = _verify_app_plist(path, label, manifest["repository"], app_label)
+    need(current == payload, f"LaunchDaemon 在检查期间发生变化：{label}")
+    removed = run_sudo(["rm", "-f", str(path)], capture=True)
+    need(removed.returncode == 0 and not path.exists(), f"无法移除应用服务配置 {label}")
+    return "removed"
+
+
+def _uninstall_agent(resource, manifest):
+    identity = resource["identity"]
+    socket_path = Path("/private/var/db/base-agent/socket/service.sock")
+    try:
+        socket_info = socket_path.lstat()
+    except FileNotFoundError:
+        raise RuntimeError("公共 Agent Service 不可达；无法确认应用登记已注销，卸载可在服务恢复后重试") from None
+    if not stat.S_ISSOCK(socket_info.st_mode):
+        raise RuntimeError("Agent Service socket 类型异常；拒绝将注销标记为成功")
+    controller_path = Path("/private/var/db/base-agent/config/controller-token")
+    read = run_sudo(["cat", str(controller_path)], capture=True)
+    if read.returncode != 0 or not read.stdout.strip():
+        raise RuntimeError("无法取得 Agent Service 一次性控制授权；没有执行注销")
+    sys.path.insert(0, str(SOURCE))
+    try:
+        from deploy.agent_service.client import RequestError, request
+        try:
+            if resource["kind"] == "agent_source":
+                request(socket_path, "/v1/source/control", token=read.stdout.strip(), data={
+                    "project": identity["project"], "source": identity["source"],
+                    "environment": identity["environment"], "action": "remove"})
+            else:
+                request(socket_path, "/v1/application/control", token=read.stdout.strip(), data={
+                    "project": identity["project"], "environment": identity["environment"],
+                    "action": "remove"})
+        except RequestError as error:
+            if error.status == 404:
+                return "removed"
+            if error.status == 409:
+                raise RuntimeError("Agent Service 拒绝注销：仍有运行中任务或该项目受保护") from None
+            raise RuntimeError(f"Agent Service 注销失败（HTTP {error.status}）") from None
+    finally:
+        sys.path.pop(0)
+    return "removed"
+
+
+def _uninstall_forge_label(resource, manifest, token):
+    if resource.get("state") != "present":
+        sys.path.insert(0, str(APP_INIT_DIR))
+        try:
+            import application_resources
+            application_resources.record(manifest["root"], resource=resource["identity"],
+                                         kind="forge_label", resource_state="preserved",
+                                         disposition="external")
+        finally:
+            sys.path.pop(0)
+        return "preserved"
+    identity = resource["identity"]
+    rows = forge_api("GET", "/repos/" + manifest["repository"] + "/labels?limit=50", token)
+    label = next((row for row in rows if isinstance(row, dict) and row.get("name") == identity["name"]), None)
+    if label is None:
+        return "removed"
+    if (label.get("color", "").lstrip("#").lower() != "1f6feb"
+            or label.get("description") != "自动开发需求"):
+        raise RuntimeError("Gitea 应用标签定义已变化，拒绝删除")
+    forge_api("DELETE", "/repos/" + manifest["repository"] + "/labels/" + str(label["id"]), token)
+    return "removed"
+
+
+def _uninstall_cloudflare(resource, config):
+    with shared_resource_lock(app_init_resource_root(Path.home()) / "cloudflare-tunnel.lock"):
+        return _uninstall_cloudflare_locked(resource, config)
+
+
+def _uninstall_cloudflare_locked(resource, config):
+    identity = resource["identity"]
+    if not all(config.get(key) == identity.get(field) for key, field in (
+            ("account_id", "account_id"), ("zone_id", "zone_id"), ("tunnel_id", "tunnel_id"))):
+        raise RuntimeError("Cloudflare 登记身份与当前配置不一致；拒绝修改共享 Tunnel")
+    domain = identity["hostname"]
+    if resource["kind"] == "cloudflare_dns":
+        path = f"/zones/{identity['zone_id']}/dns_records?{urlencode({'name': domain})}"
+        records = cloudflare(config, "GET", path)
+        if not records:
+            return "removed"
+        if len(records) != 1 or records[0].get("type") != "CNAME" \
+                or records[0].get("content", "").rstrip(".") != identity["target"] or not records[0].get("proxied"):
+            raise RuntimeError(f"{domain} DNS 已改变，拒绝删除")
+        cloudflare(config, "DELETE", f"/zones/{identity['zone_id']}/dns_records/{records[0]['id']}")
+        return "removed"
+    tunnel_path = f"/accounts/{identity['account_id']}/cfd_tunnel/{identity['tunnel_id']}/configurations"
+    remote = cloudflare(config, "GET", tunnel_path)["config"]
+    ingress = remote.get("ingress", [])
+    named = [row for row in ingress if row.get("hostname") == domain]
+    if not named:
+        return "removed"
+    if len(named) != 1 or named[0].get("service") != identity["service"] or named[0].get("path"):
+        raise RuntimeError(f"{domain} Tunnel 回源已改变，拒绝修改")
+    updated = [row for row in ingress if row.get("hostname") != domain]
+    need(updated and not updated[-1].get("hostname") and not updated[-1].get("path"),
+         "移除映射会破坏 Cloudflare Tunnel 兜底规则")
+    cloudflare(config, "PUT", tunnel_path, {"config": {**remote, "ingress": updated}})
+    return "removed"
+
+
+def uninstall_application(repo, *, apply=False, purge_data=False, confirmation=None, expected_plan_sha256=None):
+    """Dry-run by default; mutation is exact-resource, journaled, and resumable."""
+    if not re.fullmatch(REPO_PATTERN, repo) or repo.lower() == "layho/web-app-init-base-env":
+        raise RuntimeError("不允许卸载无效仓库或公共基座")
+    if purge_data and confirmation != "DELETE " + repo:
+        raise RuntimeError("彻底卸载必须显式输入 --confirm-purge 'DELETE owner/repo'")
+    if apply and not purge_data and confirmation != repo:
+        raise RuntimeError("执行普通卸载必须用 --confirm-repository 精确确认 owner/repo")
+    root = application_directory(Path.home(), repo)
+    sys.path.insert(0, str(APP_INIT_DIR))
+    try:
+        import application_resources
+        registry_path = application_resources.manifest_path(root)
+        legacy_inventory = False
+        if registry_path.is_file():
+            manifest = application_resources.load_manifest(root, expected_repository=repo)
+        else:
+            # Upgrade an older app-init install in memory for dry-run. Persist
+            # this exact ownership inventory only after the operator confirms apply.
+            metadata_path = root / ".app-init.json"
+            if root.is_symlink() or not metadata_path.is_file() or metadata_path.is_symlink():
+                raise RuntimeError("缺少安全资源登记及应用 metadata；旧版部分安装只能先人工盘点，未执行修改")
+            meta = json.loads(metadata_path.read_text(encoding="utf-8"))
+            if meta.get("repository") != repo:
+                raise RuntimeError("应用 metadata 仓库身份不匹配")
+            preview_meta = preview_metadata(meta)
+            preview_meta["root"] = str(preview_checkout_directory(root))
+            cf_path = Path.home() / ".config" / "app-init" / "cloudflare.json"
+            cf = load_cloudflare_config(cf_path) if cf_path.is_file() else {}
+            manifest = application_resources.build_manifest(
+                root, meta, provider=meta.get("forge_provider", _forge_provider()),
+                preview_meta=preview_meta, cloudflare=cf)
+            legacy_inventory = True
+            # Legacy installs did not record external resource ownership.
+            for row in manifest["resources"]:
+                if row["kind"] in {"cloudflare_dns", "cloudflare_ingress", "forge_label"}:
+                    row["state"] = "blocked"
+                    row["disposition"] = "external"
+        plan = application_resources.uninstall_plan_from_manifest(manifest, purge_data=purge_data)
+        plan["resources"] = manifest["resources"]
+        _decorate_uninstall_plan(plan)
+    finally:
+        sys.path.pop(0)
+    plan_digest = hashlib.sha256(json.dumps(plan, sort_keys=True, ensure_ascii=False,
+                                           separators=(",", ":")).encode()).hexdigest()
+    plan["plan_sha256"] = plan_digest
+    if not apply:
+        return plan
+    if expected_plan_sha256 != plan_digest:
+        raise RuntimeError("当前资源清单与 dry-run 计划不一致；没有执行卸载，请重新审阅计划")
+    config = load_cloudflare_config(Path.home() / ".config" / "app-init" / "cloudflare.json")
+    token = configured_gitea_token() if manifest["provider"] == "gitea" else ""
+    handlers = {
+        "launchd": lambda row, phase: _uninstall_launchd(row, manifest),
+        "port": lambda row, phase: _release_app_port(row),
+        "cloudflare_dns": lambda row, phase: _uninstall_cloudflare(row, config),
+        "cloudflare_ingress": lambda row, phase: _uninstall_cloudflare(row, config),
+        "agent_application": lambda row, phase: _uninstall_agent(row, manifest),
+        "agent_source": lambda row, phase: _uninstall_agent(row, manifest),
+        "forge_label": lambda row, phase: _uninstall_forge_label(row, manifest, token),
+        "scheduler_registration": lambda row, phase: _unregister_scheduler(row, manifest),
+        "path": lambda row, phase: _remove_app_path(row, root, purge_data),
+        "credential": lambda row, phase: _remove_app_credential(row, root, purge_data),
+    }
+    sys.path.insert(0, str(APP_INIT_DIR))
+    try:
+        with initialization_lock(application_lock_path(root.parent, repo)):
+            if not registry_path.is_file():
+                # Persist legacy ownership only after confirmation and while
+                # holding the same per-app lock used by initialization.
+                application_resources.create_manifest(
+                    root, meta, provider=meta.get("forge_provider", _forge_provider()),
+                    preview_meta=preview_meta, cloudflare=cf)
+                if legacy_inventory:
+                    for row in manifest["resources"]:
+                        if row["kind"] in {"cloudflare_dns", "cloudflare_ingress", "forge_label"}:
+                            application_resources.record(
+                                root, resource=row["identity"], kind=row["kind"],
+                                resource_state="blocked", disposition="external")
+            current = application_resources.load_manifest(root, expected_repository=repo)
+            current_plan = application_resources.uninstall_plan_from_manifest(
+                current, purge_data=purge_data)
+            current_plan["resources"] = current["resources"]
+            _decorate_uninstall_plan(current_plan)
+            current_digest = hashlib.sha256(json.dumps(
+                current_plan, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+            if current_digest != expected_plan_sha256:
+                raise RuntimeError("应用资源在执行前发生变化；没有执行卸载，请重新审阅 dry-run")
+            _preflight_scheduler_uninstall(current)
+            result = application_resources.execute_uninstall(root, current_plan, handlers)
+    finally:
+        sys.path.pop(0)
+    return {"repository": repo, "state": result["state"], "mode": plan["mode"]}
+
+
+def _release_app_port(resource):
+    import port_reservation
+    identity = resource["identity"]
+    try:
+        port_reservation.release(app_init_resource_root(Path.home()), identity["port"], identity["label"])
+    except port_reservation.PortError as error:
+        raise RuntimeError("端口预留不属于本应用，拒绝释放") from error
+    return "removed"
+
+
+def _unregister_scheduler(resource, manifest):
+    source = Path.home() / ".local/share/macmini-foundation-upgrades/runtime/upgrade_scheduler.py"
+    if not source.is_file() or source.is_symlink():
+        return "removed"
+    listing = subprocess.run([sys.executable, str(source), "list"], cwd=Path(manifest["root"]),
+                             check=True, timeout=30, capture_output=True, text=True)
+    try:
+        registered = json.loads(listing.stdout).get("apps", {})
+    except (ValueError, AttributeError):
+        raise RuntimeError("无法核验公共升级调度登记，未修改共享调度器") from None
+    if manifest["repository"] not in registered:
+        return "removed"
+    help_result = subprocess.run([sys.executable, str(source), "--help"], cwd=manifest["root"],
+                                 check=True, timeout=30, capture_output=True, text=True)
+    if "unregister" not in (help_result.stdout + help_result.stderr):
+        raise RuntimeError("公共升级调度器尚无安全注销接口；登记保持不变")
+    subprocess.run([sys.executable, str(source), "unregister", "--repo", manifest["repository"]],
+                   cwd=manifest["root"], check=True, timeout=30, capture_output=True, text=True)
+    verified = subprocess.run([sys.executable, str(source), "list"], cwd=manifest["root"],
+                              check=True, timeout=30, capture_output=True, text=True)
+    if manifest["repository"] in json.loads(verified.stdout).get("apps", {}):
+        raise RuntimeError("公共升级调度器未确认移除应用登记")
+    return "removed"
+
+
+def _preflight_scheduler_uninstall(manifest):
+    # Current foundation runtime persists app auto-merge grants separately and
+    # deliberately has no revoke operation. Never remove the scheduler row and
+    # leave that security grant active; fail before touching any app resource.
+    auth_path = Path.home() / ".local/share/macmini-foundation-upgrades/auto-merge-authorization.json"
+    if auth_path.exists() or auth_path.is_symlink():
+        try:
+            fd = os.open(auth_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                info = os.fstat(handle.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or info.st_mode & 0o077 or info.st_size > 65536):
+                    raise RuntimeError("基座自动合并授权文件不安全；卸载未执行")
+                authorization = json.load(handle)
+        except (OSError, ValueError, UnicodeError):
+            raise RuntimeError("无法核验基座自动合并授权；卸载未执行") from None
+        grants = authorization.get("forges") if isinstance(authorization, dict) else None
+        if not isinstance(grants, dict) or any(not isinstance(grants.get(provider, []), list)
+                                                for provider in ("github", "gitea")):
+            raise RuntimeError("基座自动合并授权登记格式异常；卸载未执行")
+        if any(manifest["repository"] in grants.get(provider, []) for provider in ("github", "gitea")):
+            raise RuntimeError("该应用仍有不可撤销的基座自动合并授权；共享调度核心未提供安全注销接口，任何卸载步骤均未执行")
+    if not any(row.get("kind") == "scheduler_registration" for row in manifest["resources"]):
+        return
+    source = Path.home() / ".local/share/macmini-foundation-upgrades/runtime/upgrade_scheduler.py"
+    if not source.is_file() or source.is_symlink():
+        return
+    listing = subprocess.run([sys.executable, str(source), "list"], cwd=manifest["root"],
+                             check=True, timeout=30, capture_output=True, text=True)
+    state = json.loads(listing.stdout)
+    apps = state.get("apps") if isinstance(state, dict) else None
+    if not isinstance(apps, dict):
+        raise RuntimeError("公共升级调度 registry 格式异常；没有执行卸载")
+    if manifest["repository"] not in apps:
+        return
+    help_result = subprocess.run([sys.executable, str(source), "--help"], cwd=manifest["root"],
+                                 check=True, timeout=30, capture_output=True, text=True)
+    if "unregister" not in (help_result.stdout + help_result.stderr):
+        raise RuntimeError("公共升级调度器尚无安全注销接口；已在任何停服或删除动作前中止")
+
+
+def _remove_app_path(resource, root, purge_data):
+    path = Path(resource["identity"].get("path", ""))
+    if not purge_data:
+        return "preserved"
+    role = resource["identity"].get("role")
+    project = _agent_project_name("owner/" + Path(root).name.split("--", 1)[-1])
+    allowed = {Path(root).resolve(), preview_checkout_directory(Path(root)).resolve(),
+               (Path(root) / ".postgres").resolve(), (Path(root) / ".env").resolve(),
+               (Path(root) / "logs").resolve(), (preview_checkout_directory(Path(root)) / ".postgres").resolve(),
+               (preview_checkout_directory(Path(root)) / ".env").resolve(),
+               (preview_checkout_directory(Path(root)) / "logs").resolve()}
+    if role in {"agent-workspace", "agent-runtime"}:
+        expected_base = Path("/private/var/db/base-agent-workspaces" if role == "agent-workspace"
+                             else "/private/var/db/base-agent-app-automation")
+        allowed.add((expected_base / project).resolve())
+    elif role == "agent-log":
+        allowed.update(Path(path).resolve() for path in (
+            f"/Users/_basepreview/.local/share/base-agent/poll-logs/{project}.out.log",
+            f"/Users/_basepreview/.local/share/base-agent/poll-logs/{project}.err.log",
+            f"/Users/_basepreview/.local/share/base-agent/{project}-project.out.log",
+            f"/Users/_basepreview/.local/share/base-agent/{project}-project.err.log",
+            f"/Users/layho/Library/Logs/{project}-coordinator.log",
+            f"/Users/layho/Library/Logs/{project}-coordinator.err.log"))
+    if path.resolve(strict=False) not in allowed:
+        raise RuntimeError("彻底卸载路径不在应用白名单内")
+    if not path.exists() and not path.is_symlink():
+        return "removed"
+    if path.is_symlink() or (role not in {"agent-workspace", "agent-runtime", "agent-log"}
+                             and not path.resolve().is_relative_to(Path(root).resolve().parent)):
+        raise RuntimeError("拒绝删除符号链接或应用目录外路径")
+    info = path.lstat()
+    expected_uid = os.getuid()
+    if role == "agent-workspace":
+        expected_uid = pwd.getpwnam("_basepreview").pw_uid
+    elif role == "agent-runtime" or (role == "agent-log" and str(path).startswith("/Users/layho/")):
+        expected_uid = pwd.getpwnam("layho").pw_uid
+    elif role == "agent-log":
+        expected_uid = pwd.getpwnam("_basepreview").pw_uid
+    if info.st_uid != expected_uid:
+        raise RuntimeError("资源所有者与应用登记不一致，拒绝彻底卸载")
+    expected_directory = (role in {"checkout", "agent-workspace", "agent-runtime"}
+                          or path.name in {".postgres", "logs"})
+    if expected_directory != stat.S_ISDIR(info.st_mode):
+        raise RuntimeError("资源文件类型与登记不一致，拒绝彻底卸载")
+    if path.is_dir():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+    return "removed"
+
+
+def _remove_app_credential(resource, root, purge_data):
+    if not purge_data:
+        return "preserved"
+    identity = resource["identity"]
+    path = Path(identity.get("path", ""))
+    project = _agent_project_name("owner/" + Path(root).name.split("--", 1)[-1])
+    root = Path(root)
+    expected = {root / ".git/app-init-credentials",
+                preview_checkout_directory(root) / ".git/app-init-credentials",
+                preview_checkout_directory(root) / ".git/agent-service-token",
+                Path(f"/Users/_basepreview/.config/basepreview/apps/{project}.token"),
+                Path(f"/Users/_basepreview/.config/basepreview/apps/{project}-forge.token"),
+                Path(f"/private/var/db/base-agent-app-automation/{project}/gitea.token")}
+    if path not in expected:
+        raise RuntimeError("彻底卸载凭据路径不在应用白名单内")
+    if not path.exists() and not path.is_symlink():
+        return "removed"
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("凭据资源类型异常，拒绝删除")
+    st = path.stat()
+    allowed_uids = {os.getuid()}
+    try:
+        allowed_uids.update((pwd.getpwnam("_basepreview").pw_uid, pwd.getpwnam("layho").pw_uid))
+    except KeyError:
+        pass
+    if st.st_uid not in allowed_uids or st.st_mode & 0o077:
+        raise RuntimeError("凭据所有者或权限异常，拒绝彻底卸载")
+    if st.st_uid == os.getuid():
+        path.unlink()
+    else:
+        removed = run_sudo(["rm", "-f", str(path)], capture=True)
+        need(removed.returncode == 0 and not path.exists(), "无法移除应用专属凭据")
+    return "removed"
 
 
 def _control_adapter(command: str) -> int:
@@ -1671,10 +2284,42 @@ def main():
     parser.add_argument("--repo", help="计划模式仓库 owner/repo（仅与 --plan 连用）")
     parser.add_argument("--domain", help="计划模式正式域名（仅与 --plan 连用）")
     parser.add_argument("--title", help="计划模式应用显示名称（仅与 --plan 连用）")
+    parser.add_argument("--uninstall", action="store_true", help="基于应用资源登记生成卸载计划；默认只读")
+    parser.add_argument("--apply-uninstall", action="store_true", help="执行已确认的应用卸载")
+    parser.add_argument("--purge-data", action="store_true", help="彻底删除本机应用源码、数据库及配置")
+    parser.add_argument("--confirm-repository", help="普通卸载时精确确认 owner/repo")
+    parser.add_argument("--confirm-purge", help="彻底卸载时输入 DELETE owner/repo")
+    parser.add_argument("--confirm-plan", help="执行卸载时确认 dry-run 输出的计划 SHA256")
     args = parser.parse_args()
     if args.gitea:
         os.environ.setdefault("APP_FORGE_PROVIDER", "gitea")
         os.environ.setdefault("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    if args.uninstall:
+        if not args.repo:
+            parser.error("--uninstall requires --repo OWNER/REPO")
+        if args.plan or args.domain or args.title or args.seed_only or args.install_deps \
+                or args.github_https or args.host_preflight or args.control_adapter:
+            parser.error("--uninstall cannot be combined with initialization options")
+        if args.apply_uninstall and not args.purge_data and args.confirm_repository != args.repo:
+            parser.error("--apply-uninstall requires --confirm-repository OWNER/REPO")
+        if args.apply_uninstall and not re.fullmatch(r"[a-f0-9]{64}", args.confirm_plan or ""):
+            parser.error("--apply-uninstall requires --confirm-plan SHA256 from the reviewed dry-run")
+        if args.apply_uninstall and args.purge_data and args.confirm_purge != "DELETE " + args.repo:
+            parser.error("purge requires --confirm-purge 'DELETE OWNER/REPO'")
+        if args.purge_data and args.apply_uninstall and args.confirm_repository:
+            parser.error("use --confirm-purge instead of --confirm-repository for purge")
+        try:
+            result = uninstall_application(
+                args.repo, apply=args.apply_uninstall, purge_data=args.purge_data,
+                confirmation=args.confirm_purge if args.purge_data else args.confirm_repository,
+                expected_plan_sha256=args.confirm_plan)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            print(f"卸载未完成：{type(error).__name__}: {error}", file=sys.stderr)
+            return 1
+    if args.apply_uninstall or args.purge_data or args.confirm_repository or args.confirm_purge or args.confirm_plan:
+        parser.error("uninstall options require --uninstall")
     if args.host_preflight:
         if args.install_deps or args.seed_only or args.github_https or args.control_adapter or args.plan:
             parser.error("--host-preflight must run alone")
@@ -1733,6 +2378,14 @@ def main():
         domain = prompt("正式域名：", "APP_INIT_DOMAIN").strip().lower()
         need(re.fullmatch(DOMAIN_PATTERN, domain), "域名格式不正确")
         label = "com.appinit." + hashlib.sha256(repo_name.lower().encode()).hexdigest()[:12]
+        retained_identity = None
+        metadata_path = root / ".app-init.json"
+        if not metadata_path.is_file():
+            retained_identity = _retained_application_identity(root, repo_name)
+            if retained_identity is not None:
+                need(domain == retained_identity["domain"],
+                     "此仓库的远程 Main/Preview 与已卸载本地登记使用不同域名；拒绝覆盖原应用身份")
+                label = retained_identity["label"]
         title = repo_name.split("/")[1]
         requested_title = os.getenv("APP_INIT_TITLE", "").strip()
         if not requested_title and interactive:
@@ -1741,7 +2394,6 @@ def main():
         need(0 < len(title) <= 128, "应用名称长度须为 1–128 个字符")
         # Re-runs retain recorded ports even while this app's own services listen there.
         # New applications reserve a deterministic, collision-checked pair.
-        metadata_path = root / ".app-init.json"
         if metadata_path.is_file():
             existing_metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
             need(existing_metadata.get("repository") == repo_name
@@ -1754,6 +2406,11 @@ def main():
                  "已有 Preview 端口配置无效")
             need((environment_rows.get("preview") or {}).get("domain", preview_domain(domain))
                  == preview_domain(domain), "已有 Preview 域名配置与正式域名不匹配")
+        elif retained_identity is not None:
+            port = retained_identity["port"]
+            preview_port = retained_identity["preview_port"]
+            need(18000 <= port < 29000 and 18000 <= preview_port < 29000 and port != preview_port,
+                 "已卸载应用端口登记无效；拒绝生成新身份")
         else:
             port, preview_port = find_environment_ports(
                 18000 + int(label.rsplit(".", 1)[-1], 16) % 8000,
@@ -1770,6 +2427,9 @@ def main():
                     if gitea:
                         need(bool(token), "未找到现有 Gitea Token；请先恢复仓库授权后再执行幂等核对")
                     meta = json.loads((root / ".app-init.json").read_text(encoding="utf-8"))
+                    initialize_app_resource_manifest(
+                        root, meta, preview_metadata(meta), load_cloudflare_config(
+                            Path.home() / ".config" / "app-init" / "cloudflare.json"))
                     preview_root, preview_meta = deploy_application_environments(
                         root, meta, password, username, token, load_cloudflare_config(
                             Path.home() / ".config" / "app-init" / "cloudflare.json"), remote,
@@ -1811,6 +2471,12 @@ def main():
             os.environ["APP_FORGE_TOKEN"] = token
             ensure_forge_repository(repo_name, token)
         with initialization_lock(application_lock_path(apps, repo_name)):
+            manifest_meta = (json.loads(metadata_path.read_text(encoding="utf-8"))
+                             if metadata_path.is_file() else {
+                                 "repository": repo_name, "domain": domain, "label": label,
+                                 "port": port, "title": title})
+            initialize_app_resource_manifest(
+                root, manifest_meta, preview_metadata(manifest_meta), config)
             is_new_app = not root.exists()
             if (not args.seed_only and not (root / ".env").is_file()
                     and not (preview_checkout_directory(root) / ".env").is_file()):
@@ -1821,7 +2487,9 @@ def main():
                         raise RuntimeError(f"恢复应用记录的端口对失败：{error}") from None
                 else:
                     port, preview_port = select_and_reserve_environment_ports(
-                        Path.home(), repo_name, label, port, config, domain)
+                        Path.home(), repo_name, label, port, config, domain,
+                        before_reserve=lambda main_port, pre_port: revise_app_resource_ports(
+                            root, main_port, pre_port))
             if gitea and not args.seed_only:
                 ensure_forge_repository(repo_name, token)
                 require_github_push(repo_name, install=False)
@@ -1863,6 +2531,29 @@ def main():
                                      type(error).__name__ + ": " + str(error))
             except (OSError, RuntimeError, ValueError):
                 pass
+            try:
+                sys.path.insert(0, str(APP_INIT_DIR))
+                import application_resources
+                if application_resources.manifest_path(progress_root).is_file():
+                    application_resources.record(progress_root, state="provisioning",
+                                                 error=type(error).__name__ + ": " + str(error))
+            except (OSError, RuntimeError, ValueError):
+                pass
+            finally:
+                if sys.path and sys.path[0] == str(APP_INIT_DIR):
+                    sys.path.pop(0)
+        elif progress_root is not None:
+            sys.path.insert(0, str(APP_INIT_DIR))
+            try:
+                import application_resources
+                if application_resources.manifest_path(progress_root).is_file():
+                    application_resources.record(progress_root, state="provisioning",
+                                                 error=type(error).__name__ + ": " + str(error))
+            except (OSError, RuntimeError, ValueError):
+                pass
+            finally:
+                if sys.path and sys.path[0] == str(APP_INIT_DIR):
+                    sys.path.pop(0)
         print(f"初始化中止：{error}", file=sys.stderr)
         return 1
 

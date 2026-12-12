@@ -19,7 +19,10 @@ CLI 参数（`app-init`）：
 - `--github-https`：HTTPS + 浏览器授权初始化仓库（默认 SSH）。
 - `--host-preflight`：只读宿主机平台/依赖/磁盘预检，退出码 0 通过、2 缺项。
 - `--plan [--repo --domain --title]`：只读生成初始化计划与冲突检测（阶段五）。
+- `--uninstall --repo OWNER/REPO`：只读输出应用资源卸载计划；执行需提交匹配计划 SHA 和精确仓库确认。`--purge-data` 还需输入 `DELETE OWNER/REPO`；远程仓库始终保留。
 - `--control-adapter status|plan|record`：隔离生命周期适配器。
+
+应用安装/恢复/卸载使用同一 `.host-resources/applications/<owner--repo>.json` 持久资源清单和原子状态 journal。服务及外部资源只有在清单身份、实际 plist/API 内容和所有权核验匹配时才可清理；普通卸载保留应用数据和凭据。公共服务及本机 Cloudflare 凭据属于共享资源，永不由应用卸载删除。当前公共升级调度器无注销命令，持久化自动合并授权也无撤权命令；若仍登记或授权该应用，执行卸载会在任何停服或删除前明确阻止。先 dry-run，不能手改调度器 registry 或授权文件。
 
 ## 2. 标准初始化流程（13 阶段）
 

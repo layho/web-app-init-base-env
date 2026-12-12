@@ -1,0 +1,436 @@
+"""Application-owned resource manifest and lifecycle journal.
+
+The manifest is deliberately scoped to one app-init checkout. It never
+discovers resources by fuzzy name; callers must act on the exact identities
+recorded here and verify ownership at the point of mutation.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+
+SCHEMA = 1
+MANIFEST = ".app-init-resources.json"
+REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
+RESOURCE_KINDS = {"launchd", "port", "cloudflare_dns", "cloudflare_ingress",
+                  "agent_application", "agent_source", "scheduler_registration",
+                  "path", "credential", "forge_label"}
+
+
+class ResourceError(RuntimeError):
+    pass
+
+
+def _safe_root(root):
+    candidate = Path(root).absolute()
+    if candidate.is_symlink():
+        raise ResourceError("application root is not a real directory")
+    for parent in candidate.parents:
+        # macOS exposes the canonical /private/var and /private/tmp trees via
+        # these two OS aliases. Other symlinked ancestors are untrusted.
+        if parent.is_symlink() and not (
+                str(parent) == "/var" and parent.resolve() == Path("/private/var")
+                or str(parent) == "/tmp" and parent.resolve() == Path("/private/tmp")):
+            raise ResourceError("application path contains a symbolic-link parent")
+    root = candidate.resolve(strict=False)
+    if root.exists() and not root.is_dir():
+        raise ResourceError("application root is not a real directory")
+    if not root.parent.is_dir() or root.parent.is_symlink():
+        raise ResourceError("application parent is not a safe directory")
+    return root
+
+
+def manifest_path(root, *, create=False):
+    root = _safe_root(root)
+    host_resources = root.parent / ".host-resources"
+    if create and not host_resources.exists():
+        host_resources.mkdir(mode=0o700)
+    if host_resources.exists() and (host_resources.is_symlink() or not host_resources.is_dir()
+                                    or host_resources.stat().st_uid != os.getuid()
+                                    or stat.S_IMODE(host_resources.stat().st_mode) & 0o077):
+        raise ResourceError("host resource registry is unsafe")
+    registry = host_resources / "applications"
+    if create and not registry.exists():
+        registry.mkdir(mode=0o700)
+    if registry.exists() and (registry.is_symlink() or not registry.is_dir()
+                              or registry.stat().st_uid != os.getuid()
+                              or stat.S_IMODE(registry.stat().st_mode) & 0o077):
+        raise ResourceError("application registry directory is unsafe")
+    if not registry.exists():
+        return registry / (root.name + ".json")
+    if registry.is_symlink() or not registry.is_dir() or registry.stat().st_uid != os.getuid():
+        raise ResourceError("application registry directory is unsafe")
+    if stat.S_IMODE(registry.stat().st_mode) & 0o077:
+        raise ResourceError("application registry directory is not private")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,160}", root.name):
+        raise ResourceError("unsafe application directory identity")
+    return registry / (root.name + ".json")
+
+
+def _atomic_json(path, value):
+    path = Path(path)
+    fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".staging", dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=False, sort_keys=True, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
+
+
+def build_manifest(root, meta, *, provider, preview_meta=None, cloudflare=None, existing=None):
+    """Build resource identities without touching disk (also used by dry-run)."""
+    root = _safe_root(root)
+    repository = meta.get("repository") if isinstance(meta, dict) else None
+    label = meta.get("label") if isinstance(meta, dict) else None
+    if not isinstance(repository, str) or not REPOSITORY.fullmatch(repository):
+        raise ResourceError("invalid application repository identity")
+    if not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,160}", label):
+        raise ResourceError("invalid application service identity")
+    rows = []
+
+    def add(kind, identity, *, disposition="remove", state="planned"):
+        if kind not in RESOURCE_KINDS or not isinstance(identity, dict) or not identity:
+            raise ResourceError("invalid resource entry")
+        rows.append({"kind": kind, "identity": identity, "disposition": disposition, "state": state})
+
+    environments = (("main", meta), ("preview", preview_meta))
+    for environment, item in environments:
+        if not isinstance(item, dict):
+            continue
+        port = item.get("port")
+        domain = item.get("domain")
+        env_label = item.get("label")
+        if type(port) is not int or not isinstance(domain, str) or not isinstance(env_label, str):
+            raise ResourceError("invalid environment resource identity")
+        for service in ("web", "db", "updater", "feedback"):
+            add("launchd", {"label": f"{env_label}.{service}", "environment": environment})
+        add("port", {"port": port, "label": label, "environment": environment})
+        add("cloudflare_dns", {"hostname": domain, "zone_id": (cloudflare or {}).get("zone_id"),
+                                "tunnel_id": (cloudflare or {}).get("tunnel_id"),
+                                "target": f"{(cloudflare or {}).get('tunnel_id')}.cfargotunnel.com"})
+        add("cloudflare_ingress", {"hostname": domain, "service": f"http://127.0.0.1:{port}",
+                                    "account_id": (cloudflare or {}).get("account_id"),
+                                    "tunnel_id": (cloudflare or {}).get("tunnel_id")})
+        for suffix in (".postgres", ".env", "logs"):
+            default_root = root if environment == "main" else root.with_name(root.name + "-preview")
+            environment_root = Path(item.get("root", default_root))
+            add("path", {"path": str(environment_root / suffix),
+                          "environment": environment}, disposition="preserve")
+        if environment == "main":
+            add("path", {"path": str(root), "environment": "main", "role": "checkout"},
+                disposition="preserve")
+        else:
+            add("path", {"path": str(environment_root), "environment": "preview", "role": "checkout"},
+                disposition="preserve")
+        add("credential", {"path": str(environment_root / ".git/app-init-credentials"),
+                            "environment": environment, "purpose": "forge-git"}, disposition="preserve")
+
+    project = repository.rsplit("/", 1)[-1].lower()
+    project = re.sub(r"[^a-z0-9-]+", "-", project).strip("-")[:40].strip("-") or "app"
+    if preview_meta:
+        for label_name in (f"com.layho.base-agent.preview-poll.{project}",
+                           f"com.layho.base-agent.project.{project}",
+                           f"com.layho.base-agent.app-coordinator.{project}"):
+            add("launchd", {"label": label_name, "environment": "preview", "service_owner": "agent"})
+        add("agent_application", {"project": project, "environment": "preview",
+                                  "repository": repository})
+        add("agent_source", {"project": project, "environment": "preview",
+                             "repository": repository, "source": "preview-demand"})
+        add("forge_label", {"repository": repository, "name": "preview-demand"})
+        add("scheduler_registration", {"repository": repository})
+        add("credential", {"path": str(Path(preview_meta.get(
+            "root", root.with_name(root.name + "-preview"))) / ".git/agent-service-token"),
+                            "purpose": "agent-service"}, disposition="preserve")
+        add("credential", {"path": f"/Users/_basepreview/.config/basepreview/apps/{project}.token",
+                            "purpose": "agent-runtime"}, disposition="preserve")
+        add("credential", {"path": f"/Users/_basepreview/.config/basepreview/apps/{project}-forge.token",
+                            "purpose": "forge-runtime"}, disposition="preserve")
+        add("credential", {"path": f"/private/var/db/base-agent-app-automation/{project}/gitea.token",
+                            "purpose": "coordinator-forge"}, disposition="preserve")
+        add("path", {"path": f"/private/var/db/base-agent-workspaces/{project}",
+                      "environment": "preview", "role": "agent-workspace"}, disposition="preserve")
+        add("path", {"path": f"/private/var/db/base-agent-app-automation/{project}",
+                      "environment": "preview", "role": "agent-runtime"}, disposition="preserve")
+        for path in (
+            f"/Users/_basepreview/.local/share/base-agent/poll-logs/{project}.out.log",
+            f"/Users/_basepreview/.local/share/base-agent/poll-logs/{project}.err.log",
+            f"/Users/_basepreview/.local/share/base-agent/{project}-project.out.log",
+            f"/Users/_basepreview/.local/share/base-agent/{project}-project.err.log",
+            f"/Users/layho/Library/Logs/{project}-coordinator.log",
+            f"/Users/layho/Library/Logs/{project}-coordinator.err.log",
+        ):
+            add("path", {"path": path, "environment": "preview", "role": "agent-log"},
+                disposition="preserve")
+    manifest = {"schema": SCHEMA, "app_id": __import__("hashlib").sha256(repository.lower().encode()).hexdigest(),
+                "repository": repository, "provider": provider, "root": str(root),
+                "app_identity": {"label": label,
+                                 "main": {"domain": meta["domain"], "port": meta["port"]},
+                                 "preview": ({"domain": preview_meta["domain"], "port": preview_meta["port"]}
+                                             if preview_meta else None),
+                                 "cloudflare": {key: (cloudflare or {}).get(key)
+                                                for key in ("account_id", "zone_id", "tunnel_id")}},
+                "state": "provisioning", "resources": rows, "completed": {}, "last_error": None}
+    if existing is not None:
+        if existing["app_id"] != manifest["app_id"] or existing["root"] != str(root):
+            raise ResourceError("existing resource manifest belongs to another app")
+        # Preserve operation state and never reset an uninstall/provision journal.
+        if existing["state"] in {"uninstalling", "uninstall_failed"}:
+            raise ResourceError("application lifecycle operation must be resumed before provisioning")
+        manifest["completed"] = existing.get("completed", {})
+        old = {(row["kind"], json.dumps(row["identity"], sort_keys=True)):
+               (row.get("state", "planned"), row.get("disposition", "remove"))
+               for row in existing["resources"]}
+        new_keys = {(row["kind"], json.dumps(row["identity"], sort_keys=True)) for row in rows}
+        if not set(old).issubset(new_keys):
+            raise ResourceError("existing application resource identities changed; lifecycle review required")
+        for row in rows:
+            key = (row["kind"], json.dumps(row["identity"], sort_keys=True))
+            if key in old:
+                previous, old_disposition = old[key]
+                if old_disposition in {"preserve", "external"}:
+                    row["disposition"] = old_disposition
+                if existing["state"] == "uninstalled" and row["disposition"] == "remove":
+                    row["state"] = "planned"
+                elif row["kind"] in {"path", "credential"} and row["identity"].get("path") \
+                        and not Path(row["identity"]["path"]).exists():
+                    row["state"] = "planned"
+                else:
+                    row["state"] = previous
+    return manifest
+
+
+def create_manifest(root, meta, *, provider, preview_meta=None, cloudflare=None):
+    """Persist exact app resource identities before provisioning starts."""
+    root = _safe_root(root)
+    path = manifest_path(root, create=True)
+    existing = load_manifest(root, expected_repository=meta.get("repository")) if path.exists() else None
+    manifest = build_manifest(root, meta, provider=provider, preview_meta=preview_meta,
+                              cloudflare=cloudflare, existing=existing)
+    _atomic_json(path, manifest)
+    return manifest
+
+
+def revise_planned_environment_ports(root, main_port, preview_port):
+    """Journal a collision-free port candidate before reserving it on the host."""
+    data = load_manifest(root)
+    if data["state"] != "provisioning":
+        raise ResourceError("only a provisioning app can revise its port plan")
+    if (type(main_port) is not int or type(preview_port) is not int
+            or not 1024 <= main_port <= 65535 or not 1024 <= preview_port <= 65535
+            or main_port == preview_port):
+        raise ResourceError("invalid Main/Preview port pair")
+    old_ports = {"main": data["app_identity"]["main"]["port"]}
+    preview = data["app_identity"].get("preview")
+    if isinstance(preview, dict):
+        old_ports["preview"] = preview["port"]
+    new_ports = {"main": main_port, "preview": preview_port}
+    for row in data["resources"]:
+        identity = row["identity"]
+        if row["kind"] == "port" and identity.get("environment") in new_ports:
+            environment = identity["environment"]
+            if row["state"] == "present" and identity["port"] != new_ports[environment]:
+                raise ResourceError("cannot revise a port after its reservation was recorded")
+            identity["port"] = new_ports[environment]
+        elif row["kind"] == "cloudflare_ingress":
+            for environment, old_port in old_ports.items():
+                if identity.get("service") == f"http://127.0.0.1:{old_port}":
+                    if row["state"] == "present" and old_port != new_ports[environment]:
+                        raise ResourceError("cannot revise an installed Cloudflare mapping")
+                    identity["service"] = f"http://127.0.0.1:{new_ports[environment]}"
+                    break
+    data["app_identity"]["main"]["port"] = main_port
+    if isinstance(preview, dict):
+        preview["port"] = preview_port
+    _atomic_json(manifest_path(root), data)
+    return data
+
+
+def load_manifest(root, *, expected_repository=None):
+    root = _safe_root(root)
+    path = manifest_path(root)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise ResourceError("application resource manifest is missing or unsafe") from None
+    except OSError as exc:
+        raise ResourceError("application resource manifest is missing or unsafe") from exc
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            st = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                    or stat.S_IMODE(st.st_mode) & 0o077 or st.st_size > 1_000_000):
+                raise ResourceError("application resource manifest ownership, type, or permissions are unsafe")
+            data = json.load(stream)
+    except (OSError, ValueError) as exc:
+        raise ResourceError("application resource manifest is unreadable") from exc
+    if (not isinstance(data, dict) or data.get("schema") != SCHEMA or data.get("root") != str(root)
+            or not isinstance(data.get("repository"), str) or not REPOSITORY.fullmatch(data["repository"])
+            or data.get("app_id") != __import__("hashlib").sha256(data["repository"].lower().encode()).hexdigest()
+            or not isinstance(data.get("resources"), list)):
+        raise ResourceError("application resource manifest identity is invalid")
+    if expected_repository is not None and data["repository"] != expected_repository:
+        raise ResourceError("application repository differs from the resource manifest")
+    identity = data.get("app_identity")
+    expected_label = "com.appinit." + __import__("hashlib").sha256(
+        data["repository"].lower().encode()).hexdigest()[:12]
+    if not isinstance(identity, dict) or identity.get("label") != expected_label:
+        raise ResourceError("application resource label identity is invalid")
+    main = identity.get("main")
+    if (not isinstance(main, dict) or type(main.get("port")) is not int
+            or not 1024 <= main["port"] <= 65535 or not isinstance(main.get("domain"), str)):
+        raise ResourceError("application Main identity is invalid")
+    preview = identity.get("preview")
+    if preview is not None and (not isinstance(preview, dict) or type(preview.get("port")) is not int
+                                or not 1024 <= preview["port"] <= 65535
+                                or not isinstance(preview.get("domain"), str)):
+        raise ResourceError("application Preview identity is invalid")
+    cf = identity.get("cloudflare")
+    if not isinstance(cf, dict) or set(cf) != {"account_id", "zone_id", "tunnel_id"}:
+        raise ResourceError("Cloudflare resource identity is invalid")
+    main_meta = {"repository": data["repository"], "label": expected_label,
+                 "domain": main["domain"], "port": main["port"]}
+    preview_meta = ({"repository": data["repository"], "label": expected_label + ".preview",
+                     "domain": preview["domain"], "port": preview["port"], "environment": "preview",
+                     "root": str(root.with_name(root.name + "-preview"))} if preview else None)
+    expected_rows = build_manifest(root, main_meta, provider=data["provider"], preview_meta=preview_meta,
+                                   cloudflare=cf)["resources"]
+    expected_keys = {(row["kind"], json.dumps(row["identity"], sort_keys=True)) for row in expected_rows}
+    seen = set()
+    for row in data["resources"]:
+        if (not isinstance(row, dict) or row.get("kind") not in RESOURCE_KINDS
+                or not isinstance(row.get("identity"), dict) or not row["identity"]
+                or row.get("disposition") not in {"remove", "preserve", "external"}
+                or row.get("state", "planned") not in {"planned", "present", "removed", "preserved", "blocked"}):
+            raise ResourceError("application resource manifest contains an invalid entry")
+        key = (row["kind"], json.dumps(row["identity"], sort_keys=True))
+        if key not in expected_keys or key in seen:
+            raise ResourceError("application resource identity is outside the app allowlist")
+        seen.add(key)
+    if seen != expected_keys:
+        raise ResourceError("application resource manifest is incomplete")
+    return data
+
+
+def record(root, *, state=None, resource=None, kind=None, resource_state=None, disposition=None, error=None):
+    """Atomic, resumable transition used by install and uninstall alike."""
+    data = load_manifest(root)
+    if resource is not None:
+        key = json.dumps(resource, sort_keys=True, separators=(",", ":"))
+        if resource_state not in {"planned", "present", "removed", "preserved", "blocked"}:
+            raise ResourceError("invalid resource transition")
+        data.setdefault("completed", {})[key] = resource_state
+        matches = [row for row in data["resources"]
+                   if row["identity"] == resource and (kind is None or row["kind"] == kind)]
+        if len(matches) != 1:
+            raise ResourceError("resource is not registered in the manifest")
+        matches[0]["state"] = resource_state
+        if disposition is not None:
+            if disposition not in {"remove", "preserve", "external"}:
+                raise ResourceError("invalid resource ownership disposition")
+            matches[0]["disposition"] = disposition
+    if state is not None:
+        if state not in {"provisioning", "ready", "uninstalling", "uninstall_failed", "uninstalled"}:
+            raise ResourceError("invalid application lifecycle state")
+        data["state"] = state
+    data["last_error"] = str(error)[:300] if error else None
+    _atomic_json(manifest_path(root), data)
+    return data
+
+
+def uninstall_plan(root, *, purge_data=False):
+    """Return an explicit dry-run plan; no host or remote changes are made."""
+    return uninstall_plan_from_manifest(load_manifest(root), purge_data=purge_data)
+
+
+def uninstall_plan_from_manifest(data, *, purge_data=False):
+    actions = {"stop": [], "unregister": [], "delete": [], "preserve": [], "unknown": []}
+    for row in data["resources"]:
+        kind, identity = row["kind"], row["identity"]
+        if row.get("state", "planned") in {"planned", "blocked"}:
+            actions["unknown"].append(row)
+        if row["disposition"] == "external":
+            actions["preserve"].append(row)
+        elif row["disposition"] == "preserve" and not purge_data:
+            actions["preserve"].append(row)
+        elif row["disposition"] == "preserve" and purge_data:
+            actions["delete"].append(row)
+        elif kind == "launchd":
+            actions["stop"].append(row)
+            actions["delete"].append(row)
+        elif kind in {"agent_application", "agent_source", "scheduler_registration"}:
+            actions["unregister"].append(row)
+        else:
+            actions["delete"].append(row)
+    actions["unregister"].sort(key=lambda row: {"agent_source": 0, "agent_application": 1,
+                                                "scheduler_registration": 2}.get(row["kind"], 3))
+    actions["preserve"].extend([
+        {"kind": "application_source", "identity": {"path": data["root"]}},
+        {"kind": "remote_repository", "identity": {"repository": data["repository"]}},
+        {"kind": "shared_host_services", "identity": {"scope": "host-wide"}},
+    ])
+    return {"schema": 1, "repository": data["repository"], "root": data["root"],
+            "mode": "purge" if purge_data else "preserve-data", "state": data["state"], **actions}
+
+
+def execute_uninstall(root, plan, handlers):
+    """Run a reviewed resource plan in order and journal each idempotent step.
+
+    Host/remote handlers must verify exact ownership before mutating anything.
+    A failure leaves the journal resumable and never advances later resources.
+    """
+    data = load_manifest(root, expected_repository=plan.get("repository"))
+    if plan.get("root") != data["root"] or plan.get("mode") not in {"preserve-data", "purge"}:
+        raise ResourceError("uninstall plan identity changed")
+    record(root, state="uninstalling")
+    try:
+        for phase in ("unregister", "stop", "delete", "preserve"):
+            for row in plan.get(phase, []):
+                kind, identity = row.get("kind"), row.get("identity")
+                if kind not in RESOURCE_KINDS:
+                    # Descriptive entries such as the remote repo are never actionable.
+                    continue
+                current = load_manifest(root)
+                manifest_row = next((item for item in current["resources"]
+                                     if item["kind"] == kind and item["identity"] == identity), None)
+                if manifest_row is None:
+                    raise ResourceError("uninstall resource is no longer registered")
+                if manifest_row.get("state") == "removed":
+                    continue
+                if manifest_row.get("state") == "preserved" and not (
+                        plan["mode"] == "purge" and kind in {"path", "credential"}):
+                    continue
+                if phase == "preserve":
+                    record(root, resource=identity, kind=kind, resource_state="preserved")
+                    continue
+                handler = handlers.get(kind)
+                if handler is None:
+                    raise ResourceError(f"no safe uninstall handler for {kind}")
+                outcome = handler(row, phase)
+                if outcome not in {"removed", "preserved"}:
+                    raise ResourceError(f"uninstall handler did not confirm {kind}")
+                record(root, resource=identity, kind=kind, resource_state=outcome)
+        record(root, state="uninstalled")
+        return load_manifest(root)
+    except Exception as exc:
+        try:
+            record(root, state="uninstall_failed", error=type(exc).__name__ + ": " + str(exc))
+        except Exception:
+            pass
+        raise
