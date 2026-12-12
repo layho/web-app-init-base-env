@@ -42,7 +42,8 @@ type DevelopmentTask = {
 
 type PRRecord = { head_branch?: string | null; base_branch?: string | null; number: number; title: string; url: string; head: string; base: string | null; delivered_preview?: boolean; published_in_main?: boolean; test: {state: string; previous_pass?: PreviousPass|null; receipt_diagnostic?: ReceiptDiagnostic; started_at?: string; finished_at?: string; duration_seconds?: number | null; phase?: string; tested_merge?: string | null; progress?: {phase:string;heartbeat_at:string;heartbeat_stale:boolean;elapsed_seconds:number}|null; failure_report?: {run_id:string; failures:{file:string;category:string;test?:string;line?:number;column?:number}[]}|null}; head_status?: {state: string; at: string | null}; log?: {pytest: Record<string, number> | null; phase: string} | null; merge_state: string; merge_blocked?: boolean; mergeability?: string; conflict?: {blocked: boolean; base_sha: string; candidate_files: string[]; file_scope: string; reason: string | null}; merged_at: string | null; merge_sha: string | null; deployment: {state: string; at: string | null} }
 type PRTracking = { active_synced_at?: string; history_synced_at?: string|null; running_sha?: string | null; synced_at: string | null; stale: boolean; prs: PRRecord[]; repository?: string; branch?: string; can_release_draft?: boolean; manual_actions_available?: boolean }
-export type TaskSnapshot = { github_retry_at?: number | null; issue_poll?: {provider: string; interval_seconds: number; last_polled_at: string | null; next_trigger: string} | null; active_refresh_status?: {state:string;reason?:string;updated_at?:string;first_failed_at?:string;last_success_at?:string|null}; refresh_status?: {state: string; token_health_checked_at?: string | null; phase?: string; requests?: number; elapsed_seconds?: number; reason?: string; token_health?: Record<string, {state:string; reason?:string; login?:string; permission?:string; remaining?:number; limit?:number; permissions?:Record<string,boolean>; elapsed_seconds?:number}>}; sync_status?: {state:string;stale:boolean;last_attempt_at?:string|null;last_success_at?:string|null;sanitized_error?:string|null}; synced_at: string | null; stale: boolean; tasks: DevelopmentTask[]; pr_tracking?: PRTracking }
+export type TaskSummary = {counts:{tasks:number;active:number;review:number;done:number;blocked:number};versions:string[];owners:string[];urgencies:string[]}
+export type TaskSnapshot = { github_retry_at?: number | null; issue_poll?: {provider: string; interval_seconds: number; last_polled_at: string | null; next_trigger: string} | null; active_refresh_status?: {state:string;reason?:string;updated_at?:string;first_failed_at?:string;last_success_at?:string|null}; refresh_status?: {state: string; token_health_checked_at?: string | null; phase?: string; requests?: number; elapsed_seconds?: number; reason?: string; token_health?: Record<string, {state:string; reason?:string; login?:string; permission?:string; remaining?:number; limit?:number; permissions?:Record<string,boolean>; elapsed_seconds?:number}>}; sync_status?: {state:string;stale:boolean;last_attempt_at?:string|null;last_success_at?:string|null;sanitized_error?:string|null}; synced_at: string | null; stale: boolean; tasks: DevelopmentTask[]; pr_tracking?: PRTracking; generation?:string; total_tasks?:number; offset?:number; page_limit?:number; next_offset?:number; has_more?:boolean; page_order?:string; task_summary?:TaskSummary }
 const unclaimedLabels: Record<string, string> = {
   not_queued: '尚未进入领取队列', awaiting_claim: '等待执行实例领取',
   dependency_wait: '等待前置任务', conflict_wait: '等待无冲突的执行顺序',
@@ -88,6 +89,7 @@ export function workbenchMetrics(snapshot: TaskSnapshot | null) {
 // Same visible counters for the overview and task workspace; no inferred release status.
 export function workspaceDisplayMetrics(snapshot:TaskSnapshot|null){
   if(!snapshot?.synced_at)return null
+  if(snapshot.task_summary?.counts)return snapshot.task_summary.counts
   const result={tasks:snapshot.tasks.length,active:0,review:0,done:0,blocked:0}
   for(const task of snapshot.tasks){const stage=taskCategory(task);if(stage==='active'||stage==='testing')result.active++;else if(stage==='review'||stage==='done'||stage==='blocked')result[stage]++}
   return result
@@ -304,11 +306,13 @@ function PRTrackingPage({data, tasks, onRefresh, cooling, onReleaseDraft, onRequ
   </Flex>
 }
 
-export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequirement, rememberTree, taskJump, onReleaseDraft, onRequestRepair, failureApi }: {
+export function DevelopmentTasksPage({ data, loading, onRefresh, onLoadMore, onPageOrderChange, onNewRequirement, rememberTree, taskJump, onReleaseDraft, onRequestRepair, failureApi }: {
   failureApi: FailureApi
   data: TaskSnapshot | null
   loading: boolean
   onRefresh: () => void
+  onLoadMore: () => Promise<void>
+  onPageOrderChange: (order:string) => void
   onNewRequirement: () => void
   rememberTree?: boolean
   taskJump?: {key:string;sequence:number}|null
@@ -321,6 +325,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
   const [search, setSearch] = useState('')
   const [searchExpanded,setSearchExpanded]=useState<string[]|null>(null)
   const [order,setOrder]=useState('number_desc')
+  const [loadingMore,setLoadingMore]=useState(false)
   const [view,setView]=useState<'board'|'list'>('list')
   const [treeExpanded,setTreeExpanded]=useState<string[]|null>(()=>{try{if(rememberTree===false)return null;const raw=localStorage.getItem(expandedKey);return raw===null?null:parseExpanded(JSON.parse(raw))}catch{return null}})
   const [treeWidths,setTreeWidths]=useState<number[]>(()=>{try{return parseWidths(JSON.parse(localStorage.getItem(widthsKey)??'null'))}catch{return [...defaultWidths]}})
@@ -351,7 +356,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
   const lanes=[{key:'blocked',label:'受阻 / 失败'},{key:'todo',label:'待开发'},{key:'active',label:'开发中'},{key:'testing',label:'测试中'},{key:'review',label:'待验收 / 发布'},{key:'done',label:'已完成'},{key:'closed',label:'已关闭'}]
   const urgencyOf=(t:DevelopmentTask)=>/\bP[0-3]\b/i.exec(t.title)?.[0].toUpperCase() ?? '未标记'
   const allTasks=data?.tasks ?? []
-  const versions=[...new Set(allTasks.map(t=>versionLabel(t.title)))].sort(compareVersions)
+  const versions=data?.task_summary?.versions ?? [...new Set(allTasks.map(t=>versionLabel(t.title)))].sort(compareVersions)
   const displayMetrics=workspaceDisplayMetrics(data)
   const timestamp=(t:DevelopmentTask)=>{const ts=Date.parse(t.updated_at ?? '');return Number.isFinite(ts)?ts:0}
   const visibleTasks = [...allTasks].filter(t => {
@@ -372,7 +377,8 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
   const syncing = sync?.state === 'queued' || sync?.state === 'running'
   const activeSync=data?.active_refresh_status
   const healthBad=activeSync?.state==='failed'||sync?.state==='failed'||sync?.state==='interrupted'||Object.values(sync?.token_health ?? {}).some(item=>item.state!=='ok')
-  const owners=[...new Set(allTasks.map(t=>t.owner || '未指定'))].sort()
+  const owners=data?.task_summary?.owners ?? [...new Set(allTasks.map(t=>t.owner || '未指定'))].sort()
+  async function nextTaskPage(){setLoadingMore(true);try{await onLoadMore()}finally{setLoadingMore(false)}}
   const taskKey=taskIdentity
   const shownLanes=lanes.filter(l=>filter==='all'||filter===l.key||(filter==='doing'&&['active','testing'].includes(l.key))||(filter==='current'&&!['done','closed'].includes(l.key)))
   type TreeRow = {key:string; kind:'version'|'task'|'pr'|'reference'|'candidate'|'test'|'merge'|'deploy'; title:string; task:DevelopmentTask; pr?:LinkedPR; tracked?:PRRecord; children?:TreeRow[]}
@@ -455,7 +461,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
         ]}/>
         <Select aria-label="版本" value={version} onChange={setVersion} style={{width:220}} options={[{value:'all',label:'全部版本'},...versions.map(v=>({value:v,label:v}))]}/>
         <Popover trigger="click" placement="bottomRight" title="更多筛选和视图" content={<Space direction="vertical" className="task-advanced-filters" size={8}>
-        <Select value={order} onChange={setOrder} style={{width:155}} options={[
+        <Select value={order} onChange={value=>{setOrder(value);onPageOrderChange(value)}} style={{width:155}} options={[
           {value:'work',label:'当前工作优先'},{value:'updated',label:'最近更新优先'},
           {value:'number_desc',label:'编号从新到旧'},{value:'number_asc',label:'编号从旧到新'}
         ]}/>
@@ -463,8 +469,11 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
         <Select aria-label="优先级" value={urgency} onChange={setUrgency} style={{minWidth:110}} options={[{value:"all",label:"全部优先级"},...["P0","P1","P2","P3","未标记"].map(v=>({value:v,label:v}))]}/>
         <Space.Compact><Button aria-pressed={view==="board"} type={view==="board"?"primary":"default"} icon={<AppstoreOutlined/>} onClick={()=>setView("board")}>看板</Button><Button aria-pressed={view==="list"} type={view==="list"?"primary":"default"} icon={<UnorderedListOutlined/>} onClick={()=>setView("list")}>任务树</Button></Space.Compact>
         </Space>}><Button>更多筛选</Button></Popover>
-        <Typography.Text type="secondary" title={filter==='current'?'历史任务已隐藏；可通过状态筛选查看':'当前筛选结果 / 全部任务'}>{visibleTasks.length} / {allTasks.length} 条</Typography.Text>
+        <Typography.Text type="secondary" title={filter==='current'?'历史任务已隐藏；可通过状态筛选查看':'当前筛选结果 / 已加载任务'}>{visibleTasks.length} / {allTasks.length} 条（总计 {data?.total_tasks ?? allTasks.length}）</Typography.Text>
       </Space>
+      {data?.has_more&&<Alert type="info" showIcon message={`按需分页：已加载 ${allTasks.length} / ${data.total_tasks ?? allTasks.length} 条。搜索和筛选覆盖已加载记录；逐页浏览可扩大范围，加载到末页后即可覆盖完整历史。`} style={{marginBottom:8}}/>}
+      {visibleTasks.length===0&&data?.has_more&&<Alert type="info" showIcon message="当前已加载记录没有匹配项；其余历史尚未读取，继续加载后可扩大搜索和筛选范围。" style={{marginBottom:8}}/>}
+      {data?.has_more&&<Button style={{marginBottom:8}} loading={loadingMore} onClick={()=>void nextTaskPage()}>加载下一批任务（最多 100 条）</Button>}
       {view==='board' ? <div className="task-board" aria-label="开发任务看板">
         {shownLanes.map(l=>{
           const items=visibleTasks.filter(t=>category(t)===l.key)
@@ -489,7 +498,7 @@ export function DevelopmentTasksPage({ data, loading, onRefresh, onNewRequiremen
           </section>
         })}
       </div> : <>
-      <Table<TreeRow> className="task-tree-table" rowKey="key" rowClassName={r=>'task-tree-'+r.kind} size="small" tableLayout="fixed" loading={loading} dataSource={treeRows} scroll={{x:treeWidths.reduce((a,b)=>a+b,0),y:520}} pagination={false}
+      <Table<TreeRow> className="task-tree-table" rowKey="key" rowClassName={r=>'task-tree-'+r.kind} size="small" tableLayout="fixed" loading={loading} dataSource={treeRows} virtual scroll={{x:treeWidths.reduce((a,b)=>a+b,0),y:520}} pagination={false}
         expandable={{expandedRowKeys:visibleExpanded,onExpandedRowsChange:keys=>updateExpansion(keys.map(String)),indentSize:14}}
         locale={{emptyText:'暂无匹配任务'}}
         columns={[

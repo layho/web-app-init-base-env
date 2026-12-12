@@ -85,6 +85,41 @@ def test_bounded_log_extraction_and_symlink_rejection(tmp_path, monkeypatch):
     assert result["sources"][0]["omitted"] == 1
 
 
+def test_web_logs_expose_only_allowlisted_snapshot_worker_and_api_timing(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    logs = root / "logs"
+    logs.mkdir()
+    snapshot = {"generation":"a"*32,"synced_at":"2026-12-12T01:00:00+00:00",
+        "running_sha":"b"*40,"sync_state":"degraded","stale":True,
+        "tasks":[{"body":"private task body must not be exposed"}],
+        "module_statuses":{"feedback_issue_states":{"state":"degraded","stale":True,
+            "last_attempt_at":"2026-12-12T00:59:00+00:00","last_success_at":"2026-12-11T23:59:00+00:00",
+            "last_failure_at":"2026-12-12T00:59:00+00:00","consecutive_failures":2,
+            "next_retry_at":"2026-12-12T01:04:00+00:00","sanitized_error":"ForgeIssueStatusUnavailable"}}}
+    (logs / "api-query-snapshot.json").write_text(__import__("json").dumps(snapshot))
+    (logs / "task-sync-status.json").write_text(__import__("json").dumps({
+        "state":"failed","phase":"feedback_states","updated_at":"2026-12-12T01:00:00+00:00",
+        "reason":"Authorization: private-token","requests":4,"elapsed_seconds":12.5,
+        "private_body":"must not be exposed"}))
+    (logs / "api-performance.log").write_text(__import__("json").dumps({
+        "request_id":"private-request-id","route":"/api/v1/development-tasks","status":200,
+        "total_ms":32.5,"forge_requests":0,"forge_ms":0,"git_subprocesses":0,"git_ms":0,
+        "file_ms":1.5,"aggregation_ms":2.0,"lock_wait_ms":0,"Authorization":"private-token"})+"\n")
+    monkeypatch.setattr(console, "ROOT", root)
+    monkeypatch.setattr(console, "log_paths", lambda service: [])
+
+    sources = console.logs("web")["sources"]
+    by_name = {source["name"]:source for source in sources}
+    assert set(by_name) == {"api-query-snapshot (allowlisted module status)",
+                            "task-sync-status (allowlisted worker state)",
+                            "api-performance.log (sampled allowlist summary)"}
+    rendered = "\n".join(line for source in sources for line in source["lines"])
+    assert "feedback_issue_states" in rendered and '"consecutive_failures":2' in rendered
+    assert '"p95_ms":32.5' in rendered and '"samples":1' in rendered
+    assert "private task body" not in rendered and "private body" not in rendered
+    assert "private-token" not in rendered and "private-request-id" not in rendered
+
+
 def test_local_api_requires_session_and_rejects_unknown_operations(monkeypatch):
     client = TestClient(app)
     url = "/api/hostops/v1/local-services"

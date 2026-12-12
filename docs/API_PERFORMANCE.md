@@ -12,9 +12,17 @@ Gitea 本地 `merge-base` 缺少对象或执行失败时，后台尝试同一 Gi
 
 任务页“刷新”通过 POST 排入已有后台同步 worker，返回任务标识和队列状态；重复请求合并。项目版本的手动刷新通过 POST 排入单飞后台刷新。验收、发布等写操作继续实时校验候选 SHA、精确测试和部署证据；缓存状态不授予发布权限。
 
+### 历史任务分页
+
+`GET /api/v1/development-tasks` 保持原有完整列表契约。工作台使用 `limit`（1–500）、`offset`、`order` 和返回的 `generation` 参数分页；响应包括 `total_tasks`、`next_offset`、`has_more`、全量任务计数/筛选项 `task_summary`。后续页必须携带第一页 generation；同步发布新 generation 时返回 409，前端丢弃混代页并从最新第一页恢复。每次 GET 只序列化当前页任务；计数与下拉筛选项由后台同步器随同快照预计算。
+
+工作台明确显示已加载条数与总条数；搜索和筛选只覆盖已加载记录，用户可逐页加载，加载至末页后完整覆盖历史。无效 generation 不会静默拼接；无分页调用仍保持兼容完整列表契约。
+
 ## 诊断
 
 API 响应提供 `X-Request-ID`、`Server-Timing` 和（有快照时）`X-Snapshot-Generation`。服务端在 `logs/api-performance.log` 轮转记录采样数据，包括路由、状态码、鉴权/数据库/文件耗时、Forge 请求数及耗时、Git 子进程数及耗时、聚合、锁等待和快照 generation。日志队列有界，满载时丢弃新诊断记录以免阻塞请求。日志不写认证凭据或请求体。
+
+现有 HostOps Web 服务日志页（`GET /api/hostops/v1/local-services/web/logs`，沿用现有管理员/控制器鉴权）同时提供快照模块状态、后台 worker 阶段及允许路由的 API 采样耗时汇总。该视图只返回固定模块名、SHA/generation、状态时间、错误码和计时数字；不会返回任务正文、原始日志、请求 ID、请求体或凭据。HostOps MCP/Agent Service 仍只提供原有宿主健康与服务清单，没有应用快照诊断能力；本次复用 HostOps 既有受控 Web 日志入口，不扩展 Agent 权限或增加服务。
 
 排查慢请求时，先从浏览器 Network 记录接口、状态码、TTFB 和 `X-Request-ID`，再按 request ID 查服务端诊断。对照同步 worker 的 `task-sync-status.json` 中阶段、请求数和耗时，区分页面读取与后台同步耗时。公网浏览器 TTFB 与 Mac mini 本地认证请求分开统计。
 
@@ -69,3 +77,9 @@ Apple Silicon Mac mini 宿主通过 loopback 测试当前源码，Linux arm64 �
 | gzip | 93.5 ms | 92.4/112.2/129.1 ms | 738.2/788.2/829.0 ms | 93,397 |
 
 压缩将传输字节减少 96.7%，并使 10 并发 P95 降低约 8.6%；顺序热请求略慢，且并发目标仍不达标。gzip 保持完全相同的任务 JSON，由浏览器自动解压。该隔离运行不代表真实 Preview、冷启动或公网 TTFB；完整历史任务按需分页和带登录态实机对照仍须完成。
+
+### 2026-12-12 10,000 条任务分页 HTTP 复测（隔离运行）
+
+Apple Silicon Mac mini loopback 上以 Linux arm64 预构建 CI 容器运行当前源码；同一进程、10,000 条同形合成任务、Node Fetch、gzip、每个模式 1 次冷请求、100 次热请求及 10 worker 共 100 次并发请求。无 Forge/Git，全部请求返回完整页数据且错误率 0%。对照的完整列表接口在同一进程热 P50/P95/P99 为 92.0/110.3/113.5 ms，10 并发为 799.6/1021.2/1217.7 ms；第一页 100 条为 15.7/16.0/16.1 ms 与 142.3/169.9/171.1 ms，历史末页 100 条为 15.6/16.0/16.5 ms 与 132.7/180.9/202.5 ms。每页 gzip 约 1.5 KiB（完整列表约 93.4 KiB）；分页并发 P95 相对同次完整列表减少约 83%/82%。
+
+该结果验证分页路由在本机隔离 10k 数据集上达到 P95≤200ms；完整列表兼容路径仍保持慢，前端已改为分页调用。该结果不是 Preview 实际登录 Network 验收，也不代表公网 TTFB；仍需部署后在真实 Preview 检查页面筛选/翻页和接口时延。
