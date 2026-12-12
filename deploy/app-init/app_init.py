@@ -229,7 +229,7 @@ def copy_foundation(source, target, repository, title, domain, port, label):
     foundation = foundation_provenance(source)
     paths = [
         ".gitignore", "requirements.txt", "app/__init__.py", "app/auth.py", "app/db.py",
-        "app/development_tasks.py", "app/foundation_version.py", "app/upgrade_status.py", "app/feedback_progress.py",
+        "app/development_tasks.py", "app/issue_poll.py", "app/foundation_version.py", "app/upgrade_status.py", "app/feedback_progress.py",
         "app/admin_credentials.py", "app/admin_settings.py", "app/forge_provider.py", "app/feedback_delivery.py", "app/feedback_queue.py", "app/manual_pr_actions.py",
         "app/preview_macci_target.py",
         "app/pr_conflict_controls.py", "app/pr_draft_controls.py", "app/hostops.py", "app/host_resources.py", "app/agent_pool.py", "app/api_performance.py", "app/api_query_snapshot.py", "app/agent_service_client.py", "app/host_service_console.py", "app/hostops_tasks.py", "app/integration_diagnostics.py", "app/integration_queue.py", "app/module_sdk.py", "app_modules/__init__.py", "app_modules/registry.py",
@@ -243,7 +243,7 @@ def copy_foundation(source, target, repository, title, domain, port, label):
         "deploy/macci/preview_journal.py", "deploy/macci/merge_refresh.py",
         ".gitea/workflows/delivery-ci.yml",
         "app/verify.py", "app/verify_rules_snapshot.json", "app/platform_adapter.py",
-        "tests/test_deploy_script.py", "tests/test_development_tasks.py", "tests/test_feedback.py",
+        "tests/test_deploy_script.py", "tests/test_development_tasks.py", "tests/test_issue_poll.py", "tests/test_feedback.py",
         "tests/test_feedback_issue_body.py", "tests/test_foundation_version.py", "tests/test_upgrade_status.py", "tests/test_feedback_progress.py", "tests/test_release_acceptance.py",
         "tests/test_uvicorn_shutdown.py", "tests/test_request_limits.py", "tests/test_hostops_gateway.py", "tests/test_host_service_console.py", "tests/test_hostops_tasks.py", "tests/test_module_sdk.py", "tests/test_integration_queue.py", "tests/test_integration_diagnostics.py",
     ]
@@ -286,23 +286,23 @@ def copy_foundation(source, target, repository, title, domain, port, label):
                 r"\ndef test_upgrade_source_url_is_provider_aware\(.*?(?=\ndef |\Z)",
                 "\n", content, flags=re.S)
         if name == "tests/test_auth.py":
-            # Base acceptance rules differ from generated applications. Never copy
-            # foundation-only release/workflow expectations into downstream tests.
-            substitutions = {
-                'assert guide["scope"] == "foundation"': 'assert guide["scope"] == "application"',
-                'assert len(guide["sections"]) >= 5': 'assert len(guide["sections"]) == 5',
-                'assert {"before", "initialize", "develop", "downstream", "rebuild"} <= {row["id"] for row in guide["sections"]}':
-                    'assert {"start", "feedback", "foundation", "restore", "api-sync"} == {row["id"] for row in guide["sections"]}',
-                'assert {"web-accept", "publish-main", "upgrade-scheduler", "app-test-deploy"} <= {row["id"] for row in data["development_loop"]}':
-                    'assert data["development_loop"] and all(row["id"] != "publish-main" for row in data["development_loop"])',
-                'assert any("8018" in step["detail"] for section in guide["sections"] for step in section["steps"])':
-                    'assert all(section["steps"] for section in guide["sections"])',
-                'assert "app_development_loop" in json.loads((Path(__file__).resolve().parents[1] / "app/project_info.json").read_text())':
-                    'assert "app_development_loop" not in json.loads((Path(__file__).resolve().parents[1] / "app/project_info.json").read_text())',
-            }
-            for old, new in substitutions.items():
-                need(content.count(old) == 1, f"应用测试模板发生变化，无法安全转换：{old}")
-                content = content.replace(old, new)
+            # Upgrades preserve each app's project_info.json. Check what the
+            # authenticated API serves against that file, including older guides.
+            pattern = (
+                r"(^def test_project_info_exposes_versioned_design_to_signed_in_users\(client\):\n"
+                r"(?:    [^\n]*\n|\n)*?    data = response\.json\(\)\n)"
+                r'(?:    [^\n]*\n)*?    assert all\(row\["acceptance"\] for row in data\["tasks"\]\)\n'
+            )
+            replacement = r'''\g<1>    info_file = Path(__file__).resolve().parents[1] / "app/project_info.json"
+    expected = json.loads(info_file.read_text(encoding="utf-8"))
+    design_keys = {"name", "summary", "architecture", "workflow", "tasks",
+                   "operating_guide", "development_loop"}
+    assert {key: data[key] for key in design_keys & data.keys()} == {
+        key: expected[key] for key in design_keys & expected.keys()
+    }
+'''
+            content, count = re.subn(pattern, replacement, content, flags=re.M)
+            need(count == 1, "无法安全转换项目说明接口测试")
         if name == "tests/test_release_acceptance.py":
             old = r"def test_accept_endpoint_persists_exact_sha_before_refresh\(.*?(?=\n(?:@pytest\.mark|def )|\Z)"
             replacement = '''def test_application_rejects_foundation_release_acceptance(github, monkeypatch):

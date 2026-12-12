@@ -127,3 +127,16 @@ def test_gitea_pr_and_scheduler_detail_match_the_status_file(tmp_path, monkeypat
     save(root / filename, {**json.loads((root / filename).read_text()),
         "reason": "CalledProcessError", "promotion_reason": None})
     assert upgrade_status.snapshot(app)["reason"] == "CalledProcessError"
+    save(root / filename, {**json.loads((root / filename).read_text()),
+        "state": "upgrade_repair_linked", "reason": "missing_public_module",
+        "next_action": "wait_for_repair", "repair_owner": "foundation", "repair_issue": 31,
+        "failure_module": "deploy.agent_service", "repair_exit": "41",
+        "repair_repository": "layho/web-app-init-base-env"})
+    linked = upgrade_status.snapshot(app)
+    assert linked["state"] == "upgrade_repair_linked"
+    assert linked["next_action"] == "wait_for_repair"
+    assert linked["repair_owner"] == "foundation"
+    assert linked["repair_issue"] == 31
+    assert linked["failure_module"] == "deploy.agent_service"
+    assert linked["repair_exit"] == "41"
+    assert "repair_repository" not in linked
