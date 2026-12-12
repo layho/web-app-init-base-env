@@ -1182,12 +1182,39 @@ def preview_metadata(meta):
                 port=port, label=meta["label"] + ".preview", environment="preview")
 
 
+def completed_main_checkpoint(root, meta):
+    """Reuse a completed Main install only when its recorded and live SHAs agree."""
+    path = Path(root) / "logs" / "app-init-progress.json"
+    try:
+        progress = json.loads(path.read_text(encoding="utf-8"))
+        stage = progress.get("stages", {}).get("main_deployment", {})
+        recorded = stage.get("detail")
+        if stage.get("state") != "complete" or not re.fullmatch(r"[a-f0-9]{40}", recorded or ""):
+            return None
+        if git(root, "branch", "--show-current") != "main":
+            return None
+        if git(root, "status", "--porcelain", "--untracked-files=no"):
+            return None
+        if git(root, "rev-parse", "HEAD") != recorded:
+            return None
+        port = meta.get("port")
+        if type(port) is not int or not version_matches(f"http://127.0.0.1:{port}", recorded):
+            return None
+        return recorded
+    except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
+        return None
+
+
 def deploy_application_environments(root, meta, password, username, token, config, remote,
                                     *, github_login=False):
     """Reconcile both isolated app environments through the existing deploy path."""
-    record_init_progress(root, "main_deployment", "running")
-    deploy(root, meta, password, username, token, config, track="main")
-    record_init_progress(root, "main_deployment", "complete", git(root, "rev-parse", "HEAD"))
+    main_sha = completed_main_checkpoint(root, meta)
+    if main_sha:
+        print(f"复用已验证的 Main 检查点 {main_sha}", flush=True)
+    else:
+        record_init_progress(root, "main_deployment", "running")
+        deploy(root, meta, password, username, token, config, track="main")
+        record_init_progress(root, "main_deployment", "complete", git(root, "rev-parse", "HEAD"))
     preview_root = prepare_preview_checkout(root, remote, github_login=github_login)
     preview_meta = preview_metadata(meta)
     configure_github_transport(preview_root, remote)
