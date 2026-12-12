@@ -85,3 +85,45 @@ def test_blocked_files_reports_safe_paths_only(tmp_path, monkeypatch):
         {"path": "frontend/src/main.tsx", "action": "review"},
     ]
     assert "/private" not in json.dumps(result)
+
+
+def test_gitea_pr_and_scheduler_detail_match_the_status_file(tmp_path, monkeypatch):
+    app, root = fixture(tmp_path, monkeypatch)
+    save(root / "registry.json", {"schema": 1, "apps": {
+        "example/demo-app": {"mode": "create", "legacy_base": None}}})
+    filename = "status-" + hashlib.sha256(b"example/demo-app").hexdigest() + ".json"
+    pending = "c" * 40
+    save(root / filename, {
+        "schema": 1, "repository": "example/demo-app", "mode": "create",
+        "state": "upgrade_replaced", "checked_at": datetime.now(timezone.utc).isoformat(),
+        "pr_url": "http://127.0.0.1:3000/example/demo-app/pulls/25",
+        "target_sha": "a" * 40, "app_sha": "b" * 40,
+        "reason": "exact_candidate_terminal_failure",
+        "next_action": "plan_latest_on_next_tick",
+        "last_success_at": "2026-12-01T00:00:00+00:00",
+        "replaced_target_sha": pending,
+        "private_token": "NEVER_EXPOSE",
+    })
+    result = upgrade_status.snapshot(app)
+    assert result["state"] == "upgrade_replaced"
+    assert result["pr_url"].endswith("/pulls/25")
+    assert result["reason"] == "exact_candidate_terminal_failure"
+    assert result["next_action"] == "plan_latest_on_next_tick"
+    assert result["last_success_at"] == "2026-12-01T00:00:00+00:00"
+    assert result["pending_target_sha"] == pending
+    assert result["target_sha"] == "a" * 40
+    assert "NEVER_EXPOSE" not in json.dumps(result)
+    save(root / filename, {**json.loads((root / filename).read_text()),
+        "pr_url": "http://127.0.0.1:3000/example/secret-app/pulls/25",
+        "next_action": "shell", "reason": "Bad Reason"})
+    hidden = upgrade_status.snapshot(app)
+    assert hidden["pr_url"] is None
+    assert hidden["next_action"] is None
+    assert hidden["reason"] is None
+    save(root / filename, {**json.loads((root / filename).read_text()),
+        "reason": "ValueError", "promotion_reason": "transport_or_response"})
+    shown = upgrade_status.snapshot(app)
+    assert shown["reason"] == "transport_or_response"
+    save(root / filename, {**json.loads((root / filename).read_text()),
+        "reason": "CalledProcessError", "promotion_reason": None})
+    assert upgrade_status.snapshot(app)["reason"] == "CalledProcessError"

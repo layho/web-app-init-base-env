@@ -41,7 +41,7 @@ type FoundationVersion = {
   error?: string | null
   status: 'unregistered' | 'unknown' | 'current' | 'different'
   auto_upgrade_enabled: boolean
-  scheduler?: { registered: boolean; mode: 'create' | 'observe' | 'unregistered'; state: string; checked_at: string | null; stale: boolean; pr_url: string | null; target_sha: string | null; app_sha: string | null; review_count: number | null; blocked_files?: { path: string; action: 'conflict' | 'review' }[] } | null
+  scheduler?: { registered: boolean; mode: 'create' | 'observe' | 'unregistered'; state: string; checked_at: string | null; stale: boolean; pr_url: string | null; target_sha: string | null; app_sha: string | null; review_count: number | null; blocked_files?: { path: string; action: 'conflict' | 'review' }[]; reason?: string | null; next_action?: string | null; last_success_at?: string | null; pending_target_sha?: string | null } | null
 }
 
 export type ProjectInfo = {
@@ -87,9 +87,18 @@ const schedulerLabels: Record<string, string> = {
   upgrade_merged: '升级 PR 已合并，下一轮检查最新版本',
   upgrade_waiting_verification: '等待精确候选测试或安全校验，禁止合并',
   upgrade_review_required: '升级异常，需自动修复任务审查',
+  upgrade_replaced: '过期候选已关闭，下一轮生成最新目标',
+  upgrade_admitted: '升级候选已进入正式测试，等待精确候选回执',
   waiting_adoption: '观察模式，待兼容迁移', blocked: '升级受阻，需审查冲突',
   closed_pr: '关联 PR 已关闭', no_main: '应用 main 不可访问', error: '本轮调度检查失败',
   awaiting_first_check: '已登记，等待首次检查', unavailable: '调度器未登记',
+}
+const schedulerActions: Record<string, string> = {
+  plan_latest_on_next_tick: '下一轮规划最新正式版本',
+  wait_for_exact_candidate: '等待本候选的精确测试回执',
+  review: '停止自动处理，等待审查',
+  retry: '下一轮重试',
+  none: '无需进一步自动动作',
 }
 const schedulerMode: Record<string, string> = { create: '自动创建升级 PR', observe: '仅观察（不会创建 PR）', unregistered: '未登记' }
 
@@ -123,10 +132,14 @@ export function FoundationVersionPanel({ info, loading, onRefresh, repositoryUrl
       { key: 'latest', label: '最新正式基座', children: renderVersion(info?.latest) },
       { key: 'checked', label: '最近成功检查', children: info?.checked_at ? new Date(info.checked_at).toLocaleString() : '尚未取得' },
       { key: 'attempted', label: '最近尝试检查', children: info?.attempted_at ? new Date(info.attempted_at).toLocaleString() : '尚未尝试' },
-      { key: 'query-source', label: '最近成功查询方式', children: info?.source === 'git_raw' ? 'Git main + 固定提交版本记录' : info?.source === 'github_api' ? '代码平台 API' : '尚未取得' },
+      { key: 'query-source', label: '最近成功查询方式', children: info?.source === 'git_raw' ? 'Git main + 固定提交版本记录' : info?.source === 'gitea_api' ? 'Gitea API' : info?.source === 'github_api' ? '代码平台 API' : '尚未取得' },
       { key: 'auto', label: '自动升级模式', children: info?.scheduler ? schedulerMode[info.scheduler.mode] : info?.role === 'foundation' ? '不适用（基座本身）' : '调度器状态不可用' },
       ...(info?.scheduler ? [
         { key: 'scheduler-state', label: '调度器最近结果', children: schedulerLabels[info.scheduler.state] || '未知状态' },
+        { key: 'scheduler-reason', label: '具体原因', children: info.scheduler.reason || '未记录' },
+        { key: 'scheduler-next', label: '下一步', children: info.scheduler.next_action ? (schedulerActions[info.scheduler.next_action] || info.scheduler.next_action) : '未记录' },
+        { key: 'scheduler-success', label: '最近成功升级', children: info.scheduler.last_success_at ? new Date(info.scheduler.last_success_at).toLocaleString() : '尚未成功' },
+        { key: 'scheduler-pending', label: '当前处理候选', children: info.scheduler.pending_target_sha ? <Typography.Text copyable>{info.scheduler.pending_target_sha}</Typography.Text> : '无单独候选' },
         { key: 'blocked-files', label: '升级冲突文件',
           children: info.scheduler.blocked_files?.length
             ? info.scheduler.blocked_files.map(item => item.path + '（' + (item.action === 'conflict' ? '内容冲突' : '需要审查') + '）').join('；')

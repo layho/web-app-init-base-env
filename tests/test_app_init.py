@@ -396,7 +396,56 @@ def test_enrollment_registers_with_older_scheduler_cli(tmp_path, monkeypatch):
     assert app_init.enroll_foundation_scheduler(tmp_path, {
         "repository": "example/demo", "foundation": {"sha": "a" * 40}
     })
-    assert calls[1][2:] == ["register", "--repo", "example/demo", "--mode", "create"]
+    assert calls[1][2:] == ["register", "--repo", "example/demo", "--mode", "create", "--authorize-merge"]
+
+
+def _scheduler_script(tmp_path, monkeypatch):
+    script = tmp_path / ".local/share/macmini-foundation-upgrades/runtime/upgrade_scheduler.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("# installed scheduler runtime")
+    script.chmod(0o600)
+    monkeypatch.setattr(app_init.Path, "home", lambda: tmp_path)
+    return script
+
+
+def test_enrollment_keeps_a_grant_failure(tmp_path, monkeypatch):
+    _scheduler_script(tmp_path, monkeypatch)
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        if args[2] == "list":
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"schema": 1, "apps": {}}))
+        return subprocess.CompletedProcess(args, 1, stderr="scheduler_failed")
+
+    monkeypatch.setattr(app_init.subprocess, "run", fake_run)
+    assert app_init.enroll_foundation_scheduler(tmp_path, {
+        "repository": "example/demo", "foundation": {"sha": "a" * 40}
+    }) is False
+    assert [args[2:] for args in calls] == [
+        ["list"],
+        ["register", "--repo", "example/demo", "--mode", "create", "--authorize-merge"],
+    ]
+
+
+def test_enrollment_falls_back_only_for_an_unrecognized_flag(tmp_path, monkeypatch):
+    _scheduler_script(tmp_path, monkeypatch)
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        if args[2] == "list":
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"schema": 1, "apps": {}}))
+        if "--authorize-merge" in args:
+            return subprocess.CompletedProcess(
+                args, 2, stderr="error: unrecognized arguments: --authorize-merge")
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(app_init.subprocess, "run", fake_run)
+    assert app_init.enroll_foundation_scheduler(tmp_path, {
+        "repository": "example/demo", "foundation": {"sha": "a" * 40}
+    }) is True
+    assert calls[2][2:] == ["register", "--repo", "example/demo", "--mode", "create"]
 
 
 def _generated_fixture(tmp_path):

@@ -1042,8 +1042,16 @@ def enroll_foundation_scheduler(root, meta):
         if not isinstance(apps, dict):
             raise RuntimeError("Invalid scheduler registry")
         if meta["repository"] not in apps:
-            subprocess.run([sys.executable, str(source), "register", "--repo", meta["repository"], "--mode", "create"],
-                           check=True, timeout=30, cwd=root)
+            granted = subprocess.run(
+                [sys.executable, str(source), "register", "--repo", meta["repository"],
+                 "--mode", "create", "--authorize-merge"],
+                check=False, timeout=30, cwd=root, capture_output=True, text=True)
+            unrecognized = granted.returncode == 2 and "unrecognized arguments" in (granted.stderr or "")
+            if unrecognized:
+                subprocess.run([sys.executable, str(source), "register", "--repo", meta["repository"], "--mode", "create"],
+                               check=True, timeout=30, cwd=root)
+            elif granted.returncode != 0:
+                raise RuntimeError("Scheduler registration failed")
     except (OSError, RuntimeError, subprocess.SubprocessError):
         print("基座调度登记未完成；可使用本机调度器补登记。", flush=True)
         return False

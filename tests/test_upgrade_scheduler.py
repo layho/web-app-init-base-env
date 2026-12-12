@@ -219,8 +219,138 @@ class SchedulerTests(unittest.TestCase):
         with patch.object(s.upgrade,"remote_ref",return_value=A), \
              patch.object(s,"open_upgrades",return_value=[row]), \
              patch.object(s.auto_merge,"promote") as promote:
-            s.tick_app(REPO,{"mode":"create"},B)
+            result = s.tick_app(REPO,{"mode":"create"},B)
             promote.assert_not_called()
+            self.assertEqual(result["reason"], "not_auto_merge_approved")
+            self.assertEqual(result["next_action"], "review")
+
+    def test_gitea_official_ancestor_promotes_then_plans_latest(self):
+        repo = "layho/xz-ti-hunter"
+        old = "c" * 40
+        row = {"number": 25, "url": "http://127.0.0.1:3000/" + repo + "/pulls/25",
+               "headRefName": "base-upgrade/" + old}
+        with patch.object(s.upgrade, "is_gitea", return_value=True), \
+             patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", side_effect=[[row], []]), \
+             patch.object(s.gitea_merge, "official_foundation_target", return_value=True), \
+             patch.object(s.gitea_merge, "promote", return_value=True) as promote, \
+             patch.object(s.upgrade, "coordinate", return_value={
+                 "state": "draft_created", "url": "http://127.0.0.1:3000/" + repo + "/pulls/26"}) as create:
+            first = s.tick_app(repo, {"mode": "create"}, B)
+            self.assertEqual(first["state"], "upgrade_merged")
+            self.assertEqual(first["promoted_target_sha"], old)
+            self.assertEqual(first["next_action"], "plan_latest_on_next_tick")
+            self.assertTrue(first["last_success_at"])
+            promote.assert_called_once_with(repo, row, A, old)
+            second = s.tick_app(repo, {"mode": "create"}, B)
+            self.assertEqual(second["state"], "draft_created")
+            self.assertEqual(second["last_success_at"], first["last_success_at"])
+            create.assert_called_once()
+
+    def test_gitea_failed_older_candidate_is_replaced_not_merged(self):
+        repo = "layho/xz-ti-hunter"
+        old = "c" * 40
+        row = {"number": 25, "url": "http://127.0.0.1:3000/" + repo + "/pulls/25",
+               "headRefName": "base-upgrade/" + old}
+
+        def failed(*_args):
+            s.gitea_merge.deny("exact_candidate_not_success")
+            return False
+
+        with patch.object(s.upgrade, "is_gitea", return_value=True), \
+             patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[row]), \
+             patch.object(s.gitea_merge, "official_foundation_target", return_value=True), \
+             patch.object(s.gitea_merge, "promote", side_effect=failed), \
+             patch.object(s.gitea_merge, "safe_replace", return_value=True) as replace, \
+             patch.object(s.upgrade, "coordinate") as create:
+            result = s.tick_app(repo, {"mode": "create"}, B)
+        self.assertEqual(result["state"], "upgrade_replaced")
+        self.assertEqual(result["replaced_target_sha"], old)
+        self.assertEqual(result["next_action"], "plan_latest_on_next_tick")
+        self.assertNotIn("last_success_at", result)
+        replace.assert_called_once()
+        create.assert_not_called()
+
+    def test_gitea_human_edit_and_current_failure_are_kept(self):
+        repo = "layho/xz-ti-hunter"
+        row = {"number": 25, "url": "http://127.0.0.1:3000/" + repo + "/pulls/25",
+               "headRefName": "base-upgrade/" + "c" * 40}
+
+        def failed(*_args):
+            s.gitea_merge.deny("exact_candidate_not_success")
+            return False
+
+        def kept(*_args):
+            s.gitea_merge.deny("human_commit_present")
+            return False
+
+        with patch.object(s.upgrade, "is_gitea", return_value=True), \
+             patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[row]), \
+             patch.object(s.gitea_merge, "official_foundation_target", return_value=True), \
+             patch.object(s.gitea_merge, "promote", side_effect=failed), \
+             patch.object(s.gitea_merge, "safe_replace", side_effect=kept), \
+             patch.object(s.upgrade, "coordinate") as create:
+            result = s.tick_app(repo, {"mode": "create"}, B)
+        self.assertEqual(result["state"], "upgrade_review_required")
+        self.assertEqual(result["reason"], "human_commit_present")
+        self.assertEqual(result["next_action"], "review")
+        create.assert_not_called()
+
+        def current_failure(*_args):
+            s.gitea_merge.deny("exact_candidate_not_success")
+            return False
+
+        current = {"number": 26, "url": "http://127.0.0.1:3000/" + repo + "/pulls/26",
+                   "headRefName": "base-upgrade/" + B}
+        with patch.object(s.upgrade, "is_gitea", return_value=True), \
+             patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[current]), \
+             patch.object(s.gitea_merge, "official_foundation_target", return_value=True), \
+             patch.object(s.gitea_merge, "promote", side_effect=current_failure), \
+             patch.object(s.gitea_merge, "safe_replace") as replace:
+            waiting = s.tick_app(repo, {"mode": "create"}, B)
+        self.assertEqual(waiting["state"], "upgrade_waiting_verification")
+        self.assertEqual(waiting["reason"], "exact_candidate_not_success")
+        self.assertEqual(waiting["next_action"], "wait_for_exact_candidate")
+        replace.assert_not_called()
+
+    def test_gitea_transport_failure_names_the_next_retry(self):
+        repo = "layho/xz-ti-hunter"
+        row = {"number": 25, "url": "http://127.0.0.1:3000/" + repo + "/pulls/25",
+               "headRefName": "base-upgrade/" + "c" * 40}
+
+        def broken(*_args):
+            s.gitea_merge.deny("transport_or_response")
+            raise ValueError("hidden upstream detail")
+
+        with patch.object(s.upgrade, "is_gitea", return_value=True), \
+             patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[row]), \
+             patch.object(s.gitea_merge, "official_foundation_target", side_effect=broken), \
+             patch.object(s.gitea_merge, "promote") as promote:
+            result = s.tick_app(repo, {"mode": "create"}, B)
+        self.assertEqual(result["state"], "error")
+        self.assertEqual(result["reason"], "ValueError")
+        self.assertEqual(result["promotion_reason"], "transport_or_response")
+        self.assertEqual(result["next_action"], "retry")
+        self.assertNotIn("hidden", json.dumps(result))
+        promote.assert_not_called()
+
+    def test_replaced_status_does_not_block_the_next_plan(self):
+        repo = "layho/xz-ti-hunter"
+        s.record(repo, "create", "c" * 40, A, "upgrade_replaced",
+                 replaced_target_sha="d" * 40, reason="exact_candidate_terminal_failure",
+                 next_action="plan_latest_on_next_tick")
+        with patch.object(s.upgrade, "is_gitea", return_value=True), \
+             patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value={
+                 "state": "draft_created", "url": "http://127.0.0.1:3000/" + repo + "/pulls/27"}) as create:
+            result = s.tick_app(repo, {"mode": "create"}, B)
+        self.assertEqual(result["state"], "draft_created")
+        create.assert_called_once()
 
 if __name__ == "__main__":
     unittest.main()

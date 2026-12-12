@@ -11,6 +11,11 @@ import upgrade_pr as upgrade
 
 APPROVED_REPOS = {"layho/macmini-office-app-panel"}
 CONTEXT = "macmini/isolated-tests-v1"
+
+
+def approved_repos():
+    """Historical Panel seed plus app-init grants. The seed cannot be revoked."""
+    return set(APPROVED_REPOS) | set(upgrade.persisted_auto_merge_repos("github"))
 OWNER = "layho"
 MAX_BODY = 180_000
 # Process-local, allowlisted diagnostics; scheduler is single-threaded under its tick lock.
@@ -89,7 +94,7 @@ def validated_upgrade(repo, number, app_sha, foundation_sha, *, require_macci):
     Draft may be marked Ready so the normal test lane can run it. Ordinary
     development Drafts never pass either gate.
     """
-    if repo not in APPROVED_REPOS or not upgrade.SHA.fullmatch(app_sha) or not upgrade.SHA.fullmatch(foundation_sha):
+    if repo not in approved_repos() or not upgrade.SHA.fullmatch(app_sha) or not upgrade.SHA.fullmatch(foundation_sha):
         return deny("scope_or_sha_invalid")
     prefix = "/repos/" + repo
     pr = api(prefix + "/pulls/" + str(number))

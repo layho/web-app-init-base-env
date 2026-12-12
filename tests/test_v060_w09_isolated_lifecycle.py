@@ -68,12 +68,12 @@ RESERVED_SHA256 = {
     # Reviewed W07/W11 host preflight, isolated adapter, and generated helper files.
     # Host service console regression tests stay in generated apps. The host resource sampler is copied because hostops imports it.
     # Includes #512's query-module copy list and Preview's W09 path validation.
-    "deploy/app-init/app_init.py": "675f2f71f55ca3521677870ffc2059db6d97c47034b2efa2348aa9c8edddbbfd",
+    "deploy/app-init/app_init.py": "5311f26ca4b7118cb7a194f78ee0b59a441508fdf9630135065313cbb51b8d04",
     "deploy/app-init/upgrade_plan.py": "b68ec6d46dadd6996e82e7e5dabef9496e36569466e5c69c7d92a410ca949dd5",
-    "deploy/app-init/upgrade_pr.py": "00995d827bd6630c153ed0ce1fe0125ea5bd9e90a94340eb876a84001cb4d02f",
-    "deploy/app-init/upgrade_scheduler.py": "d50c19b99873d2b6083ed70e24640f29094c18976e7d7fc0a08ce7a9769d334c",
-    "deploy/app-init/upgrade_auto_merge.py": "295f0b277e2d523b58fa5da641e1e226e0bfea72e85e96d1f4db7942f85f270e",
-    "deploy/app-init/upgrade_runtime_auto.py": "7c32c3502ecd5f7691c79964759437c8b72e34e2e3d1e5b71e8d342257deffbe",
+    "deploy/app-init/upgrade_pr.py": "bbb6fe48f11288a92a4d9104362e3256021f710647073657dfc0ae3b9bee7b11",
+    "deploy/app-init/upgrade_scheduler.py": "905d42df50c94b52d33085018ce2c6fe31217af4d861e5c3ec4ab8acb1bde7e2",
+    "deploy/app-init/upgrade_auto_merge.py": "e10f26d1edd9372d9cf09a5df2fe247bda2c5676d515b09e4b568d3e79a80ad4",
+    "deploy/app-init/upgrade_runtime_auto.py": "c216b1e6509c3b137f7f55e5b62fd008dda1b08838ae8c8c8565aef0860ec2f7",
     # Reviewed W09-A protected maintenance service entry point.
     # 2026-12-10: the three delivery labels are com.layho.delivery.*.
     "deploy/app-init/maintenance.py": "afb61aea9fcca89834fe59dd04702c9db4f1df3d7c8466ddb773471d52cefca3",

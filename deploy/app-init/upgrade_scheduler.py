@@ -124,10 +124,44 @@ def safe_url(repo, value):
     return None
 
 
+_SUCCESS = {"current", "upgrade_merged", "merged"}
+_NEXT = {
+    "current": "none", "closed_pr": "none", "waiting_adoption": "none",
+    "upgrade_merged": "plan_latest_on_next_tick", "merged": "plan_latest_on_next_tick",
+    "upgrade_replaced": "plan_latest_on_next_tick",
+    "upgrade_admitted": "wait_for_exact_candidate",
+    "upgrade_waiting_verification": "wait_for_exact_candidate",
+    "upgrade_pending": "wait_for_exact_candidate", "draft_created": "wait_for_exact_candidate",
+    "error": "retry", "no_main": "retry",
+    "upgrade_review_required": "review", "blocked": "review",
+}
+_ACTIONS = {"plan_latest_on_next_tick", "wait_for_exact_candidate", "review", "retry", "none"}
+_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:\+\-\.Z]{8,32}\Z")
+
+
 def record(repo, mode, target, app_sha, state, **extra):
+    """A waiting state keeps the previous success time."""
+    try:
+        previous = read_json(status_path(repo), {})
+    except (OSError, ValueError):
+        previous = {}
+    if not isinstance(previous, dict):
+        previous = {}
     item = {"schema": 1, "repository": repo, "mode": mode, "target_sha": target,
-            "app_sha": app_sha, "state": state, "checked_at": datetime.now(timezone.utc).isoformat(),
-            **extra}
+            "app_sha": app_sha, "state": state,
+            "checked_at": datetime.now(timezone.utc).isoformat()}
+    item.update(extra)
+    if not isinstance(item.get("reason"), str) or not item["reason"]:
+        if state not in _SUCCESS | {"draft_created", "closed_pr", "waiting_adoption"}:
+            item["reason"] = state
+    if item.get("next_action") not in _ACTIONS:
+        item["next_action"] = _NEXT.get(state, "review")
+    if state in _SUCCESS:
+        item["last_success_at"] = item["checked_at"]
+    else:
+        previous_success = previous.get("last_success_at")
+        if isinstance(previous_success, str) and _TIME.fullmatch(previous_success):
+            item["last_success_at"] = previous_success
     write_json(status_path(repo), item)
     print(json.dumps(item, ensure_ascii=False), flush=True)
     return item
@@ -179,6 +213,7 @@ def approve(repo, target, path):
 def tick_app(repo, entry, target, force=False):
     mode = entry["mode"]
     auto_merge.deny("not_checked")
+    gitea_merge.deny("not_checked")
     try:
         app_sha = upgrade.remote_ref(upgrade.app_git_url(repo), "refs/heads/main")
         if not app_sha:
@@ -197,17 +232,63 @@ def tick_app(repo, entry, target, force=False):
             url = safe_url(repo, row.get("url"))
             branch = row.get("headRefName", "")
             match = re.fullmatch(r"base-upgrade/([0-9a-f]{40})", branch)
-            if repo in gitea_merge.APPROVED_REPOS and upgrade.is_gitea():
-                pending_target = match.group(1) if match else None
-                if pending_target != target:
-                    return record(repo, mode, target, app_sha, "upgrade_pending",
-                                  pr_url=url, reason="pending_target_differs")
-                if gitea_merge.promote(repo, row, app_sha, target):
-                    return record(repo, mode, target, app_sha, "merged", pr_url=url)
-                return record(repo, mode, target, app_sha, "upgrade_pending",
-                              pr_url=url, reason=gitea_merge.last_reason)
-            if repo not in auto_merge.APPROVED_REPOS:
-                return record(repo, mode, target, app_sha, "upgrade_pending", pr_url=url)
+            if upgrade.is_gitea() and repo in gitea_merge.approved_repos():
+                if not match or not isinstance(row.get("number"), int):
+                    return record(repo, mode, target, app_sha, "upgrade_review_required",
+                                  pr_url=url, reason="invalid_upgrade_branch", next_action="review")
+                pending_target = match.group(1)
+                official = gitea_merge.official_foundation_target(pending_target)
+                if official:
+                    if gitea_merge.promote(repo, row, app_sha, pending_target):
+                        return record(repo, mode, target, app_sha, "upgrade_merged",
+                                      pr_url=url, merged_now=True, promoted_target_sha=pending_target,
+                                      reason="promoted_tested_candidate",
+                                      next_action="plan_latest_on_next_tick")
+                    if (gitea_merge.last_reason == "exact_candidate_not_success"
+                            and pending_target != target
+                            and gitea_merge.safe_replace(
+                                repo, row, app_sha, target, "exact_candidate_terminal_failure")):
+                        return record(repo, mode, target, app_sha, "upgrade_replaced",
+                                      pr_url=url, replaced_target_sha=pending_target,
+                                      reason="exact_candidate_terminal_failure",
+                                      next_action="plan_latest_on_next_tick")
+                    report_reasons = {"file_scope_mismatch", "upgrade_report_mismatch",
+                                      "upgrade_report_invalid", "upgrade_change_invalid"}
+                    if (gitea_merge.last_reason in report_reasons and pending_target != target
+                            and gitea_merge.safe_replace(
+                                repo, row, app_sha, target, "invalid_upgrade_report")):
+                        return record(repo, mode, target, app_sha, "upgrade_replaced",
+                                      pr_url=url, replaced_target_sha=pending_target,
+                                      replacement_reason="invalid_upgrade_report",
+                                      reason="invalid_upgrade_report",
+                                      next_action="plan_latest_on_next_tick")
+                    waiting = gitea_merge.last_reason or "not_checked"
+                    if waiting in {"human_commit_present", "not_replacable_draft",
+                                   "file_scope_not_auto", "tested_or_in_flight",
+                                   "merge_not_ready"}:
+                        return record(repo, mode, target, app_sha, "upgrade_review_required",
+                                      pr_url=url, pending_target_sha=pending_target,
+                                      reason=waiting, next_action="review")
+                    action = ("wait_for_exact_candidate"
+                              if waiting in {"exact_candidate_not_success",
+                                             "exact_candidate_binding_mismatch"}
+                              else "review")
+                    return record(repo, mode, target, app_sha, "upgrade_waiting_verification",
+                                  pr_url=url, pending_target_sha=pending_target,
+                                  reason=waiting, next_action=action)
+                if pending_target != target and gitea_merge.safe_replace(
+                        repo, row, app_sha, target, "unknown_or_nonancestor_target"):
+                    return record(repo, mode, target, app_sha, "upgrade_replaced",
+                                  pr_url=url, replaced_target_sha=pending_target,
+                                  reason="stale_untested_or_failed_candidate",
+                                  next_action="plan_latest_on_next_tick")
+                kept = gitea_merge.last_reason if gitea_merge.last_reason not in {None, "", "not_checked"} else "unknown_or_nonancestor_target"
+                return record(repo, mode, target, app_sha, "upgrade_review_required",
+                              pr_url=url, pending_target_sha=pending_target,
+                              reason=kept, next_action="review")
+            if repo not in auto_merge.approved_repos():
+                return record(repo, mode, target, app_sha, "upgrade_pending", pr_url=url,
+                              reason="not_auto_merge_approved", next_action="review")
             if not match or not isinstance(row.get("number"), int):
                 return record(repo, mode, target, app_sha, "upgrade_review_required",
                               pr_url=url, reason="invalid_upgrade_branch")
@@ -288,7 +369,15 @@ def tick_app(repo, entry, target, force=False):
                       legacy_base=entry.get("legacy_base"))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         # Never log raw subprocess stderr or credentials; retry transient errors.
-        return record(repo, mode, target, locals().get("app_sha"), "error", reason=type(exc).__name__, promotion_reason=auto_merge.last_reason if locals().get("pending") else None)
+        detail = None
+        for module in (gitea_merge, auto_merge):
+            candidate = getattr(module, "last_reason", None)
+            if isinstance(candidate, str) and re.fullmatch(r"[a-z0-9_]{1,80}", candidate) and candidate != "not_checked":
+                detail = candidate
+                break
+        return record(repo, mode, target, locals().get("app_sha"), "error",
+                      reason=type(exc).__name__, promotion_reason=detail, next_action="retry",
+                      pr_url=safe_url(repo, locals().get("url")))
 
 
 _STAGE = {"name": "start"}
@@ -344,6 +433,8 @@ def main():
     r.add_argument("--mode", choices=sorted(MODES), default="observe")
     r.add_argument("--legacy-base")
     r.add_argument("--if-absent", action="store_true", help="Preserve an existing registration")
+    r.add_argument("--authorize-merge", action="store_true",
+                   help="Persist auto-merge authorization for this newly initialized app")
     t = sub.add_parser("tick")
     t.add_argument("--force", action="store_true")
     sub.add_parser("list")
@@ -354,6 +445,9 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "register":
+            # Grant before the registry write so a failed grant is retried next enroll.
+            if args.authorize_merge:
+                upgrade.grant_auto_merge(args.repo)
             register(args.repo, args.mode, args.legacy_base, if_absent=args.if_absent)
         elif args.command == "tick":
             tick(args.force)
