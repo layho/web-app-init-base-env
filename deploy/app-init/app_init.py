@@ -1879,21 +1879,25 @@ def _uninstall_agent(resource, manifest):
         token_info = application_token_path.lstat()
     except FileNotFoundError:
         raise RuntimeError("缺少该应用的 Agent 身份凭据；拒绝按 project 名称注销") from None
+    try:
+        agent_uid = pwd.getpwnam("_basepreview").pw_uid
+    except KeyError:
+        raise RuntimeError("无法确认 Agent Service 账户身份；拒绝注销") from None
     if (not stat.S_ISREG(token_info.st_mode) or application_token_path.is_symlink()
             or token_info.st_mode & 0o077
-            or token_info.st_uid not in {os.getuid(), pwd.getpwnam("_basepreview").pw_uid}):
+            or token_info.st_uid not in {os.getuid(), agent_uid}):
         raise RuntimeError("应用 Agent 身份凭据不安全；拒绝注销")
     try:
         application_token = application_token_path.read_text(encoding="ascii").strip()
     except PermissionError:
-        token_read = run_sudo(["cat", str(application_token_path)], capture=True)
+        token_read = run_sudo(["cat", str(application_token_path)], capture=True, timeout=15)
         if token_read.returncode != 0:
             raise RuntimeError("无法核验应用 Agent 身份；没有执行注销") from None
         application_token = token_read.stdout.strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{20,300}", application_token):
         raise RuntimeError("应用 Agent 身份凭据格式异常；拒绝注销")
     controller_path = Path("/private/var/db/base-agent/config/controller-token")
-    read = run_sudo(["cat", str(controller_path)], capture=True)
+    read = run_sudo(["cat", str(controller_path)], capture=True, timeout=15)
     if read.returncode != 0 or not read.stdout.strip():
         raise RuntimeError("无法取得 Agent Service 一次性控制授权；没有执行注销")
     sys.path.insert(0, str(SOURCE))
@@ -1901,6 +1905,9 @@ def _uninstall_agent(resource, manifest):
         from deploy.agent_service.client import RequestError, request
         try:
             _verify_agent_application_identity(request, socket_path, manifest, identity, application_token)
+        except RequestError as error:
+            raise RuntimeError(f"无法验证 Agent 应用身份（HTTP {error.status}）；没有执行注销") from None
+        try:
             if resource["kind"] == "agent_source":
                 request(socket_path, "/v1/source/control", token=read.stdout.strip(), data={
                     "project": identity["project"], "source": identity["source"],
