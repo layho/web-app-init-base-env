@@ -389,6 +389,32 @@ def test_initialization_lock_serializes_one_app_but_not_another(tmp_path):
                 pass
 
 
+def test_initialization_lock_excludes_a_concurrent_process(tmp_path):
+    lock = app_init.application_lock_path(tmp_path, "owner/app")
+    script = """
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('app_init', sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+try:
+    with module.initialization_lock(Path(sys.argv[2])):
+        pass
+except RuntimeError as error:
+    if '另一项应用初始化正在执行' not in str(error):
+        raise
+    raise SystemExit(23)
+raise SystemExit(0)
+"""
+    source = SOURCE / "deploy/app-init/app_init.py"
+
+    with app_init.initialization_lock(lock):
+        result = subprocess.run([sys.executable, "-c", script, str(source), str(lock)],
+                                capture_output=True, text=True, timeout=10)
+
+    assert result.returncode == 23, result.stdout + result.stderr
+
+
 def test_preview_checkout_is_cloned_from_the_preview_ref_and_reused(tmp_path):
     bare = tmp_path / "app.git"
     subprocess.run(["git", "init", "--bare", "-q", bare], check=True)
