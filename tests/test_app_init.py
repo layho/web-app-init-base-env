@@ -377,6 +377,20 @@ def test_environment_port_reservation_is_atomic_and_reusable(tmp_path):
     assert app_init.reserve_environment_ports(tmp_path, "owner/app", "com.appinit.test", *port) == root
 
 
+def test_initialization_lock_serializes_one_app_but_not_another(tmp_path):
+    apps = tmp_path / "Projects/app-init"
+    apps.mkdir(parents=True)
+    first = app_init.application_lock_path(apps, "owner/first")
+    second = app_init.application_lock_path(apps, "owner/second")
+    assert first != second
+    with app_init.initialization_lock(first):
+        with app_init.initialization_lock(second):
+            pass
+        with pytest.raises(RuntimeError, match="另一项应用初始化正在执行"):
+            with app_init.initialization_lock(first):
+                pass
+
+
 def test_preview_checkout_is_cloned_from_the_preview_ref_and_reused(tmp_path):
     bare = tmp_path / "app.git"
     subprocess.run(["git", "init", "--bare", "-q", bare], check=True)
