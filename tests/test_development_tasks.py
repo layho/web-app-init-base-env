@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import builtins
 import json
 import os
 from urllib.error import URLError
@@ -7,6 +8,23 @@ import pytest
 
 from app import development_tasks
 from scripts import sync_development_tasks
+
+
+def test_issue_poll_schedule_is_optional_in_generated_application(monkeypatch):
+    from app import agent_pool
+
+    monkeypatch.setattr(agent_pool, "call", lambda *_args: {"sources": [
+        {"kind": "gitea", "enabled": 1, "since": "2026-12-12T00:00:00Z"},
+    ]})
+    original_import = builtins.__import__
+
+    def import_without_shared_polling(name, *args, **kwargs):
+        if name == "deploy.agent_service.polling":
+            raise ModuleNotFoundError("optional shared poll runtime absent", name="deploy.agent_service")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", import_without_shared_polling)
+    assert development_tasks.issue_poll_status() is None
 
 
 def test_active_refresh_starts_one_worker_and_releases_lock(monkeypatch, tmp_path):

@@ -212,8 +212,8 @@ def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch)
     assert (repo / "tests/test_hostops_tasks.py").is_file()
     generated_test = (repo / "tests/test_auth.py").read_text(encoding="utf-8")
     assert 'assert guide["scope"] == "application"' in generated_test
-    assert 'assert len(guide["sections"]) == 4' in generated_test
-    assert 'assert {"start", "feedback", "foundation", "restore"}' in generated_test
+    assert 'assert len(guide["sections"]) == 5' in generated_test
+    assert 'assert {"start", "feedback", "foundation", "restore", "api-sync"}' in generated_test
     assert 'assert "app_development_loop" not in ' in generated_test
     assert 'assert guide["scope"] == "foundation"' not in generated_test
     assert (repo / "app/upgrade_status.py").is_file()

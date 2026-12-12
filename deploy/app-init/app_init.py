@@ -290,9 +290,9 @@ def copy_foundation(source, target, repository, title, domain, port, label):
             # foundation-only release/workflow expectations into downstream tests.
             substitutions = {
                 'assert guide["scope"] == "foundation"': 'assert guide["scope"] == "application"',
-                'assert len(guide["sections"]) >= 5': 'assert len(guide["sections"]) == 4',
+                'assert len(guide["sections"]) >= 5': 'assert len(guide["sections"]) == 5',
                 'assert {"before", "initialize", "develop", "downstream", "rebuild"} <= {row["id"] for row in guide["sections"]}':
-                    'assert {"start", "feedback", "foundation", "restore"} == {row["id"] for row in guide["sections"]}',
+                    'assert {"start", "feedback", "foundation", "restore", "api-sync"} == {row["id"] for row in guide["sections"]}',
                 'assert {"web-accept", "publish-main", "upgrade-scheduler", "app-test-deploy"} <= {row["id"] for row in data["development_loop"]}':
                     'assert data["development_loop"] and all(row["id"] != "publish-main" for row in data["development_loop"])',
                 'assert any("8018" in step["detail"] for section in guide["sections"] for step in section["steps"])':
@@ -303,6 +303,25 @@ def copy_foundation(source, target, repository, title, domain, port, label):
             for old, new in substitutions.items():
                 need(content.count(old) == 1, f"应用测试模板发生变化，无法安全转换：{old}")
                 content = content.replace(old, new)
+        if name == "tests/test_release_acceptance.py":
+            old = r"def test_accept_endpoint_persists_exact_sha_before_refresh\(.*?(?=\n(?:@pytest\.mark|def )|\Z)"
+            replacement = '''def test_application_rejects_foundation_release_acceptance(github, monkeypatch):
+    from types import SimpleNamespace
+    from fastapi import HTTPException, Response
+    from app import main
+
+    monkeypatch.setattr(main.auth, "authorize_session", lambda *_args: None)
+    monkeypatch.setattr(main.release_acceptance, "enabled", lambda: False)
+    request = SimpleNamespace(headers={"origin": "https://base.layho.com"})
+    with pytest.raises(HTTPException) as error:
+        main.accept_release(main.ReleaseAcceptanceIn(sha=RUNNING, version=main.app.version),
+                            request, Response(), None)
+    assert error.value.status_code == 403
+    assert github[2] == []
+    assert main.release_acceptance.load_receipt(RUNNING) is None
+'''
+            content, count = re.subn(old, replacement, content, count=1, flags=re.S)
+            need(count == 1, "无法将基座发布验收测试安全转换为应用拒绝契约")
         file.write_text(content, encoding="utf-8")
     # The foundation image lock digest includes the foundation package name.
     # A generated application has its own package name, so compare only the

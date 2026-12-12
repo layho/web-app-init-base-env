@@ -103,3 +103,14 @@ def test_dual_environment_plan_accepts_unmodified_initializer_metadata(generated
     assert installed == initial
     dual.register_plan(root / ".app-init.json", plan)
     assert (root / ".app-init.json").read_bytes() == installed
+
+
+def test_generated_app_retains_app_contract_tests_and_adapts_base_only_gates(generated):
+    _, root, _ = generated
+    auth_tests = (root / "tests/test_auth.py").read_text()
+    release_tests = (root / "tests/test_release_acceptance.py").read_text()
+    task_tests = (root / "tests/test_development_tasks.py").read_text()
+    assert '"api-sync"' in auth_tests
+    assert "test_application_rejects_foundation_release_acceptance" in release_tests
+    assert "test_accept_endpoint_persists_exact_sha_before_refresh" not in release_tests
+    assert "test_refresh_recovers_despite_fresh_snapshot" in task_tests
