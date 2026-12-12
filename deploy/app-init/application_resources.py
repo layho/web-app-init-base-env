@@ -16,6 +16,7 @@ import tempfile
 SCHEMA = 1
 MANIFEST = ".app-init-resources.json"
 REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
+DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z")
 RESOURCE_KINDS = {"launchd", "port", "cloudflare_dns", "cloudflare_ingress",
                   "agent_application", "agent_source", "scheduler_registration",
                   "path", "credential", "forge_label"}
@@ -103,6 +104,8 @@ def build_manifest(root, meta, *, provider, preview_meta=None, cloudflare=None, 
         raise ResourceError("invalid application repository identity")
     if not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,160}", label):
         raise ResourceError("invalid application service identity")
+    if provider not in {"github", "gitea"}:
+        raise ResourceError("invalid application forge provider")
     rows = []
 
     def add(kind, identity, *, disposition="remove", state="planned"):
@@ -294,13 +297,17 @@ def load_manifest(root, *, expected_repository=None):
         raise ResourceError("application resource label identity is invalid")
     main = identity.get("main")
     if (not isinstance(main, dict) or type(main.get("port")) is not int
-            or not 1024 <= main["port"] <= 65535 or not isinstance(main.get("domain"), str)):
+            or not 1024 <= main["port"] <= 65535 or not isinstance(main.get("domain"), str)
+            or not DOMAIN.fullmatch(main["domain"])):
         raise ResourceError("application Main identity is invalid")
     preview = identity.get("preview")
     if preview is not None and (not isinstance(preview, dict) or type(preview.get("port")) is not int
                                 or not 1024 <= preview["port"] <= 65535
-                                or not isinstance(preview.get("domain"), str)):
+                                or not isinstance(preview.get("domain"), str)
+                                or not DOMAIN.fullmatch(preview["domain"])):
         raise ResourceError("application Preview identity is invalid")
+    if data.get("provider") not in {"github", "gitea"}:
+        raise ResourceError("application forge provider is invalid")
     cf = identity.get("cloudflare")
     if not isinstance(cf, dict) or set(cf) != {"account_id", "zone_id", "tunnel_id"}:
         raise ResourceError("Cloudflare resource identity is invalid")

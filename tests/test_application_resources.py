@@ -156,6 +156,16 @@ class ApplicationResourceManifestTests(unittest.TestCase):
         with self.assertRaisesRegex(resources.ResourceError, "incomplete"):
             resources.load_manifest(self.root)
 
+    def test_manifest_rejects_invalid_provider(self):
+        resources.create_manifest(self.root, self.meta, provider="gitea")
+        path = resources.manifest_path(self.root)
+        payload = json.loads(path.read_text())
+        payload["provider"] = "unknown"
+        path.write_text(json.dumps(payload))
+        path.chmod(0o600)
+        with self.assertRaisesRegex(resources.ResourceError, "provider is invalid"):
+            resources.load_manifest(self.root)
+
     def test_revised_port_candidate_is_journaled_before_reservation(self):
         resources.create_manifest(
             self.root, self.meta, provider="gitea", preview_meta=self.preview,

@@ -70,7 +70,7 @@ RESERVED_SHA256 = {
     # Includes #512 query paths, #513 app-scoped initialization/password-file recovery, and the copied issue poll.
     # #227 makes generated project-info tests compatible with existing application guides.
     "deploy/app-init/app_init.py": "07995ddbaee87ee61588313a3efa0af22da0f8213af40c0ad00a8bf016e6f7dd",
-    "deploy/app-init/application_resources.py": "459b3332e3d862ae647e1fe1474817888ae9ac20016815768cb481c736fa1169",
+    "deploy/app-init/application_resources.py": "8b3e5e5717df36a8d522aad92a3b7b4b96271fbe5b16c25f715d33aa8c16a911",
     "deploy/app-init/upgrade_plan.py": "1a971d19740aceaf453f9a3ddcef0e4f69b7e772edb3e013430d885b2cdf1bfa",
     "deploy/app-init/upgrade_pr.py": "9df289af18d7acd2b174a0a8b5eda8e70ed01241c3cc7eb55e77a1dbb77c215c",
     "deploy/app-init/upgrade_scheduler.py": "ffe9cf1c9f4de12276ece77d82e2f973eee6181ab48a73895e0b959c879359e6",
