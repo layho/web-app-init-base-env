@@ -29,6 +29,42 @@ def test_cloudflare_first_run_prompts_once_and_saves_private_config(tmp_path, mo
         app_init.load_cloudflare_config(path)
 
 
+def test_existing_admin_credentials_reads_private_file_without_echo(tmp_path, monkeypatch):
+    credential = tmp_path / "admin.credential"
+    credential.write_text("private-password-value\n", encoding="ascii")
+    credential.chmod(0o600)
+    monkeypatch.setenv("APP_INIT_USERNAME", "issue513admin")
+    monkeypatch.setenv("APP_INIT_PASSWORD_FILE", str(credential))
+    monkeypatch.setattr("builtins.input", lambda _prompt: pytest.fail("unexpected username prompt"))
+    monkeypatch.setattr(app_init, "getpass", lambda _prompt: pytest.fail("unexpected password prompt"))
+
+    assert app_init.existing_admin_credentials() == ("issue513admin", "private-password-value")
+
+
+def test_existing_admin_credentials_rejects_unsafe_file(tmp_path, monkeypatch):
+    credential = tmp_path / "admin.credential"
+    credential.write_text("private-password-value\n", encoding="ascii")
+    credential.chmod(0o640)
+    monkeypatch.setenv("APP_INIT_USERNAME", "issue513admin")
+    monkeypatch.setenv("APP_INIT_PASSWORD_FILE", str(credential))
+
+    with pytest.raises(RuntimeError, match="私有普通文件"):
+        app_init.existing_admin_credentials()
+
+
+def test_existing_admin_credentials_rejects_symlink(tmp_path, monkeypatch):
+    credential = tmp_path / "admin.credential"
+    credential.write_text("private-password-value\n", encoding="ascii")
+    credential.chmod(0o600)
+    link = tmp_path / "credential-link"
+    link.symlink_to(credential)
+    monkeypatch.setenv("APP_INIT_USERNAME", "issue513admin")
+    monkeypatch.setenv("APP_INIT_PASSWORD_FILE", str(link))
+
+    with pytest.raises(RuntimeError, match="私有普通文件"):
+        app_init.existing_admin_credentials()
+
+
 def test_cloudflare_first_run_does_not_save_invalid_config(tmp_path, monkeypatch):
     monkeypatch.setattr("builtins.input", lambda prompt: "invalid")
     monkeypatch.setattr(app_init, "getpass", lambda prompt: "sample_token")
@@ -211,10 +247,8 @@ def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch)
     assert (repo / "tests/test_module_sdk.py").is_file()
     assert (repo / "tests/test_hostops_tasks.py").is_file()
     generated_test = (repo / "tests/test_auth.py").read_text(encoding="utf-8")
-    assert 'assert guide["scope"] == "application"' in generated_test
-    assert 'assert len(guide["sections"]) == 5' in generated_test
-    assert 'assert {"start", "feedback", "foundation", "restore", "api-sync"}' in generated_test
-    assert 'assert "app_development_loop" not in ' in generated_test
+    assert 'expected = json.loads(info_file.read_text(encoding="utf-8"))' in generated_test
+    assert 'design_keys & data.keys()' in generated_test
     assert 'assert guide["scope"] == "foundation"' not in generated_test
     assert (repo / "app/upgrade_status.py").is_file()
     assert (repo / "tests/test_upgrade_status.py").is_file()

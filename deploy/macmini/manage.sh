@@ -43,7 +43,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 cd "$ROOT"
 LABEL_PREFIX="com.example.webapp"
 PORT=18080
-TRACK_BRANCH=main
+TRACK_BRANCH="${TRACK_BRANCH:-main}"
 EXPECTED_ORIGIN="https://app.example.com"
 check_private_env() {
   local file="$1" mode

@@ -286,23 +286,23 @@ def copy_foundation(source, target, repository, title, domain, port, label):
                 r"\ndef test_upgrade_source_url_is_provider_aware\(.*?(?=\ndef |\Z)",
                 "\n", content, flags=re.S)
         if name == "tests/test_auth.py":
-            # Base acceptance rules differ from generated applications. Never copy
-            # foundation-only release/workflow expectations into downstream tests.
-            substitutions = {
-                'assert guide["scope"] == "foundation"': 'assert guide["scope"] == "application"',
-                'assert len(guide["sections"]) >= 5': 'assert len(guide["sections"]) == 5',
-                'assert {"before", "initialize", "develop", "downstream", "rebuild"} <= {row["id"] for row in guide["sections"]}':
-                    'assert {"start", "feedback", "foundation", "restore", "api-sync"} == {row["id"] for row in guide["sections"]}',
-                'assert {"web-accept", "publish-main", "upgrade-scheduler", "app-test-deploy"} <= {row["id"] for row in data["development_loop"]}':
-                    'assert data["development_loop"] and all(row["id"] != "publish-main" for row in data["development_loop"])',
-                'assert any("8018" in step["detail"] for section in guide["sections"] for step in section["steps"])':
-                    'assert all(section["steps"] for section in guide["sections"])',
-                'assert "app_development_loop" in json.loads((Path(__file__).resolve().parents[1] / "app/project_info.json").read_text())':
-                    'assert "app_development_loop" not in json.loads((Path(__file__).resolve().parents[1] / "app/project_info.json").read_text())',
-            }
-            for old, new in substitutions.items():
-                need(content.count(old) == 1, f"应用测试模板发生变化，无法安全转换：{old}")
-                content = content.replace(old, new)
+            # Upgrades preserve each app's project_info.json. Check what the
+            # authenticated API serves against that file, including older guides.
+            pattern = (
+                r"(^def test_project_info_exposes_versioned_design_to_signed_in_users\(client\):\n"
+                r"(?:    [^\n]*\n|\n)*?    data = response\.json\(\)\n)"
+                r'(?:    [^\n]*\n)*?    assert all\(row\["acceptance"\] for row in data\["tasks"\]\)\n'
+            )
+            replacement = r'''\g<1>    info_file = Path(__file__).resolve().parents[1] / "app/project_info.json"
+    expected = json.loads(info_file.read_text(encoding="utf-8"))
+    design_keys = {"name", "summary", "architecture", "workflow", "tasks",
+                   "operating_guide", "development_loop"}
+    assert {key: data[key] for key in design_keys & data.keys()} == {
+        key: expected[key] for key in design_keys & expected.keys()
+    }
+'''
+            content, count = re.subn(pattern, replacement, content, flags=re.M)
+            need(count == 1, "无法安全转换项目说明接口测试")
         if name == "tests/test_release_acceptance.py":
             old = r"def test_accept_endpoint_persists_exact_sha_before_refresh\(.*?(?=\n(?:@pytest\.mark|def )|\Z)"
             replacement = '''def test_application_rejects_foundation_release_acceptance(github, monkeypatch):
@@ -609,6 +609,33 @@ def private_json(path):
     need(not path.is_symlink() and path.stat().st_uid == os.getuid()
          and not stat.S_IMODE(path.stat().st_mode) & 0o077, f"配置文件必须由当前用户持有且权限为 600：{path}")
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def existing_admin_credentials():
+    """Read credentials for an existing-install resume without exposing secrets."""
+    username = os.getenv("APP_INIT_USERNAME", "").strip()
+    if not username:
+        username = input("已有管理员用户名：").strip()
+    need(0 < len(username) <= 128, "已有管理员用户名不能为空")
+
+    credential_file = os.getenv("APP_INIT_PASSWORD_FILE", "").strip()
+    if credential_file:
+        path = Path(credential_file).expanduser()
+        try:
+            info = path.lstat()
+        except OSError:
+            raise RuntimeError("管理员凭据文件不可用") from None
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+             and info.st_nlink == 1 and not stat.S_IMODE(info.st_mode) & 0o077
+             and info.st_size <= 512, "管理员凭据文件必须是当前用户持有的私有普通文件")
+        try:
+            password = path.read_text(encoding="ascii").rstrip("\r\n")
+        except (OSError, UnicodeError):
+            raise RuntimeError("管理员凭据文件不可读取") from None
+    else:
+        password = getpass("已有管理员密码（隐藏输入）：")
+    need(12 <= len(password) <= 256, "已有管理员密码长度无效")
+    return username, password
 
 
 def load_cloudflare_config(path):
@@ -1699,8 +1726,7 @@ def main():
             if input("已有构建，仅补验公网登录和反馈？[Y/n]：").strip().lower() in ("", "y", "yes"):
                 meta = json.loads((root / ".app-init.json").read_text())
                 need(meta["repository"] == repo_name and meta["domain"] == domain, "输入与现有应用不一致")
-                username = input("已有管理员用户名：").strip()
-                password = getpass("已有管理员密码（隐藏输入）：")
+                username, password = existing_admin_credentials()
                 with initialization_lock(application_lock_path(apps, repo_name)):
                     token = configured_gitea_token() if gitea else ""
                     if gitea:

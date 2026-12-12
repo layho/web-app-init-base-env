@@ -390,6 +390,39 @@ def _with_title(source, title):
     )
 
 
+def _file_compare_auth():
+    return (
+        "def test_project_info_exposes_versioned_design_to_signed_in_users(client):\n"
+        "    data = response.json()\n"
+        "    info_file = Path(__file__).resolve().parents[1] / \"app/project_info.json\"\n"
+        "    expected = json.loads(info_file.read_text(encoding=\"utf-8\"))\n"
+        "    design_keys = {\"name\", \"summary\", \"architecture\", \"workflow\", \"tasks\",\n"
+        "                   \"operating_guide\", \"development_loop\"}\n"
+        "    assert {key: data[key] for key in design_keys & data.keys()} == {\n"
+        "        key: expected[key] for key in design_keys & expected.keys()\n"
+        "    }\n"
+    )
+
+
+def test_file_compared_guide_test_stages_a_matching_app_and_keeps_a_custom_one(tmp_path):
+    source = _file_compare_auth().encode()
+    assert u.auth_test_accepts_guide(source, _project(NEW_IDS)) is True
+    assert u.auth_test_accepts_guide(source, _project(OLD_IDS)) is True
+    old, new = _project(OLD_IDS), _project(NEW_IDS)
+    old_dir, new_dir = _guide_dirs(tmp_path, old, new)
+    current_test = _auth_source(OLD_IDS).encode()
+    with patch.object(u, "blob", side_effect=_blob_map({
+            "app/project_info.json": old, "tests/test_auth.py": current_test})):
+        staged = u.foundation_guide("app", A, old_dir, new_dir,
+                                    (_replace_test(current_test, source),))
+    assert json.loads(staged)["operating_guide"]["sections"][-1]["id"] == "api-sync"
+    custom = _project(("start", "billing"))
+    with patch.object(u, "blob", side_effect=_blob_map({
+            "app/project_info.json": custom, "tests/test_auth.py": current_test})):
+        assert u.foundation_guide("app", A, old_dir, new_dir,
+                                  (_replace_test(current_test, source),)) is None
+
+
 def test_title_that_is_the_project_info_path_is_not_a_guide_contract():
     source = _with_title(_auth_source(NEW_IDS), "app/project_info.json").encode()
     assert u.auth_test_accepts_guide(source, _project(NEW_IDS)) is True
