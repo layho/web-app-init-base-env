@@ -303,6 +303,84 @@ def test_cloudflare_mapping_preserves_routes_and_rejects_conflicts(monkeypatch, 
     assert [method for method, _, _ in calls] == ["GET", "GET"]
 
 
+def test_cloudflare_read_retries_transient_transport_failure(monkeypatch):
+    from urllib.error import URLError
+
+    calls = []
+    sleeps = []
+
+    def request(method, url, *, token, data=None):
+        calls.append((method, url, token, data))
+        if len(calls) == 1:
+            raise URLError(TimeoutError("TLS handshake timed out"))
+        return {"success": True, "result": {"ok": True}}, {}
+
+    monkeypatch.setattr(app_init, "request", request)
+    monkeypatch.setattr(app_init.time, "sleep", sleeps.append)
+
+    result = app_init.cloudflare({"api_token": "secret-test-token"}, "GET", "/zones")
+
+    assert result == {"ok": True}
+    assert len(calls) == 2
+    assert sleeps == [0.5]
+
+
+def test_cloudflare_read_retries_are_bounded_and_sanitized(monkeypatch):
+    from urllib.error import URLError
+
+    calls = []
+    sleeps = []
+
+    def request(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise URLError(TimeoutError("private TLS detail"))
+
+    monkeypatch.setattr(app_init, "request", request)
+    monkeypatch.setattr(app_init.time, "sleep", sleeps.append)
+
+    with pytest.raises(RuntimeError, match="Cloudflare GET transport failed after 3 attempt") as caught:
+        app_init.cloudflare({"api_token": "secret-test-token"}, "GET", "/zones")
+
+    assert len(calls) == 3
+    assert sleeps == [0.5, 1.0]
+    assert "secret-test-token" not in str(caught.value)
+    assert "private TLS detail" not in str(caught.value)
+
+
+def test_cloudflare_http_auth_failure_does_not_retry(monkeypatch):
+    calls = []
+
+    def request(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise RuntimeError("GET https://api.cloudflare.com/client/v4/zones 返回 HTTP 401")
+
+    monkeypatch.setattr(app_init, "request", request)
+    monkeypatch.setattr(app_init.time, "sleep", lambda _: pytest.fail("HTTP errors must not retry"))
+
+    with pytest.raises(RuntimeError, match="HTTP 401") as caught:
+        app_init.cloudflare({"api_token": "secret-test-token"}, "GET", "/zones")
+    assert len(calls) == 1
+    assert "secret-test-token" not in str(caught.value)
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "DELETE"])
+def test_cloudflare_mutations_do_not_retry_ambiguous_transport_failure(monkeypatch, method):
+    from urllib.error import URLError
+
+    calls = []
+
+    def request(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise URLError(TimeoutError("TLS handshake timed out"))
+
+    monkeypatch.setattr(app_init, "request", request)
+    monkeypatch.setattr(app_init.time, "sleep", lambda _: pytest.fail("mutation must not retry"))
+
+    with pytest.raises(RuntimeError, match="Cloudflare .* transport failed after 1 attempt"):
+        app_init.cloudflare({"api_token": "secret-test-token"}, method, "/zones", data={})
+    assert len(calls) == 1
+
+
 def test_db_job_repairs_only_known_legacy_plist(tmp_path, monkeypatch):
     import plistlib
 
