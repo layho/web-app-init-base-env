@@ -71,7 +71,7 @@ RESERVED_SHA256 = {
     # #227 makes generated project-info tests compatible with existing application guides.
     "deploy/app-init/app_init.py": "997c97840e985ac04491d8548529bd9ef3a39338a04adcee950acfe343812837",
     "deploy/app-init/upgrade_plan.py": "1a971d19740aceaf453f9a3ddcef0e4f69b7e772edb3e013430d885b2cdf1bfa",
-    "deploy/app-init/upgrade_pr.py": "9df289af18d7acd2b174a0a8b5eda8e70ed01241c3cc7eb55e77a1dbb77c215c",
+    "deploy/app-init/upgrade_pr.py": "adbf364c5b00f37dcf86305d018ed2b12bc8979e59694155e58a9c52061e01b2",
     "deploy/app-init/upgrade_scheduler.py": "ffe9cf1c9f4de12276ece77d82e2f973eee6181ab48a73895e0b959c879359e6",
     "deploy/app-init/upgrade_auto_merge.py": "e10f26d1edd9372d9cf09a5df2fe247bda2c5676d515b09e4b568d3e79a80ad4",
     "deploy/app-init/upgrade_runtime_auto.py": "c216b1e6509c3b137f7f55e5b62fd008dda1b08838ae8c8c8565aef0860ec2f7",

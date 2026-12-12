@@ -801,6 +801,45 @@ class GiteaRecoveryTests(unittest.TestCase):
         with patch.object(upgrade, "foundation_api", side_effect=ValueError("hidden")):
             self.assertFalse(upgrade.preview_tip_authorized(LATEST))
 
+    def test_preview_tip_accepts_a_receipt_that_names_its_merge_and_tree(self):
+        parent = "1" * 40
+        other = "2" * 40
+        tip = {"sha": LATEST, "commit": {"tree": {"sha": TREE}}, "parents": [{"sha": parent}]}
+        parent_commit = {"sha": parent, "commit": {"tree": {"sha": other}}, "parents": []}
+
+        def allowed(description, tip_rows=None, parent_rows=None):
+            def pages(path):
+                bare = path.split("?", 1)[0]
+                if "page=" in path and not path.endswith("page=1"):
+                    return []
+                if bare.endswith("/commits/" + parent + "/statuses"):
+                    if parent_rows is not None:
+                        return parent_rows
+                    return [{"id": 4, "context": upgrade._EXACT_CONTEXT, "status": "success",
+                             "description": description}]
+                if bare.endswith("/commits/" + LATEST + "/statuses"):
+                    return [] if tip_rows is None else tip_rows
+                raise AssertionError(path)
+
+            with patch.object(upgrade, "foundation_api", side_effect=pages), \
+                 patch.object(upgrade, "foundation_commit",
+                              side_effect=lambda sha: tip if sha == LATEST else parent_commit):
+                return upgrade.preview_tip_authorized(LATEST)
+
+        named = "run=554 job=exact-candidate head=%s base=%s merge=%s tree=%s" % (parent, APP, LATEST, TREE)
+        self.assertTrue(allowed(named))
+        self.assertFalse(allowed("head=%s base=%s merge=%s tree=%s" % (parent, APP, HEAD, TREE)))
+        self.assertFalse(allowed("head=%s base=%s merge=%s tree=%s" % (parent, APP, LATEST, other)))
+        self.assertFalse(allowed("head=%s base=%s merge=%s tree=%s" % (HEAD, APP, LATEST, TREE)))
+        failed = [{"id": 9, "context": upgrade._EXACT_CONTEXT, "status": "failure",
+                   "description": "head=%s base=%s merge=%s tree=%s" % (LATEST, APP, LATEST, TREE)}]
+        self.assertFalse(allowed(named, failed))
+        newest_failure = [{"id": 8, "context": upgrade._EXACT_CONTEXT, "status": "failure",
+                           "description": "head=%s base=%s merge=%s tree=%s" % (parent, APP, HEAD, other)},
+                          {"id": 3, "context": upgrade._EXACT_CONTEXT, "status": "success",
+                           "description": named}]
+        self.assertFalse(allowed(named, parent_rows=newest_failure))
+
     def test_unbuilt_publish_status_keeps_a_real_result(self):
         parent = "1" * 40
         tip = {"sha": LATEST, "commit": {"tree": {"sha": TREE}}, "parents": [{"sha": parent}]}
