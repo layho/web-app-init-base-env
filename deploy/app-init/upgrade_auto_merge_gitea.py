@@ -346,28 +346,59 @@ def promote(repo, row, app_sha, target_sha):
         return False
     if not _receipt(repo, head, app_sha):
         return False
-    # A conflict blocks the merge. It does not by itself authorize closing the PR.
+    # Gitea reports a scheduler draft as not mergeable before it looks for
+    # conflicts. Mark that draft ready, then read the flag again. A PR that is
+    # already ready and still not mergeable is a real conflict: leave it open.
+    title = pr.get("title") if isinstance(pr.get("title"), str) else ""
+    wip = re.match(r"(?i)^wip\s*[:：]", title) is not None
+    if pr.get("draft") is True or wip:
+        payload = {}
+        if wip:
+            stripped = re.sub(r"(?i)^wip\s*[:：]\s*", "", title).strip()
+            if not stripped:
+                return deny("ready_title_invalid")
+            payload["title"] = stripped
+        if pr.get("draft") is True:
+            payload["draft"] = False
+        updated = api(repo, "/pulls/" + str(number), method="PATCH", payload=payload)
+        if not isinstance(updated, dict):
+            return deny("ready_not_confirmed")
+        pr = api(repo, "/pulls/" + str(number))
+        if (not isinstance(pr, dict)
+                or ("title" in payload and pr.get("title") != payload["title"])
+                or (payload.get("draft") is False and pr.get("draft") is not False)):
+            return deny("ready_not_confirmed")
     if pr.get("mergeable") is not True:
         return deny("merge_not_ready")
+    if pr.get("head", {}).get("sha") != head or pr.get("base", {}).get("sha") != app_sha:
+        return deny("ready_ref_changed")
     # Re-read immediately before the write; the receipt and head must still bind.
     fresh = api(repo, "/pulls/" + str(number))
-    if (fresh.get("head", {}).get("sha") != head or fresh.get("base", {}).get("sha") != app_sha
+    if (not isinstance(fresh, dict)
+            or fresh.get("head", {}).get("sha") != head or fresh.get("base", {}).get("sha") != app_sha
             or fresh.get("mergeable") is not True):
         return deny("preflight_changed")
-    title = fresh.get("title") or ""
-    if re.match(r"(?i)^wip\s*[:：]", title):
-        stripped = re.sub(r"(?i)^wip\s*[:：]\s*", "", title).strip()
-        if not stripped:
-            return deny("ready_title_invalid")
-        updated = api(repo, "/pulls/" + str(number), method="PATCH", payload={"title": stripped})
-        if updated.get("title") != stripped:
-            return deny("ready_not_confirmed")
-        fresh = api(repo, "/pulls/" + str(number))
-    if fresh.get("head", {}).get("sha") != head or fresh.get("base", {}).get("sha") != app_sha:
-        return deny("ready_ref_changed")
     merged = api(repo, "/pulls/" + str(number) + "/merge", method="POST",
                  payload={"Do": "merge", "head_commit_id": head, "delete_branch_after_merge": False})
-    if merged.get("merged") is True:
+    if _merge_landed(repo, number, head, merged):
         deny("merged")
         return True
     return deny("merge_not_completed")
+
+
+def _merge_landed(repo, number, head, merged):
+    """Accept an explicit merged flag, or confirm Gitea's empty 200 once.
+
+    api() turns a successful empty body into {}. Read the pull one time and do
+    not POST merge again. A later base SHA is the merge commit, so only the
+    authorized head is checked.
+    """
+    if isinstance(merged, dict) and merged.get("merged") is True:
+        return True
+    if merged != {}:
+        return False
+    confirmed = api(repo, "/pulls/" + str(number))
+    if not isinstance(confirmed, dict):
+        return False
+    return (confirmed.get("merged") is True and confirmed.get("state") == "closed"
+            and (confirmed.get("head") or {}).get("sha") == head)

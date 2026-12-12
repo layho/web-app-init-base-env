@@ -556,6 +556,7 @@ class GiteaRecoveryTests(unittest.TestCase):
 
     def test_promote_merges_only_a_tested_mergeable_ancestor(self):
         receipt = "head=%s base=%s merge=%s tree=%s" % (HEAD, APP, "f" * 40, TREE)
+        ready = {"done": False}
         def endpoint(repo, path, method="GET", payload=None):
             self.calls.append((method, path, payload))
             bare = path.split("?", 1)[0]
@@ -568,7 +569,9 @@ class GiteaRecoveryTests(unittest.TestCase):
                 return {"merged": True}
             if method == "PATCH":
                 self.assertNotIn("WIP", payload["title"])
-                return {"title": payload["title"]}
+                self.assertIs(payload.get("draft"), False)
+                ready["done"] = True
+                return {"title": payload["title"], "draft": False}
             if path == "/compare/" + LATEST + "..." + OLD:
                 return {"total_commits": 0, "merge_base_commit": {"sha": OLD}}
             if path.endswith("/branches/main"):
@@ -582,6 +585,8 @@ class GiteaRecoveryTests(unittest.TestCase):
             if bare.endswith("/statuses"):
                 return [{"context": gitea.CONTEXT, "status": "success", "description": receipt}]
             if path.endswith("/pulls/25"):
+                if ready["done"]:
+                    return pull(draft=False, title="chore: upgrade foundation", mergeable=True)
                 return pull()
             raise AssertionError(path)
         with patch.object(gitea.upgrade, "is_gitea", return_value=True), \
@@ -600,7 +605,7 @@ class GiteaRecoveryTests(unittest.TestCase):
             self.assertEqual(gitea.last_reason, "foundation_target_unverified")
         conflict = self.api((
             ("/compare/" + LATEST + "..." + OLD, {"total_commits": 0, "merge_base_commit": {"sha": OLD}}),
-            ("/pulls/25", pull(mergeable=False)),
+            ("/pulls/25", pull(draft=False, title="chore: upgrade foundation", mergeable=False)),
             ("/branches/main", {"commit": {"id": APP}}),
             ("/git/commits/" + HEAD, {"parents": [{"sha": APP}]}),
             ("/files", [{"filename": ".app-init.json", "status": "changed"},
@@ -615,6 +620,113 @@ class GiteaRecoveryTests(unittest.TestCase):
         self.assertEqual(gitea.last_reason, "merge_not_ready")
         self.assertFalse(any(call[0] == "POST" and call[1].endswith("/merge") for call in self.calls))
         self.assertFalse(any(call[0] == "PATCH" for call in self.calls))
+
+    def _promote_endpoint(self, receipt, pulls, *, merge_result=None, confirm=None):
+        if merge_result is None:
+            merge_result = {"merged": True}
+        posted = {"done": False}
+
+        def endpoint(repo, path, method="GET", payload=None):
+            self.calls.append((method, path, payload))
+            bare = path.split("?", 1)[0]
+            if ("/statuses" in bare or bare.endswith("/files")) and not path.endswith("page=1"):
+                return []
+            if path.endswith("/merge"):
+                posted["done"] = True
+                return merge_result
+            if method == "PATCH":
+                self.assertIs(payload.get("draft"), False)
+                self.assertNotIn("WIP", payload.get("title") or "")
+                pulls["ready"] = True
+                return {"title": payload["title"], "draft": False}
+            if path == "/compare/" + LATEST + "..." + OLD:
+                return {"total_commits": 0, "merge_base_commit": {"sha": OLD}}
+            if path.endswith("/branches/main"):
+                return {"commit": {"id": APP}}
+            if path.endswith("/git/commits/" + HEAD):
+                return {"parents": [{"sha": APP}]}
+            if bare.endswith("/files"):
+                return [{"filename": ".app-init.json", "status": "changed"},
+                        {"filename": "app/main.py", "status": "changed"},
+                        {"filename": "app/project_info.json", "status": "added"}]
+            if bare.endswith("/statuses"):
+                return [{"context": gitea.CONTEXT, "status": "success", "description": receipt}]
+            if path.endswith("/pulls/25"):
+                if posted["done"] and confirm is not None:
+                    return confirm
+                if pulls["ready"]:
+                    return pulls["after"]
+                return pull(mergeable=False)
+            raise AssertionError(path)
+        return endpoint
+
+    def test_promote_marks_a_clean_gitea_draft_ready_before_trusting_mergeable(self):
+        receipt = "head=%s base=%s merge=%s tree=%s" % (HEAD, APP, "f" * 40, TREE)
+        pulls = {"ready": False, "after": pull(draft=False, title="chore: upgrade foundation", mergeable=True)}
+        with patch.object(gitea.upgrade, "is_gitea", return_value=True), \
+             patch.object(gitea.upgrade, "remote_ref", return_value=LATEST), \
+             patch.object(gitea, "api", side_effect=self._promote_endpoint(receipt, pulls)):
+            self.assertTrue(gitea.promote(REPO, {"number": 25}, APP, OLD))
+        self.assertEqual(gitea.last_reason, "merged")
+        self.assertTrue(any(call[0] == "PATCH" and call[2].get("draft") is False for call in self.calls))
+
+    def test_promote_does_not_merge_when_the_draft_stays_conflicted_after_ready(self):
+        receipt = "head=%s base=%s merge=%s tree=%s" % (HEAD, APP, "f" * 40, TREE)
+        pulls = {"ready": False, "after": pull(draft=False, title="chore: upgrade foundation", mergeable=False)}
+        with patch.object(gitea.upgrade, "is_gitea", return_value=True), \
+             patch.object(gitea.upgrade, "remote_ref", return_value=LATEST), \
+             patch.object(gitea, "api", side_effect=self._promote_endpoint(receipt, pulls)):
+            self.assertFalse(gitea.promote(REPO, {"number": 25}, APP, OLD))
+        self.assertEqual(gitea.last_reason, "merge_not_ready")
+        self.assertTrue(any(call[0] == "PATCH" for call in self.calls))
+        self.assertFalse(any(call[0] == "POST" and str(call[1]).endswith("/merge") for call in self.calls))
+
+    def _ready_pull(self, **fields):
+        row = pull(draft=False, title="chore: upgrade foundation", mergeable=True)
+        row.update(fields)
+        return row
+
+    def _promote_once(self, merge_result, confirm):
+        receipt = "head=%s base=%s merge=%s tree=%s" % (HEAD, APP, "f" * 40, TREE)
+        pulls = {"ready": False, "after": self._ready_pull()}
+        self.calls.clear()
+        with patch.object(gitea.upgrade, "is_gitea", return_value=True), \
+             patch.object(gitea.upgrade, "remote_ref", return_value=LATEST), \
+             patch.object(gitea, "api", side_effect=self._promote_endpoint(
+                 receipt, pulls, merge_result=merge_result, confirm=confirm)):
+            return gitea.promote(REPO, {"number": 25}, APP, OLD)
+
+    def test_promote_confirms_an_empty_gitea_merge_body_by_rereading_the_pull(self):
+        closed = self._ready_pull(state="closed", merged=True)
+        self.assertTrue(self._promote_once({}, closed))
+        self.assertEqual(gitea.last_reason, "merged")
+        merges = [call for call in self.calls if call[0] == "POST" and str(call[1]).endswith("/merge")]
+        self.assertEqual(merges, [("POST", "/pulls/25/merge",
+                                   {"Do": "merge", "head_commit_id": HEAD,
+                                    "delete_branch_after_merge": False})])
+
+    def test_promote_does_not_book_an_unconfirmed_or_mismatched_merge(self):
+        still_open = self._ready_pull()
+        self.assertFalse(self._promote_once({}, still_open))
+        self.assertEqual(gitea.last_reason, "merge_not_completed")
+        self.assertEqual(sum(call[0] == "POST" and str(call[1]).endswith("/merge") for call in self.calls), 1)
+
+        wrong = self._ready_pull(state="closed", merged=True)
+        wrong["head"] = dict(wrong["head"], sha="f" * 40)
+        self.assertFalse(self._promote_once({}, wrong))
+        self.assertEqual(gitea.last_reason, "merge_not_completed")
+
+        self.assertFalse(self._promote_once({}, self._ready_pull(state="open", merged=True)))
+        self.assertEqual(gitea.last_reason, "merge_not_completed")
+        self.assertFalse(self._promote_once({}, self._ready_pull(state="closed", merged=False)))
+        self.assertEqual(gitea.last_reason, "merge_not_completed")
+
+        # A non-empty refusal must not be reread into a success.
+        booked = self._ready_pull(state="closed", merged=True)
+        self.assertFalse(self._promote_once({"merged": False}, booked))
+        self.assertEqual(gitea.last_reason, "merge_not_completed")
+        self.assertEqual(self.calls[-1][0], "POST")
+        self.assertTrue(str(self.calls[-1][1]).endswith("/merge"))
 
     def test_new_app_grant_cannot_revoke_the_hunter_seed(self):
         with tempfile.TemporaryDirectory() as folder:
