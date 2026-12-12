@@ -16,8 +16,10 @@ SHA = re.compile(r"[0-9a-f]{40}\Z")
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
 STATES = {"current", "blocked", "closed_pr", "waiting_adoption", "no_main", "upgrade_pending",
           "draft_created", "error", "upgrade_merged", "upgrade_waiting_verification",
-          "upgrade_review_required", "upgrade_replaced", "upgrade_admitted"}
-ACTIONS = {"plan_latest_on_next_tick", "wait_for_exact_candidate", "review", "retry", "none"}
+          "upgrade_review_required", "upgrade_replaced", "upgrade_admitted", "upgrade_repair_linked"}
+ACTIONS = {"plan_latest_on_next_tick", "wait_for_exact_candidate", "wait_for_repair", "review", "retry", "none"}
+MODULE = re.compile(r"deploy(?:\.[A-Za-z_][A-Za-z0-9_]{0,40}){0,4}\Z")
+EXIT_CODE = re.compile(r"[1-9][0-9]{0,2}\Z")
 TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,79}\Z")
 MAX_AGE = 15 * 60
 
@@ -89,7 +91,8 @@ def snapshot(app_root):
               "checked_at": None, "stale": True, "pr_url": None,
               "target_sha": None, "app_sha": None, "review_count": None, "blocked_files": [],
               "reason": None, "next_action": None, "last_success_at": None,
-              "pending_target_sha": None}
+              "pending_target_sha": None, "repair_owner": None, "repair_issue": None,
+              "failure_module": None, "repair_exit": None}
     try:
         meta = json.loads((app_root / ".app-init.json").read_text(encoding="utf-8"))
         repo = meta["repository"]
@@ -126,11 +129,19 @@ def snapshot(app_root):
                or safe_sha(status.get("promoted_target_sha")))
     success = status.get("last_success_at")
     success_text = success if isinstance(success, str) and len(success) <= 40 else None
+    owner = status.get("repair_owner")
+    issue = status.get("repair_issue")
+    module = status.get("failure_module")
+    exit_code = status.get("repair_exit")
     result.update(state=status["state"], checked_at=checked, stale=stale,
                   pr_url=raw_url, target_sha=safe_sha(status.get("target_sha")),
                   app_sha=safe_sha(status.get("app_sha")), blocked_files=files if status["state"] == "blocked" else [],
                   review_count=review if type(review) is int and 0 <= review <= 1000 else None,
                   reason=safe_token(status.get("promotion_reason")) or safe_token(status.get("reason")),
                   next_action=status.get("next_action") if status.get("next_action") in ACTIONS else None,
-                  last_success_at=success_text, pending_target_sha=pending)
+                  last_success_at=success_text, pending_target_sha=pending,
+                  repair_owner=owner if owner in {"foundation", "application", "unknown"} else None,
+                  repair_issue=issue if type(issue) is int and 0 < issue <= 1_000_000_000 else None,
+                  failure_module=module if isinstance(module, str) and MODULE.fullmatch(module) else None,
+                  repair_exit=exit_code if isinstance(exit_code, str) and EXIT_CODE.fullmatch(exit_code) else None)
     return result

@@ -104,12 +104,17 @@ def test_duplicate_acceptance_submit_keeps_durable_success_when_forge_is_tempora
                       "authorization_recorded": True}
 
 
-def test_accept_endpoint_persists_exact_sha_before_refresh(github, monkeypatch):
+def test_accept_endpoint_persists_exact_sha_before_refresh(github, monkeypatch, tmp_path):
     from types import SimpleNamespace
     from fastapi import Response
     from app import main
     from scripts import sync_development_tasks
 
+    # Generated applications keep protected 0.1.0 notes with no acceptance flag.
+    # The endpoint must see a notes file that actually requires acceptance.
+    notes = tmp_path / "release_notes.json"
+    notes.write_text(json.dumps([{"version": main.app.version, "acceptance_required": True}]), encoding="utf-8")
+    monkeypatch.setattr(main, "RELEASE_NOTES", notes)
     monkeypatch.setattr(main.auth, "authorize_session", lambda *_args: None)
     monkeypatch.setattr(main.operations, "recent_operations", lambda *_args, **_kwargs: [
         {"code": "update_ok", "sha": RUNNING}])
@@ -127,6 +132,25 @@ def test_accept_endpoint_persists_exact_sha_before_refresh(github, monkeypatch):
     assert acceptance.load_receipt(RUNNING)["decision"] == "accepted"
     assert acceptance.local_submission(RUNNING)["authorization_recorded"] is True
     assert len(github[2]) == 1
+
+
+def test_accept_endpoint_rejects_matching_version_without_acceptance(github, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from fastapi import HTTPException, Response
+    from app import main
+
+    notes = tmp_path / "release_notes.json"
+    notes.write_text(json.dumps([{"version": main.app.version, "title": "应用初始化"}]), encoding="utf-8")
+    monkeypatch.setattr(main, "RELEASE_NOTES", notes)
+    monkeypatch.setattr(main.auth, "authorize_session", lambda *_args: None)
+    request = SimpleNamespace(headers={"origin": "https://base.layho.com"})
+    with pytest.raises(HTTPException) as error:
+        main.accept_release(
+            main.ReleaseAcceptanceIn(sha=RUNNING, version=main.app.version),
+            request, Response(), None)
+    assert error.value.status_code == 409
+    assert error.value.detail == "当前版本不匹配或无需验收"
+    assert not github[2]
 
 
 @pytest.mark.parametrize(("creator", "reason"), [(None, "缺少创建者身份"), ({"login": "other"}, "创建者不可信")])

@@ -21,6 +21,7 @@ from tempfile import NamedTemporaryFile
 import upgrade_pr as upgrade
 import upgrade_auto_merge as auto_merge
 import upgrade_auto_merge_gitea as gitea_merge
+import upgrade_failure
 
 ROOT = Path.home() / ".local/share/macmini-foundation-upgrades"
 INTERVAL = 300
@@ -125,17 +126,23 @@ def safe_url(repo, value):
 
 
 _SUCCESS = {"current", "upgrade_merged", "merged"}
+_DROP_REPAIR = _SUCCESS | {"upgrade_replaced", "draft_created", "closed_pr", "waiting_adoption"}
+_REPAIR_FIELDS = (
+    "repair_owner", "repair_issue", "repair_repository", "candidate_head",
+    "repair_attempts", "failure_module", "repair_exit", "receipt_reason",
+)
 _NEXT = {
     "current": "none", "closed_pr": "none", "waiting_adoption": "none",
     "upgrade_merged": "plan_latest_on_next_tick", "merged": "plan_latest_on_next_tick",
     "upgrade_replaced": "plan_latest_on_next_tick",
     "upgrade_admitted": "wait_for_exact_candidate",
     "upgrade_waiting_verification": "wait_for_exact_candidate",
+    "upgrade_repair_linked": "wait_for_repair",
     "upgrade_pending": "wait_for_exact_candidate", "draft_created": "wait_for_exact_candidate",
     "error": "retry", "no_main": "retry",
     "upgrade_review_required": "review", "blocked": "review",
 }
-_ACTIONS = {"plan_latest_on_next_tick", "wait_for_exact_candidate", "review", "retry", "none"}
+_ACTIONS = {"plan_latest_on_next_tick", "wait_for_exact_candidate", "wait_for_repair", "review", "retry", "none"}
 _TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:\+\-\.Z]{8,32}\Z")
 
 
@@ -151,6 +158,14 @@ def record(repo, mode, target, app_sha, state, **extra):
             "app_sha": app_sha, "state": state,
             "checked_at": datetime.now(timezone.utc).isoformat()}
     item.update(extra)
+    # A same head keeps omitted repair fields. A different head does not.
+    passed_head = extra.get("candidate_head")
+    same_head = "candidate_head" not in extra or (
+        isinstance(passed_head, str) and passed_head == previous.get("candidate_head"))
+    if state not in _DROP_REPAIR and same_head:
+        for key in _REPAIR_FIELDS:
+            if key not in extra and key in previous:
+                item[key] = previous[key]
     if not isinstance(item.get("reason"), str) or not item["reason"]:
         if state not in _SUCCESS | {"draft_created", "closed_pr", "waiting_adoption"}:
             item["reason"] = state
@@ -208,6 +223,56 @@ def approve(repo, target, path):
         targets[target] = sorted(paths)
     write_json(approvals_path(), data)
     return {"repository": repo, "target": target, "path": path}
+
+
+def _remote_failure(exc):
+    """Classify a git failure without retaining stderr or credentials."""
+    if not isinstance(exc, subprocess.CalledProcessError):
+        return None
+    err = exc.stderr.decode("utf-8", "replace").lower() if isinstance(exc.stderr, (bytes, bytearray)) else ""
+    if "authentication" in err or "permission denied" in err:
+        return "credential_rejected", "review"
+    if any(token in err for token in ("could not resolve", "connection refused", "connection timed out",
+                                      "network is unreachable", "operation timed out")):
+        return "network_unavailable", "retry"
+    if exc.returncode == 128 and "not found" in err:
+        return "repository_not_found", "review"
+    return None
+
+
+def _previous_status(repo):
+    try:
+        previous = read_json(status_path(repo), {})
+    except (OSError, ValueError):
+        return {}
+    return previous if isinstance(previous, dict) else {}
+
+
+def _repair_carry(repo, head):
+    """A later write for the same head must keep the repair cap and the linked issue."""
+    previous = _previous_status(repo)
+    same = isinstance(head, str) and previous.get("candidate_head") == head
+    if same or (head is None and isinstance(previous.get("candidate_head"), str)):
+        return {key: previous[key] for key in _REPAIR_FIELDS if key in previous}
+    if isinstance(head, str):
+        return {"candidate_head": head, "repair_attempts": 0}
+    return {}
+
+
+def _current_failure(repo, mode, target, app_sha, url, pending_target, number):
+    """A finished exact-candidate failure becomes one repair task, not a permanent wait."""
+    head = gitea_merge.candidate_head(repo, number)
+    decision = gitea_merge._status_decision(repo, head) if head else None
+    if decision != "terminal":
+        reason = "status_response_invalid" if decision is None else "exact_candidate_not_success"
+        action = "review" if decision is None else "wait_for_exact_candidate"
+        state = "upgrade_review_required" if action == "review" else "upgrade_waiting_verification"
+        return record(repo, mode, target, app_sha, state, pr_url=url,
+                      pending_target_sha=pending_target, reason=reason, next_action=action,
+                      **_repair_carry(repo, head))
+    outcome = upgrade_failure.reconcile(repo, number, head, app_sha, pending_target, _previous_status(repo))
+    state = outcome.pop("state")
+    return record(repo, mode, target, app_sha, state, pr_url=url, pending_target_sha=pending_target, **outcome)
 
 
 def tick_app(repo, entry, target, force=False):
@@ -269,13 +334,12 @@ def tick_app(repo, entry, target, force=False):
                         return record(repo, mode, target, app_sha, "upgrade_review_required",
                                       pr_url=url, pending_target_sha=pending_target,
                                       reason=waiting, next_action="review")
-                    action = ("wait_for_exact_candidate"
-                              if waiting in {"exact_candidate_not_success",
-                                             "exact_candidate_binding_mismatch"}
-                              else "review")
-                    return record(repo, mode, target, app_sha, "upgrade_waiting_verification",
+                    if waiting == "exact_candidate_not_success" and pending_target == target:
+                        return _current_failure(repo, mode, target, app_sha, url,
+                                                pending_target, row.get("number"))
+                    return record(repo, mode, target, app_sha, "upgrade_review_required",
                                   pr_url=url, pending_target_sha=pending_target,
-                                  reason=waiting, next_action=action)
+                                  reason=waiting, next_action="review")
                 if pending_target != target and gitea_merge.safe_replace(
                         repo, row, app_sha, target, "unknown_or_nonancestor_target"):
                     return record(repo, mode, target, app_sha, "upgrade_replaced",
@@ -368,7 +432,15 @@ def tick_app(repo, entry, target, force=False):
                       blocked_files=flagged if state == "blocked" else [],
                       legacy_base=entry.get("legacy_base"))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-        # Never log raw subprocess stderr or credentials; retry transient errors.
+        # Never log raw subprocess stderr or credentials. A missing repository
+        # is not retried forever and does not stop the other applications.
+        carried = _repair_carry(repo, None)
+        classified = _remote_failure(exc)
+        if classified is not None:
+            reason, action = classified
+            return record(repo, mode, target, locals().get("app_sha"), "error",
+                          reason=reason, next_action=action,
+                          pr_url=safe_url(repo, locals().get("url")), **carried)
         detail = None
         for module in (gitea_merge, auto_merge):
             candidate = getattr(module, "last_reason", None)
@@ -377,7 +449,7 @@ def tick_app(repo, entry, target, force=False):
                 break
         return record(repo, mode, target, locals().get("app_sha"), "error",
                       reason=type(exc).__name__, promotion_reason=detail, next_action="retry",
-                      pr_url=safe_url(repo, locals().get("url")))
+                      pr_url=safe_url(repo, locals().get("url")), **carried)
 
 
 _STAGE = {"name": "start"}

@@ -285,6 +285,7 @@ def issue_poll_status():
     from fastapi import HTTPException
 
     from . import agent_pool
+    from .issue_poll import schedule
     try:
         payload = agent_pool.call("application", "sources")
     except HTTPException:
@@ -298,15 +299,6 @@ def issue_poll_status():
         return None
     kind = "gitea" if any(row.get("kind") == "gitea" for row in tracked) else "github"
     stamps = [row.get("since") for row in tracked if isinstance(row.get("since"), str)]
-    try:
-        from deploy.agent_service.polling import schedule
-    except ModuleNotFoundError as error:
-        if error.name not in {"deploy.agent_service", "deploy.agent_service.polling"}:
-            raise
-        # Downstream apps ask the shared Agent Service for source state, but do
-        # not embed the base polling runtime. Missing display metadata must not
-        # fail an otherwise successful task projection or refresh.
-        return None
     return schedule(kind, max(stamps) if stamps else None)
 
 

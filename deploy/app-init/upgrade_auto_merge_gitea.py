@@ -221,6 +221,17 @@ def _auto_draft(pr):
     return re.match(r"(?i)^wip\s*[:：]", title) is not None
 
 
+def candidate_head(repo, number):
+    """Current PR head, or None when the pull identity is not usable."""
+    if type(number) is not int or number <= 0:
+        return None
+    pr = api(repo, "/pulls/" + str(number))
+    head = (pr.get("head") or {}).get("sha") if isinstance(pr, dict) else None
+    if not isinstance(head, str) or not upgrade.SHA.fullmatch(head):
+        return None
+    return head
+
+
 def _status_decision(repo, head):
     """absent, terminal, keep, or None when the status list is not complete."""
     statuses = _all_statuses(repo, head)

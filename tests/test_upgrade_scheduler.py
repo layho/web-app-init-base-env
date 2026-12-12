@@ -2,6 +2,7 @@ import importlib.util
 import json
 import pytest
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -309,12 +310,79 @@ class SchedulerTests(unittest.TestCase):
              patch.object(s, "open_upgrades", return_value=[current]), \
              patch.object(s.gitea_merge, "official_foundation_target", return_value=True), \
              patch.object(s.gitea_merge, "promote", side_effect=current_failure), \
+             patch.object(s.gitea_merge, "candidate_head", return_value="d" * 40), \
+             patch.object(s.gitea_merge, "_status_decision", return_value="terminal"), \
+             patch.object(s.upgrade_failure, "reconcile", return_value={
+                 "state": "upgrade_repair_linked", "reason": "missing_public_module",
+                 "next_action": "wait_for_repair", "repair_owner": "foundation",
+                 "repair_issue": 31, "candidate_head": "d" * 40}) as repair, \
              patch.object(s.gitea_merge, "safe_replace") as replace:
             waiting = s.tick_app(repo, {"mode": "create"}, B)
-        self.assertEqual(waiting["state"], "upgrade_waiting_verification")
-        self.assertEqual(waiting["reason"], "exact_candidate_not_success")
-        self.assertEqual(waiting["next_action"], "wait_for_exact_candidate")
+        self.assertEqual(waiting["state"], "upgrade_repair_linked")
+        self.assertEqual(waiting["reason"], "missing_public_module")
+        self.assertEqual(waiting["next_action"], "wait_for_repair")
+        self.assertEqual(waiting["repair_issue"], 31)
+        repair.assert_called_once()
         replace.assert_not_called()
+
+        with patch.object(s.upgrade, "is_gitea", return_value=True), \
+             patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[current]), \
+             patch.object(s.gitea_merge, "official_foundation_target", return_value=True), \
+             patch.object(s.gitea_merge, "promote", side_effect=current_failure), \
+             patch.object(s.gitea_merge, "candidate_head", return_value="d" * 40), \
+             patch.object(s.gitea_merge, "_status_decision", return_value="absent"), \
+             patch.object(s.upgrade_failure, "reconcile") as not_ready:
+            pending = s.tick_app(repo, {"mode": "create"}, B)
+        self.assertEqual(pending["state"], "upgrade_waiting_verification")
+        self.assertEqual(pending["next_action"], "wait_for_exact_candidate")
+        self.assertEqual(pending["repair_issue"], 31)
+        self.assertEqual(pending["candidate_head"], "d" * 40)
+        not_ready.assert_not_called()
+
+        carried = s._repair_carry(repo, "e" * 40)
+        self.assertEqual(carried["candidate_head"], "e" * 40)
+        self.assertEqual(carried["repair_attempts"], 0)
+        self.assertNotIn("repair_issue", carried)
+
+        def invalid(*_args):
+            s.gitea_merge.deny("status_response_invalid")
+            return False
+
+        with patch.object(s.upgrade, "is_gitea", return_value=True), \
+             patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[current]), \
+             patch.object(s.gitea_merge, "official_foundation_target", return_value=True), \
+             patch.object(s.gitea_merge, "promote", side_effect=invalid), \
+             patch.object(s.gitea_merge, "safe_replace") as replace:
+            reviewed = s.tick_app(repo, {"mode": "create"}, B)
+        self.assertEqual(reviewed["state"], "upgrade_review_required")
+        self.assertEqual(reviewed["reason"], "status_response_invalid")
+        self.assertEqual(reviewed["repair_issue"], 31)
+        self.assertEqual(reviewed["candidate_head"], "d" * 40)
+        replace.assert_not_called()
+
+        s.record(repo, "create", B, "f" * 40, "error", reason="repair_create_failed",
+                 next_action="retry", candidate_head="d" * 40, repair_attempts=1,
+                 repair_owner="foundation", repair_issue=31,
+                 repair_repository="layho/web-app-init-base-env",
+                 failure_module="deploy.agent_service", repair_exit="41",
+                 receipt_reason="missing_public_module")
+        stopped = s.record(repo, "create", B, "f" * 40, "upgrade_review_required",
+                           reason="repair_create_failed", next_action="review",
+                           candidate_head="d" * 40, repair_attempts=2,
+                           repair_owner="foundation")
+        self.assertEqual(stopped["failure_module"], "deploy.agent_service")
+        self.assertEqual(stopped["repair_exit"], "41")
+        self.assertEqual(stopped["receipt_reason"], "missing_public_module")
+        self.assertEqual(stopped["repair_issue"], 31)
+        self.assertEqual(stopped["repair_attempts"], 2)
+        moved = s.record(repo, "create", B, "f" * 40, "error", reason="repair_create_failed",
+                         next_action="retry", candidate_head="e" * 40, repair_attempts=0)
+        self.assertNotIn("failure_module", moved)
+        self.assertNotIn("repair_issue", moved)
+        self.assertEqual(moved["candidate_head"], "e" * 40)
+        self.assertEqual(moved["repair_attempts"], 0)
 
     def test_gitea_transport_failure_names_the_next_retry(self):
         repo = "layho/xz-ti-hunter"
@@ -337,6 +405,39 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(result["next_action"], "retry")
         self.assertNotIn("hidden", json.dumps(result))
         promote.assert_not_called()
+
+    def test_missing_repository_is_not_retried_and_keeps_no_stderr(self):
+        def missing(*_args, **_kwargs):
+            raise subprocess.CalledProcessError(
+                128, ["git", "ls-remote"],
+                stderr=b"fatal: repository 'http://127.0.0.1:3000/layho/appinit-smoke.git/' not found\n")
+
+        with patch.object(s.upgrade, "remote_ref", side_effect=missing):
+            result = s.tick_app("layho/appinit-smoke", {"mode": "observe"}, B)
+        self.assertEqual(result["state"], "error")
+        self.assertEqual(result["reason"], "repository_not_found")
+        self.assertEqual(result["next_action"], "review")
+        self.assertNotIn("fatal", json.dumps(result))
+        self.assertNotIn("git/", json.dumps(result))
+
+    def test_credential_and_network_failures_stay_distinct(self):
+        def auth(*_args, **_kwargs):
+            raise subprocess.CalledProcessError(128, ["git", "ls-remote"], stderr=b"Authentication failed\n")
+
+        with patch.object(s.upgrade, "remote_ref", side_effect=auth):
+            denied = s.tick_app("layho/automation-app", {"mode": "observe"}, B)
+        self.assertEqual(denied["reason"], "credential_rejected")
+        self.assertEqual(denied["next_action"], "review")
+        self.assertNotIn("Authentication", json.dumps(denied))
+
+        def offline(*_args, **_kwargs):
+            raise subprocess.CalledProcessError(128, ["git", "ls-remote"], stderr=b"Could not resolve host\n")
+
+        with patch.object(s.upgrade, "remote_ref", side_effect=offline):
+            result = s.tick_app("layho/automation-ready", {"mode": "observe"}, B)
+        self.assertEqual(result["reason"], "network_unavailable")
+        self.assertEqual(result["next_action"], "retry")
+        self.assertNotIn("resolve", json.dumps(result))
 
     def test_replaced_status_does_not_block_the_next_plan(self):
         repo = "layho/xz-ti-hunter"
