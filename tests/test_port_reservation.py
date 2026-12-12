@@ -62,6 +62,39 @@ def test_reserve_secures_shared_parent_and_existing_registry(tmp_path):
     assert stat.S_IMODE((root / "port-reservations").stat().st_mode) == 0o700
 
 
+def test_first_reserve_creates_private_shared_parent(tmp_path):
+    root = tmp_path / "new-resources"
+
+    p.reserve(root, free_port(), "panel", "main")
+
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    assert stat.S_IMODE((root / "port-reservations").stat().st_mode) == 0o700
+
+
+def test_reserve_refuses_root_user_ownership_mismatch(tmp_path, monkeypatch):
+    root = tmp_path / "resources"
+    root.mkdir(mode=0o700)
+    owner = root.stat().st_uid
+    foreign_uid = owner + 1000
+    monkeypatch.setattr(p.os, "getuid", lambda: foreign_uid)
+
+    with pytest.raises(p.PortError, match="unsafe reservation directory"):
+        p.reserve(root, free_port(), "panel", "main")
+
+
+def test_failed_reservation_removes_staging_file(tmp_path, monkeypatch):
+    root = tmp_path / "resources"
+
+    def fail_link(*_args):
+        raise OSError("injected interruption")
+
+    monkeypatch.setattr(p.os, "link", fail_link)
+    with pytest.raises(OSError, match="injected interruption"):
+        p.reserve(root, free_port(), "panel", "main")
+
+    assert list((root / "port-reservations").glob(".*.staging")) == []
+
+
 def test_reserve_refuses_symlink_registry_root(tmp_path):
     target = tmp_path / "target"
     target.mkdir(mode=0o700)
