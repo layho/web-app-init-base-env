@@ -51,6 +51,27 @@ def test_reservation_file_is_private(tmp_path):
     assert items and items[0]["port"] == port and items[0]["listening"] is False
 
 
+def test_reserve_secures_shared_parent_and_existing_registry(tmp_path):
+    root = tmp_path / "resources"
+    root.mkdir(mode=0o755)
+    port = free_port()
+
+    p.reserve(root, port, "panel", "main")
+
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    assert stat.S_IMODE((root / "port-reservations").stat().st_mode) == 0o700
+
+
+def test_reserve_refuses_symlink_registry_root(tmp_path):
+    target = tmp_path / "target"
+    target.mkdir(mode=0o700)
+    root = tmp_path / "resources"
+    root.symlink_to(target, target_is_directory=True)
+
+    with pytest.raises(p.PortError, match="unsafe reservation directory"):
+        p.reserve(root, free_port(), "panel", "main")
+
+
 def test_invalid_inputs(tmp_path):
     with pytest.raises(p.PortError, match="range"):
         p.reserve(tmp_path, 80, "panel", "preview")
