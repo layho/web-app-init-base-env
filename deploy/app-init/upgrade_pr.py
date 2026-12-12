@@ -657,12 +657,23 @@ def _exact_rows(sha):
         return None
 
 
+def _unbuilt_candidate(row):
+    """A skipped publish row with no merge tree is not an exact-candidate result."""
+    if not isinstance(row, dict) or _status_value(row) == "success":
+        return False
+    description = row.get("description") or ""
+    if _EXACT_RECEIPT.search(description):
+        return False
+    return "merge=none" in description and "tree=none" in description
+
+
 def exact_candidate_state(sha):
     """Newest exact-candidate result: success, other, absent, or unreadable."""
     rows = _exact_rows(sha)
     if rows is None:
         return "unreadable"
-    exact = [row for row in rows if row.get("context") == _EXACT_CONTEXT]
+    exact = [row for row in rows
+             if row.get("context") == _EXACT_CONTEXT and not _unbuilt_candidate(row)]
     latest = latest_status(exact)
     if latest is False:
         return "unreadable"
@@ -714,7 +725,7 @@ def foundation_commit(sha):
 
 
 def preview_tip_authorized(sha):
-    """Use a parent receipt only when this tip itself has no exact-candidate row."""
+    """Use a parent receipt only when this tip has no completed exact-candidate row."""
     if not isinstance(sha, str) or not SHA.fullmatch(sha):
         return False
     state = exact_candidate_state(sha)
