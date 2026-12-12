@@ -45,6 +45,8 @@ def write_plist(label, payload, *, service_dir=Path("/Library/LaunchDaemons")):
     path = Path(service_dir) / (label + ".plist")
     expected = plistlib.dumps(payload)
     if path.is_file() and not path.is_symlink() and path.read_bytes() == expected:
+        # Idempotent re-runs must not reboot a healthy service; verify that
+        # launchd still has the exact app-scoped label loaded.
         active = subprocess.run(["launchctl", "print", "system/" + label],
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if active.returncode == 0:

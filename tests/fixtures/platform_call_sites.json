@@ -100,6 +100,7 @@
     "result = subprocess.run("
   ],
   "deploy/app-init/app_automation_install.py": [
+    "active = subprocess.run([\"launchctl\", \"print\", \"system/\" + label],",
     "boot = subprocess.run([\"launchctl\", \"bootstrap\", \"system\", str(path)],",
     "result = subprocess.run(command, text=True, capture_output=True)",
     "subprocess.run([\"chmod\", \"+a\", \"user:_basecodex allow list,add_file,search,delete,\"",
