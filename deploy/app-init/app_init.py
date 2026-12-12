@@ -2226,7 +2226,8 @@ def _remove_app_credential(resource, root, purge_data):
         raise RuntimeError("彻底卸载凭据路径不在应用白名单内")
     if not path.exists() and not path.is_symlink():
         return "removed"
-    if path.is_symlink() or not path.is_file():
+    if path.is_symlink() or any(parent.is_symlink() for parent in path.absolute().parents) \
+            or not path.is_file():
         raise RuntimeError("凭据资源类型异常，拒绝删除")
     st = path.stat()
     allowed_uids = {os.getuid()}
