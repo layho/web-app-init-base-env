@@ -57,7 +57,7 @@ def test_port_collision_does_not_terminate_listener():
 
 def test_preview_separate_from_normal_generated_app():
     manager = (ROOT / "deploy/macmini/manage.sh").read_text()
-    assert "TRACK_BRANCH=main" in manager
+    assert 'TRACK_BRANCH="${TRACK_BRANCH:-main}"' in manager
     assert "TRACK_BRANCH=preview" in manager
     assert 'fetch --quiet origin "${TRACK_BRANCH:-main}"' in manager
     assert "fetch_with_retry || exit $?" in manager
