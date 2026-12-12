@@ -125,6 +125,24 @@ def test_uninstall_blocks_before_mutation_when_foundation_merge_grant_cannot_be_
         app_init._preflight_scheduler_uninstall(manifest)
 
 
+def test_purge_refuses_application_path_reached_through_symlink_parent(tmp_path):
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    root = actual / "owner--sample"
+    root.mkdir()
+    marker = root / "keep.txt"
+    marker.write_text("keep")
+    alias = tmp_path / "alias"
+    alias.symlink_to(actual, target_is_directory=True)
+    aliased_root = alias / root.name
+    resource = {"identity": {"path": str(aliased_root), "environment": "main", "role": "checkout"}}
+
+    with pytest.raises(RuntimeError, match="符号链接"):
+        app_init._remove_app_path(resource, aliased_root, True)
+
+    assert marker.read_text() == "keep"
+
+
 def test_cloudflare_first_run_does_not_save_invalid_config(tmp_path, monkeypatch):
     monkeypatch.setattr("builtins.input", lambda prompt: "invalid")
     monkeypatch.setattr(app_init, "getpass", lambda prompt: "sample_token")

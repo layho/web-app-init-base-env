@@ -96,6 +96,8 @@ test_platform_registry.py 失败。
 | Gitea 本地 refs 计划 | `scripts/forge_switch.py::plan` | 调用同仓库固定 `forge_cutover.py plan` 子命令，保留原退出码。该路径只计算计划，不执行 push |
 - `scripts/forge_switch.py`：`subprocess.run(` —— 临时/维护窗口的 forge 切换工具（Grok/Codex 交付），只经受信绑定调用；已登记到平台调用点基线，正式切换窗口再复核其参数与身份。
 
+- `deploy/app-init/app_init.py`：生命周期管理读取已登记服务的 `launchctl print`（固定完整服务标签，15 秒超时）；仅当 plist 的 Label 和 ProgramArguments 指向登记应用时，才经交互式 sudo `bootout` 并删除该精确 plist（30 秒上限）。公共升级调度检查只对安装目录内的固定 Python 入口执行 `list`/`--help`，单次 30 秒；只有运行时明确公布 `unregister` 后才会调用该精确子命令。当前共享调度器没有 unregister/撤权，预检因此在任何资源修改前阻止卸载。所有相关调用已登记到静态调用点基线。
+
 - `scripts/activate_gitea.py`：`subprocess.run(` ×3（受信启动上下文的一次性激活工具，参数与身份在维护窗口核对）；`scripts/forge_switch.py` 同上登记。
 
 - `deploy/agent_service/project.py`：`proc = subprocess.run(` —— Quality Guard 受信子进程（固定 argv `python -I -B -c <runner>`，解释器取 `APP_VERIFY_PYTHON` 或服务 Python，cwd=被检工作区，env 经前缀白名单清洗后注入 `VERIFY_ROOT`/`PYTHONPATH`，超时 1800 秒）；stderr/stdout 只取尾部诊断，不重放 shell。

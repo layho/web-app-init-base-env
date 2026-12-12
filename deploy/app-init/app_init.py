@@ -723,10 +723,12 @@ def check_dependencies(install):
 LAUNCH_DAEMONS = Path("/Library/LaunchDaemons")
 
 
-def run_sudo(args, *, capture=False, noninteractive=False):
+def run_sudo(args, *, capture=False, noninteractive=False, timeout=None):
     """Interactive sudo by default; headless tests may provide a password."""
     password = os.getenv("APP_INIT_SUDO_PASSWORD", "")
     options = {"capture_output": True} if capture else {}
+    if timeout is not None:
+        options["timeout"] = timeout
     if password:
         return subprocess.run(["/usr/bin/sudo", "-S", "-p", "", *args],
                               input=password + "\n", text=True, check=False, **options)
@@ -767,7 +769,8 @@ def install_job(root, label, args, *, interval=None, keepalive=False, watch=None
         current = plist.read_bytes()
         need(current in (legacy, expected), f"已存在不同内容的服务配置：{plist.name}")
         write_plist = current != expected
-        active = subprocess.run(["launchctl", "print", f"system/{label}"], capture_output=True)
+        active = subprocess.run(["/bin/launchctl", "print", f"system/{label}"],
+                                capture_output=True, timeout=15)
         if active.returncode == 0:
             if not write_plist:
                 return
@@ -1764,8 +1767,8 @@ def _observe_resource(resource, manifest):
         path = LAUNCH_DAEMONS / f"{identity.get('label', '')}.plist"
         if not path.is_file() or path.is_symlink():
             return "not-found"
-        active = subprocess.run(["launchctl", "print", "system/" + identity["label"]],
-                                capture_output=True, text=True)
+        active = subprocess.run(["/bin/launchctl", "print", "system/" + identity["label"]],
+                                capture_output=True, text=True, timeout=15)
         return "loaded-and-plist-present" if active.returncode == 0 else "plist-present-not-loaded"
     if kind == "port":
         import importlib.util
@@ -1828,7 +1831,8 @@ def _uninstall_launchd(resource, manifest):
     app_label = "com.appinit." + hashlib.sha256(manifest["repository"].lower().encode()).hexdigest()[:12]
     path = LAUNCH_DAEMONS / f"{label}.plist"
     payload = _verify_app_plist(path, label, manifest["repository"], app_label)
-    active = subprocess.run(["launchctl", "print", f"system/{label}"], capture_output=True, text=True)
+    active = subprocess.run(["/bin/launchctl", "print", f"system/{label}"],
+                            capture_output=True, text=True, timeout=15)
     if payload is None:
         if active.returncode == 0:
             raise RuntimeError(f"LaunchDaemon 正在运行但缺少可核验配置，拒绝停止未知服务：{label}")
@@ -1837,7 +1841,7 @@ def _uninstall_launchd(resource, manifest):
             raise RuntimeError(f"无法确认 LaunchDaemon 状态，拒绝继续卸载：{label}")
         return "removed"
     if active.returncode == 0:
-        stopped = run_sudo(["launchctl", "bootout", f"system/{label}"], capture=True)
+        stopped = run_sudo(["launchctl", "bootout", f"system/{label}"], capture=True, timeout=30)
         need(stopped.returncode == 0, f"无法停止应用服务 {label}")
     elif not any(text in (active.stderr + active.stdout).lower()
                  for text in ("could not find service", "service not found", "no such process")):
@@ -1845,7 +1849,7 @@ def _uninstall_launchd(resource, manifest):
     # Re-read immediately before the privileged unlink to catch a replaced plist.
     current = _verify_app_plist(path, label, manifest["repository"], app_label)
     need(current == payload, f"LaunchDaemon 在检查期间发生变化：{label}")
-    removed = run_sudo(["rm", "-f", str(path)], capture=True)
+    removed = run_sudo(["rm", "-f", str(path)], capture=True, timeout=30)
     need(removed.returncode == 0 and not path.exists(), f"无法移除应用服务配置 {label}")
     return "removed"
 
@@ -2143,7 +2147,8 @@ def _remove_app_path(resource, root, purge_data):
         raise RuntimeError("彻底卸载路径不在应用白名单内")
     if not path.exists() and not path.is_symlink():
         return "removed"
-    if path.is_symlink() or (role not in {"agent-workspace", "agent-runtime", "agent-log"}
+    if path.is_symlink() or any(parent.is_symlink() for parent in path.absolute().parents) \
+            or (role not in {"agent-workspace", "agent-runtime", "agent-log"}
                              and not path.resolve().is_relative_to(Path(root).resolve().parent)):
         raise RuntimeError("拒绝删除符号链接或应用目录外路径")
     info = path.lstat()
