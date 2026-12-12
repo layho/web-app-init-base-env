@@ -20,7 +20,7 @@ bash ~/bin/app-init
 bash ~/bin/app-init --gitea
 ```
 
-它通过 Gitea API 自动创建仓库，使用 HTTPS 推送基座，安装数据库/Web/更新/反馈服务，登记 Gitea 任务来源，并安装每应用 Agent 开发轮询器、project 桥和精确候选协调器；随后验证公网 HTTPS 登录与反馈同步。生成应用包含 exact-candidate CI，CI 回执通过后才推进 main 并由 updater 部署。
+它通过 Gitea API 自动创建仓库，推送 `main` 与 `preview`，分别安装数据库/Web/更新/反馈服务，复用 Tunnel 配置 Main 与 `pre-` Preview 域名，登记 Gitea 任务来源，并安装每应用 Agent 轮询器、project 桥和精确候选协调器；两套公网登录、运行 SHA 与反馈同步分别验证。生成应用含 exact-candidate CI，由已有应用协调器按精确回执推进分支并由对应 updater 部署。
 
 执行器实例授权仍由应用所有者在基座页面确认；app-init 不代替授权，也不绕过 CI、质量门或协调器。
 基座开发者可从本地副本运行内部入口：
@@ -73,10 +73,12 @@ bash deploy/app-init/app-init --plan --repo owner/repo --domain hunter.layho.com
 
 ## 双环境与端口预留
 
-双环境规划与端口预留由独立模块提供，已有专项测试，但尚未接入主交互流程（详见技术规范的阶段九）：
+双环境配置和部署现在由主交互流程调用：
 
-- `dual_environment.py`：Preview 域名派生、环境规划、注册、盘点与 journal 化 apply（支持 dry-run）。
-- `port_reservation.py`：原子端口预留、冲突拒绝与释放。
+- `dual_environment.py`：Preview 域名派生、环境规划与初始化 metadata。
+- Main 与 Preview 使用独立 Git checkout、`.postgres`、socket、`.env`、launchd label 及 updater 分支；复用现有部署路径。
+- 新应用的 Main/Preview 端口通过现有 `port_reservation` 模块在 `~/Projects/app-init/.host-resources/` 原子保留。
+- Main `logs/app-init-progress.json` 为权限 0600 的阶段恢复信息；失败时保留已创建资源。
 
 ## 宿主机预检
 

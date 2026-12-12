@@ -84,8 +84,6 @@ with TestClient(app) as client:
         assert initializer.find_port(port) > port
 
 
-@pytest.mark.xfail(strict=True, raises=RuntimeError,
-                   reason="#307: generated launchd label is rejected by the dual-environment planner")
 def test_dual_environment_plan_accepts_unmodified_initializer_metadata(generated):
     _, root, metadata = generated
     dual = import_module("dual_environment")
@@ -102,6 +100,6 @@ def test_dual_environment_plan_accepts_unmodified_initializer_metadata(generated
     initial = (root / ".app-init.json").read_bytes()
     dual.register_plan(root / ".app-init.json", plan)
     installed = (root / ".app-init.json").read_bytes()
-    assert installed != initial
+    assert installed == initial
     dual.register_plan(root / ".app-init.json", plan)
     assert (root / ".app-init.json").read_bytes() == installed

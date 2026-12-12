@@ -41,10 +41,16 @@ def private_file(path, content, owner=BASE_PREVIEW, mode=0o600):
     os.chown(path, owner.pw_uid, owner.pw_gid)
 
 
-def write_plist(label, payload):
-    path = Path("/Library/LaunchDaemons") / (label + ".plist")
+def write_plist(label, payload, *, service_dir=Path("/Library/LaunchDaemons")):
+    path = Path(service_dir) / (label + ".plist")
+    expected = plistlib.dumps(payload)
+    if path.is_file() and not path.is_symlink() and path.read_bytes() == expected:
+        active = subprocess.run(["launchctl", "print", "system/" + label],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if active.returncode == 0:
+            return
     with path.open("wb") as stream:
-        plistlib.dump(payload, stream)
+        stream.write(expected)
     os.chmod(path, 0o644)
     os.chown(path, 0, 0)
     subprocess.run(["launchctl", "bootout", "system/" + label],
@@ -202,6 +208,11 @@ def install(args):
         "StandardErrorPath": str(Path("/Users/layho/Library/Logs") / (project + "-coordinator.err.log")),
     }
     write_plist(coord_label, coord_payload)
+    for label in (poll_label, project_label, coord_label):
+        active = subprocess.run(["launchctl", "print", "system/" + label],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if active.returncode:
+            raise SystemExit("app automation service is not registered: " + label)
     print(json.dumps({"project": project, "repository": repository,
                       "services": [poll_label, project_label, coord_label]}, sort_keys=True))
 

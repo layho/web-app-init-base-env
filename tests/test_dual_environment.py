@@ -31,7 +31,7 @@ def test_environment_plan_projects_isolated_values():
     assert envs["preview"]["workspace"] == "panel-preview"
     assert envs["preview"]["database"] == "panel_preview"
     assert envs["preview"]["public_origin"] == "https://pre-panel.layho.com"
-    assert envs["preview"]["provisioned"] is False
+    assert "provisioned" not in envs["preview"]
     assert envs["main"]["workspace"] != envs["preview"]["workspace"]
 
 

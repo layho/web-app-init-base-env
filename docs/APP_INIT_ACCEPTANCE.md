@@ -40,16 +40,18 @@ python -m pytest -q tests/test_app_init.py tests/test_dual_environment.py tests/
 
 完整初始化在 macOS 宿主上必须逐项通过：
 
-1. 服务实际启动：`.db`、`.web`、`.updater`、`.feedback` 运行，日志可读。
-2. 运行 SHA：本机 `/api/version` 与公网返回均等于部署 SHA。
-3. 数据库：`pg_isready` 通过，独立数据目录与 socket 目录权限正确。
-4. 公网：HTTPS 登录、会话恢复、Cookie（Secure/HttpOnly）、CSRF、Origin 白名单通过。
-5. 反馈：提交意见反馈后真实同步到 Issues 并产生编号。
-6. 域名：DNS 解析与 Tunnel 回源指向本应用，不修改其他应用映射。
-7. 升级：自动更新检查只读可用，手动更新使用同一交付机制。
+1. Main 与 Preview 的 `.db`、`.web`、`.updater`、`.feedback` 分别运行，日志可读。
+2. 两个 `/api/version` 与公网返回分别等于部署 SHA。
+3. PostgreSQL cluster、socket、凭据配置与端口隔离；`pg_isready` 分别通过。
+4. 两个域名 HTTPS 登录、会话恢复、Cookie（Secure/HttpOnly）、CSRF、Origin 白名单通过。
+5. 两个环境反馈分别真实同步到 Gitea Issues 并产生编号。
+6. 两条 DNS/Tunnel 回源只新增本应用 Main/Preview 路由，不修改其他应用映射。
+7. updater 分别跟踪 main/preview；应用 PR 必须有 Gitea Actions 精确候选回执才由应用协调器推进。
+8. 重跑不重置密码、数据、端口或凭据；中断阶段可从进度记录安全恢复。
 
 ## 6. 验收证据与禁止事项
 
 - 证据必须包含真实运行 SHA、真实浏览器操作截图/日志与授权主体。
 - 禁止用 launchd 已注册代替服务启动成功；禁止复用旧回执；禁止伪造回执与验收。
 - MacCI 回执、实机能力与公网运行 SHA 缺环境时记为未验证，不用本机测试代替。
+- Issue #513 的真实 Agent 自动领取/提交/PR/Actions/Preview UI/授权发布闭环另按任务矩阵记录；授权未完成则 Issue 保持 OPEN。

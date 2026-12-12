@@ -120,7 +120,8 @@ def test_gitea_seed_only_records_a_local_port_without_host_enrollment(tmp_path, 
         seen["start"] = start
         return 18971
 
-    monkeypatch.setattr(app_init, "find_port", fake_find_port)
+    monkeypatch.setattr(app_init, "find_environment_ports",
+                        lambda start, **_kwargs: (fake_find_port(start), 19971))
     monkeypatch.setattr(app_init, "seed", fake_seed)
     monkeypatch.setattr(app_init, "configure_github_transport", lambda root, remote: calls.append(("transport",)))
     monkeypatch.setattr(app_init, "map_domain", forbid("map_domain"))
@@ -158,6 +159,9 @@ def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch)
     assert meta["port"] == 18123
     assert meta["label"] == "com.appinit.demo"
     assert meta["foundation"] == source_version
+    assert meta["environments"]["main"]["port"] == 18123
+    assert meta["environments"]["preview"]["port"] == 19123
+    assert meta["environments"]["preview"]["domain"] == "pre-demo.example.com"
     assert (repo / "app/foundation_version.py").is_file()
     # Regression: Panel rebuild failed at pytest collection when these modules
     # were absent even though app/main.py imported them.
@@ -233,7 +237,8 @@ def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch)
     assert app_init.git(repo, "rev-list", "--count", "HEAD") == "1"
 
 
-def test_cloudflare_mapping_preserves_routes_and_rejects_conflicts(monkeypatch):
+def test_cloudflare_mapping_preserves_routes_and_rejects_conflicts(monkeypatch, tmp_path):
+    monkeypatch.setattr(app_init.Path, "home", lambda: tmp_path)
     config = {"zone_id": "zone", "account_id": "account", "tunnel_id": "test-tunnel"}
     old_route = {"hostname": "other.example.com", "service": "http://127.0.0.1:8018"}
     fallback = {"service": "http_status:404"}
@@ -354,6 +359,131 @@ def test_application_directory_rejects_duplicate_installations(tmp_path):
     preferred.mkdir(parents=True)
     with pytest.raises(RuntimeError, match="新旧两处应用目录"):
         app_init.application_directory(tmp_path, "example/demo")
+
+
+def test_environment_port_selection_skips_a_partial_collision(monkeypatch):
+    occupied = {19000 + 1000}
+    monkeypatch.setattr(app_init, "probe_port", lambda port: "in-use" if port in occupied else "free")
+    assert app_init.find_environment_ports(19000) == (19001, 20001)
+
+
+def test_environment_port_reservation_is_atomic_and_reusable(tmp_path):
+    port = app_init.find_environment_ports(21000, home=tmp_path, repository="owner/app")
+    root = app_init.reserve_environment_ports(tmp_path, "owner/app", "com.appinit.test", *port)
+    from port_reservation import inventory
+    rows = inventory(root)
+    assert {(row["port"], row["environment"]) for row in rows} == {
+        (port[0], "main"), (port[1], "preview")}
+    assert app_init.reserve_environment_ports(tmp_path, "owner/app", "com.appinit.test", *port) == root
+
+
+def test_preview_checkout_is_cloned_from_the_preview_ref_and_reused(tmp_path):
+    bare = tmp_path / "app.git"
+    subprocess.run(["git", "init", "--bare", "-q", bare], check=True)
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "init", "-q", "-b", "main", seed], check=True)
+    subprocess.run(["git", "-C", seed, "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", seed, "config", "user.email", "test@example.invalid"], check=True)
+    (seed / "README.md").write_text("main\n")
+    (seed / ".app-init.json").write_text(json.dumps({
+        "repository": "owner/app", "domain": "app.example.com", "port": 19001,
+        "label": "com.appinit.abc"}))
+    subprocess.run(["git", "-C", seed, "add", "README.md", ".app-init.json"], check=True)
+    subprocess.run(["git", "-C", seed, "commit", "-qm", "main"], check=True)
+    subprocess.run(["git", "-C", seed, "remote", "add", "origin", str(bare)], check=True)
+    subprocess.run(["git", "-C", seed, "push", "-q", "origin", "main"], check=True)
+    subprocess.run(["git", "-C", seed, "branch", "preview"], check=True)
+    subprocess.run(["git", "-C", seed, "push", "-q", "origin", "preview"], check=True)
+    root = tmp_path / "app"
+    subprocess.run(["git", "clone", "-q", "-b", "main", bare, root], check=True)
+
+    preview = app_init.prepare_preview_checkout(root, str(bare))
+    assert preview == tmp_path / "app-preview"
+    assert app_init.git(preview, "branch", "--show-current") == "preview"
+    assert app_init.prepare_preview_checkout(root, str(bare)) == preview
+
+
+def test_environment_deployment_targets_main_and_preview_independently(monkeypatch, tmp_path):
+    root = tmp_path / "app"
+    preview_root = tmp_path / "app-preview"
+    calls = []
+    monkeypatch.setattr(app_init, "deploy", lambda path, meta, *args, **kwargs:
+                        calls.append((path, meta["domain"], meta["port"], meta["label"], kwargs["track"])))
+    monkeypatch.setattr(app_init, "prepare_preview_checkout", lambda *_args, **_kwargs: preview_root)
+    monkeypatch.setattr(app_init, "git", lambda *_args, **_kwargs: "a" * 40)
+    monkeypatch.setattr(app_init, "configure_github_transport", lambda *_args: None)
+    monkeypatch.setattr(app_init, "configure_service_git", lambda *_args: None)
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    meta = {"repository": "owner/app", "domain": "app.example.com", "port": 19001,
+            "label": "com.appinit.abc", "environments": {"preview": {
+                "domain": "pre-app.example.com", "port": 20001}}}
+    got_preview, got_metadata = app_init.deploy_application_environments(
+        root, meta, "unchanged-password", "admin", "forge-token", {}, "http://gitea/app.git")
+    assert got_preview == preview_root
+    assert got_metadata["environment"] == "preview"
+    assert calls == [
+        (root, "app.example.com", 19001, "com.appinit.abc", "main"),
+        (preview_root, "pre-app.example.com", 20001, "com.appinit.abc.preview", "preview"),
+    ]
+
+
+def test_launchd_preview_branch_is_explicit_without_changing_main_defaults(tmp_path, monkeypatch):
+    import plistlib
+    monkeypatch.setattr(app_init, "LAUNCH_DAEMONS", tmp_path)
+
+    def run(args, **_kwargs):
+        if args[:2] == ["sudo", "install"]:
+            Path(args[-1]).write_bytes(Path(args[-2]).read_bytes())
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(app_init, "run_sudo", lambda args, **kwargs: run(["sudo", *args], **kwargs))
+    monkeypatch.setattr(app_init.subprocess, "run", run)
+    app_init.install_job(tmp_path, "com.appinit.test.preview.web", ["/bin/true"],
+                         keepalive=True, track="preview")
+    preview = plistlib.loads((tmp_path / "com.appinit.test.preview.web.plist").read_bytes())
+    assert preview["EnvironmentVariables"]["TRACK_BRANCH"] == "preview"
+    app_init.install_job(tmp_path, "com.appinit.test.web", ["/bin/true"], keepalive=True)
+    main = plistlib.loads((tmp_path / "com.appinit.test.web.plist").read_bytes())
+    assert "TRACK_BRANCH" not in main["EnvironmentVariables"]
+
+
+def test_init_progress_journal_is_atomic_private_and_redacts_secrets(tmp_path, capsys):
+    root = tmp_path / "application"
+    app_init.record_init_progress(root, "preview_deployment", "failed", "token=do-not-store timeout")
+    path = root / "logs/app-init-progress.json"
+    text = path.read_text()
+    assert "do-not-store" not in text
+    assert "[redacted]" in text
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert json.loads(text)["stages"]["preview_deployment"]["state"] == "failed"
+    assert json.loads(capsys.readouterr().out)["state"] == "failed"
+
+
+def test_app_automation_service_install_is_idempotent_without_restarting(tmp_path, monkeypatch):
+    import importlib.util
+    import pwd
+    from types import SimpleNamespace
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pwd, "getpwnam", lambda _name: SimpleNamespace(pw_uid=1000, pw_gid=1000))
+        spec = importlib.util.spec_from_file_location(
+            "app_automation_install_test", SOURCE / "deploy/app-init/app_automation_install.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    monkeypatch.setattr(module.os, "chown", lambda *_args: None)
+    calls = []
+
+    def run(args, **_kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0 if args[1] in {"print", "bootstrap"} else 1)
+
+    monkeypatch.setattr(module.subprocess, "run", run)
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    payload = {"Label": "com.appinit.test.preview.web", "ProgramArguments": ["/bin/true"]}
+    module.write_plist(payload["Label"], payload, service_dir=tmp_path)
+    calls.clear()
+    module.write_plist(payload["Label"], payload, service_dir=tmp_path)
+    assert calls == [["launchctl", "print", "system/com.appinit.test.preview.web"]]
 
 
 def test_enrollment_keeps_existing_scheduler_registration(tmp_path, monkeypatch):
@@ -558,7 +688,7 @@ def test_plan_initialization_projects_dual_environments(tmp_path, monkeypatch):
     assert main_env["domain"] == "demo.example.com"
     assert preview_env["domain"] == "pre-demo.example.com"
     assert preview_env["port"] == main_env["port"] + 1000
-    assert preview_env["planned_only"] is True
+    assert "planned_only" not in preview_env
     assert main_env["database"] != preview_env["database"]
     assert not plan["conflicts"]
 

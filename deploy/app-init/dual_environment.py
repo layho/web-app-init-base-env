@@ -17,7 +17,7 @@ import re
 from pathlib import Path
 
 DOMAIN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?){1,}\Z")
-LABEL = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\Z")
+LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\Z")
 SCHEMA = 1
 ENVIRONMENT_BASE = Path("/private/var/db/app-environments")
 PORT_GAP = 1000
@@ -79,7 +79,6 @@ def environment_plan(meta, *, port=None):
                 "workspace": f"{label}-preview",
                 "database": f"{label}_preview",
                 "public_origin": f"https://{pre_domain}",
-                "provisioned": False,
             },
         },
     }
