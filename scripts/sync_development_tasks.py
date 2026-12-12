@@ -698,12 +698,6 @@ def _run_refresh(force=False, immediate=False):
                 except (OSError, ValueError, TypeError, KeyError) as exc:
                     state["version_refresh_error"] = type(exc).__name__
             version_status = foundation_version.snapshot()
-            projection_stale = (projected_tracking.get("projection_stale") is True
-                                or feedback_states.get("stale") is True
-                                or release_stale)
-            projection_error = ("PublicationEvidenceUnknown" if projected_tracking.get("projection_stale") is True
-                                else feedback_states.get("sanitized_error") if feedback_states.get("stale") is True
-                                else "ReleaseEvidenceUnknown" if release_stale else None)
             # The API generation is published only after compatibility files
             # have been committed, so a failed legacy write cannot advertise
             # a generation the worker ultimately reports as failed.
@@ -713,11 +707,10 @@ def _run_refresh(force=False, immediate=False):
             attempt_stamp = state.get("started_at")
             module_statuses = {}
             def module(name, stale=False, error=None, previous_status=None):
-                old_status = previous_status if isinstance(previous_status, dict) else {}
-                return {"state": "degraded" if stale else "success", "stale": bool(stale),
-                        "last_attempt_at": attempt_stamp,
-                        "last_success_at": old_status.get("last_success_at") if stale else stamp,
-                        "sanitized_error": error}
+                return api_query_snapshot.module_projection_status(
+                    stale=stale is True, error=error, attempt_at=attempt_stamp,
+                    success_at=stamp, previous=previous_status,
+                    retry_at=state.get("retry_at"))
             old_statuses = previous_api.get("module_statuses", {}) if isinstance(previous_api, dict) else {}
             module_statuses["tasks"] = module("tasks", False, previous_status=old_statuses.get("tasks"))
             module_statuses["pr_tracking"] = module("pr_tracking", projected_tracking.get("projection_stale") is True,
@@ -742,6 +735,9 @@ def _run_refresh(force=False, immediate=False):
                 capabilities.get("sanitized_error"), old_statuses.get("capabilities"))
             module_statuses["notifications"] = module("notifications", notification_stats.get("stale") is True,
                 notification_stats.get("sanitized_error"), old_statuses.get("notifications"))
+            # Global status must reflect every projection, while each module
+            # retains its own independent validity and error fields.
+            projection_stale, projection_error = api_query_snapshot.projection_health(module_statuses)
             # Do not publish a projection built by a worker from a prior Web
             # generation after a deployment changes the serving process.
             latest_runtime = api_query_snapshot.active_runtime(folder)

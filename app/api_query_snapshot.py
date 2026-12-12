@@ -165,6 +165,47 @@ def module_status(snapshot: dict, name: str) -> dict:
             "sanitized_error": snapshot.get("sanitized_error") if legacy_stale else None}
 
 
+def projection_health(module_statuses: dict) -> tuple[bool, str | None]:
+    """Summarize validity without propagating one module's failure to peers."""
+    degraded = []
+    statuses = module_statuses if isinstance(module_statuses, dict) else {}
+    for name in MODULE_NAMES:
+        status = statuses.get(name)
+        if (not isinstance(status, dict) or status.get("state") != "success"
+                or status.get("stale") is not False):
+            degraded.append(status if isinstance(status, dict) else {})
+    if not degraded:
+        return False, None
+    error = next((status.get("sanitized_error") for status in degraded
+                  if isinstance(status.get("sanitized_error"), str)
+                  and status["sanitized_error"]), None)
+    return True, error or "ModuleProjectionDegraded"
+
+
+def module_projection_status(*, stale: bool, error: str | None, attempt_at: str,
+                             success_at: str, previous: dict | None,
+                             retry_at: str | None = None) -> dict:
+    """Persist per-module failure and recovery evidence with each generation."""
+    prior = previous if isinstance(previous, dict) else {}
+    try:
+        failures = int(prior.get("consecutive_failures", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        failures = 0
+    failures = min(10, max(0, failures))
+    degraded = stale is True
+    return {
+        "state": "degraded" if degraded else "success",
+        "stale": degraded,
+        "last_attempt_at": attempt_at,
+        "last_success_at": prior.get("last_success_at") if degraded else success_at,
+        "last_failure_at": attempt_at if degraded else prior.get("last_failure_at"),
+        "consecutive_failures": min(10, failures + 1) if degraded else 0,
+        "next_retry_at": retry_at if degraded and isinstance(retry_at, str) else None,
+        "sanitized_error": (error if isinstance(error, str) and error else
+                             "ModuleProjectionUnavailable" if degraded else None),
+    }
+
+
 def _apply_runtime_binding(snapshot: dict, folder: Path) -> dict:
     active = active_runtime(folder)
     current_sha = (active or {}).get("running_sha") or os.getenv("APP_RUNNING_SHA", "")
@@ -211,10 +252,21 @@ def _mark_worker_failure(snapshot: dict, worker: dict) -> dict:
         "version": ("version",), "runtime_identity": ("release_notes", "deployment", "version"),
     }.get(phase, ("tasks", "pr_tracking", "release_notes"))
     statuses = dict(snapshot.get("module_statuses") or {})
+    failed_at = worker.get("updated_at") or worker.get("finished_at") or worker.get("started_at")
     for name in affected:
         prior = dict(statuses.get(name) or {})
+        same_failure = isinstance(failed_at, str) and prior.get("last_failure_at") == failed_at
+        try:
+            failures = max(0, int(prior.get("consecutive_failures", 0) or 0))
+        except (TypeError, ValueError, OverflowError):
+            failures = 0
         statuses[name] = {**prior, "state": "degraded", "stale": True,
-                          "sanitized_error": "BackgroundSyncFailed", "failure_phase": phase}
+                          "last_attempt_at": worker.get("started_at") or prior.get("last_attempt_at"),
+                          "last_failure_at": failed_at or prior.get("last_failure_at"),
+                          "consecutive_failures": failures if same_failure else min(10, failures + 1),
+                          "next_retry_at": worker.get("retry_at"),
+                          "sanitized_error": worker.get("reason") or "BackgroundSyncFailed",
+                          "failure_phase": phase}
     snapshot.update(module_statuses=statuses, stale=True, sync_state="degraded",
                     sanitized_error="BackgroundSyncFailed", worker_state=worker.get("state"),
                     worker_phase=phase)
