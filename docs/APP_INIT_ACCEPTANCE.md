@@ -51,7 +51,9 @@ python -m pytest -q tests/test_app_init.py tests/test_dual_environment.py tests/
 
 ## 6. 应用生命周期验收
 
-生命周期必须使用与初始化相同的持久化资源清单和状态 journal。专项自动化覆盖清单身份/权限/符号链接、dry-run 无写入、失败后断点续跑、重复操作幂等、端口候选竞争、远程仓库保留后的身份恢复、LaunchDaemon 所有权校验及 Agent/调度权限 fail-closed。
+生命周期必须使用与初始化相同的持久化资源清单和状态 journal。专项自动化覆盖清单身份/权限/符号链接、dry-run 无写入、失败后断点续跑、重复操作幂等、端口候选竞争、远程仓库保留后的身份恢复、LaunchDaemon 所有权校验及 Agent/调度权限 fail-closed。公共 Agent 与升级调度注册须绑定稳定 app identity、forge instance、repository、environment 和 registration generation；每个注销请求还须带幂等 operation id。旧 generation 的请求不得影响重新安装的 generation。
+
+卸载编排须专项验证：begin-uninstall fence 生效后不能领取新任务、创建升级候选、自动合并或触发应用部署；来源和自动 admission 先停止，正在运行的任务排空或按明确策略受控取消；在所有公共注销状态 terminal 且活动数归零前不得停止或删除运行资源。应覆盖并发 tick/claim 与 quiesce 的竞争、每个阶段中断后状态查询和重试、重复 quiesce/revoke/remove、恢复安装使用新 generation 且不复活旧授权。
 
 真实 macOS 验收还须使用一次性新仓库与专用测试域名，依次完成：
 
