@@ -22,6 +22,7 @@ import upgrade_pr as upgrade
 import upgrade_auto_merge as auto_merge
 import upgrade_auto_merge_gitea as gitea_merge
 import upgrade_failure
+import scheduler_lifecycle as lifecycle
 
 ROOT = Path.home() / ".local/share/macmini-foundation-upgrades"
 INTERVAL = 300
@@ -93,13 +94,19 @@ def registry():
     return data
 
 
-def register(repo, mode, legacy_base=None, if_absent=False):
+def register(repo, mode, legacy_base=None, if_absent=False, authorize_merge=False):
     if not repository_valid(repo) or mode not in MODES:
         raise ValueError("Invalid app registration")
     if legacy_base is not None and not upgrade.SHA.fullmatch(legacy_base):
         raise ValueError("Invalid legacy base")
     with lock("registry.lock"):
+        if lifecycle.has_repository(ROOT, repo):
+            raise ValueError("Repository already has a generation-bound lifecycle registration")
         data = registry()
+        # Serialize the legacy grant with lifecycle registration so an old
+        # caller cannot create an unbound grant for a generation-managed app.
+        if authorize_merge:
+            upgrade.grant_auto_merge(repo)
         if if_absent and repo in data["apps"]:
             return
         data["apps"][repo] = {"mode": mode, "legacy_base": legacy_base}
@@ -298,7 +305,23 @@ def _current_failure(repo, mode, target, app_sha, url, pending_target, number):
     return record(repo, mode, target, app_sha, state, pr_url=url, pending_target_sha=pending_target, **outcome)
 
 
-def tick_app(repo, entry, target, force=False):
+def _lifecycle_mutation(context, operation):
+    if context is None:
+        return True, operation()
+    with lifecycle.mutation_guard(ROOT, context["identity"], context["registration_generation"]) as allowed:
+        if not allowed:
+            return False, None
+        return True, operation()
+
+
+def _lifecycle_fenced(repo, mode, target):
+    previous = _previous_status(repo)
+    return record(repo, mode, target, previous.get("app_sha"), "quiescing",
+                  pr_url=safe_url(repo, previous.get("pr_url")),
+                  reason="lifecycle_fence_active", next_action="none")
+
+
+def tick_app(repo, entry, target, force=False, *, lifecycle_context=None):
     mode = entry["mode"]
     auto_merge.deny("not_checked")
     gitea_merge.deny("not_checked")
@@ -327,24 +350,41 @@ def tick_app(repo, entry, target, force=False):
                 pending_target = match.group(1)
                 official = gitea_merge.official_foundation_target(pending_target)
                 if official:
-                    if gitea_merge.promote(repo, row, app_sha, pending_target):
+                    allowed, promoted = _lifecycle_mutation(
+                        lifecycle_context,
+                        lambda: gitea_merge.promote(repo, row, app_sha, pending_target))
+                    if not allowed:
+                        return _lifecycle_fenced(repo, mode, target)
+                    if promoted:
                         return record(repo, mode, target, app_sha, "upgrade_merged",
                                       pr_url=url, merged_now=True, promoted_target_sha=pending_target,
                                       reason="promoted_tested_candidate",
                                       next_action="plan_latest_on_next_tick")
+                    replaced = False
                     if (gitea_merge.last_reason == "exact_candidate_not_success"
-                            and pending_target != target
-                            and gitea_merge.safe_replace(
-                                repo, row, app_sha, target, "exact_candidate_terminal_failure")):
+                            and pending_target != target):
+                        allowed, replaced = _lifecycle_mutation(
+                            lifecycle_context,
+                            lambda: gitea_merge.safe_replace(
+                                repo, row, app_sha, target, "exact_candidate_terminal_failure"))
+                        if not allowed:
+                            return _lifecycle_fenced(repo, mode, target)
+                    if replaced:
                         return record(repo, mode, target, app_sha, "upgrade_replaced",
                                       pr_url=url, replaced_target_sha=pending_target,
                                       reason="exact_candidate_terminal_failure",
                                       next_action="plan_latest_on_next_tick")
                     report_reasons = {"file_scope_mismatch", "upgrade_report_mismatch",
                                       "upgrade_report_invalid", "upgrade_change_invalid"}
-                    if (gitea_merge.last_reason in report_reasons and pending_target != target
-                            and gitea_merge.safe_replace(
-                                repo, row, app_sha, target, "invalid_upgrade_report")):
+                    replaced = False
+                    if gitea_merge.last_reason in report_reasons and pending_target != target:
+                        allowed, replaced = _lifecycle_mutation(
+                            lifecycle_context,
+                            lambda: gitea_merge.safe_replace(
+                                repo, row, app_sha, target, "invalid_upgrade_report"))
+                        if not allowed:
+                            return _lifecycle_fenced(repo, mode, target)
+                    if replaced:
                         return record(repo, mode, target, app_sha, "upgrade_replaced",
                                       pr_url=url, replaced_target_sha=pending_target,
                                       replacement_reason="invalid_upgrade_report",
@@ -358,13 +398,25 @@ def tick_app(repo, entry, target, force=False):
                                       pr_url=url, pending_target_sha=pending_target,
                                       reason=waiting, next_action="review")
                     if waiting == "exact_candidate_not_success" and pending_target == target:
-                        return _current_failure(repo, mode, target, app_sha, url,
-                                                pending_target, row.get("number"))
+                        allowed, failure = _lifecycle_mutation(
+                            lifecycle_context,
+                            lambda: _current_failure(repo, mode, target, app_sha, url,
+                                                     pending_target, row.get("number")))
+                        if not allowed:
+                            return _lifecycle_fenced(repo, mode, target)
+                        return failure
                     return record(repo, mode, target, app_sha, "upgrade_review_required",
                                   pr_url=url, pending_target_sha=pending_target,
                                   reason=waiting, next_action="review")
-                if pending_target != target and gitea_merge.safe_replace(
-                        repo, row, app_sha, target, "unknown_or_nonancestor_target"):
+                replaced = False
+                if pending_target != target:
+                    allowed, replaced = _lifecycle_mutation(
+                        lifecycle_context,
+                        lambda: gitea_merge.safe_replace(
+                            repo, row, app_sha, target, "unknown_or_nonancestor_target"))
+                    if not allowed:
+                        return _lifecycle_fenced(repo, mode, target)
+                if replaced:
                     return record(repo, mode, target, app_sha, "upgrade_replaced",
                                   pr_url=url, replaced_target_sha=pending_target,
                                   reason="stale_untested_or_failed_candidate",
@@ -384,8 +436,15 @@ def tick_app(repo, entry, target, force=False):
                 # A stale, never-tested scheduler Draft for an older target is
                 # safely replaced so it cannot block the latest version. Any
                 # human commit, in-flight test or Ready transition keeps it.
-                if pending_target != target and auto_merge.safe_replace(
-                        repo, row, app_sha, target, "unknown_or_nonancestor_target"):
+                replaced = False
+                if pending_target != target:
+                    allowed, replaced = _lifecycle_mutation(
+                        lifecycle_context,
+                        lambda: auto_merge.safe_replace(
+                            repo, row, app_sha, target, "unknown_or_nonancestor_target"))
+                    if not allowed:
+                        return _lifecycle_fenced(repo, mode, target)
+                if replaced:
                     # The latest target is planned on the next scheduled tick,
                     # mirroring the promote-merge path.
                     return record(repo, mode, target, app_sha, "upgrade_replaced",
@@ -396,22 +455,38 @@ def tick_app(repo, entry, target, force=False):
                 # Old source target must not block further versions: safely merge
                 # the exact previously tested candidate and re-check new main on
                 # the next scheduled tick before planning the latest version.
-                if auto_merge.promote(repo, row, app_sha, pending_target):
+                allowed, promoted = _lifecycle_mutation(
+                    lifecycle_context,
+                    lambda: auto_merge.promote(repo, row, app_sha, pending_target))
+                if not allowed:
+                    return _lifecycle_fenced(repo, mode, target)
+                if promoted:
                     return record(repo, mode, target, app_sha, "upgrade_merged",
                                   pr_url=url, merged_now=True, promoted_target_sha=pending_target)
                 if auto_merge.last_reason == "macci_not_success_or_untrusted":
                     # Controlled test admission (W05): the fully validated
                     # scheduler Draft is marked Ready so the normal MacCI lane
                     # tests it; merging still requires the trusted exact receipt.
-                    if auto_merge.admit(repo, row, app_sha, pending_target):
+                    allowed, admitted = _lifecycle_mutation(
+                        lifecycle_context,
+                        lambda: auto_merge.admit(repo, row, app_sha, pending_target))
+                    if not allowed:
+                        return _lifecycle_fenced(repo, mode, target)
+                    if admitted:
                         return record(repo, mode, target, app_sha, "upgrade_admitted",
                                       pr_url=url, pending_target_sha=pending_target,
                                       reason="waiting_formal_test")
-                if (auto_merge.last_reason in {"file_scope_mismatch", "upgrade_report_mismatch",
-                                               "upgrade_report_invalid", "upgrade_change_invalid"}
-                        and pending_target != target
-                        and auto_merge.safe_replace(repo, row, app_sha, target,
-                                                    "invalid_upgrade_report")):
+                replace_reasons = {"file_scope_mismatch", "upgrade_report_mismatch",
+                                   "upgrade_report_invalid", "upgrade_change_invalid"}
+                replaced = False
+                if auto_merge.last_reason in replace_reasons and pending_target != target:
+                    allowed, replaced = _lifecycle_mutation(
+                        lifecycle_context,
+                        lambda: auto_merge.safe_replace(repo, row, app_sha, target,
+                                                        "invalid_upgrade_report"))
+                    if not allowed:
+                        return _lifecycle_fenced(repo, mode, target)
+                if replaced:
                     # A stale scheduler Draft whose recorded report no longer
                     # matches its own diff can never be promoted; close it the
                     # same way an unknown-target Draft is closed and re-plan the
@@ -428,9 +503,13 @@ def tick_app(repo, entry, target, force=False):
                 and previous.get("legacy_base") == entry.get("legacy_base")):
             extra = {k: previous[k] for k in ("pr_url", "review_count", "legacy_base") if k in previous}
             return record(repo, mode, target, app_sha, previous["state"], **extra)
-        result = upgrade.coordinate(repo, entry.get("legacy_base"), True, expected_target=target,
-                                    expected_app=app_sha,
-                                    approved_review=approved_review(repo, target))
+        allowed, result = _lifecycle_mutation(
+            lifecycle_context,
+            lambda: upgrade.coordinate(repo, entry.get("legacy_base"), True, expected_target=target,
+                                       expected_app=app_sha,
+                                       approved_review=approved_review(repo, target)))
+        if not allowed:
+            return _lifecycle_fenced(repo, mode, target)
         state = result["state"]
         if state == "existing_pr":
             pr = result["pr"]
@@ -520,6 +599,15 @@ def tick(force=False):
         for repo, entry in sorted(apps.items()):
             stage("app:" + repo)
             tick_app(repo, entry, target, force)
+        stage("lifecycle_registry")
+        entries = lifecycle.active_registrations(ROOT, exclude_repositories=apps)
+        for item in entries:
+            identity = item["identity"]
+            repo = identity["repository"]
+            stage("lifecycle_app:" + identity["app_id"][:12])
+            tick_app(repo, {"mode": item["mode"]}, target, force,
+                     lifecycle_context={"identity": identity,
+                                        "registration_generation": item["registration_generation"]})
         stage("done")
 
 
@@ -541,13 +629,62 @@ def main():
     ap.add_argument("--repo", required=True)
     ap.add_argument("--target", required=True)
     ap.add_argument("--path", action="append", required=True)
+    lifecycle_parser = sub.add_parser("lifecycle")
+    lifecycle_sub = lifecycle_parser.add_subparsers(dest="lifecycle_action", required=True)
+    for name in ("register", "status", "quiesce", "drain", "unregister", "restore"):
+        command = lifecycle_sub.add_parser(name)
+        command.add_argument("--app-id", required=True)
+        command.add_argument("--provider", required=True)
+        command.add_argument("--forge-instance", required=True)
+        command.add_argument("--repo", required=True)
+        command.add_argument("--environment", required=True, choices=["main"])
+        if name == "register":
+            command.add_argument("--registration-request-id", required=True)
+            command.add_argument("--mode", choices=sorted(MODES), default="create")
+        elif name == "status":
+            query = command.add_mutually_exclusive_group(required=True)
+            query.add_argument("--registration-generation", type=int)
+            query.add_argument("--registration-request-id")
+            command.add_argument("--operation-id")
+        else:
+            command.add_argument("--registration-generation", type=int, required=True)
+            command.add_argument("--operation-id", required=True)
     args = parser.parse_args()
     try:
+        if args.command == "lifecycle":
+            if args.lifecycle_action == "register":
+                identity = lifecycle.make_identity(args.provider, args.forge_instance,
+                                                   args.repo, args.environment, args.app_id)
+                with lock("registry.lock"):
+                    legacy_repositories = registry()["apps"]
+                    protected_repositories = (set(legacy_repositories)
+                                              | set(auto_merge.APPROVED_REPOS)
+                                              | set(gitea_merge.APPROVED_REPOS)
+                                              | set(upgrade.persisted_auto_merge_repos(
+                                                  identity["provider"], identity["forge_instance"])))
+                    result = lifecycle.register(ROOT, identity, args.registration_request_id, args.mode,
+                                                legacy_repositories=protected_repositories)
+            else:
+                identity = lifecycle.identity_from_document({
+                    "app_id": args.app_id, "provider": args.provider,
+                    "forge_instance": args.forge_instance, "repository": args.repo.lower(),
+                    "environment": args.environment})
+            if args.lifecycle_action == "status":
+                result = lifecycle.status(ROOT, identity,
+                                          generation=args.registration_generation,
+                                          request_id=args.registration_request_id)
+                if args.operation_id is not None and result["operation_id"] != args.operation_id:
+                    raise lifecycle.LifecycleError("operation_mismatch")
+            elif args.lifecycle_action != "register":
+                action = getattr(lifecycle, args.lifecycle_action)
+                result = action(ROOT, identity, args.registration_generation, args.operation_id)
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True), flush=True)
+            return 0
         if args.command == "register":
-            # Grant before the registry write so a failed grant is retried next enroll.
-            if args.authorize_merge:
-                upgrade.grant_auto_merge(args.repo)
-            register(args.repo, args.mode, args.legacy_base, if_absent=args.if_absent)
+            # The grant and legacy registry update are serialized against the
+            # generation-bound registration path by registry.lock.
+            register(args.repo, args.mode, args.legacy_base, if_absent=args.if_absent,
+                     authorize_merge=args.authorize_merge)
         elif args.command == "tick":
             tick(args.force)
         elif args.command == "approve":
@@ -556,10 +693,38 @@ def main():
         else:
             private_root()
             print(json.dumps(registry(), ensure_ascii=False, indent=2))
+    except lifecycle.LifecycleError as exc:
+        if args.command == "lifecycle":
+            error = {"schema": 1, "identity": locals().get("identity"),
+                     "registration_generation": getattr(args, "registration_generation", None),
+                     "operation_id": getattr(args, "operation_id", None), "state": "error",
+                     "scheduler": {"actions_in_flight": None, "pending_upgrade_candidates": None},
+                     "authorization": {"auto_merge": "unknown"}, "code": exc.code}
+            print(json.dumps(error, ensure_ascii=False, sort_keys=True), file=sys.stdout, flush=True)
+            return exc.status
+        print("Scheduler lifecycle error: " + exc.code, file=sys.stderr, flush=True)
+        return exc.status
     except BlockingIOError:
+        if args.command == "lifecycle":
+            error = {"schema": 1, "identity": locals().get("identity"),
+                     "registration_generation": getattr(args, "registration_generation", None),
+                     "operation_id": getattr(args, "operation_id", None), "state": "error",
+                     "scheduler": {"actions_in_flight": None, "pending_upgrade_candidates": None},
+                     "authorization": {"auto_merge": "unknown"}, "code": "registry_busy"}
+            print(json.dumps(error, ensure_ascii=False, sort_keys=True), file=sys.stdout, flush=True)
+            return 3
         print("Scheduler busy; next scheduled invocation will retry", flush=True)
         return 0 if args.command == "tick" else 1
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        if args.command == "lifecycle":
+            error = {"schema": 1, "identity": locals().get("identity"),
+                     "registration_generation": getattr(args, "registration_generation", None),
+                     "operation_id": getattr(args, "operation_id", None), "state": "error",
+                     "scheduler": {"actions_in_flight": None, "pending_upgrade_candidates": None},
+                     "authorization": {"auto_merge": "unknown"}, "code": "partial_failure",
+                     "error_type": type(exc).__name__}
+            print(json.dumps(error, ensure_ascii=False, sort_keys=True), file=sys.stdout, flush=True)
+            return 5
         # Diagnosable failure receipt: stage, exception type and exit code only;
         # never raw stderr, commands or credentials.
         stage_name = _STAGE["name"]
