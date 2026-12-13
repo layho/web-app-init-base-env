@@ -18,7 +18,8 @@
 | 提示缺少依赖 | `check_dependencies` 缺 node/npm 或 PostgreSQL | `bash deploy/app-init/app-init --install-deps` 经 Homebrew 补齐 |
 | 数据库启动超时 | 查看 `logs/<label>.db.err` | 核对 `initdb`、socket 目录权限、磁盘空间；不删除锁与 journal |
 | 端口冲突 | `--plan` 或安装时端口探测 | 换用空闲端口或先停止占用进程；禁止覆盖其他应用端口 |
-| Preview 登录/健康失败 | Preview 日志、`.env`、`TRACK_BRANCH=preview` | 检查 Preview 数据目录、服务与 `pre-` Tunnel 路由；不要切换 Main 数据库 |
+| `prepare` 报 `Required branch: main` | 核对调用环境的 `TRACK_BRANCH` 和 `manage.sh` 对该变量的赋值；Preview 必须保持 `preview` | 基座修复应保留外部 `TRACK_BRANCH`，并在 Preview 环境传入登记的 `APP_INIT_PORT`；先通过本地 Web 健康与端口检查，再查 Tunnel/DNS/TLS；不要重建 Main |
+| Preview 登录/健康失败 | Preview 日志、`.env`、`TRACK_BRANCH=preview` | 先验证 Preview 数据库 socket、Web listener 与本机 `/api/health`，再检查 Preview DNS/Tunnel/TLS；不要切换 Main 数据库 |
 | 重跑资源不一致 | `app-init-progress.json` 与两环境 metadata | 核对 Gitea refs 与实际端口；不要删除目录或覆盖 `.env` |
 | Cloudflare 冲突 | `map_domain` 报 DNS/回源冲突 | 先核对现有记录与 Tunnel ingress，不修改其他应用映射 |
 | 公网 SHA 不一致 | `verify_public` 输出期望/实际 | 核对部署 SHA 与服务实际运行版本，定位未重启或回退 |
