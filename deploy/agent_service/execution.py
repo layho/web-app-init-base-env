@@ -886,7 +886,15 @@ def recover_expired(db, root, now):
     rows = db.execute(
         """SELECT e.*, g.path, g.inode FROM executions e JOIN execution_guards g
            ON g.execution=e.id AND g.generation=e.generation
-           WHERE e.state='leased' AND e.expires<=? ORDER BY expires LIMIT 64""", (now,),
+           WHERE e.state='leased' AND e.expires<=?
+             AND NOT EXISTS (
+               SELECT 1 FROM application_lifecycle lifecycle
+               WHERE lifecycle.project=e.project AND lifecycle.environment=e.environment
+                 AND lifecycle.registration_generation=(
+                   SELECT MAX(latest.registration_generation) FROM application_lifecycle latest
+                   WHERE latest.project=e.project AND latest.environment=e.environment)
+                 AND lifecycle.state<>'active')
+           ORDER BY expires LIMIT 64""", (now,),
     ).fetchall()
     for row in rows:
         path = fence_path(root, row["project"], row["environment"], row["task"])
@@ -1093,6 +1101,13 @@ def claim(db, principal, guard_root=None):
                WHERE handed.execution=e.id AND handed.agent=?)
              AND (e.candidate IS NULL OR EXISTS (SELECT 1 FROM macci_candidates c WHERE c.sequence=e.candidate AND c.current=1))
              AND NOT EXISTS (SELECT 1 FROM executions a WHERE a.project=e.project AND a.task=e.task AND a.state='leased')
+             AND NOT EXISTS (
+               SELECT 1 FROM application_lifecycle lifecycle
+               WHERE lifecycle.project=e.project AND lifecycle.environment=e.environment
+                 AND lifecycle.registration_generation=(
+                   SELECT MAX(latest.registration_generation) FROM application_lifecycle latest
+                   WHERE latest.project=e.project AND latest.environment=e.environment)
+                 AND lifecycle.state<>'active')
            ORDER BY (e.repair IS NULL), COALESCE(priority.priority, 0) DESC, COALESCE(t.turn, 0), e.id LIMIT 64""",
         (agent, agent, reassign, quota_skip, now - PREFERRED_AGENT_GRACE, now, agent),
     ).fetchall()
