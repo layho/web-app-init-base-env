@@ -731,6 +731,14 @@ def state(sha):
             return {"enabled": True, "state": "published", "issue": issue, **publication}
         if type(issue) is int and issue > 0:
             current = api(f"/issues/{issue}")
+            if current.get("state") == "closed":
+                # Closing follows the publisher's push. A ref read before the
+                # issue lookup can still describe the previous Main tip.
+                latest = ref("main")
+                if latest != main:
+                    publication = {"main_sha": latest, "is_published": contains(sha, latest)}
+                    if publication["is_published"]:
+                        return {"enabled": True, "state": "published", "issue": issue, **publication}
             if current.get("state") == "closed" and superseded(issue):
                 return {"enabled": True, "state": "not_requested", "baseline_carried": True, **publication}
             return {"enabled": True, "state": "blocked" if current.get("state") == "closed" else "queued", "issue": issue, **publication}

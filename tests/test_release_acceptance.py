@@ -1353,3 +1353,22 @@ def test_commit_identity_supports_both_dialects(monkeypatch):
     assert ra._commit_id({"sha": "c" * 40, "id": "d" * 40}) == "c" * 40
     with pytest.raises(ValueError):
         ra._commit_id({})
+
+
+def test_issue_closes_between_main_read_and_issue_read(github, monkeypatch):
+    refs, _, issues, _ = github
+    acceptance.submit(RUNNING, "0.1.2", True)
+    receipt = acceptance.load_receipt(RUNNING)
+    api = acceptance.api
+
+    def finish_publication(path, *args, **kwargs):
+        if path == "/issues/91":
+            refs["main"] = RUNNING
+            issues[0]["state"] = "closed"
+        return api(path, *args, **kwargs)
+
+    monkeypatch.setattr(acceptance, "api", finish_publication)
+    assert acceptance.state(RUNNING) == {
+        "enabled": True, "state": "published", "issue": 91,
+        "main_sha": RUNNING, "is_published": True}
+    assert acceptance.load_receipt(RUNNING) == receipt
