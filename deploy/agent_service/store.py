@@ -567,6 +567,15 @@ class Store:
                 "registration_generation": row["registration_generation"],
                 "credential_request_id": request_id, "code": code}
 
+    def lifecycle_grant(self, db, identity_value, generation, agent, enabled):
+        from .execution import set_executor_grant
+        identity = self._lifecycle_identity(identity_value)
+        row = self._lifecycle_row(db, identity, generation)
+        if row["state"] != "active":
+            raise ServiceError(409, "lifecycle_fenced")
+        scope = identifier(agent), row["project"], row["environment"]
+        return set_executor_grant(db, scope, enabled)
+
     def lifecycle_source(self, db, identity_value, generation, operation_id,
                          source, kind, location, scope):
         from . import application_lifecycle
@@ -1152,6 +1161,14 @@ class Store:
                FROM applications a JOIN projects p ON p.id=a.project
                WHERE a.active = 1 ORDER BY a.project, a.environment""",
         )]
+        from .application_lifecycle import row_identity
+        for application in resources["applications"]:
+            registration = self._current_lifecycle(db, application["project"], application["environment"])
+            if registration is not None:
+                application["lifecycle"] = {
+                    "identity": row_identity(registration),
+                    "registration_generation": registration["registration_generation"],
+                }
         resources["grants"] = [dict(row) for row in db.execute(
             "SELECT project, environment, agent FROM executor_grants ORDER BY project, environment, agent",
         )]
