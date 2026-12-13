@@ -2093,8 +2093,13 @@ def _release_app_port(resource):
 
 def _unregister_scheduler(resource, manifest):
     source = Path.home() / ".local/share/macmini-foundation-upgrades/runtime/upgrade_scheduler.py"
-    if not source.is_file() or source.is_symlink():
-        return "removed"
+    if source.is_symlink():
+        raise RuntimeError("公共升级调度运行时是符号链接；无法核验注销状态")
+    if not source.is_file():
+        raise RuntimeError("公共升级调度运行时不可用；无法核验注销状态")
+    info = source.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise RuntimeError("公共升级调度运行时所有权或权限不安全；无法核验注销状态")
     listing = subprocess.run([sys.executable, str(source), "list"], cwd=Path(manifest["root"]),
                              check=True, timeout=30, capture_output=True, text=True)
     try:
@@ -2138,11 +2143,19 @@ def _preflight_scheduler_uninstall(manifest):
             raise RuntimeError("基座自动合并授权登记格式异常；卸载未执行")
         if any(manifest["repository"] in grants.get(provider, []) for provider in ("github", "gitea")):
             raise RuntimeError("该应用仍有不可撤销的基座自动合并授权；共享调度核心未提供安全注销接口，任何卸载步骤均未执行")
-    if not any(row.get("kind") == "scheduler_registration" for row in manifest["resources"]):
+    scheduler_rows = [row for row in manifest["resources"]
+                      if row.get("kind") == "scheduler_registration"
+                      and row.get("state") != "removed"]
+    if not scheduler_rows:
         return
     source = Path.home() / ".local/share/macmini-foundation-upgrades/runtime/upgrade_scheduler.py"
-    if not source.is_file() or source.is_symlink():
-        return
+    if source.is_symlink():
+        raise RuntimeError("公共升级调度运行时是符号链接；没有执行卸载")
+    if not source.is_file():
+        raise RuntimeError("公共升级调度运行时不可用；没有执行卸载")
+    info = source.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise RuntimeError("公共升级调度运行时所有权或权限不安全；没有执行卸载")
     listing = subprocess.run([sys.executable, str(source), "list"], cwd=manifest["root"],
                              check=True, timeout=30, capture_output=True, text=True)
     state = json.loads(listing.stdout)
