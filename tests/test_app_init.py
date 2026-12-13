@@ -386,6 +386,8 @@ def test_existing_gitea_application_resume_defines_transport_mode_before_deploy(
     monkeypatch.setenv("APP_INIT_USERNAME", "probe-admin")
     monkeypatch.setenv("APP_INIT_PASSWORD", "not-a-real-password")
     monkeypatch.setattr(sys, "argv", ["app_init.py", "--gitea"])
+    monkeypatch.setattr(app_init.sys, "platform", "darwin")
+    monkeypatch.setattr(app_init.os, "getuid", lambda: 501)
 
     assert app_init.main() == 0
     assert observed["github_login"] is False
