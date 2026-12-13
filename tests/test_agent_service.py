@@ -143,6 +143,10 @@ def test_generation_bound_application_lifecycle_fences_restores_and_tombstones(s
     assert registration["registration_request_id"] == registration_request_id
     assert registration["state"] == "active"
     assert registration["fence"] == {"source_ingestion": False, "executor_claims": False}
+    recovered_registration = call("application/lifecycle/status", identity=identity,
+                                  registration_request_id=registration_request_id)
+    assert recovered_registration["registration_generation"] == generation
+    assert recovered_registration["registration_request_id"] == registration_request_id
     assert call("application/lifecycle/register", identity=identity, project=project,
                 registration_request_id=registration_request_id) == {**registration, "code": "already_applied"}
 
@@ -211,7 +215,7 @@ def test_generation_bound_application_lifecycle_fences_restores_and_tombstones(s
     assert removed["state"] == "removed"
     assert removed["authorization"]["application_credential"] == "revoked"
     tombstone = call("application/lifecycle/status", identity=identity,
-                     registration_generation=generation)
+                     registration_request_id=registration_request_id)
     assert tombstone["identity"] == identity
     assert tombstone["registration_generation"] == generation
     assert tombstone["operation_id"] == uninstall_id
@@ -247,6 +251,12 @@ def test_generation_bound_lifecycle_rejects_identity_generation_and_operation_re
         call("application/lifecycle/status", identity=other, registration_generation=generation)
     with pytest.raises(RequestError, match="stale_generation"):
         call("application/lifecycle/status", identity=identity, registration_generation=generation + 1)
+    with pytest.raises(RequestError, match="registration_not_found"):
+        call("application/lifecycle/status", identity=identity,
+             registration_request_id=str(uuid4()))
+    with pytest.raises(RequestError, match="invalid request fields"):
+        call("application/lifecycle/status", identity=identity, registration_generation=generation,
+             registration_request_id=registration_request_id)
     op_id = str(uuid4())
     call("application/lifecycle/quiesce", identity=identity,
          registration_generation=generation, operation_id=op_id)

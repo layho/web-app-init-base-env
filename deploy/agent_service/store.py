@@ -595,9 +595,25 @@ class Store:
         )
         return result
 
-    def lifecycle_status(self, db, identity_value, generation):
-        identity = self._lifecycle_identity(identity_value)
-        return self._lifecycle_response(db, self._lifecycle_row(db, identity, generation))
+    def lifecycle_status(self, db, data):
+        from . import application_lifecycle
+        if not isinstance(data, dict) or set(data) not in (
+                {"identity", "registration_generation"},
+                {"identity", "registration_request_id"}):
+            raise ServiceError(400, "invalid request fields")
+        identity = self._lifecycle_identity(data["identity"])
+        if "registration_generation" in data:
+            row = self._lifecycle_row(db, identity, data["registration_generation"])
+        else:
+            request_id = application_lifecycle.valid_uuid(data["registration_request_id"])
+            row = db.execute(
+                "SELECT * FROM application_lifecycle WHERE registration_request_id=?", (request_id,),
+            ).fetchone()
+            if row is None:
+                raise ServiceError(404, "registration_not_found")
+            if application_lifecycle.row_identity(row) != identity:
+                raise ServiceError(409, "identity_mismatch")
+        return self._lifecycle_response(db, row)
 
     def _lifecycle_operation_row(self, db, identity_value, generation, operation_id):
         from . import application_lifecycle
