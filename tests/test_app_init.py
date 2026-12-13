@@ -1309,6 +1309,50 @@ def test_agent_registration_lost_reply_is_journaled_for_uninstall_recovery(tmp_p
     assert calls == ["/v1/application/lifecycle/register"]
 
 
+@pytest.mark.parametrize(("remote_credential", "local_credential", "allowed"), [
+    ("revoked", True, True),
+    ("not_issued", False, True),
+    ("not_issued", True, False),
+])
+def test_agent_uninstall_requires_revocation_or_proven_absence(
+        tmp_path, monkeypatch, remote_credential, local_credential, allowed):
+    import application_resources
+    from deploy.agent_service import client
+
+    root = tmp_path / "owner--sample"
+    root.mkdir()
+    preview_root = root.with_name(root.name + "-preview")
+    preview_root.mkdir()
+    (preview_root / ".git").mkdir()
+    label = "com.appinit." + hashlib.sha256(b"owner/sample").hexdigest()[:12]
+    meta = {"repository": "owner/sample", "label": label, "domain": "sample.example.test", "port": 18321}
+    preview = {**meta, "label": label + ".preview", "domain": "pre-sample.example.test", "port": 19321,
+               "environment": "preview", "root": str(preview_root)}
+    manifest = application_resources.create_manifest(root, meta, provider="gitea", preview_meta=preview)
+    identity = app_init._lifecycle_identity("owner/sample", "preview", provider="gitea",
+                                           forge_instance="http://127.0.0.1:3000/api/v1")
+    application_resources.lifecycle_registration(root, "agent/preview", identity)
+    application_resources.record_lifecycle(root, "agent/preview", state="drained", registration_generation=1)
+    if local_credential:
+        credential = preview_root / ".git" / "agent-service-token"
+        credential.write_text("sensitive-test-token\n", encoding="ascii")
+        credential.chmod(0o600)
+        row = next(item for item in manifest["resources"] if item["kind"] == "credential"
+                   and item["identity"].get("purpose") == "agent-service")
+        application_resources.record(root, resource=row["identity"], kind="credential",
+                                     resource_state="present")
+    response = {"schema": 1, "identity": identity, "registration_generation": 1,
+                "state": "removed", "authorization": {"application_credential": remote_credential}}
+    monkeypatch.setattr(client, "request", lambda *_args, **_kwargs: response)
+    current = application_resources.load_manifest(root)
+    if allowed:
+        assert app_init._agent_lifecycle_request(current, "unregister", "controller-token") == response
+        assert application_resources.load_manifest(root)["lifecycle"]["agent/preview"]["state"] == "removed"
+    else:
+        with pytest.raises(RuntimeError, match="撤销未确认"):
+            app_init._agent_lifecycle_request(current, "unregister", "controller-token")
+
+
 def _generated_fixture(tmp_path):
     (tmp_path / "app").mkdir()
     (tmp_path / "scripts").mkdir()

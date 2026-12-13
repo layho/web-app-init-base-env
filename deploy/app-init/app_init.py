@@ -2371,8 +2371,17 @@ def _agent_lifecycle_request(manifest, action, controller):
         if response.get("state") != "drained" or busy:
             raise RuntimeError("Agent Service 仍有执行或候选副作用；已隔离，卸载可安全重试")
     if action == "unregister":
-        if (response.get("state") != "removed"
-                or response.get("authorization", {}).get("application_credential") != "revoked"):
+        credential_state = response.get("authorization", {}).get("application_credential")
+        local_credential = preview_checkout_directory(Path(manifest["root"])) / ".git" / "agent-service-token"
+        credential_resource_present = any(
+            row.get("kind") == "credential" and row.get("state") == "present"
+            and row.get("identity", {}).get("purpose") == "agent-service"
+            for row in manifest.get("resources", []))
+        credential_exists = (local_credential.exists() or local_credential.is_symlink()
+                             or credential_resource_present)
+        credential_safe = (credential_state == "revoked"
+                           or credential_state == "not_issued" and not credential_exists)
+        if response.get("state") != "removed" or not credential_safe:
             raise RuntimeError("Agent Service 注销或应用凭据撤销未确认")
     application_resources.record_lifecycle(manifest["root"], "agent/preview", state=response["state"])
     return response

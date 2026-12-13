@@ -71,7 +71,7 @@ RESERVED_SHA256 = {
     # #227 makes generated project-info tests compatible with existing application guides.
     # 2026-12-13: Preview app port is bound through the manager prepare and LaunchDaemon environment.
     # 2026-12-13: persist generation-bound lifecycle IDs and recover lost Agent registration replies.
-    "deploy/app-init/app_init.py": "af007ce2e50cb4e6970dedacd512cf7925395fd792af32232c6ffd349a059651",
+    "deploy/app-init/app_init.py": "24a9aee5901fbd9b6ffeb7324d7145892466a5a9bfb4f0cff39b44488e8b5b42",
     # 2026-12-13: persist public lifecycle registrations and per-action idempotency keys.
     "deploy/app-init/application_resources.py": "227178ecb398bf6dadebed2102b5a8b0d7694b21cc0b064044dea461cad84245",
     "deploy/app-init/upgrade_plan.py": "90fec9750e405e9244da95dff5f9681a8995163972fcca73c600b918974c4920",
