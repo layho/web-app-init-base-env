@@ -290,3 +290,15 @@ def test_old_forge_identity_can_be_revoked_after_runtime_forge_switch(env, monke
     result = teardown(env, ident, 1)
     assert result["state"] == "removed"
     assert result["identity"] == ident
+
+
+def test_scheduler_registration_replay_excludes_its_own_generation_grant(env, monkeypatch):
+    ident = identity()
+    request_id = str(uuid.uuid4())
+    monkeypatch.setattr(sys, "argv", ["scheduler", "lifecycle", "register",
+        "--app-id", ident["app_id"], "--provider", "gitea", "--forge-instance", FORGE,
+        "--repo", REPO, "--environment", "main", "--registration-request-id", request_id,
+        "--mode", "create"])
+    assert scheduler.main() == 0
+    assert scheduler.main() == 0
+    assert lifecycle.status(env, ident, request_id=request_id)["registration_generation"] == 1

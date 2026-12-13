@@ -1577,6 +1577,12 @@ def enroll_foundation_scheduler(root, meta):
         registered = subprocess.run(command, check=False, timeout=30, cwd=root,
                                     capture_output=True, text=True)
         if registered.returncode != 0:
+            problem = json.loads(registered.stdout or "{}")
+            code = problem.get("code") if isinstance(problem, dict) else None
+            reason = code if code in {"identity_mismatch", "legacy_registration_conflict",
+                "registration_exists", "partial_failure", "invalid_payload", "unsafe_scheduler_state",
+                "idempotency_payload_mismatch"} else "unknown_response"
+            print(f"scheduler lifecycle register exit={registered.returncode} code={reason}", flush=True)
             raise RuntimeError("Scheduler lifecycle registration failed")
         response = json.loads(registered.stdout)
         if (not isinstance(response, dict) or response.get("schema") != 1
@@ -1639,6 +1645,7 @@ def enroll_agent_service(root, meta):
     environment = "preview"
     project = _agent_project(repository)
     token_file = root / ".git" / "agent-service-token"
+    stage = "registration journal"
     try:
         import application_resources
         identity = _lifecycle_identity(repository, environment)
@@ -1655,7 +1662,8 @@ def enroll_agent_service(root, meta):
             print("公共 Agent Service 登记未完成（controller credential unavailable）；保留检查点。", flush=True)
             return "not_configured"
         controller = read.stdout.strip()
-        registration = request(socket_path, "/v1/application/lifecycle/register", token=controller,
+        stage = "/v1/application/lifecycle/register"
+        registration = request(socket_path, stage, token=controller,
                                data={"identity": identity, "project": project,
                                      "registration_request_id": journal["registration_request_id"]})
         generation = _validate_lifecycle_response(registration, identity,
@@ -1711,14 +1719,16 @@ def enroll_agent_service(root, meta):
             token = token_file.read_text(encoding="ascii").strip()
             if not re.fullmatch(r"[A-Za-z0-9_-]{20,300}", token):
                 raise RuntimeError("Agent credential format is invalid")
-        credential = request(socket_path, "/v1/application/lifecycle/credential", token=controller,
+        stage = "/v1/application/lifecycle/credential"
+        credential = request(socket_path, stage, token=controller,
                              data={"identity": identity, "registration_generation": generation,
                                    "project": project, "credential_request_id": credential_request_id,
                                    "token": token})
         _validate_lifecycle_response(credential, identity, generation=generation,
                                      expected_states=None, request_id_field="credential_request_id",
                                      request_id=credential_request_id)
-        enrolled = request(socket_path, "/v1/enroll", token=token,
+        stage = "/v1/enroll"
+        enrolled = request(socket_path, stage, token=token,
                            data={"repository": repository, "environment": environment})
         _validate_lifecycle_response(enrolled, identity, generation=generation,
                                      expected_states=None)
@@ -1735,7 +1745,13 @@ def enroll_agent_service(root, meta):
         print(f"已登记公共 Agent Service：{project}/{environment}（可在基座页面授权实例）。", flush=True)
         return "registered"
     except (OSError, RuntimeError, UnicodeError, RequestError, ValueError, TypeError) as error:
-        print(f"公共 Agent Service 登记未完成（{type(error).__name__}）；应用仍可手动运行。", flush=True)
+        reason = type(error).__name__
+        if isinstance(error, RequestError):
+            code = str(error) if str(error) in {"identity_mismatch", "forge_configuration_invalid",
+                "idempotency_payload_mismatch", "invalid_payload", "stale_generation",
+                "registration_exists", "unauthorized", "forbidden"} else "request_rejected"
+            reason = f"HTTP {error.status} {code}"
+        print(f"公共 Agent Service 登记失败 {stage} ({reason})", flush=True)
         return "not_configured"
 
 

@@ -813,7 +813,7 @@ def _read_auto_merge_authorization(path):
     return current
 
 
-def persisted_auto_merge_repos(forge, forge_instance=None):
+def persisted_auto_merge_repos(forge, forge_instance=None, *, include_lifecycle=True):
     """Repos granted by app-init. A missing or unsafe file adds nothing.
 
     Historical seeds stay in the merge modules, so this file cannot revoke an
@@ -828,7 +828,7 @@ def persisted_auto_merge_repos(forge, forge_instance=None):
         return frozenset()
     rows = data["forges"].get(forge, [])
     granted = {item for item in rows if isinstance(item, str)}
-    if data.get("schema") == 2:
+    if include_lifecycle and data.get("schema") == 2:
         try:
             wanted_instance = canonical_forge_instance(
                 forge_instance if forge_instance is not None else forge_settings()[1])
