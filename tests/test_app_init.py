@@ -1227,6 +1227,70 @@ def test_preview_checkout_is_cloned_from_the_preview_ref_and_reused(tmp_path):
     assert app_init.prepare_preview_checkout(root, str(bare)) == preview
 
 
+def _preview_recovery_fixture(tmp_path):
+    bare = tmp_path / "app.git"
+    subprocess.run(["git", "init", "--bare", "-q", bare], check=True)
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "init", "-q", "-b", "main", seed], check=True)
+    subprocess.run(["git", "-C", seed, "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", seed, "config", "user.email", "test@example.invalid"], check=True)
+    (seed / "README.md").write_text("initial\n")
+    identity = {"repository": "owner/app", "domain": "app.example.com", "port": 19001,
+                "label": "com.appinit.abc"}
+    (seed / ".app-init.json").write_text(json.dumps(identity))
+    subprocess.run(["git", "-C", seed, "add", "README.md", ".app-init.json"], check=True)
+    subprocess.run(["git", "-C", seed, "commit", "-qm", "initial"], check=True)
+    subprocess.run(["git", "-C", seed, "remote", "add", "origin", str(bare)], check=True)
+    subprocess.run(["git", "-C", seed, "push", "-q", "origin", "main"], check=True)
+    subprocess.run(["git", "-C", seed, "branch", "preview"], check=True)
+    subprocess.run(["git", "-C", seed, "push", "-q", "origin", "preview"], check=True)
+    root = tmp_path / "app"
+    subprocess.run(["git", "clone", "-q", "-b", "main", bare, root], check=True)
+    preview = app_init.prepare_preview_checkout(root, str(bare))
+    return bare, seed, root, preview
+
+
+@pytest.mark.parametrize("provider", ["gitea", "github"])
+def test_existing_preview_checkout_fast_forwards_remote_candidate(tmp_path, monkeypatch, provider):
+    bare, seed, root, preview = _preview_recovery_fixture(tmp_path)
+    (seed / "README.md").write_text("merged candidate\n")
+    subprocess.run(["git", "-C", seed, "commit", "-qam", "merged candidate"], check=True)
+    subprocess.run(["git", "-C", seed, "push", "-q", "origin", "HEAD:preview"], check=True)
+    monkeypatch.setenv("APP_FORGE_PROVIDER", provider)
+    candidate = subprocess.check_output(
+        ["git", "-C", seed, "rev-parse", "HEAD"], text=True).strip()
+
+    assert app_init.prepare_preview_checkout(root, str(bare)) == preview
+    assert app_init.git(preview, "rev-parse", "HEAD") == candidate
+    assert (preview / "README.md").read_text() == "merged candidate\n"
+
+
+def test_existing_preview_checkout_refuses_non_fast_forward_without_rewriting(tmp_path):
+    bare, seed, root, preview = _preview_recovery_fixture(tmp_path)
+    subprocess.run(["git", "-C", preview, "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", preview, "config", "user.email", "test@example.invalid"], check=True)
+    (preview / "README.md").write_text("local commit\n")
+    subprocess.run(["git", "-C", preview, "commit", "-qam", "local commit"], check=True)
+    local_head = app_init.git(preview, "rev-parse", "HEAD")
+    (seed / "README.md").write_text("remote commit\n")
+    subprocess.run(["git", "-C", seed, "commit", "-qam", "remote commit"], check=True)
+    subprocess.run(["git", "-C", seed, "push", "-q", "origin", "preview", "--force"], check=True)
+
+    with pytest.raises(RuntimeError, match="不是远端 preview 的祖先"):
+        app_init.prepare_preview_checkout(root, str(bare))
+    assert app_init.git(preview, "rev-parse", "HEAD") == local_head
+    assert (preview / "README.md").read_text() == "local commit\n"
+
+
+def test_existing_preview_checkout_refuses_tracked_edits_before_fetch_merge(tmp_path):
+    bare, _seed, root, preview = _preview_recovery_fixture(tmp_path)
+    (preview / "README.md").write_text("preserve this edit\n")
+
+    with pytest.raises(RuntimeError, match="未提交的跟踪文件"):
+        app_init.prepare_preview_checkout(root, str(bare))
+    assert (preview / "README.md").read_text() == "preserve this edit\n"
+
+
 def test_environment_deployment_targets_main_and_preview_independently(monkeypatch, tmp_path):
     root = tmp_path / "app"
     preview_root = tmp_path / "app-preview"
