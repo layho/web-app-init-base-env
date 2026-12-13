@@ -489,6 +489,40 @@ def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch)
     assert app_init.git(repo, "rev-list", "--count", "HEAD") == "1"
 
 
+@pytest.mark.parametrize(("repository", "domain", "provider"), [
+    ("example/issue513-probe", "issue513-probe.example.test", "gitea"),
+    ("layho/hunter", "hunter.example.test", "gitea"),
+    ("example/issue513-github-probe", "github-probe.example.test", "github"),
+    ("layho/panel", "panel.example.test", "github"),
+])
+def test_generated_manager_keeps_main_and_preview_origins_repo_scoped(
+        tmp_path, monkeypatch, repository, domain, provider):
+    """Exercise generated origin handling for multiple app identities and both forges."""
+    monkeypatch.setenv("APP_FORGE_PROVIDER", provider)
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setattr(app_init, "foundation_provenance", lambda _source: {
+        "schema": 1, "repository": "layho/web-app-init-base-env", "sha": "a" * 40, "version": "0.1.0"})
+    remote = tmp_path / (repository.rsplit("/", 1)[-1] + ".git")
+    subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+    target = tmp_path / (repository.rsplit("/", 1)[-1] + "-checkout")
+    label = "com.appinit." + hashlib.sha256(repository.encode()).hexdigest()[:12]
+
+    app_init.seed(SOURCE, str(remote), target, repository, repository.rsplit("/", 1)[-1],
+                  domain, 18123, label)
+
+    manager = (target / "deploy/macmini/manage.sh").read_text(encoding="utf-8")
+    assert f'EXPECTED_ORIGIN="https://{domain}"' in manager
+    assert 'if test "$TRACK_BRANCH" = preview && test "${APP_BASE_PREVIEW:-0}" != 1; then' in manager
+    assert f'expected_origin="https://pre-{domain}"' in manager
+    assert 'test "$APP_PUBLIC_ORIGIN" = "$expected_origin"' in manager
+    if provider == "gitea":
+        assert app_init.forge_remote(repository) == f"http://127.0.0.1:3000/{repository}.git"
+        assert app_init.forge_web(repository) == f"http://127.0.0.1:3000/{repository}"
+    else:
+        assert app_init.forge_remote(repository) == f"https://github.com/{repository}.git"
+        assert app_init.forge_web(repository) == f"https://github.com/{repository}"
+
+
 def test_cloudflare_mapping_preserves_routes_and_rejects_conflicts(monkeypatch, tmp_path):
     monkeypatch.setattr(app_init.Path, "home", lambda: tmp_path)
     config = {"zone_id": "zone", "account_id": "account", "tunnel_id": "test-tunnel"}
