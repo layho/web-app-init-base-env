@@ -206,17 +206,27 @@ A blocked plan is classified before it is recorded.
 
 - `deploy/macmini/manage.sh` auto-merges when the label, port, and origin
   lines are unchanged and the only line that differs is the exact spelling
-  `TRACK_BRANCH=main` to `TRACK_BRANCH="${TRACK_BRANCH:-main}"`. A blank
-  line, comment, `echo`, or any other edit stays review. That safe merge is
-  not a repair issue.
-- Any other host script, migration, deletion, or protected application config
-  stays `blocked`. The status reason is one of
-  `host_identity_authorization_required`, `host_change_authorization_required`,
-  `deletion_authorization_required`, `app_config_authorization_required`, or
-  `manual_review_required`, or `conflict_list_truncated`.
-  No issue is opened and the file is not overwritten. `repair_owner` is
-  `operator`. `conflict_list_truncated` means classification stopped after 500
-  paths, so a later unseen path might be a host script, migration, or deletion.
+  `TRACK_BRANCH=main` to `TRACK_BRANCH="${TRACK_BRANCH:-main}"`. That safe
+  merge is not a repair issue. Any other live edit of that file opens or
+  reuses one foundation `preview-demand` issue with reason
+  `host_script_conflict`. The upgrade continues after that fix reaches
+  official main. The issue is closed when a later recomputed plan no longer
+  has that fingerprint. The close replaces the conflict marker, so the same
+  files can open one new issue if the conflict returns. Deleting the file
+  does not open an issue. Switching to observe, or replacing a stale upgrade
+  candidate, does not close the issue; the next recomputed plan reuses it or
+  closes it. A truncated conflict list does not close the current issue,
+  and it keeps that issue's identity so the next plan can reuse or close it.
+  An exact-candidate head does not retire that issue or replace its identity.
+  While that identity is stored, a terminal exact-candidate failure does not
+  open a second repair issue.
+- A migration, deletion, or protected application config stays `blocked`.
+  The status reason is one of `host_change_authorization_required`,
+  `deletion_authorization_required`, `app_config_authorization_required`,
+  `manual_review_required`, or `conflict_list_truncated`. No issue is opened
+  and the file is not overwritten. `repair_owner` is `operator`.
+  `conflict_list_truncated` means classification stopped after 500 paths, so
+  a later unseen path might be a migration or deletion.
 - The status file stores at most 100 paths, and fewer when that would encode
   past 32KiB. When a host, migration, deletion, or protected-config path is
   past that prefix, the stored list keeps that path. A complete list of ordinary
@@ -227,10 +237,12 @@ A blocked plan is classified before it is recorded.
   a host script, migration, deletion, or protected config, the status reason
   is that authorization. A path containing a control character, DEL, a
   Unicode line separator, `upgrade-conflict:`, or `upgrade-failure-head:` is
-  not stored or shown and does not open a repair issue. A deletion, host
-  script, migration, or protected config in the same list still records that
-  authorization and omits the illegal path. An ordinary conflict mixed only
-  with such a path stays `conflict_unclassified` and does not open an issue.
+  not stored or shown and does not open a repair issue. A deletion,
+  migration, or protected config in the same list still records that
+  authorization and omits the illegal path. A classified `manage.sh` conflict
+  in the same list still opens one repair task and omits the illegal path.
+  An ordinary conflict mixed only with such a path stays
+  `conflict_unclassified` and does not open an issue.
 - An ordinary conflict on a public managed file opens or reuses one
   `preview-demand` issue in the foundation repository. An application-owned
   path or `app/verify.py` opens that one issue in the application repository.
@@ -238,8 +250,9 @@ A blocked plan is classified before it is recorded.
   repository and the classified paths. A path that merely contains that text
   does not count. A second tick for the same fingerprint does not create
   another issue. Two failed reads or creates stop with `repair_attempt_limit`.
-  Closing the issue while the conflict remains stops with
-  `repair_closed_unresolved`.
+  A person closing the issue while the conflict remains stops with
+  `repair_closed_unresolved`. A scheduler close is not that stop: the marker
+  is retired, and a later return of the same files opens one new issue.
 - The scheduler still re-plans on the next tick. When the tested fix reaches
   official foundation main, or the application fix reaches application main,
   the plan no longer reports the conflict and the normal draft path continues.

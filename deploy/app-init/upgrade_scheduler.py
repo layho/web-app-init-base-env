@@ -133,6 +133,8 @@ def safe_url(repo, value):
 
 _SUCCESS = {"current", "upgrade_merged", "merged"}
 _DROP_REPAIR = _SUCCESS | {"upgrade_replaced", "draft_created", "closed_pr", "waiting_adoption"}
+_RESOLVE_CONFLICT = {"current", "upgrade_merged", "merged", "draft_created", "closed_pr"}
+_HOLD_CONFLICT = {"waiting_adoption", "upgrade_replaced"}
 _CLEAR_PR = {"upgrade_replaced", "closed_pr", "current", "waiting_adoption", "no_main"}
 _OPEN_PR = {"draft_created", "upgrade_pending"}
 _REPAIR_FIELDS = (
@@ -154,6 +156,38 @@ _ACTIONS = {"plan_latest_on_next_tick", "wait_for_exact_candidate", "wait_for_re
 _TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:\+\-\.Z]{8,32}\Z")
 
 
+def _release_resolved_conflict(previous, state, extra):
+    """Close the conflict issue when this plan no longer uses its fingerprint.
+
+    Observe mode and a stale candidate replacement do not recompute the plan,
+    so the issue stays open for the next plan. A failed close does not block
+    the status write. A 40-hex failure repair is not closed here.
+    """
+    if not isinstance(previous, dict) or not isinstance(extra, dict):
+        return
+    head = previous.get("candidate_head")
+    if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{64}", head):
+        return
+    # An incomplete list must not retire a task the next complete plan can reuse.
+    if extra.get("reason") == "conflict_list_truncated":
+        return
+    if "candidate_head" in extra:
+        new_head = extra.get("candidate_head")
+        # None or another conflict fingerprint means this plan replaced the task.
+        # A 40-hex head belongs to an exact-candidate failure and does not.
+        left = new_head is None or state == "upgrade_pending" or (
+            isinstance(new_head, str) and re.fullmatch(r"[0-9a-f]{64}", new_head) and new_head != head)
+    else:
+        left = state in _RESOLVE_CONFLICT or state == "upgrade_pending"
+    if not left:
+        return
+    number, repair_repo = previous.get("repair_issue"), previous.get("repair_repository")
+    try:
+        upgrade_failure.close_resolved_conflict(repair_repo, number, head)
+    except (OSError, ValueError):
+        return
+
+
 def record(repo, mode, target, app_sha, state, **extra):
     """A waiting state keeps the previous success time."""
     try:
@@ -162,6 +196,7 @@ def record(repo, mode, target, app_sha, state, **extra):
         previous = {}
     if not isinstance(previous, dict):
         previous = {}
+    _release_resolved_conflict(previous, state, extra)
     item = {"schema": 1, "repository": repo, "mode": mode, "target_sha": target,
             "app_sha": app_sha, "state": state,
             "checked_at": datetime.now(timezone.utc).isoformat()}
@@ -185,6 +220,31 @@ def record(repo, mode, target, app_sha, state, **extra):
     if state not in _DROP_REPAIR and same_head:
         for key in _REPAIR_FIELDS:
             if key not in extra and key in previous:
+                item[key] = previous[key]
+    # The plan was not recomputed, so keep the conflict identity for the next plan.
+    if state in _HOLD_CONFLICT:
+        held = previous.get("candidate_head")
+        if isinstance(held, str) and re.fullmatch(r"[0-9a-f]{64}", held):
+            for key in ("repair_owner", "repair_issue", "repair_repository",
+                        "candidate_head", "repair_attempts"):
+                if key not in item and key in previous:
+                    item[key] = previous[key]
+    if item.get("reason") == "conflict_list_truncated":
+        held = previous.get("candidate_head")
+        if isinstance(held, str) and re.fullmatch(r"[0-9a-f]{64}", held):
+            for key in ("repair_owner", "repair_issue", "repair_repository",
+                        "candidate_head", "repair_attempts"):
+                if key in previous:
+                    item[key] = previous[key]
+    passed_now = extra.get("candidate_head") if "candidate_head" in extra else None
+    if (state != "upgrade_pending" and "candidate_head" in extra
+            and isinstance(passed_now, str) and re.fullmatch(r"[0-9a-f]{40}", passed_now)
+            and isinstance(previous.get("candidate_head"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", previous.get("candidate_head"))):
+        # This tick did not recompute the conflict, so do not drop its issue.
+        for key in ("repair_owner", "repair_issue", "repair_repository",
+                    "candidate_head", "repair_attempts"):
+            if key in previous:
                 item[key] = previous[key]
     if not isinstance(item.get("reason"), str) or not item["reason"]:
         if state not in _SUCCESS | {"draft_created", "closed_pr", "waiting_adoption"}:
@@ -306,6 +366,13 @@ def _current_failure(repo, mode, target, app_sha, url, pending_target, number):
         return record(repo, mode, target, app_sha, state, pr_url=url,
                       pending_target_sha=pending_target, reason=reason, next_action=action,
                       **_repair_carry(repo, head))
+    stored = _previous_status(repo).get("candidate_head")
+    if isinstance(stored, str) and re.fullmatch(r"[0-9a-f]{64}", stored):
+        # The conflict repair is still the live task. Posting a failure issue
+        # here would leave it untracked, because this tick cannot store its head.
+        return record(repo, mode, target, app_sha, "upgrade_waiting_verification", pr_url=url,
+                      pending_target_sha=pending_target, reason="exact_candidate_not_success",
+                      next_action="wait_for_exact_candidate", **_repair_carry(repo, head))
     outcome = upgrade_failure.reconcile(repo, number, head, app_sha, pending_target, _previous_status(repo))
     state = outcome.pop("state")
     return record(repo, mode, target, app_sha, state, pr_url=url, pending_target_sha=pending_target, **outcome)
@@ -606,8 +673,9 @@ def tick_app(repo, entry, target, force=False):
         if not (isinstance(detail, str) and re.fullmatch(r"[a-z0-9_]{1,80}", detail)):
             detail = None
         fields = {"reason": detail} if detail else {}
-        # An ordinary conflict gets one repair task. A host, migration, deletion,
-        # or application-config change stays blocked and names the authorization.
+        # An ordinary conflict, including a manage.sh edit the safe merge
+        # refuses, gets one repair task. A migration, deletion, or
+        # application-config change stays blocked and names the authorization.
         # A list that stopped at 500 is incomplete: do not open an issue, but
         # still surface an authorization path that was already classified.
         if state == "blocked" and oversized is not None:

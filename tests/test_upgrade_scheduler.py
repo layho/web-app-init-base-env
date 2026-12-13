@@ -15,6 +15,40 @@ sys.path.remove(str(SOURCE))
 
 A, B = "a" * 40, "b" * 40
 REPO = "example/app"
+MANAGE = {"state": "blocked", "changes": [{
+    "path": "deploy/macmini/manage.sh", "action": "review",
+    "reason": "host script requires review: unsafe merge or changed instance settings"}]}
+
+
+def issue_http(issues, patches):
+    def http(repo, path, method="GET", payload=None, text=False, app_repo=None):
+        if path.startswith("/issues?state=all"):
+            return [dict(row) for row in issues] if path.endswith("page=1") else []
+        if path.startswith("/labels?"):
+            return [{"id": 7, "name": "preview-demand"}] if path.endswith("page=1") else []
+        if method == "POST" and path == "/issues":
+            row = {"number": 70 + len(issues), "state": "open", "pull_request": None,
+                   "title": payload["title"], "body": payload["body"]}
+            issues.append(row)
+            return dict(row)
+        number = int(path.rsplit("/", 1)[1]) if path.startswith("/issues/") else None
+        for row in issues:
+            if row["number"] != number:
+                continue
+            if method == "PATCH":
+                patches.append(number)
+                row["state"] = payload.get("state", row["state"])
+                if isinstance(payload.get("body"), str):
+                    row["body"] = payload["body"]
+            return dict(row)
+        raise AssertionError((method, path))
+    return http
+
+
+def marker_retired(body):
+    lines = body.split("\n")
+    return (any(line.startswith("upgrade-conflict-resolved: ") for line in lines)
+            and not any(line.startswith("upgrade-conflict: ") for line in lines))
 
 
 class SchedulerTests(unittest.TestCase):
@@ -48,16 +82,243 @@ class SchedulerTests(unittest.TestCase):
             create.assert_not_called()
 
     def test_blocked_plan_retries_on_next_tick_after_resolver_upgrade(self):
+        issues = []
+
+        def http(repo, path, method="GET", payload=None, text=False, app_repo=None):
+            if path.startswith("/issues?state=all"):
+                return issues if path.endswith("page=1") else []
+            if path.startswith("/labels?"):
+                return [{"id": 7, "name": "preview-demand"}] if path.endswith("page=1") else []
+            if method == "POST" and path == "/issues":
+                row = {"number": 70, "state": "open", "title": payload["title"], "body": payload["body"]}
+                issues.append(row)
+                return row
+            if method == "PATCH" and path.startswith("/issues/"):
+                issues[0]["state"] = "closed"
+                if isinstance(payload, dict) and isinstance(payload.get("body"), str):
+                    issues[0]["body"] = payload["body"]
+                return dict(issues[0])
+            if path.startswith("/issues/"):
+                return issues[0]
+            raise AssertionError(path)
+
         with patch.object(s.upgrade,"remote_ref",return_value=A), patch.object(s,"open_upgrades",return_value=[]), patch.object(s.upgrade,"coordinate",side_effect=[
-            {"state":"blocked","changes":[{"path":"deploy/macmini/manage.sh","action":"review"}]},
-            {"state":"draft_created","url":"https://github.com/example/app/pull/8"}]) as create:
+            {"state":"blocked","changes":[{"path":"deploy/macmini/manage.sh","action":"review",
+             "reason":"host script requires review: unsafe merge or changed instance settings"}]},
+            {"state":"draft_created","url":"https://github.com/example/app/pull/8"}]) as create, \
+             patch.object(s.upgrade_failure, "_http", side_effect=http):
             entry={"mode":"create"}
             first=s.tick_app(REPO,entry,B)
             second=s.tick_app(REPO,entry,B)
-            self.assertEqual(first["state"],"blocked")
+            self.assertEqual(first["state"],"upgrade_repair_linked")
+            self.assertEqual(first["reason"],"host_script_conflict")
+            self.assertEqual(first["repair_issue"],70)
             self.assertEqual(first["review_count"],1)
             self.assertEqual(second["state"],"draft_created")
+            self.assertNotIn("repair_issue", second)
+            self.assertEqual(issues[0]["state"], "closed")
+            self.assertIn("upgrade-conflict-resolved: ", issues[0]["body"])
+            self.assertFalse(any(line.startswith("upgrade-conflict: ") for line in issues[0]["body"].split("\n")))
             self.assertEqual(create.call_count,2)
+
+    def test_same_conflict_opens_again_after_the_scheduler_retires_it(self):
+        issues, patches = [], []
+        draft = {"state": "draft_created", "url": "https://github.com/example/app/pull/8"}
+        http = issue_http(issues, patches)
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value=MANAGE), \
+             patch.object(s.upgrade_failure, "_http", side_effect=http):
+            first = s.tick_app(REPO, {"mode": "create"}, B)
+            watched = s.tick_app(REPO, {"mode": "observe"}, B)
+        self.assertEqual(first["repair_issue"], 70)
+        self.assertEqual(watched["state"], "waiting_adoption")
+        self.assertEqual(watched["repair_issue"], 70)
+        self.assertEqual(watched["candidate_head"], first["candidate_head"])
+        self.assertEqual(issues[0]["state"], "open")
+        self.assertEqual(patches, [])
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value=MANAGE), \
+             patch.object(s.upgrade_failure, "_http", side_effect=http):
+            second = s.tick_app(REPO, {"mode": "create"}, B)
+        self.assertEqual(second["repair_issue"], 70)
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0]["state"], "open")
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value=draft), \
+             patch.object(s.upgrade_failure, "_http", side_effect=http):
+            planned = s.tick_app(REPO, {"mode": "create"}, B)
+        self.assertEqual(planned["state"], "draft_created")
+        self.assertNotIn("repair_issue", planned)
+        self.assertEqual(patches, [70])
+        self.assertTrue(marker_retired(issues[0]["body"]))
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value=MANAGE), \
+             patch.object(s.upgrade_failure, "_http", side_effect=http):
+            returned = s.tick_app(REPO, {"mode": "create"}, B)
+        self.assertEqual(returned["state"], "upgrade_repair_linked")
+        self.assertEqual(returned["reason"], "host_script_conflict")
+        self.assertEqual(returned["repair_issue"], 71)
+        self.assertEqual(issues[1]["state"], "open")
+
+    def test_a_new_fingerprint_closes_only_the_previous_issue(self):
+        issues, patches = [], []
+        public = {"state": "blocked", "changes": [
+            {"path": "app/main.py", "action": "conflict", "reason": "overlapping or non-text edits"}]}
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", side_effect=[MANAGE, public]), \
+             patch.object(s.upgrade_failure, "_http", side_effect=issue_http(issues, patches)):
+            entry = {"mode": "create"}
+            first = s.tick_app(REPO, entry, B)
+            second = s.tick_app(REPO, entry, B)
+        self.assertEqual(first["reason"], "host_script_conflict")
+        self.assertEqual(first["repair_issue"], 70)
+        self.assertEqual(second["state"], "upgrade_repair_linked")
+        self.assertEqual(second["reason"], "public_file_conflict")
+        self.assertEqual(second["repair_issue"], 71)
+        self.assertNotEqual(second["candidate_head"], first["candidate_head"])
+        self.assertEqual(patches, [70])
+        self.assertTrue(marker_retired(issues[0]["body"]))
+        self.assertEqual(issues[1]["state"], "open")
+        self.assertTrue(any(line.startswith("upgrade-conflict: ") for line in issues[1]["body"].split("\n")))
+
+    def test_stale_candidate_replacement_keeps_the_conflict_until_the_next_plan(self):
+        issues, patches = [], []
+        stale = {"number": 4, "url": "https://github.com/example/app/pull/4",
+                 "headRefName": "base-upgrade/" + ("c" * 40)}
+        draft = {"state": "draft_created", "url": "https://github.com/example/app/pull/8"}
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value=MANAGE), \
+             patch.object(s.upgrade_failure, "_http", side_effect=issue_http(issues, patches)):
+            linked = s.tick_app(REPO, {"mode": "create"}, B)
+        self.assertEqual(linked["repair_issue"], 70)
+        with patch.object(s.upgrade, "is_gitea", return_value=False), \
+             patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[stale]), \
+             patch.object(s.auto_merge, "approved_repos", return_value={REPO}), \
+             patch.object(s.auto_merge, "official_foundation_target", return_value=False), \
+             patch.object(s.auto_merge, "safe_replace", return_value=True), \
+             patch.object(s.upgrade, "coordinate") as create, \
+             patch.object(s.upgrade_failure, "_http", side_effect=issue_http(issues, patches)):
+            replaced = s.tick_app(REPO, {"mode": "create"}, B)
+        create.assert_not_called()
+        self.assertEqual(replaced["state"], "upgrade_replaced")
+        self.assertEqual(replaced["repair_issue"], 70)
+        self.assertEqual(replaced["candidate_head"], linked["candidate_head"])
+        self.assertEqual(issues[0]["state"], "open")
+        self.assertEqual(patches, [])
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value=draft), \
+             patch.object(s.upgrade_failure, "_http", side_effect=issue_http(issues, patches)):
+            planned = s.tick_app(REPO, {"mode": "create"}, B)
+        self.assertEqual(planned["state"], "draft_created")
+        self.assertNotIn("repair_issue", planned)
+        self.assertEqual(patches, [70])
+        self.assertTrue(marker_retired(issues[0]["body"]))
+
+    def test_truncated_conflict_keeps_the_issue_until_a_later_plan_leaves_it(self):
+        issues, patches = [], []
+        many = {"state": "blocked", "changes": [
+            {"path": "app/f%d.py" % index, "action": "conflict",
+             "reason": "overlapping or non-text edits"} for index in range(501)]}
+        draft = {"state": "draft_created", "url": "https://github.com/example/app/pull/8"}
+        http = issue_http(issues, patches)
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value=MANAGE), \
+             patch.object(s.upgrade_failure, "_http", side_effect=http):
+            linked = s.tick_app(REPO, {"mode": "create"}, B)
+        self.assertEqual(linked["repair_issue"], 70)
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value=many), \
+             patch.object(s.upgrade_failure, "_http", side_effect=http):
+            truncated = s.tick_app(REPO, {"mode": "create"}, B)
+        self.assertEqual(truncated["state"], "blocked")
+        self.assertEqual(truncated["reason"], "conflict_list_truncated")
+        self.assertEqual(truncated["repair_issue"], 70)
+        self.assertEqual(truncated["candidate_head"], linked["candidate_head"])
+        self.assertEqual(issues[0]["state"], "open")
+        self.assertEqual(patches, [])
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value=draft), \
+             patch.object(s.upgrade_failure, "_http", side_effect=http):
+            planned = s.tick_app(REPO, {"mode": "create"}, B)
+        self.assertEqual(planned["state"], "draft_created")
+        self.assertNotIn("repair_issue", planned)
+        self.assertEqual(patches, [70])
+        self.assertTrue(marker_retired(issues[0]["body"]))
+
+    def test_exact_candidate_head_does_not_retire_a_live_conflict(self):
+        issues, patches = [], []
+        http = issue_http(issues, patches)
+        draft = {"state": "draft_created", "url": "https://github.com/example/app/pull/8"}
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value=MANAGE), \
+             patch.object(s.upgrade_failure, "_http", side_effect=http):
+            linked = s.tick_app(REPO, {"mode": "create"}, B)
+        self.assertEqual(linked["repair_issue"], 70)
+        with patch.object(s.upgrade_failure, "_http", side_effect=http):
+            failure = s.record(
+                REPO, "create", B, A, "upgrade_waiting_verification",
+                pr_url="https://github.com/example/app/pull/9",
+                candidate_head="d" * 40, repair_issue=31, repair_owner="foundation",
+                repair_repository="layho/web-app-init-base-env", repair_attempts=1,
+                reason="exact_candidate_not_success")
+            sentinel = s.record(
+                REPO, "create", B, A, "upgrade_review_required",
+                candidate_head="0" * 40, repair_issue=None, repair_repository=None,
+                repair_owner="unknown", repair_attempts=0, reason="conflict_identity_invalid")
+        self.assertEqual(failure["repair_issue"], 70)
+        self.assertEqual(failure["candidate_head"], linked["candidate_head"])
+        self.assertEqual(sentinel["repair_issue"], 70)
+        self.assertEqual(sentinel["candidate_head"], linked["candidate_head"])
+        self.assertEqual(issues[0]["state"], "open")
+        self.assertEqual(patches, [])
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value=draft), \
+             patch.object(s.upgrade_failure, "_http", side_effect=http):
+            planned = s.tick_app(REPO, {"mode": "create"}, B)
+        self.assertEqual(planned["state"], "draft_created")
+        self.assertNotIn("repair_issue", planned)
+        self.assertEqual(patches, [70])
+        self.assertTrue(marker_retired(issues[0]["body"]))
+
+    def test_terminal_failure_does_not_open_a_second_issue_while_a_conflict_is_live(self):
+        issues, patches = [], []
+        http = issue_http(issues, patches)
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value=MANAGE), \
+             patch.object(s.upgrade_failure, "_http", side_effect=http):
+            linked = s.tick_app(REPO, {"mode": "create"}, B)
+        self.assertEqual(linked["repair_issue"], 70)
+
+        def forbid(*_args, **_kwargs):
+            raise AssertionError("failure reconcile must wait until the conflict is released")
+
+        with patch.object(s.gitea_merge, "candidate_head", return_value="d" * 40), \
+             patch.object(s.gitea_merge, "_status_decision", return_value="terminal"), \
+             patch.object(s.upgrade_failure, "reconcile", side_effect=forbid), \
+             patch.object(s.upgrade_failure, "_http", side_effect=http):
+            waiting = s._current_failure(
+                REPO, "create", B, A, "https://github.com/example/app/pull/9", B, 9)
+        self.assertEqual(waiting["state"], "upgrade_waiting_verification")
+        self.assertEqual(waiting["reason"], "exact_candidate_not_success")
+        self.assertEqual(waiting["repair_issue"], 70)
+        self.assertEqual(waiting["candidate_head"], linked["candidate_head"])
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0]["state"], "open")
+        self.assertEqual(patches, [])
 
     def test_errors_retry_and_urls_are_scoped(self):
         with patch.object(s.upgrade,"remote_ref",return_value=A),patch.object(s,"open_upgrades",return_value=[]),patch.object(s.upgrade,"coordinate",side_effect=[ValueError("secret"), {"state":"draft_created","url":"https://evil.example/token"}]) as create:
@@ -122,6 +383,11 @@ class SchedulerTests(unittest.TestCase):
                 row = {"number": 70, "state": "open", "title": payload["title"], "body": payload["body"]}
                 issues.append(row)
                 return row
+            if method == "PATCH" and path.startswith("/issues/"):
+                issues[0]["state"] = "closed"
+                if isinstance(payload, dict) and isinstance(payload.get("body"), str):
+                    issues[0]["body"] = payload["body"]
+                return dict(issues[0])
             if path.startswith("/issues/"):
                 return issues[0]
             raise AssertionError(path)
@@ -155,6 +421,9 @@ class SchedulerTests(unittest.TestCase):
         self.assertNotIn("repair_issue", third)
         self.assertEqual(third["pr_url"], "https://github.com/example/app/pull/8")
         self.assertEqual(third["last_success_at"], success_at)
+        self.assertEqual(issues[0]["state"], "closed")
+        self.assertIn("upgrade-conflict-resolved: ", issues[0]["body"])
+        self.assertFalse(any(line.startswith("upgrade-conflict: ") for line in issues[0]["body"].split("\n")))
 
     def test_open_upgrade_pr_drops_a_conflict_link_and_keeps_a_failure_link(self):
         merged = s.record(REPO, "create", "d" * 40, A, "upgrade_merged")
@@ -170,6 +439,11 @@ class SchedulerTests(unittest.TestCase):
                 row = {"number": 70, "state": "open", "title": payload["title"], "body": payload["body"]}
                 issues.append(row)
                 return row
+            if method == "PATCH" and path.startswith("/issues/"):
+                issues[0]["state"] = "closed"
+                if isinstance(payload, dict) and isinstance(payload.get("body"), str):
+                    issues[0]["body"] = payload["body"]
+                return dict(issues[0])
             if path.startswith("/issues/"):
                 return issues[0]
             raise AssertionError(path)
@@ -192,6 +466,9 @@ class SchedulerTests(unittest.TestCase):
         self.assertIsNone(pending["repair_issue"])
         self.assertIsNone(pending["candidate_head"])
         self.assertIsNone(pending["repair_owner"])
+        self.assertEqual(issues[0]["state"], "closed")
+        self.assertIn("upgrade-conflict-resolved: ", issues[0]["body"])
+        self.assertFalse(any(line.startswith("upgrade-conflict: ") for line in issues[0]["body"].split("\n")))
         self.assertEqual(pending["blocked_files"], [])
         self.assertEqual(pending["last_success_at"], success_at)
         row = {"number": 9, "url": "https://github.com/example/app/pull/9",
