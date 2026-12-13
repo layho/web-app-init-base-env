@@ -25,6 +25,8 @@ STATES = {"registering", "register_failed", "active", "quiescing", "draining", "
           "unregistering", "unregister_failed", "removed"}
 OPERATION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z")
 APP_ID = re.compile(r"[0-9a-f]{64}\Z")
+LIFECYCLE_ACTIONS = {"quiesce", "drain", "unregister", "restore"}
+MAX_OPERATION_HISTORY = 256
 
 
 class LifecycleError(ValueError):
@@ -147,6 +149,24 @@ def _serialized(function):
     return wrapped
 
 
+def _valid_operation_records(item):
+    operations = item.get("operation_ids", {})
+    history = item.get("operation_history", {})
+    if (not isinstance(operations, dict) or not isinstance(history, dict)
+            or set(operations) - LIFECYCLE_ACTIONS or len(history) > MAX_OPERATION_HISTORY):
+        return False
+    if any(not OPERATION_ID.fullmatch(str(value)) for value in operations.values()):
+        return False
+    if len(set(operations.values())) != len(operations) or set(operations.values()) & set(history):
+        return False
+    for operation_id, record in history.items():
+        if (not OPERATION_ID.fullmatch(str(operation_id)) or not isinstance(record, dict)
+                or record.get("action") not in LIFECYCLE_ACTIONS
+                or record.get("outcome") not in {"completed", "cancelled"}):
+            return False
+    return True
+
+
 def _load(root):
     path = _journal_path(root)
     try:
@@ -202,7 +222,8 @@ def _load(root):
                     or item.get("state") not in STATES
                     or item.get("auto_merge") not in {"active", "revoked", "not_applicable"}
                     or (item.get("operation_id") is not None
-                        and not OPERATION_ID.fullmatch(str(item["operation_id"])) )):
+                        and not OPERATION_ID.fullmatch(str(item["operation_id"])))
+                    or not _valid_operation_records(item)):
                 raise LifecycleError("unsafe_scheduler_state", status=5)
             gen_numbers.append(int(gen_key))
         if last != max(gen_numbers, default=0):
@@ -269,6 +290,9 @@ def _result(item, *, code="ok", actions_in_flight=0, pending_candidates=0):
             "registration_request_id": item["registration_request_id"],
             "operation_id": (item.get("operation_id")
                              or (item.get("last_operation") or {}).get("operation_id")),
+            "operation_ids": dict(item.get("operation_ids", {})),
+            "operation_history": dict(item.get("operation_history", {})),
+            "last_operation": item.get("last_operation"),
             "state": item["state"],
             "scheduler": {"actions_in_flight": actions_in_flight,
                           "pending_upgrade_candidates": pending_candidates},
@@ -344,6 +368,7 @@ def register(root, identity, request_id, mode, *, legacy_repositories=()):
         item = {"identity": identity, "registration_generation": generation,
                 "registration_request_id": request_id, "mode": mode,
                 "state": "registering", "operation_id": None, "last_operation": None,
+                "operation_ids": {}, "operation_history": {},
                 "auto_merge": "not_applicable", "updated_at": _now()}
         bucket["last_generation"] = generation
         bucket["generations"][str(generation)] = item
@@ -411,14 +436,17 @@ def quiesce(root, identity, generation, operation_id):
     identity = identity_from_document(identity)
     with _journal_lock(root):
         journal = _load(root)
-        item, disposition = _operation_item_in(journal, identity, generation, operation_id)
-        if disposition == "terminal":
+        item, disposition = _operation_item_in(journal, identity, generation, "quiesce", operation_id)
+        if disposition == "replay":
             return _result(item, code="already_applied")
+        if len(item.get("operation_history", {})) + 4 > MAX_OPERATION_HISTORY:
+            raise LifecycleError("operation_history_full", status=5)
         if item["state"] == "active":
             item["state"] = "quiescing"
         elif item["state"] not in {"quiescing", "draining", "drained", "unregister_failed"}:
             raise LifecycleError("operation_mismatch")
         item["updated_at"] = _now()
+        _set_last_operation(item, "quiesce", operation_id, "started")
         _save(root, journal)
     active = _try_action_lock(root, identity)
     if active:
@@ -428,6 +456,7 @@ def quiesce(root, identity, generation, operation_id):
             if item["state"] == "quiescing":
                 item["state"] = "draining"
                 item["updated_at"] = _now()
+                _set_last_operation(item, "quiesce", operation_id, "busy")
                 _save(root, journal)
         return _result(item, code="busy", actions_in_flight=1,
                        pending_candidates=_pending_candidate_count(root, identity["repository"]))
@@ -440,17 +469,22 @@ def drain(root, identity, generation, operation_id):
     identity = identity_from_document(identity)
     with _journal_lock(root):
         journal = _load(root)
-        item, disposition = _operation_item_in(journal, identity, generation, operation_id)
-        if disposition == "terminal":
+        item, disposition = _operation_item_in(journal, identity, generation, "drain", operation_id)
+        if disposition == "replay":
             return _result(item, code="already_applied")
         if item["state"] not in {"quiescing", "draining", "drained", "unregister_failed"}:
             raise LifecycleError("not_quiesced")
+        item["state"] = "draining" if item["state"] != "unregister_failed" else item["state"]
+        item["updated_at"] = _now()
+        _set_last_operation(item, "drain", operation_id, "started")
+        _save(root, journal)
     if _try_action_lock(root, identity):
         with _journal_lock(root):
             journal = _load(root)
             item = _registration_in(journal, identity, generation)
             item["state"] = "draining"
             item["updated_at"] = _now()
+            _set_last_operation(item, "drain", operation_id, "busy")
             _save(root, journal)
         return _result(item, code="busy", actions_in_flight=1,
                        pending_candidates=_pending_candidate_count(root, identity["repository"]))
@@ -461,6 +495,7 @@ def drain(root, identity, generation, operation_id):
             raise LifecycleError("not_quiesced")
         item["state"] = "drained"
         item["updated_at"] = _now()
+        _set_last_operation(item, "drain", operation_id, "completed")
         _save(root, journal)
     return _result(item, code="ok", pending_candidates=_pending_candidate_count(root, identity["repository"]))
 
@@ -470,8 +505,8 @@ def unregister(root, identity, generation, operation_id):
     identity = identity_from_document(identity)
     with _journal_lock(root):
         journal = _load(root)
-        item, disposition = _operation_item_in(journal, identity, generation, operation_id)
-        if disposition == "terminal":
+        item, disposition = _operation_item_in(journal, identity, generation, "unregister", operation_id)
+        if disposition == "replay":
             return _result(item, code="already_applied")
         if item["state"] == "removed":
             return _result(item, code="already_applied")
@@ -479,6 +514,7 @@ def unregister(root, identity, generation, operation_id):
             raise LifecycleError("not_drained", status=4)
         item["state"] = "unregistering"
         item["updated_at"] = _now()
+        _set_last_operation(item, "unregister", operation_id, "started")
         _save(root, journal)
     try:
         if item["mode"] == "create":
@@ -490,6 +526,7 @@ def unregister(root, identity, generation, operation_id):
             item["state"] = "unregister_failed"
             item["last_error"] = "authorization_revoke_failed"
             item["updated_at"] = _now()
+            _set_last_operation(item, "unregister", operation_id, "failed")
             _save(root, journal)
         raise LifecycleError("partial_failure", status=5) from None
     with _journal_lock(root):
@@ -497,9 +534,9 @@ def unregister(root, identity, generation, operation_id):
         item = _registration_in(journal, identity, generation)
         item["auto_merge"] = "revoked" if item["mode"] == "create" else "not_applicable"
         item["state"] = "removed"
-        item["last_operation"] = {"operation_id": operation_id, "state": "removed"}
-        item["operation_id"] = None
         item["updated_at"] = _now()
+        _set_last_operation(item, "unregister", operation_id, "completed")
+        _archive_operations(item, outcome="completed")
         item.pop("last_error", None)
         _save(root, journal)
     return _result(item, code="ok", pending_candidates=_pending_candidate_count(root, identity["repository"]))
@@ -510,19 +547,14 @@ def restore(root, identity, generation, operation_id):
     identity = identity_from_document(identity)
     with _journal_lock(root):
         journal = _load(root)
-        current = _registration_in(journal, identity, generation)
-        last_operation = current.get("last_operation") or {}
-        if (current["state"] == "active"
-                and last_operation.get("operation_id") == operation_id
-                and last_operation.get("state") == "restored"):
-            return _result(current, code="already_applied")
-        item, disposition = _operation_item_in(journal, identity, generation, operation_id)
-        if disposition == "terminal":
-            raise LifecycleError("terminal")
-        if item["state"] == "active" and item.get("last_operation", {}).get("operation_id") == operation_id:
+        item, disposition = _operation_item_in(journal, identity, generation, "restore", operation_id)
+        if disposition == "replay":
             return _result(item, code="already_applied")
         if item["state"] not in {"quiescing", "draining", "drained", "unregister_failed", "unregistering"}:
             raise LifecycleError("operation_mismatch")
+        item["updated_at"] = _now()
+        _set_last_operation(item, "restore", operation_id, "started")
+        _save(root, journal)
     try:
         if item["mode"] == "create":
             upgrade_pr.set_lifecycle_auto_merge(identity, generation, "active")
@@ -535,9 +567,9 @@ def restore(root, identity, generation, operation_id):
             raise LifecycleError("terminal")
         item["state"] = "active"
         item["auto_merge"] = "active" if item["mode"] == "create" else "not_applicable"
-        item["last_operation"] = {"operation_id": operation_id, "state": "restored"}
-        item["operation_id"] = None
         item["updated_at"] = _now()
+        _set_last_operation(item, "restore", operation_id, "completed")
+        _archive_operations(item, outcome="cancelled", restore_operation_id=operation_id)
         item.pop("last_error", None)
         _save(root, journal)
     return _result(item, code="ok", pending_candidates=_pending_candidate_count(root, identity["repository"]))
@@ -553,25 +585,68 @@ def _registration_in(journal, identity, generation):
     return item
 
 
-def _operation_item_in(journal, identity, generation, operation_id):
+def _set_last_operation(item, action, operation_id, state):
+    item.setdefault("operation_ids", {})[action] = operation_id
+    item["operation_id"] = operation_id
+    item["last_operation"] = {"operation_id": operation_id, "action": action, "state": state}
+
+
+def _archive_operations(item, *, outcome, restore_operation_id=None):
+    history = item.setdefault("operation_history", {})
+    operations = item.setdefault("operation_ids", {})
+    new_records = set(operations.values()) - set(history)
+    if len(history) + len(new_records) > MAX_OPERATION_HISTORY:
+        raise LifecycleError("operation_history_full", status=5)
+    for action, operation_id in operations.items():
+        result = "completed" if outcome == "completed" or operation_id == restore_operation_id else "cancelled"
+        existing = history.get(operation_id)
+        if existing is not None and existing.get("action") != action:
+            raise LifecycleError("idempotency_payload_mismatch")
+        history[operation_id] = {"action": action, "outcome": result, "updated_at": _now()}
+    operations.clear()
+
+
+def _operation_item_in(journal, identity, generation, action, operation_id):
     if not OPERATION_ID.fullmatch(str(operation_id)):
         raise LifecycleError("invalid_payload", status=2)
+    if action not in LIFECYCLE_ACTIONS:
+        raise LifecycleError("invalid_payload", status=2)
     item = _registration_in(journal, identity, generation)
-    if item["state"] == "removed":
-        if item.get("last_operation", {}).get("operation_id") == operation_id:
-            return item, "terminal"
+    operations = item.setdefault("operation_ids", {})
+    history = item.setdefault("operation_history", {})
+    if item["state"] == "removed" and action == "restore":
         raise LifecycleError("terminal")
-    last_operation = item.get("last_operation") or {}
-    if (last_operation.get("operation_id") == operation_id
-            and last_operation.get("state") == "restored"):
-        raise LifecycleError("operation_cancelled")
-    if item.get("operation_id") is None:
+    if operation_id in history:
+        record = history[operation_id]
+        if record.get("action") != action:
+            raise LifecycleError("idempotency_payload_mismatch")
+        if record.get("outcome") == "cancelled":
+            raise LifecycleError("operation_cancelled")
+        return item, "replay"
+    if item["state"] == "removed":
+        raise LifecycleError("terminal")
+    for existing_action, existing_id in operations.items():
+        if existing_id == operation_id and existing_action != action:
+            raise LifecycleError("idempotency_payload_mismatch")
+    current = operations.get(action)
+    if current is not None:
+        if current != operation_id:
+            raise LifecycleError("operation_mismatch")
+        return item, "current"
+    if action == "quiesce":
         if item["state"] != "active":
             raise LifecycleError("operation_mismatch")
-        item["operation_id"] = operation_id
-    elif item["operation_id"] != operation_id:
-        raise LifecycleError("operation_mismatch")
-    return item, "current"
+    elif action == "drain":
+        if "quiesce" not in operations:
+            raise LifecycleError("not_quiesced", status=4)
+    elif action == "unregister":
+        if "drain" not in operations:
+            raise LifecycleError("not_drained", status=4)
+    elif action == "restore":
+        if "quiesce" not in operations:
+            raise LifecycleError("operation_mismatch")
+    _set_last_operation(item, action, operation_id, "started")
+    return item, "new"
 
 
 def _try_action_lock(root, identity):

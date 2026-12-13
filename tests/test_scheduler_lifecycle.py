@@ -45,11 +45,16 @@ def register(root, ident, request_id=None):
     return lifecycle.register(root, ident, request_id or str(uuid.uuid4()), "create")
 
 
-def teardown(root, ident, generation, op_id):
-    lifecycle.quiesce(root, ident, generation, op_id)
-    drained = lifecycle.drain(root, ident, generation, op_id)
+def phase_ids():
+    return {action: str(uuid.uuid4()) for action in ("quiesce", "drain", "unregister", "restore")}
+
+
+def teardown(root, ident, generation, operation_ids=None):
+    ids = operation_ids or phase_ids()
+    lifecycle.quiesce(root, ident, generation, ids["quiesce"])
+    drained = lifecycle.drain(root, ident, generation, ids["drain"])
     assert drained["state"] == "drained"
-    return lifecycle.unregister(root, ident, generation, op_id)
+    return lifecycle.unregister(root, ident, generation, ids["unregister"])
 
 
 def test_identity_canonicalization_and_environment_scope(env, monkeypatch):
@@ -81,12 +86,12 @@ def test_register_is_idempotent_and_generation_increments_after_removal(env):
     with pytest.raises(lifecycle.LifecycleError, match="idempotency_payload_mismatch"):
         lifecycle.register(env, ident, request_id, "observe")
 
-    op_id = str(uuid.uuid4())
-    removed = teardown(env, ident, 1, op_id)
+    ids = phase_ids()
+    removed = teardown(env, ident, 1, ids)
     assert removed["state"] == "removed"
     assert removed["authorization"]["auto_merge"] == "revoked"
-    assert lifecycle.unregister(env, ident, 1, op_id)["code"] == "already_applied"
-    assert lifecycle.status(env, ident, generation=1, request_id=None)["operation_id"] == op_id
+    assert lifecycle.unregister(env, ident, 1, ids["unregister"])["code"] == "already_applied"
+    assert lifecycle.status(env, ident, generation=1, request_id=None)["operation_id"] == ids["unregister"]
     assert not upgrade_pr.persisted_auto_merge_repos("gitea")
 
     second = register(env, ident)
@@ -126,9 +131,41 @@ def test_quiesce_persists_fence_while_action_busy_then_drains(env):
             lifecycle.quiesce(env, ident, generation, str(uuid.uuid4()))
     finally:
         lock.close()
-    drained = lifecycle.drain(env, ident, generation, operation)
+    drain_operation = str(uuid.uuid4())
+    drained = lifecycle.drain(env, ident, generation, drain_operation)
     assert drained["state"] == "drained"
     assert drained["scheduler"]["actions_in_flight"] == 0
+
+
+def test_each_lifecycle_phase_has_its_own_idempotency_key(env):
+    ident = identity("layho/phase-id-probe")
+    created = register(env, ident)
+    generation = created["registration_generation"]
+    ids = phase_ids()
+
+    first_quiesce = lifecycle.quiesce(env, ident, generation, ids["quiesce"])
+    replay_quiesce = lifecycle.quiesce(env, ident, generation, ids["quiesce"])
+    assert replay_quiesce["operation_ids"]["quiesce"] == ids["quiesce"]
+    assert first_quiesce["operation_id"] == replay_quiesce["operation_id"] == ids["quiesce"]
+    with pytest.raises(lifecycle.LifecycleError, match="idempotency_payload_mismatch"):
+        lifecycle.drain(env, ident, generation, ids["quiesce"])
+
+    first_drain = lifecycle.drain(env, ident, generation, ids["drain"])
+    replay_drain = lifecycle.drain(env, ident, generation, ids["drain"])
+    assert first_drain["state"] == replay_drain["state"] == "drained"
+    assert replay_drain["operation_ids"] == {
+        "quiesce": ids["quiesce"], "drain": ids["drain"]}
+    with pytest.raises(lifecycle.LifecycleError, match="operation_mismatch"):
+        lifecycle.drain(env, ident, generation, str(uuid.uuid4()))
+
+    first_unregister = lifecycle.unregister(env, ident, generation, ids["unregister"])
+    replay_unregister = lifecycle.unregister(env, ident, generation, ids["unregister"])
+    assert first_unregister["state"] == replay_unregister["state"] == "removed"
+    assert replay_unregister["code"] == "already_applied"
+    assert first_unregister["operation_id"] == ids["unregister"]
+    assert {record["action"] for record in lifecycle.status(
+        env, ident, generation=generation)["operation_history"].values()} == {
+            "quiesce", "drain", "unregister"}
 
 
 def test_mutating_scheduler_path_is_fenced_after_quiesce(env):
@@ -152,18 +189,19 @@ def test_restore_same_generation_before_tombstone_and_refuse_after(env):
     created = register(env, ident)
     generation = created["registration_generation"]
     operation = str(uuid.uuid4())
+    restore_operation = str(uuid.uuid4())
     lifecycle.quiesce(env, ident, generation, operation)
-    restored = lifecycle.restore(env, ident, generation, operation)
+    restored = lifecycle.restore(env, ident, generation, restore_operation)
     assert restored["state"] == "active"
     assert restored["registration_generation"] == generation
     assert upgrade_pr.persisted_auto_merge_repos("gitea") == {REPO}
-    assert lifecycle.restore(env, ident, generation, operation)["code"] == "already_applied"
+    assert lifecycle.restore(env, ident, generation, restore_operation)["code"] == "already_applied"
     with pytest.raises(lifecycle.LifecycleError, match="operation_cancelled"):
         lifecycle.quiesce(env, ident, generation, operation)
 
-    teardown(env, ident, generation, str(uuid.uuid4()))
+    teardown(env, ident, generation)
     with pytest.raises(lifecycle.LifecycleError, match="terminal"):
-        lifecycle.restore(env, ident, generation, operation)
+        lifecycle.restore(env, ident, generation, restore_operation)
 
 
 def test_partial_revoke_is_resumable_and_other_app_is_untouched(env, monkeypatch):
@@ -173,9 +211,9 @@ def test_partial_revoke_is_resumable_and_other_app_is_untouched(env, monkeypatch
     second = register(env, second_identity)
     assert upgrade_pr.persisted_auto_merge_repos("gitea") == {
         "layho/first-probe", "layho/second-probe"}
-    op_id = str(uuid.uuid4())
-    lifecycle.quiesce(env, first_identity, 1, op_id)
-    lifecycle.drain(env, first_identity, 1, op_id)
+    ids = phase_ids()
+    lifecycle.quiesce(env, first_identity, 1, ids["quiesce"])
+    lifecycle.drain(env, first_identity, 1, ids["drain"])
     revoke = upgrade_pr.set_lifecycle_auto_merge
     calls = 0
 
@@ -188,12 +226,12 @@ def test_partial_revoke_is_resumable_and_other_app_is_untouched(env, monkeypatch
 
     monkeypatch.setattr(upgrade_pr, "set_lifecycle_auto_merge", fail_once)
     with pytest.raises(lifecycle.LifecycleError, match="partial_failure"):
-        lifecycle.unregister(env, first_identity, 1, op_id)
+        lifecycle.unregister(env, first_identity, 1, ids["unregister"])
     assert lifecycle.status(env, first_identity, generation=1)["state"] == "unregister_failed"
     assert upgrade_pr.persisted_auto_merge_repos("gitea") == {
         "layho/first-probe", "layho/second-probe"}
     monkeypatch.setattr(upgrade_pr, "set_lifecycle_auto_merge", revoke)
-    result = lifecycle.unregister(env, first_identity, 1, op_id)
+    result = lifecycle.unregister(env, first_identity, 1, ids["unregister"])
     assert result["state"] == "removed"
     assert upgrade_pr.persisted_auto_merge_repos("gitea") == {"layho/second-probe"}
     assert [row["identity"]["repository"] for row in lifecycle.active_registrations(env)] == [
@@ -221,7 +259,7 @@ def test_observe_registration_never_receives_auto_merge_grant(env):
     assert result["state"] == "active"
     assert result["authorization"]["auto_merge"] == "not_applicable"
     assert "layho/observe-only" not in upgrade_pr.persisted_auto_merge_repos("gitea")
-    removed = teardown(env, ident, 1, str(uuid.uuid4()))
+    removed = teardown(env, ident, 1)
     assert removed["authorization"]["auto_merge"] == "not_applicable"
 
 
@@ -249,7 +287,6 @@ def test_old_forge_identity_can_be_revoked_after_runtime_forge_switch(env, monke
     register(env, ident)
     monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3001/api/v1")
     assert lifecycle.active_registrations(env) == []
-    operation = str(uuid.uuid4())
-    result = teardown(env, ident, 1, operation)
+    result = teardown(env, ident, 1)
     assert result["state"] == "removed"
     assert result["identity"] == ident

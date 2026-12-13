@@ -46,9 +46,10 @@ PY="$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$HOME/Library/Laun
 IDENTITY=(--app-id APP_ID --provider gitea --forge-instance http://127.0.0.1:3000/api/v1 --repo OWNER/APP --environment main)
 "$PY" "$S" lifecycle register "${IDENTITY[@]}" --registration-request-id REQUEST_UUID --mode create
 "$PY" "$S" lifecycle status "${IDENTITY[@]}" --registration-generation GENERATION
-"$PY" "$S" lifecycle quiesce "${IDENTITY[@]}" --registration-generation GENERATION --operation-id OPERATION_UUID
-"$PY" "$S" lifecycle drain "${IDENTITY[@]}" --registration-generation GENERATION --operation-id OPERATION_UUID
-"$PY" "$S" lifecycle unregister "${IDENTITY[@]}" --registration-generation GENERATION --operation-id OPERATION_UUID
+"$PY" "$S" lifecycle quiesce "${IDENTITY[@]}" --registration-generation GENERATION --operation-id QUIESCE_UUID
+"$PY" "$S" lifecycle drain "${IDENTITY[@]}" --registration-generation GENERATION --operation-id DRAIN_UUID
+"$PY" "$S" lifecycle unregister "${IDENTITY[@]}" --registration-generation GENERATION --operation-id UNREGISTER_UUID
+"$PY" "$S" lifecycle restore "${IDENTITY[@]}" --registration-generation GENERATION --operation-id RESTORE_UUID
 ```
 
 `app-id` is lowercase SHA-256 of
@@ -69,13 +70,18 @@ grant, and retains a tombstone. Retrying the same operation is idempotent;
 restoring is allowed only before terminal removal and only for the same
 generation. A new registration after removal receives a strictly higher
 service-issued generation. Historical static allowlist entries are protected.
+Each lifecycle action has its own caller-persisted UUID. Retry an action with
+that same UUID; never reuse one action's UUID for another action. Completed
+operation IDs are journaled for replay. Restore records the teardown IDs as
+cancelled, preventing an old quiesce retry from fencing the restored app; the
+next teardown uses the new per-action UUIDs already persisted by app-init.
 
 All lifecycle commands emit one JSON result. Exit code `0` includes `code=ok`,
 `busy`, or `already_applied`; a `busy` quiesce/drain result is a durable
 `draining` state and must be polled with the same operation ID. A transient
 `registry_busy` error exits `3` and can be retried with the same registration
 request ID. Exit `2` means invalid identity or payload, `3` also means a
-conflict/stale generation/operation mismatch, `4` means
+conflict/stale generation/operation mismatch or cross-action UUID reuse, `4` means
 the required quiesce or drain state has not been reached, and `5` means the
 private journal or authorization write failed. Error results use `null` for
 activity counts that could not be safely observed. A null pending-candidate
