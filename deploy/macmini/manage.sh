@@ -68,6 +68,19 @@ if test -e "$ROOT/.base-preview.env" || test -L "$ROOT/.base-preview.env"; then
   EXPECTED_ORIGIN="https://base.layho.com"
   export VITE_BASE_PREVIEW=1
 fi
+if test -n "${APP_INIT_PORT:-}"; then
+  test "${TRACK_BRANCH:-main}" = preview && test "${APP_BASE_PREVIEW:-0}" != 1 &&
+    [[ "$APP_INIT_PORT" =~ ^[0-9]{5}$ ]] &&
+    test "$APP_INIT_PORT" -ge 18000 && test "$APP_INIT_PORT" -lt 29000 || {
+      echo 'Unsafe application Preview port' >&2
+      exit 2
+    }
+  PORT="$APP_INIT_PORT"
+fi
+expected_origin="$EXPECTED_ORIGIN"
+if test "$TRACK_BRANCH" = preview && test "${APP_BASE_PREVIEW:-0}" != 1; then
+  expected_origin="https://pre-app.example.com"
+fi
 AGENT_DIR="$HOME/Library/LaunchAgents"
 if test -n "${APP_ACCEPTANCE_ID:-}"; then
   [[ "$APP_ACCEPTANCE_ID" =~ ^[a-zA-Z0-9_]+$ ]] || exit 2
@@ -146,7 +159,7 @@ load_env() {
   fi
   APP_ALLOW_BOOTSTRAP_LOCK="${APP_ALLOW_BOOTSTRAP_LOCK:-false}"
   APP_GITHUB_FEEDBACK_TOKEN="${APP_GITHUB_FEEDBACK_TOKEN:-}"
-  test "$APP_PUBLIC_ORIGIN" = "$EXPECTED_ORIGIN" || { log 'Wrong origin'; exit 1; }
+  test "$APP_PUBLIC_ORIGIN" = "$expected_origin" || { log 'Wrong origin'; exit 1; }
   test "$APP_COOKIE_SECURE" = "true" || { log 'Secure cookie required'; exit 1; }
   test "$APP_ALLOW_LOCAL_DEV" = "false" || { log 'Dev mode forbidden'; exit 1; }
   test -n "$APP_ADMIN_PASSWORD_HASH" || { log 'Password hash missing'; exit 1; }

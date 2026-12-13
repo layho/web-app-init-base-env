@@ -211,9 +211,20 @@ def build_manifest(root, meta, *, provider, preview_meta=None, cloudflare=None, 
                     row["disposition"] = old_disposition
                 if existing["state"] == "uninstalled" and row["disposition"] == "remove":
                     row["state"] = "planned"
-                elif row["kind"] in {"path", "credential"} and row["identity"].get("path") \
-                        and not Path(row["identity"]["path"]).exists():
-                    row["state"] = "planned"
+                elif row["kind"] in {"path", "credential"} and row["identity"].get("path"):
+                    try:
+                        missing = not Path(row["identity"]["path"]).exists()
+                    except OSError:
+                        # Some app-owned credentials live in another service
+                        # account's 0700 directory. An unprivileged initializer
+                        # cannot distinguish inaccessible from missing; retain
+                        # the last journaled state and let the owning service
+                        # reconcile it instead of aborting or guessing removal.
+                        missing = False
+                    if missing:
+                        row["state"] = "planned"
+                    else:
+                        row["state"] = previous
                 else:
                     row["state"] = previous
     return manifest

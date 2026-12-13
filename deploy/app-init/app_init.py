@@ -738,8 +738,9 @@ def run_sudo(args, *, capture=False, noninteractive=False, timeout=None):
     return subprocess.run(["sudo", *args], check=False)
 
 
-def install_job(root, label, args, *, interval=None, keepalive=False, watch=None, track="main"):
+def install_job(root, label, args, *, interval=None, keepalive=False, watch=None, track="main", port=None):
     plist = LAUNCH_DAEMONS / f"{label}.plist"
+    legacy_preview = None
     payload = {
         "Label": label, "ProgramArguments": [str(arg) for arg in args],
         "UserName": pwd.getpwuid(os.getuid()).pw_name, "WorkingDirectory": str(root), "RunAtLoad": True,
@@ -760,6 +761,11 @@ def install_job(root, label, args, *, interval=None, keepalive=False, watch=None
         payload["StartInterval"] = interval
     if watch:
         payload["WatchPaths"] = [str(watch)]
+    if port is not None:
+        need(track == "preview" and type(port) is int and 18000 <= port < 29000,
+             "应用 Preview 端口配置无效")
+        legacy_preview = plistlib.dumps(payload)
+        payload["EnvironmentVariables"]["APP_INIT_PORT"] = str(port)
     legacy = plistlib.dumps(payload)
     if label.endswith(".db"):
         payload["EnvironmentVariables"]["LC_ALL"] = "C"
@@ -767,7 +773,8 @@ def install_job(root, label, args, *, interval=None, keepalive=False, watch=None
     write_plist = True
     if plist.exists():
         current = plist.read_bytes()
-        need(current in (legacy, expected), f"已存在不同内容的服务配置：{plist.name}")
+        allowed = (legacy, expected) if legacy_preview is None else (legacy, expected, legacy_preview)
+        need(current in allowed, f"已存在不同内容的服务配置：{plist.name}")
         write_plist = current != expected
         active = subprocess.run(["/bin/launchctl", "print", f"system/{label}"],
                                 capture_output=True, timeout=15)
@@ -928,6 +935,9 @@ def deploy(root, meta, password, username, token, config, *, track="main"):
     postgres = pg_bin()
     env = {**os.environ, "APP_INIT_SYSTEM_SERVICE": "1", "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
            "GIT_TERMINAL_PROMPT": "0", "TRACK_BRANCH": track}
+    if track == "preview":
+        need(18000 <= port < 29000, "应用 Preview 端口配置无效")
+        env["APP_INIT_PORT"] = str(port)
     env.pop("SSH_AUTH_SOCK", None)
     if _forge_provider() == "gitea":
         env["NO_PROXY"] = "localhost,127.0.0.1,::1"
@@ -1012,7 +1022,8 @@ def deploy(root, meta, password, username, token, config, *, track="main"):
         if not os.access(venv / "bin/python", os.X_OK):
             subprocess.run([sys.executable, "-m", "venv", venv], check=True)
         subprocess.run(["bash", manager, "prepare"], env=env, check=True)
-    install_job(root, f"{label}.web", ["/bin/bash", manager, "serve"], keepalive=True, track=track)
+    install_job(root, f"{label}.web", ["/bin/bash", manager, "serve"], keepalive=True,
+                track=track, port=port if track == "preview" else None)
     record_app_resource(root, meta, "launchd", {"label": f"{label}.web", "environment": track})
     sha = git(root, "rev-parse", "HEAD")
     wait_for("本机服务", lambda: version_matches(f"http://127.0.0.1:{port}", sha))
@@ -1020,9 +1031,10 @@ def deploy(root, meta, password, username, token, config, *, track="main"):
     signal = logs / "update-request"
     signal.touch(exist_ok=True)
     install_job(root, f"{label}.updater", ["/bin/bash", manager, "update"], interval=300, watch=signal,
-                track=track)
+                track=track, port=port if track == "preview" else None)
     record_app_resource(root, meta, "launchd", {"label": f"{label}.updater", "environment": track})
-    install_job(root, f"{label}.feedback", ["/bin/bash", manager, "feedback"], interval=60, track=track)
+    install_job(root, f"{label}.feedback", ["/bin/bash", manager, "feedback"], interval=60,
+                track=track, port=port if track == "preview" else None)
     record_app_resource(root, meta, "launchd", {"label": f"{label}.feedback", "environment": track})
     mapping = map_domain(config, domain, port, apply=True)
     if mapping.get("dns_created"):
@@ -2422,6 +2434,9 @@ def main():
         ssh_remote = f"git@github.com:{repo_name}.git"
         https_remote = f"https://github.com/{repo_name}.git"
         remote = forge_remote(repo_name) if gitea else (https_remote if args.github_https else ssh_remote)
+        # Existing repositories skip the seed branch below, so decide the
+        # transport credential mode before that conditional as well.
+        github_login = (not gitea) and remote == https_remote
         root = application_directory(Path.home(), repo_name)
         progress_root = root
         apps = root.parent
@@ -2550,7 +2565,6 @@ def main():
                 ensure_forge_repository(repo_name, token)
                 require_github_push(repo_name, install=False)
             if is_new_app:
-                github_login = (not gitea) and remote == https_remote
                 refs = git(SOURCE, "ls-remote", remote, github_login=github_login)
                 with TemporaryDirectory(prefix=".app-init-", dir=apps) as path:
                     staging = Path(path) / "repo"

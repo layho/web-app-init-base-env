@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import importlib.util
 import json
@@ -339,6 +340,59 @@ def test_gitea_seed_only_records_a_local_port_without_host_enrollment(tmp_path, 
     assert meta["port"] == 18971
 
 
+def test_existing_gitea_application_resume_defines_transport_mode_before_deploy(tmp_path, monkeypatch):
+    root = tmp_path / "existing-app"
+    root.mkdir()
+    repository = "example/lifecycle-resume"
+    domain = "lifecycle-resume.example.test"
+    label = "com.appinit." + hashlib.sha256(repository.encode()).hexdigest()[:12]
+    meta = {"repository": repository, "domain": domain, "port": 18971, "label": label,
+            "title": "Lifecycle Resume", "environments": {"preview": {
+                "domain": "pre-lifecycle-resume.example.test", "port": 19971}}}
+    (root / ".app-init.json").write_text(json.dumps(meta), encoding="utf-8")
+    observed = {}
+
+    def fake_git(path, *args, **_kwargs):
+        if str(path) == str(app_init.SOURCE) and args == ("rev-parse", "HEAD"):
+            return "a" * 40
+        if args == ("remote", "get-url", "origin"):
+            return "http://127.0.0.1:3000/" + repository + ".git"
+        raise AssertionError((path, args))
+
+    def deploy_environments(*_args, **kwargs):
+        observed["github_login"] = kwargs["github_login"]
+        return tmp_path / "existing-app-preview", app_init.preview_metadata(meta)
+
+    monkeypatch.setattr(app_init, "application_directory", lambda *_args: root)
+    monkeypatch.setattr(app_init, "check_dependencies", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app_init, "load_cloudflare_config", lambda *_args: {})
+    monkeypatch.setattr(app_init, "map_domain", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(app_init, "configured_gitea_token", lambda: "a" * 40)
+    monkeypatch.setattr(app_init, "ensure_forge_repository", lambda *_args: None)
+    monkeypatch.setattr(app_init, "require_github_push", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app_init, "reserve_environment_ports", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app_init, "initialize_app_resource_manifest", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app_init, "git", fake_git)
+    monkeypatch.setattr(app_init, "configure_github_transport", lambda *_args: None)
+    monkeypatch.setattr(app_init, "configure_service_git", lambda *_args: None)
+    monkeypatch.setattr(app_init, "sync_rollback_test_fix", lambda *_args: None)
+    monkeypatch.setattr(app_init, "deploy_application_environments", deploy_environments)
+    monkeypatch.setattr(app_init, "connect_application_automation", lambda *_args, **_kwargs: None)
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setenv("APP_INIT_REPO", repository)
+    monkeypatch.setenv("APP_INIT_DOMAIN", domain)
+    monkeypatch.setenv("APP_INIT_TITLE", "Lifecycle Resume")
+    monkeypatch.setenv("APP_INIT_USERNAME", "probe-admin")
+    monkeypatch.setenv("APP_INIT_PASSWORD", "not-a-real-password")
+    monkeypatch.setattr(sys, "argv", ["app_init.py", "--gitea"])
+    monkeypatch.setattr(app_init.sys, "platform", "darwin")
+    monkeypatch.setattr(app_init.os, "getuid", lambda: 501)
+
+    assert app_init.main() == 0
+    assert observed["github_login"] is False
+
+
 def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch):
     source_version = {"schema": 1, "repository": "layho/web-app-init-base-env", "sha": "a" * 40, "version": "0.1.5"}
     monkeypatch.setattr(app_init, "foundation_provenance", lambda source: source_version)
@@ -357,6 +411,13 @@ def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch)
     assert meta["environments"]["main"]["port"] == 18123
     assert meta["environments"]["preview"]["port"] == 19123
     assert meta["environments"]["preview"]["domain"] == "pre-demo.example.com"
+    manager = (repo / "deploy/macmini/manage.sh").read_text(encoding="utf-8")
+    assert 'EXPECTED_ORIGIN="https://demo.example.com"' in manager
+    assert 'test "${TRACK_BRANCH:-main}" = preview && test "${APP_BASE_PREVIEW:-0}" != 1' in manager
+    assert 'PORT="$APP_INIT_PORT"' in manager
+    assert 'if test "$TRACK_BRANCH" = preview && test "${APP_BASE_PREVIEW:-0}" != 1; then' in manager
+    assert 'expected_origin="https://pre-demo.example.com"' in manager
+    assert 'test "$APP_PUBLIC_ORIGIN" = "$expected_origin"' in manager
     assert (repo / "app/foundation_version.py").is_file()
     # Regression: Panel rebuild failed at pytest collection when these modules
     # were absent even though app/main.py imported them.
@@ -428,6 +489,51 @@ def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch)
     assert app_init.seed(SOURCE, str(remote), tmp_path / "second", *args) == meta
     assert app_init.git(tmp_path / "second", "rev-parse", "HEAD") == initial
     assert app_init.git(repo, "rev-list", "--count", "HEAD") == "1"
+
+
+@pytest.mark.parametrize(("repository", "domain", "provider"), [
+    ("example/issue513-probe", "issue513-probe.example.test", "gitea"),
+    ("layho/hunter", "hunter.example.test", "gitea"),
+    ("example/issue513-github-probe", "github-probe.example.test", "github"),
+    ("layho/panel", "panel.example.test", "github"),
+])
+def test_generated_manager_keeps_main_and_preview_origins_repo_scoped(
+        tmp_path, monkeypatch, repository, domain, provider):
+    """Exercise generated origin handling for multiple app identities and both forges."""
+    monkeypatch.setenv("APP_FORGE_PROVIDER", provider)
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setattr(app_init, "foundation_provenance", lambda _source: {
+        "schema": 1, "repository": "layho/web-app-init-base-env", "sha": "a" * 40, "version": "0.1.0"})
+    remote = tmp_path / (repository.rsplit("/", 1)[-1] + ".git")
+    subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+    target = tmp_path / (repository.rsplit("/", 1)[-1] + "-checkout")
+    label = "com.appinit." + hashlib.sha256(repository.encode()).hexdigest()[:12]
+
+    app_init.seed(SOURCE, str(remote), target, repository, repository.rsplit("/", 1)[-1],
+                  domain, 18123, label)
+
+    manager = (target / "deploy/macmini/manage.sh").read_text(encoding="utf-8")
+    assert f'EXPECTED_ORIGIN="https://{domain}"' in manager
+    assert 'if test "$TRACK_BRANCH" = preview && test "${APP_BASE_PREVIEW:-0}" != 1; then' in manager
+    assert f'expected_origin="https://pre-{domain}"' in manager
+    assert 'test "$APP_PUBLIC_ORIGIN" = "$expected_origin"' in manager
+    preview_port = 19123
+    accepted = subprocess.run(
+        ["bash", str(target / "deploy/macmini/manage.sh"), "__matrix_probe__"],
+        env={**os.environ, "TRACK_BRANCH": "preview", "APP_INIT_PORT": str(preview_port)},
+        capture_output=True, text=True, check=False)
+    assert accepted.returncode == 2 and "Usage:" in accepted.stderr
+    rejected = subprocess.run(
+        ["bash", str(target / "deploy/macmini/manage.sh"), "__matrix_probe__"],
+        env={**os.environ, "TRACK_BRANCH": "preview", "APP_INIT_PORT": "17999"},
+        capture_output=True, text=True, check=False)
+    assert rejected.returncode == 2 and "Unsafe application Preview port" in rejected.stderr
+    if provider == "gitea":
+        assert app_init.forge_remote(repository) == f"http://127.0.0.1:3000/{repository}.git"
+        assert app_init.forge_web(repository) == f"http://127.0.0.1:3000/{repository}"
+    else:
+        assert app_init.forge_remote(repository) == f"https://github.com/{repository}.git"
+        assert app_init.forge_web(repository) == f"https://github.com/{repository}"
 
 
 def test_cloudflare_mapping_preserves_routes_and_rejects_conflicts(monkeypatch, tmp_path):
@@ -790,11 +896,25 @@ def test_launchd_preview_branch_is_explicit_without_changing_main_defaults(tmp_p
     monkeypatch.setattr(app_init.subprocess, "run", run)
     app_init.install_job(tmp_path, "com.appinit.test.preview.web", ["/bin/true"],
                          keepalive=True, track="preview")
+    # Upgrade the exact legacy Preview plist that lacked an explicit app port.
+    app_init.install_job(tmp_path, "com.appinit.test.preview.web", ["/bin/true"],
+                         keepalive=True, track="preview", port=19999)
     preview = plistlib.loads((tmp_path / "com.appinit.test.preview.web.plist").read_bytes())
     assert preview["EnvironmentVariables"]["TRACK_BRANCH"] == "preview"
+    assert preview["EnvironmentVariables"]["APP_INIT_PORT"] == "19999"
     app_init.install_job(tmp_path, "com.appinit.test.web", ["/bin/true"], keepalive=True)
     main = plistlib.loads((tmp_path / "com.appinit.test.web.plist").read_bytes())
     assert "TRACK_BRANCH" not in main["EnvironmentVariables"]
+    assert "APP_INIT_PORT" not in main["EnvironmentVariables"]
+
+
+def test_launchd_rejects_unscoped_or_out_of_range_preview_port(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_init, "LAUNCH_DAEMONS", tmp_path)
+    with pytest.raises(RuntimeError, match="应用 Preview 端口配置无效"):
+        app_init.install_job(tmp_path, "com.appinit.test.web", ["/bin/true"], port=19999)
+    with pytest.raises(RuntimeError, match="应用 Preview 端口配置无效"):
+        app_init.install_job(tmp_path, "com.appinit.test.preview.web", ["/bin/true"],
+                             track="preview", port=17999)
 
 
 def test_init_progress_journal_is_atomic_private_and_redacts_secrets(tmp_path, capsys):
@@ -834,6 +954,39 @@ def test_app_automation_service_install_is_idempotent_without_restarting(tmp_pat
     calls.clear()
     module.write_plist(payload["Label"], payload, service_dir=tmp_path)
     assert calls == [["launchctl", "print", "system/com.appinit.test.preview.web"]]
+
+
+def test_app_automation_private_file_is_atomic_private_and_refuses_symlinks(tmp_path, monkeypatch):
+    import importlib.util
+    import pwd
+    from types import SimpleNamespace
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pwd, "getpwnam", lambda _name: SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid()))
+        spec = importlib.util.spec_from_file_location(
+            "app_automation_private_file_test", SOURCE / "deploy/app-init/app_automation_install.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+    target = tmp_path / "private.token"
+    module.private_file(target, "credential\n")
+    assert target.read_text() == "credential\n"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert not list(tmp_path.glob("*.staging"))
+    assert not list(tmp_path.glob(".*.staging"))
+
+    link = tmp_path / "linked.token"
+    link.symlink_to(target)
+    with pytest.raises(RuntimeError, match="non-regular application credential path"):
+        module.private_file(link, "must-not-follow\n")
+    assert target.read_text() == "credential\n"
+
+    def permission_denied(*_args, **_kwargs):
+        raise PermissionError(errno.EACCES, "permission denied")
+
+    monkeypatch.setattr(module.tempfile, "mkstemp", permission_denied)
+    with pytest.raises(PermissionError, match=r"installer_euid=.*parent=uid="):
+        module.private_file(tmp_path / "blocked.token", "credential\n")
 
 
 def test_enrollment_keeps_existing_scheduler_registration(tmp_path, monkeypatch):
