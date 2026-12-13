@@ -70,11 +70,16 @@ RESERVED_SHA256 = {
     # Includes #512 query paths, #513 app-scoped initialization/password-file recovery, and the copied issue poll.
     # #227 makes generated project-info tests compatible with existing application guides.
     # 2026-12-13: Preview app port is bound through the manager prepare and LaunchDaemon environment.
-    "deploy/app-init/app_init.py": "76de9d841ed01c7ed8fff42f2309a8cd014dd559e3dd2bef6912edbfe5743541",
-    "deploy/app-init/application_resources.py": "e78a364216f84726d7b89877c540970b15c7b9469116b8c1089ea616da0fe99c",
+    # 2026-12-13: recover lifecycle registrations, retry failed revocations, rotate IDs,
+    # honor confirmed tombstones, and serialize restore with init/uninstall per app.
+    "deploy/app-init/app_init.py": "2aff7592241a75c593e0df8b7775567b4175d028a2cf9c567d974ca81256e6b8",
+    # 2026-12-13: persist generation-scoped lifecycle operation sets and restore history.
+    "deploy/app-init/application_resources.py": "35d128129dec1557d4e71fb4630614a0a56bb2616b2ea422f58d74bd6bdc04a5",
     "deploy/app-init/upgrade_plan.py": "90fec9750e405e9244da95dff5f9681a8995163972fcca73c600b918974c4920",
-    "deploy/app-init/upgrade_pr.py": "adbf364c5b00f37dcf86305d018ed2b12bc8979e59694155e58a9c52061e01b2",
-    "deploy/app-init/upgrade_scheduler.py": "169171eae03c6cb084b3e25d188c5024071c2e87f40bd47c37a142de95df57d4",
+    # #513 generation-bound scheduler lifecycle and auto-merge revocation.
+    "deploy/app-init/upgrade_pr.py": "ccdd120659a538c9981fee9a7381f819c029281fe624055e7d5f4bedc5111fcf",
+    "deploy/app-init/upgrade_scheduler.py": "8177ad306ff39f3b04b8e7c520651fd5877f8e63175a792a73b7653c25ae26dc",
+    "deploy/app-init/scheduler_lifecycle.py": "b3735fdd9ebfb3f42cef549773e08e5fd84324668ab9b444a01bdfb40a2836be",
     "deploy/app-init/upgrade_auto_merge.py": "e10f26d1edd9372d9cf09a5df2fe247bda2c5676d515b09e4b568d3e79a80ad4",
     "deploy/app-init/upgrade_runtime_auto.py": "c216b1e6509c3b137f7f55e5b62fd008dda1b08838ae8c8c8565aef0860ec2f7",
     # Reviewed W09-A protected maintenance service entry point.
@@ -110,6 +115,7 @@ INIT_NAMES = [
     "module_migration.py",
     "ownership_preflight.py",
     "port_reservation.py",
+    "scheduler_lifecycle.py",
     "service",
     "trusted_entry.py",
     "upgrade_auto_merge.py",

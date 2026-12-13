@@ -20,7 +20,7 @@ import upgrade_scheduler as scheduler
 import upgrade_pr as upgrade
 
 HERE = Path(__file__).resolve().parent
-FILES = ("upgrade_scheduler.py", "upgrade_pr.py", "upgrade_plan.py", "upgrade_auto_merge.py", "upgrade_auto_merge_gitea.py", "upgrade_failure.py", "upgrade_runtime_auto.py", "ownership_preflight.py")
+FILES = ("upgrade_scheduler.py", "scheduler_lifecycle.py", "upgrade_pr.py", "upgrade_plan.py", "upgrade_auto_merge.py", "upgrade_auto_merge_gitea.py", "upgrade_failure.py", "upgrade_runtime_auto.py", "ownership_preflight.py")
 PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 
@@ -100,7 +100,9 @@ def main():
         raise SystemExit("Preflight failed: " + (str(exc) if type(exc) is ValueError else type(exc).__name__)) from None
     test_env = {key: value for key, value in os.environ.items() if not key.startswith("APP_FORGE_")}
     run(sys.executable, "-B", str(HERE.parents[1] / "tests/test_upgrade_scheduler.py"), env=test_env)
+    run(sys.executable, "-B", str(HERE.parents[1] / "tests/test_scheduler_lifecycle.py"), env=test_env)
     run(sys.executable, "-B", str(HERE.parents[1] / "tests/test_upgrade_auto_merge.py"), env=test_env)
+    run(sys.executable, "-B", str(HERE.parents[1] / "tests/test_upgrade_auto_merge_gitea.py"), env=test_env)
     run(sys.executable, "-B", str(HERE.parents[1] / "tests/test_upgrade_runtime_auto.py"), env=test_env)
     domain = "gui/" + str(os.getuid())
     run("launchctl", "print", domain)

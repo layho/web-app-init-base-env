@@ -18,7 +18,8 @@
 | 提示缺少依赖 | `check_dependencies` 缺 node/npm 或 PostgreSQL | `bash deploy/app-init/app-init --install-deps` 经 Homebrew 补齐 |
 | 数据库启动超时 | 查看 `logs/<label>.db.err` | 核对 `initdb`、socket 目录权限、磁盘空间；不删除锁与 journal |
 | 端口冲突 | `--plan` 或安装时端口探测 | 换用空闲端口或先停止占用进程；禁止覆盖其他应用端口 |
-| Preview 登录/健康失败 | Preview 日志、`.env`、`TRACK_BRANCH=preview` | 检查 Preview 数据目录、服务与 `pre-` Tunnel 路由；不要切换 Main 数据库 |
+| Preview `prepare` 报 `Wrong origin` | 核对 Preview `.env` 的 `APP_PUBLIC_ORIGIN` 与当前分支的 `manage.sh` 预期值；旧生成脚本把 Main 域名用于两个环境 | Preview 脚本需在 `TRACK_BRANCH=preview` 时校验 `https://pre-<Main域名>`，并使用已登记的 `APP_INIT_PORT`；先通过本地 Web 健康与端口检查，再查 Tunnel/DNS/TLS；不要重建 Main |
+| Preview 登录/健康失败 | Preview 日志、`.env`、`TRACK_BRANCH=preview` | 先验证 Preview 数据库 socket、Web listener 与本机 `/api/health`，再检查 Preview DNS/Tunnel/TLS；不要切换 Main 数据库 |
 | 重跑资源不一致 | `app-init-progress.json` 与两环境 metadata | 核对 Gitea refs 与实际端口；不要删除目录或覆盖 `.env` |
 | Cloudflare 冲突 | `map_domain` 报 DNS/回源冲突 | 先核对现有记录与 Tunnel ingress，不修改其他应用映射 |
 | 公网 SHA 不一致 | `verify_public` 输出期望/实际 | 核对部署 SHA 与服务实际运行版本，定位未重启或回退 |
@@ -44,3 +45,5 @@ bash deploy/app-init/app-init --gitea --uninstall --repo OWNER/REPO
 执行时必须将计划 SHA256 和精确仓库身份一并确认；普通卸载保留源码、数据库与应用凭据。彻底卸载还需显式输入 `DELETE OWNER/REPO`，删除范围限于清单登记的本机应用文件，不删除远程仓库。所有服务和共享目录都逐项验证所有权，管理员操作通过交互式 sudo。失败会保留卸载 journal，重复执行从未完成的资源继续。
 
 没有资源清单的旧版/部分安装不会自动按名称猜测资源；先用其 `.app-init.json` 做只读盘点，并将清单化迁移纳入初始化恢复。若公共升级调度器仍登记该仓库而安装版本未提供 `unregister`，或记录的 scheduler 运行时缺失、为符号链接、所有者/权限不安全，卸载会在停服前中止并保留 journal。恢复经现有发布机制安装的安全 scheduler runtime 后，重新生成并核对 dry-run 计划再继续；不要手动编辑共享 registry 或授权文件。Agent Service 返回 HTTP 409 表示应用仍受保护或有在途任务，卸载不会继续处理后续资源；待任务完成或保护解除后，重新生成 dry-run，重新核对计划 SHA，再继续同一应用身份的卸载。主机 Cloudflare 凭据、公共 Agent Service、HostOps、Gitea、MacCI、Tunnel 守护进程及其他应用永远不由单个应用卸载。
+
+卸载失败后若 journal 为 `uninstalling`/`uninstall_failed`，且公共注册未变为 `removed`，可以运行 `--restore-lifecycle --repo OWNER/REPO --confirm-repository OWNER/REPO` 通过公共接口恢复已隔离的自动化。接口不可用、身份不符或注册已注销时保留现场；不要手改 manifest 或共享登记。恢复重试沿用同一 restore UUID；确认成功后新卸载轮次会使用全新 UUID。

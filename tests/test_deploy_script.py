@@ -753,6 +753,7 @@ def test_preview_fetch_accepts_loopback_gitea_and_keeps_github_proxy(tmp_path):
 set -euo pipefail
 UPDATE_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 UPDATE_DETAIL=
+APP_BASE_PREVIEW=1
 TRACK_BRANCH=preview
 log() { echo "$*"; }
 record_operation() { echo "$*"; }
@@ -811,6 +812,20 @@ fetch_with_retry
 grep -q 'http.proxy=http://127.0.0.1:7897' git-args
 grep -q 'http.version=HTTP/1.1' git-args
 test ! -e askpass-body
+APP_BASE_PREVIEW=0
+APP_FORGE_PROVIDER=gitea
+APP_FORGE_BASE_URL=http://127.0.0.1:3999/api/v1
+if fetch_with_retry; then exit 1; fi
+printf '%s\n' 'http://127.0.0.1:3999/example/web-app.git' > origin-url
+fetch_with_retry
+grep -q 'credential.useHttpPath=true' git-args
+grep -q 'http.followRedirects=false' git-args
+test ! -e askpass-body
+APP_FORGE_PROVIDER=github
+if fetch_with_retry; then exit 1; fi
+printf '%s\n' 'https://github.com/example/web-app.git' > origin-url
+fetch_with_retry
+grep -q 'http.proxy=http://127.0.0.1:7897' git-args
 '''
     env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "TMPDIR": str(tmp_path)}
     result = subprocess.run(["bash", "-c", program], cwd=tmp_path, env=env, capture_output=True, text=True)

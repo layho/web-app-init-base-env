@@ -96,7 +96,7 @@ test_platform_registry.py 失败。
 | Gitea 本地 refs 计划 | `scripts/forge_switch.py::plan` | 调用同仓库固定 `forge_cutover.py plan` 子命令，保留原退出码。该路径只计算计划，不执行 push |
 - `scripts/forge_switch.py`：`subprocess.run(` —— 临时/维护窗口的 forge 切换工具（Grok/Codex 交付），只经受信绑定调用；已登记到平台调用点基线，正式切换窗口再复核其参数与身份。
 
-- `deploy/app-init/app_init.py`：生命周期管理读取已登记服务的 `launchctl print`（固定完整服务标签，15 秒超时）；仅当 plist 的 Label 和 ProgramArguments 指向登记应用时，才经交互式 sudo `bootout` 并删除该精确 plist（30 秒上限）。公共升级调度检查只对安装目录内的固定 Python 入口执行 `list`/`--help`，单次 30 秒；只有运行时明确公布 `unregister` 后才会调用该精确子命令。当前共享调度器没有 unregister/撤权，预检因此在任何资源修改前阻止卸载。所有相关调用已登记到静态调用点基线。
+- `deploy/app-init/app_init.py`：安装阶段只对清单中的精确应用服务执行固定 `launchctl` 子进程；卸载首先调用公共生命周期 API 隔离任务来源/领取、排空执行和候选，再注销 Agent 注册与代次绑定的自动合并授权。调度器通过应用目录内固定 `upgrade_scheduler.py lifecycle` CLI；Agent Service 通过固定本机 Unix socket 和 generation-bound HTTP 路由。身份绑定 provider、规范化 Forge API 实例、仓库和环境；请求及逐阶段 operation UUID 先持久化到私有应用资源清单，超时后通过原 UUID 查询/重试。任何公共服务状态、排空计数或凭据撤销不确定时，卸载在停止/删除本地资源前失败关闭。没有直接编辑共享登记文件/数据库，也不使用旧的 generationless 注册/注销入口。API 具体交付状态以 #513 与精确 Gitea PR/Actions 为准；代码在对应公共 API 未部署时不会宣称自动化初始化完成。
 
 - `scripts/activate_gitea.py`：`subprocess.run(` ×3（受信启动上下文的一次性激活工具，参数与身份在维护窗口核对）；`scripts/forge_switch.py` 同上登记。
 
@@ -124,12 +124,14 @@ sites because it installs root-owned launchd jobs for a new macOS application:
 The public HTTPS verification path uses `/usr/bin/curl` with `--noproxy '*'`
 because newly mapped Cloudflare hostnames can fail TLS through a host proxy.
 
-A newly initialized app also runs the already installed
-`upgrade_scheduler.py register --authorize-merge`. That records the repository
-in the private auto-merge authorization file. It does not merge, deploy, or
-edit the scheduler source. An older scheduler falls back to the previous
-register command only when it exits 2 and reports an unrecognized argument.
-Any other registration failure stays failed.
+New applications use `upgrade_scheduler.py lifecycle register` with a stable
+request UUID. The scheduler returns the registration generation and exact
+authorization status. Agent Service enrollment, credential issuance, source
+registration, recovery, and uninstall use its generation-bound lifecycle
+routes; every side-effecting request has a persisted idempotency UUID. The
+legacy register/unregister fallback is intentionally absent. A missing or old
+public runtime leaves the app-init checkpoint pending and prevents a successful
+Gitea automation completion.
 
 `deploy/app-init/upgrade_runtime_auto.py` still has two external commands:
 `git clone` of one named ref, and the reviewed `install-upgrade-scheduler.py`.

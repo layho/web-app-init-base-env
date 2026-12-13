@@ -20,27 +20,28 @@ CLI 参数（`app-init`）：
 - `--host-preflight`：只读宿主机平台/依赖/磁盘预检，退出码 0 通过、2 缺项。
 - `--plan [--repo --domain --title]`：只读生成初始化计划与冲突检测（阶段五）。
 - `--uninstall --repo OWNER/REPO`：只读输出应用资源卸载计划；执行需提交匹配计划 SHA 和精确仓库确认。`--purge-data` 还需输入 `DELETE OWNER/REPO`；远程仓库始终保留。
+- `--restore-lifecycle --repo OWNER/REPO --confirm-repository OWNER/REPO`：仅在卸载中断且公共注册尚未注销时，通过 Agent Service 与调度器接口恢复已隔离的自动化。
 - `--control-adapter status|plan|record`：隔离生命周期适配器。
 
-应用安装/恢复/卸载使用同一 `.host-resources/applications/<owner--repo>.json` 持久资源清单和原子状态 journal。服务及外部资源只有在清单身份、实际 plist/API 内容和所有权核验匹配时才可清理；普通卸载保留应用数据和凭据。公共服务及本机 Cloudflare 凭据属于共享资源，永不由应用卸载删除。当前公共升级调度器无注销命令，持久化自动合并授权也无撤权命令；若仍登记或授权该应用，执行卸载会在任何停服或删除前明确阻止。先 dry-run，不能手改调度器 registry 或授权文件。
+应用安装/恢复/卸载使用同一 `.host-resources/applications/<owner--repo>.json` 持久资源清单和原子状态 journal。服务及外部资源只有在清单身份、实际 plist/API 内容和所有权核验匹配时才可清理；普通卸载保留应用数据和凭据。公共服务及本机 Cloudflare 凭据属于共享资源，永不由应用卸载删除。Generation-bound scheduler/Agent Service 接口已进入 #513 候选（Gitea PR #238/#237）；在这些接口进入实际 Preview runtime 前，当前已安装公共服务仍不能完成代次绑定注销，app-init 不得回退到旧接口，必须在停服或删除前失败关闭。先 dry-run，不能手改调度器 registry 或授权文件。
 
 ## 1.1 公共及宿主资源生命周期对应关系
 
-本表区分“当前可用接口”和“完整卸载依赖”。安装/恢复/卸载必须继续共用同一应用资源清单及 journal。公共 registry、授权文件和 Agent 数据库只允许其所属服务通过受控接口写入。
+本表区分“候选代码契约”和“当前实际部署”。安装/恢复/卸载必须共用同一应用资源清单及 journal。公共 registry、授权文件和 Agent 数据库只允许其所属服务通过受控接口写入。候选尚未部署前，不得按表中接口标记实机验收通过。
 
 | 资源 | 注册/创建入口 | 查询及身份核验 | 注销/排空/恢复 | 当前缺口 |
 |---|---|---|---|---|
-| 基座升级调度 | `enroll_foundation_scheduler` → `upgrade_scheduler.py register` | `upgrade_scheduler.py list`；当前身份只有 repository | 需要同一公共 scheduler 提供 quiesce/status/unregister/resume；恢复须使用新 registration generation | registry 以 repository 为键，无 environment/generation；无排空 fence、注销、操作查询接口 |
-| 自动合并授权 | scheduler `register --authorize-merge` → `upgrade_pr.grant_auto_merge` | `persisted_auto_merge_repos`；身份只有 forge/repository | 必须由公共升级核心原子 revoke 并查询结果，撤销与正在执行的 tick/merge 串行化 | 没有撤权命令；GitHub/Gitea 静态 seed 也不能通过应用身份撤销；app-init 不得改授权文件 |
-| Agent 应用 | `/v1/register`、`/v1/credential`、`/v1/enroll` | 应用 token `/v1/identity`，核对 project/environment/repository；controller 可查 pool | `/v1/application/control` 支持 disable/remove；remove 对 pending/leased 或 delivery slot 返回 409；`/v1/execution/automatic` 可关闭自动 admission | 接口按 project/environment/repository，无生命周期 generation；当前 app-init 尚未做 quiesce 阶段，需先关闭自动 admission 与来源、再排空，不能直接先 remove |
-| Agent 任务来源 | `/v1/source` | 应用 token `/v1/sources`；核对 project/source/environment | `/v1/source/control` 支持 disable/remove；移除前检查该来源关联的 pending/leased 任务；可通过同一 source 重新 enable 恢复 | 注册没有 generation/operation id；当前 app-init 直接 remove；需先 disable 阻止新任务，再排空后 remove |
+| 基座升级调度 | 候选 `enroll_foundation_scheduler` → `upgrade_scheduler.py lifecycle register/status/quiesce/drain/unregister/restore` | 完整 app_id/provider/canonical Forge/repository/Main 环境身份；服务分配 generation；按 registration UUID 查询恢复 | 每个阶段持久 operation UUID；同阶段重试复用 ID；restore 确认后归档旧轮次并为下一轮分配新 ID；quiesce fence、排空在途动作、unregister 后撤销精确代次授权 | PR #238 SHA `7ac51a1f8d4f1976c0054fce6a9019451ffa1b73` 的 Actions #614 通过；PR 仍 Draft、未部署 Preview，当前实际 runtime 不提供此契约 |
+| 自动合并授权 | scheduler lifecycle `register --mode create` 建立代次授权 | 绑定 scheduler registration identity + generation | scheduler lifecycle unregister 原子撤销并返回 `authorization.auto_merge=revoked` | 不直接读写授权文件；功能随 PR #238 候选，未部署前实机注销未验收 |
+| Agent 应用 | 候选 `/v1/application/lifecycle/register|credential|status|quiesce|drain|unregister|restore` 与 `/v1/enroll` | controller 注册；专属应用凭据核对 identity + generation；失响应按 registration UUID 查询 | quiesce 阻断来源摄取和领取、保留已停止任务历史；drain 等待 lease/candidate；unregister 删除专属授权并 tombstone；restore 仅 tombstone 前恢复 | PR #237 SHA `6b048b28d2eff8f79023c2a02ee607200696ad1d` 的 Actions #610 通过；PR 仍 Draft、未部署 Preview，当前实际 runtime 仍是旧接口 |
+| Agent 任务来源 | 候选 generation-bound `/v1/application/lifecycle/source` | identity + generation + 稳定 operation UUID；拒绝旧代次和重复 UUID 负载变更 | quiesce 禁止新增写入；unregister 由 Agent Service 原子注销 source/cursor/binding；恢复仅通过 lifecycle restore | 不调用旧 `/v1/source`/`source/control` 作为代次生命周期回退；以 PR #237 Preview 部署为实机验收前提 |
 | 应用自动化服务 | `app_automation_install.py` 安装 poll/project/coordinator LaunchDaemon | `launchctl print` 加核验 plist 的 label、程序路径、repository、project、environment | 停止与删除精确 label/plist；恢复从同一已核验 plist/bootstrap；任务排空后才停止可能持有执行工作的协调器 | 没有与 Agent 源登记联合的 quiesce 状态；由 app-init journal 编排 |
 | Gitea 需求标签 | `register_app_source` 创建 `preview-demand` | 精确 repository/name 查询并比较颜色与 description | 仅删除由本应用清单确认创建且内容未改变的标签；已有外部标签保留 | Gitea 标签本身无应用代次；共享或外部标签不能被删除 |
 | Cloudflare DNS/Tunnel | `map_domain` 创建精确 hostname、zone、tunnel、service 映射 | 按账户/zone/tunnel/hostname 与目标值读取；不按模糊名称匹配 | 仅当登记值和当前远端值仍一致时删除；按原值恢复 | 未知所有权、默认 ingress、共享 Tunnel 与 DNS 凭据必须保留 |
 | Main/Preview 服务、数据库、端口 | `deploy`、`install_job`、`port_reservation` | 精确 LaunchDaemon label/plist、port reservation 的 app label/environment、实际进程及 health check | 交互式 sudo 停止并移除登记服务；精确释放端口；普通卸载保留数据库/源码 | 服务资源由 manifest/journal；不能只按 launchd 名称或端口占用推断所有权 |
 | 应用目录及凭据 | 初始化创建并写入同一资源清单 | 对路径逐级校验 owner/type/mode/no-symlink，凭据单独验证用途与身份 | 普通卸载保留；彻底卸载仅删除清单明确授权的应用专属路径和凭据；远程仓库始终保留 | 公共 Cloudflare、Gitea、Agent Controller、HostOps 凭据绝不属于单应用清理范围 |
 
-卸载编排顺序：先通过公共接口设置拒绝新任务/候选/自动合并的 fence；禁用 Agent 自动来源并停止新增 admission；等待或按已批准策略取消本应用在途工作；查询所有公共操作到达 terminal 状态；再注销 Agent/source/scheduler/grants，停止并删除应用服务，最后按普通/彻底模式处理本地资源。任一步异常须保留 fence 和 journal，查询操作状态后续跑；重新初始化使用新的 generation，不继承旧注册与授权。当前 scheduler/auto-merge 缺口由 Grok 在公共升级核心中补齐，Codex 只接入公开接口，不直接写共享登记。
+卸载编排顺序：先通过公共接口对 scheduler 与 Agent 设置 fence；等待或按现有策略停止/排空本应用在途工作和候选；确认两项公共状态均 drained；再按各自 operation UUID 注销 Agent/source/scheduler/grants 并核实凭据撤销；之后才停止/删除应用服务，最后按普通/彻底模式处理本地资源。任一步异常须保留 fence 和 journal，按原 registration/request UUID 查询状态后续跑；重新初始化使用新 generation，不继承旧注册与授权。app-init 不直接写共享登记。
 
 ## 2. 标准初始化流程（13 阶段）
 
@@ -129,7 +130,7 @@ CLI 参数（`app-init`）：
 
 - 状态：**按应用接入**（Agent 实例授权仍由应用所有者在基座页面确认）。
 - `discover_agent_service` 读取已授权宿主授权文件并调用 `deploy/agent_service/enrollment.discover`，返回 `registered`/`unavailable`/`not_configured` 等状态；不复用时不阻断应用。
-- 已实现：应用/Preview 环境注册、专属 Agent 凭据、Gitea 任务来源 `preview-demand` 与标签、来源轮询、每应用 project 桥、每应用精确候选协调器。
+- 现有运行时已实现：应用/Preview 环境注册、专属 Agent 凭据、Gitea 任务来源 `preview-demand` 与标签、来源轮询、每应用 project 桥、每应用精确候选协调器。#513 候选改为 generation-bound lifecycle 注册/来源接口；在 PR #237 Preview 部署前，不能把该候选的生命周期接口称为运行时已验收。
 - 已实现：`app_automation_install.py` 安装 `preview-poll.<project>`、`project.<project>`、`app-coordinator.<project>` 三套 LaunchDaemon；项目工作区、Gitea forge 凭据和 git credential helper 均按应用隔离。
 - 实测链路：反馈 Issue → Agent 执行并 commit → PR → `delivery-ci/exact-candidate` → 协调器推进 preview/main → app updater 部署；hunter 与新建 `automation-app` 均已完成。
 - 所有者仍需在基座“智能体/实例授权”中为应用勾选可用执行器；app-init 不绕过该授权。

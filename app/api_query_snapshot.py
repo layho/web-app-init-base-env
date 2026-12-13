@@ -307,7 +307,7 @@ def identity(repository: str | None = None) -> dict:
         "provider": release_acceptance.forge_provider(),
         "instance": instance,
         "repository": repo,
-        "environment": "preview" if os.getenv("APP_BASE_PREVIEW") == "1" else "main",
+        "environment": target[1] if target else ("preview" if os.getenv("APP_BASE_PREVIEW") == "1" else "main"),
         "public_origin": os.getenv("APP_PUBLIC_ORIGIN", ""),
     }
 

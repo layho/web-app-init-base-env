@@ -57,6 +57,8 @@ FIELDS = {*BINDING, "run_id", "state", "phase", "started_at", "finished_at", "fa
 
 def install_credential(db, project, env, enabled):
     project, env = identifier(project), environment(env)
+    from .application_lifecycle import require_legacy_mutation_allowed
+    require_legacy_mutation_allowed(db, project, env)
     if type(enabled) is not bool:
         raise ServiceError(400, "invalid enabled value")
     if not enabled:
@@ -86,6 +88,8 @@ def register_candidate(db, data):
     if set(data) != set(BINDING):
         raise ServiceError(400, "invalid candidate binding")
     project, env, task = identifier(data["project"]), environment(data["environment"]), identifier(data["task"])
+    from .application_lifecycle import require_legacy_mutation_allowed
+    require_legacy_mutation_allowed(db, project, env)
     candidate = exact(data)
     owner = db.execute(
         """SELECT p.repository FROM projects p JOIN events e ON e.project = p.id

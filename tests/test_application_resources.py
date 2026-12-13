@@ -56,6 +56,79 @@ class ApplicationResourceManifestTests(unittest.TestCase):
                          "removed")
         self.assertEqual(stat.S_IMODE(resources.manifest_path(self.root).stat().st_mode), 0o600)
 
+    def test_public_lifecycle_request_and_operation_ids_survive_resume(self):
+        resources.create_manifest(self.root, self.meta, provider="gitea", preview_meta=self.preview)
+        identity = _lifecycle_identity("owner/sample", "preview", "gitea", "http://127.0.0.1:3000/api/v1")
+        first = resources.lifecycle_registration(self.root, "agent/preview", identity)
+        resumed = resources.lifecycle_registration(self.root, "agent/preview", identity)
+        self.assertEqual(first["registration_request_id"], resumed["registration_request_id"])
+        self.assertEqual(resumed["registration_generation"], None)
+        with_generation = resources.record_lifecycle(
+            self.root, "agent/preview", state="active", registration_generation=3, operation="quiesce")
+        self.assertEqual(with_generation["registration_generation"], 3)
+        restarted = resources.lifecycle_registration(self.root, "agent/preview", identity)
+        self.assertEqual(restarted["operation_ids"]["quiesce"], with_generation["operation_ids"]["quiesce"])
+        self.assertEqual(restarted["registration_generation"], 3)
+
+    def test_lifecycle_operation_set_rotates_only_after_confirmed_restore(self):
+        resources.create_manifest(self.root, self.meta, provider="gitea", preview_meta=self.preview)
+        identity = _lifecycle_identity("owner/sample", "preview", "gitea", "http://127.0.0.1:3000/api/v1")
+        resources.lifecycle_registration(self.root, "agent/preview", identity)
+        resources.record_lifecycle(self.root, "agent/preview", state="active", registration_generation=3)
+
+        first = resources.record_lifecycle(self.root, "agent/preview", state="quiescing", operation="quiesce")
+        first = resources.record_lifecycle(self.root, "agent/preview", state="drained", operation="drain")
+        self.assertNotEqual(first["operation_ids"]["quiesce"], first["operation_ids"]["drain"])
+        first = resources.record_lifecycle(self.root, "agent/preview", operation="restore")
+        restore_id = first["operation_ids"]["restore"]
+        resumed = resources.record_lifecycle(self.root, "agent/preview", state="active")
+        self.assertIsNone(resumed["active_operation_set"])
+        self.assertEqual(resumed["operation_sets"][-1]["state"], "restored")
+
+        next_cycle = resources.record_lifecycle(self.root, "agent/preview", state="quiescing",
+                                                operation="quiesce")
+        self.assertNotEqual(next_cycle["operation_ids"]["quiesce"],
+                            resumed["operation_sets"][-1]["operation_ids"]["quiesce"])
+        self.assertEqual(next_cycle["operation_sets"][-1]["state"], "in_progress")
+        self.assertEqual(next_cycle["operation_sets"][-2]["operation_ids"]["restore"], restore_id)
+        replay = resources.record_lifecycle(self.root, "agent/preview", state="quiescing",
+                                            operation="quiesce")
+        self.assertEqual(replay["operation_ids"]["quiesce"], next_cycle["operation_ids"]["quiesce"])
+
+    def test_unregister_failed_is_a_persistable_fenced_state(self):
+        resources.create_manifest(self.root, self.meta, provider="gitea", preview_meta=self.preview)
+        identity = _lifecycle_identity("owner/sample", "preview", "gitea", "http://127.0.0.1:3000/api/v1")
+        resources.lifecycle_registration(self.root, "agent/preview", identity)
+        resources.record_lifecycle(self.root, "agent/preview", state="unregister_failed",
+                                   registration_generation=3)
+        self.assertEqual(resources.load_manifest(self.root)["lifecycle"]["agent/preview"]["state"],
+                         "unregister_failed")
+
+    def test_public_lifecycle_identity_change_and_stale_generation_fail_closed(self):
+        resources.create_manifest(self.root, self.meta, provider="gitea", preview_meta=self.preview)
+        identity = _lifecycle_identity("owner/sample", "preview", "gitea", "http://127.0.0.1:3000/api/v1")
+        resources.lifecycle_registration(self.root, "agent/preview", identity)
+        with self.assertRaises(resources.ResourceError):
+            resources.lifecycle_registration(self.root, "agent/preview", _lifecycle_identity(
+                "owner/sample", "preview", "github", "https://api.github.com"))
+        resources.record_lifecycle(self.root, "agent/preview", registration_generation=4)
+        with self.assertRaises(resources.ResourceError):
+            resources.record_lifecycle(self.root, "agent/preview", registration_generation=5)
+
+    def test_uninstall_lifecycle_gate_runs_before_any_resource_handler(self):
+        data = resources.create_manifest(self.root, self.meta, provider="gitea")
+        row = next(item for item in data["resources"] if item["kind"] == "launchd")
+        resources.record(self.root, resource=row["identity"], kind="launchd", resource_state="present")
+        plan = resources.uninstall_plan(self.root)
+        calls = []
+        with self.assertRaisesRegex(RuntimeError, "not drained"):
+            resources.execute_uninstall(
+                self.root, plan, {"launchd": lambda _row, _phase: calls.append("resource") or "removed"},
+                lifecycle_gate=lambda _manifest, _plan: (_ for _ in ()).throw(RuntimeError("not drained")))
+        self.assertEqual(calls, [])
+        self.assertEqual(resources.load_manifest(self.root)["state"], "uninstall_failed")
+
+
     def test_identity_mismatch_and_symlink_manifest_fail_closed(self):
         resources.create_manifest(self.root, self.meta, provider="gitea")
         with self.assertRaises(resources.ResourceError):
@@ -219,3 +292,9 @@ class ApplicationResourceManifestTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _lifecycle_identity(repository, environment, provider, base):
+    app_id = hashlib.sha256(f"app-init-lifecycle-v1\n{provider}\n{base}\n{repository.lower()}".encode()).hexdigest()
+    return {"app_id": app_id, "provider": provider, "forge_instance": base,
+            "repository": repository.lower(), "environment": environment}
