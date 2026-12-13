@@ -2422,6 +2422,9 @@ def main():
         ssh_remote = f"git@github.com:{repo_name}.git"
         https_remote = f"https://github.com/{repo_name}.git"
         remote = forge_remote(repo_name) if gitea else (https_remote if args.github_https else ssh_remote)
+        # Existing repositories skip the seed branch below, so decide the
+        # transport credential mode before that conditional as well.
+        github_login = (not gitea) and remote == https_remote
         root = application_directory(Path.home(), repo_name)
         progress_root = root
         apps = root.parent
@@ -2550,7 +2553,6 @@ def main():
                 ensure_forge_repository(repo_name, token)
                 require_github_push(repo_name, install=False)
             if is_new_app:
-                github_login = (not gitea) and remote == https_remote
                 refs = git(SOURCE, "ls-remote", remote, github_login=github_login)
                 with TemporaryDirectory(prefix=".app-init-", dir=apps) as path:
                     staging = Path(path) / "repo"
