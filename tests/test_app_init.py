@@ -1986,3 +1986,13 @@ def test_feedback_receipt_checks_actual_issue_identity(tmp_path, monkeypatch, pr
                 patch.setitem(issue, key, value)
             with pytest.raises(RuntimeError, match="目标仓库"):
                 app_init.verify_feedback(*args)
+
+
+def test_uninstall_dry_run_distinguishes_inaccessible_from_absent(monkeypatch, tmp_path):
+    path = tmp_path / "workspace"
+    resource = {"kind": "path", "identity": {"path": str(path)}}
+    assert app_init._observe_resource(resource, {}) == "not-found"
+    def denied(*args):
+        raise PermissionError("owner access required")
+    monkeypatch.setattr(Path, "lstat", denied)
+    assert app_init._observe_resource(resource, {}) == "inspection-requires-owner"
