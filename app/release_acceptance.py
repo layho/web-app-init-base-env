@@ -559,19 +559,12 @@ def _ancestry_cache_write(key, value):
 def _gitea_compare_contains(ancestor, descendant):
     """Resolve Gitea's directional compare response, which omits status.
 
-    A single `total_commits` count cannot distinguish a forward relation from
-    divergence. Compare both directions: no commits in descendant...ancestor
-    proves the requested ancestor is contained (including identical SHAs).
+    Query commits reachable from the proposed ancestor but absent from the
+    descendant. Zero proves containment. A nonzero count disproves it both
+    for diverged histories and when the ancestor is ahead. The opposite
+    direction can enumerate the entire release history for a closed PR.
     Malformed or unavailable responses remain unknown.
     """
-    forward = api(f"/compare/{ancestor}...{descendant}")
-    status = forward.get("status") if isinstance(forward, dict) else None
-    if status in {"ahead", "identical"}:
-        return True
-    if status in {"behind", "diverged"}:
-        return False
-    if not isinstance(forward, dict) or type(forward.get("total_commits")) is not int or forward["total_commits"] < 0:
-        return None
     reverse = api(f"/compare/{descendant}...{ancestor}")
     reverse_status = reverse.get("status") if isinstance(reverse, dict) else None
     if reverse_status in {"ahead", "diverged"}:
