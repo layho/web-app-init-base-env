@@ -185,6 +185,84 @@ def test_successful_github_query_records_github_api(tmp_path, monkeypatch):
     assert saved["checked_at"] == result["checked_at"]
 
 
+def test_gitea_acceptance_error_reads_raw_notes_without_the_rest_client(monkeypatch):
+    from types import SimpleNamespace
+    from app import release_acceptance
+    from app.release_acceptance import AcceptanceError
+    sha = "f" * 40
+    monkeypatch.setattr(fv, "_cache", {"latest": None, "checked_at": None, "stale": True, "expires": 0.0,
+        "attempted_at": None, "source": None, "error": None, "last_attempt": None})
+    monkeypatch.setattr(fv, "_cache_loaded", True)
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setattr(release_acceptance, "github", lambda *args, **kwargs: (_ for _ in ()).throw(
+        AssertionError("REST client must not load the git fallback")))
+
+    def rejected():
+        raise AcceptanceError("GH-REST-401")
+
+    monkeypatch.setattr(fv, "fetch_latest", rejected)
+
+    def git(args, **kwargs):
+        assert args[-2:] == ["http://127.0.0.1:3000/layho/web-app-init-base-env.git", "refs/heads/main"]
+        assert kwargs["env"]["GIT_TERMINAL_PROMPT"] == "0"
+        assert kwargs["env"].get("credential.helper") in (None, "")
+        return SimpleNamespace(stdout=sha + "\trefs/heads/main\n")
+
+    monkeypatch.setattr(fv.subprocess, "run", git)
+    seen = []
+
+    def raw(url):
+        seen.append(url)
+        assert "api/v1" not in url
+        return [{"version": "0.8.9"}]
+
+    monkeypatch.setattr(fv, "_read_limited_json", raw)
+    result = fv.latest_status(force=True)
+    assert seen == ["http://127.0.0.1:3000/layho/web-app-init-base-env/raw/commit/" + sha + "/app/release_notes.json"]
+    assert result["source"] == "git_raw"
+    assert result["checked_at"]
+    assert result["latest"] == {"version": "0.8.9", "sha": sha}
+    assert result["error"] is None
+    assert fv.failure_code(AcceptanceError("GH-REST-401")) == "http_error"
+
+
+def test_acceptance_error_on_both_channels_records_no_source(monkeypatch):
+    from app.release_acceptance import AcceptanceError
+    monkeypatch.setattr(fv, "_cache", {"latest": None, "checked_at": None, "stale": True, "expires": 0.0,
+        "attempted_at": None, "source": None, "error": None, "last_attempt": None})
+    monkeypatch.setattr(fv, "_cache_loaded", True)
+
+    def rejected():
+        raise AcceptanceError("GH-REST-503")
+
+    monkeypatch.setattr(fv, "fetch_latest", rejected)
+    monkeypatch.setattr(fv, "fetch_latest_via_git", rejected)
+    result = fv.latest_status(force=True)
+    assert result["source"] is None
+    assert result["checked_at"] is None
+    assert result["stale"] is True
+    assert result["error"]
+
+
+def test_refresh_if_due_returns_a_failed_probe(tmp_path, monkeypatch):
+    from app.release_acceptance import AcceptanceError
+    monkeypatch.setattr(fv, "CACHE_PATH", tmp_path / "logs" / "foundation-version.json")
+    monkeypatch.setattr(fv, "_cache", {"latest": None, "checked_at": None, "stale": True, "expires": 0.0,
+        "attempted_at": None, "source": None, "error": None, "last_attempt": None})
+    monkeypatch.setattr(fv, "_cache_loaded", True)
+
+    def rejected():
+        raise AcceptanceError("GH-REST-503")
+
+    monkeypatch.setattr(fv, "fetch_latest", rejected)
+    monkeypatch.setattr(fv, "fetch_latest_via_git", rejected)
+    result = fv.refresh_if_due()
+    assert result["source"] is None
+    assert result["error"]
+    assert result["stale"] is True
+
+
 def test_checked_time_without_legal_source_is_not_a_successful_query(tmp_path, monkeypatch):
     _registered_app(monkeypatch, tmp_path)
     cache = tmp_path / "logs" / "foundation-version.json"

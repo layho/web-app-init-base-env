@@ -690,13 +690,22 @@ def _run_refresh(force=False, immediate=False):
             if not release_acceptance.valid_sha(running_sha) and isinstance(previous_api, dict):
                 deploy_status = previous_api.get("deploy_status", deploy_status)
                 deploy_check = previous_api.get("deploy_check", deploy_check)
-            if os.getenv("APP_BASE_PREVIEW") == "1":
+            # Unregistered checkouts have no foundation version panel. Probing
+            # them would publish source None and can fail the rest of the sync.
+            if os.getenv("APP_BASE_PREVIEW") == "1" or foundation_version.registered_version() is not None:
                 state["phase"] = "version"
                 write_status(state)
                 try:
-                    foundation_version.refresh_if_due()
-                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    probed = foundation_version.refresh_if_due()
+                except foundation_version.probe_errors() as exc:
                     state["version_refresh_error"] = type(exc).__name__
+                else:
+                    # A failed probe is stored and returned. It does not raise.
+                    source = probed.get("source") if isinstance(probed, dict) else None
+                    if (not isinstance(probed, dict)
+                            or source not in foundation_version.LEGAL_SOURCES
+                            or probed.get("error")):
+                        state["version_refresh_error"] = "VersionProbeFailed"
             version_status = foundation_version.snapshot()
             # The API generation is published only after compatibility files
             # have been committed, so a failed legacy write cannot advertise

@@ -71,9 +71,9 @@ RESERVED_SHA256 = {
     # #227 makes generated project-info tests compatible with existing application guides.
     "deploy/app-init/app_init.py": "ba923490b7c2f3cb75e5e464dc5b43f623ff2a376a9d2337301a3f7e117c5a5a",
     "deploy/app-init/application_resources.py": "edb47bcc1d290bd2e45ef01e5fdbf9a2bc2fd94a340cbf341c33b4bfbe8ceae3",
-    "deploy/app-init/upgrade_plan.py": "1a971d19740aceaf453f9a3ddcef0e4f69b7e772edb3e013430d885b2cdf1bfa",
+    "deploy/app-init/upgrade_plan.py": "90fec9750e405e9244da95dff5f9681a8995163972fcca73c600b918974c4920",
     "deploy/app-init/upgrade_pr.py": "adbf364c5b00f37dcf86305d018ed2b12bc8979e59694155e58a9c52061e01b2",
-    "deploy/app-init/upgrade_scheduler.py": "ffe9cf1c9f4de12276ece77d82e2f973eee6181ab48a73895e0b959c879359e6",
+    "deploy/app-init/upgrade_scheduler.py": "53a0e75b207d81cfb74dd63b09182a63363355a4a0140a2af6cf2f1eeb91bef8",
     "deploy/app-init/upgrade_auto_merge.py": "e10f26d1edd9372d9cf09a5df2fe247bda2c5676d515b09e4b568d3e79a80ad4",
     "deploy/app-init/upgrade_runtime_auto.py": "c216b1e6509c3b137f7f55e5b62fd008dda1b08838ae8c8c8565aef0860ec2f7",
     # Reviewed W09-A protected maintenance service entry point.
@@ -81,7 +81,7 @@ RESERVED_SHA256 = {
     "deploy/app-init/maintenance.py": "afb61aea9fcca89834fe59dd04702c9db4f1df3d7c8466ddb773471d52cefca3",
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
     # #512 moves version refresh I/O to the existing worker and persists status for GET reads.
-    "app/foundation_version.py": "02c8288ca7f79aca45123025d06906a28715ff54eb180eabcfab2d92c2c8cba9",
+    "app/foundation_version.py": "1b5f9dea7c2d03d3a3ed7e43dcf1cf3354d555cf2a84f105b285166d1e2d3266",
     # #213 sets new admin sessions to expire after 10 days.
     "app/auth.py": "1e5052bbf634d00d1ba22bcde0ae07ef2336775a2d40fa33082c6b8409d57df0",
     # #236 adds an allowlisted TypeScript diagnostic event; W09 isolation assertions still apply.

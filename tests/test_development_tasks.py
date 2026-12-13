@@ -797,6 +797,124 @@ def test_refresh_recovers_despite_fresh_snapshot(tmp_path, monkeypatch, prior):
         assert status["previous_failure"] == "previous failure"
 
 
+def _run_application_refresh(tmp_path, monkeypatch, refresh, registered=True):
+    from app import foundation_version, pr_tracking
+    monkeypatch.delenv("APP_BASE_PREVIEW", raising=False)
+    monkeypatch.delenv("APP_FORGE_PROVIDER", raising=False)
+    monkeypatch.setattr(development_tasks, "CACHE_PATH", tmp_path / "tasks.json")
+    monkeypatch.setattr(pr_tracking, "CACHE", tmp_path / "prs.json")
+    monkeypatch.setattr(pr_tracking, "target", lambda: ("owner/repo", "main"))
+    stamp = datetime.now(timezone.utc).isoformat()
+    snapshot = {"synced_at": stamp, "stale": False, "repository": "owner/repo", "tasks": []}
+    monkeypatch.setattr(development_tasks, "snapshot", lambda: snapshot)
+    monkeypatch.setattr(pr_tracking, "snapshot", lambda: {**snapshot, "prs": []})
+    sync_development_tasks.write_status({"state": "failed", "reason": "previous failure"})
+    monkeypatch.setattr(sync_development_tasks, "sync", lambda **kwargs: {"tasks": []})
+
+    def collect_no_prs(*_args, ref_shas=None, **_kwargs):
+        ref_shas["preview"] = "a" * 40
+        return []
+
+    monkeypatch.setattr(pr_tracking, "collect", collect_no_prs)
+    _stub_api_projection(monkeypatch)
+    monkeypatch.setattr(foundation_version, "registered_version",
+                        lambda: {"version": "0.8.8", "sha": "a" * 40} if registered else None)
+    monkeypatch.setattr(foundation_version, "refresh_if_due", refresh)
+    return stamp
+
+
+def test_application_worker_queries_version_without_preview_role(tmp_path, monkeypatch):
+    from app import foundation_version
+    calls = []
+
+    def refresh():
+        calls.append("queried")
+        return {"source": "gitea_api"}
+
+    stamp = _run_application_refresh(tmp_path, monkeypatch, refresh)
+    monkeypatch.setattr(foundation_version, "snapshot", lambda: {
+        "source": "gitea_api", "checked_at": stamp, "stale": False,
+        "latest": {"version": "0.8.9", "sha": "b" * 40}})
+    assert sync_development_tasks.run_refresh() == 0
+    assert calls == ["queried"]
+    assert sync_development_tasks.refresh_status()["phase"] == "version"
+    saved = json.loads((tmp_path / "api-query-snapshot.json").read_text())
+    assert saved["foundation_version"]["source"] == "gitea_api"
+    assert saved["foundation_version"]["checked_at"] == stamp
+    assert saved["module_statuses"]["version"]["stale"] is False
+
+
+def test_failed_version_query_does_not_record_a_source(tmp_path, monkeypatch):
+    from app import foundation_version
+    from app.release_acceptance import AcceptanceError
+
+    def refresh():
+        raise AcceptanceError("GH-REST-503")
+
+    _run_application_refresh(tmp_path, monkeypatch, refresh)
+    monkeypatch.setattr(foundation_version, "snapshot", lambda: {
+        "source": None, "checked_at": None, "stale": True, "latest": None})
+    assert sync_development_tasks.run_refresh() == 0
+    saved = json.loads((tmp_path / "api-query-snapshot.json").read_text())
+    assert saved["foundation_version"]["source"] is None
+    assert saved["foundation_version"]["checked_at"] is None
+    version = saved["module_statuses"]["version"]
+    assert version["stale"] is True
+    assert version["sanitized_error"] == "VersionProjectionUnavailable"
+    assert sync_development_tasks.refresh_status()["state"] != "failed"
+
+
+def test_returned_probe_failure_degrades_the_version_module(tmp_path, monkeypatch):
+    from app import foundation_version
+
+    def failed():
+        return {"source": None, "error": "http_error/http_error", "stale": True, "checked_at": None}
+
+    _run_application_refresh(tmp_path, monkeypatch, failed)
+    monkeypatch.setattr(foundation_version, "snapshot", lambda: {
+        "source": None, "checked_at": None, "stale": True, "latest": None,
+        "error": "http_error/http_error"})
+    assert sync_development_tasks.run_refresh() == 0
+    saved = json.loads((tmp_path / "api-query-snapshot.json").read_text())
+    version = saved["module_statuses"]["version"]
+    assert version["stale"] is True
+    assert version["sanitized_error"] == "VersionProjectionUnavailable"
+    assert saved["foundation_version"]["source"] is None
+    assert sync_development_tasks.refresh_status()["state"] != "failed"
+
+
+def test_probe_error_after_a_recorded_source_stays_degraded(tmp_path, monkeypatch):
+    from app import foundation_version
+
+    def later_failure():
+        return {"source": "gitea_api", "error": "http_error/network_error", "stale": True,
+                "checked_at": "2026-12-12T00:00:00+00:00"}
+
+    _run_application_refresh(tmp_path, monkeypatch, later_failure)
+    monkeypatch.setattr(foundation_version, "snapshot", lambda: {
+        "source": "gitea_api", "checked_at": "2026-12-12T00:00:00+00:00", "stale": True,
+        "latest": {"version": "0.8.9", "sha": "b" * 40}, "error": "http_error/network_error"})
+    assert sync_development_tasks.run_refresh() == 0
+    saved = json.loads((tmp_path / "api-query-snapshot.json").read_text())
+    assert saved["module_statuses"]["version"]["stale"] is True
+    assert saved["module_statuses"]["version"]["sanitized_error"] == "VersionProjectionUnavailable"
+    assert saved["foundation_version"]["source"] == "gitea_api"
+    assert sync_development_tasks.refresh_status()["state"] != "failed"
+
+
+def test_unregistered_worker_does_not_probe_foundation_version(tmp_path, monkeypatch):
+    from app import foundation_version
+    calls = []
+    _run_application_refresh(tmp_path, monkeypatch, lambda: calls.append("queried"), registered=False)
+    monkeypatch.setattr(foundation_version, "snapshot", lambda: {
+        "source": None, "checked_at": None, "stale": True, "latest": None})
+    assert sync_development_tasks.run_refresh() == 0
+    assert calls == []
+    saved = json.loads((tmp_path / "api-query-snapshot.json").read_text())
+    assert saved["foundation_version"]["source"] is None
+    assert saved["module_statuses"]["version"]["stale"] is False
+
+
 def test_recovery_respects_live_worker_lock(tmp_path, monkeypatch):
     import fcntl
     monkeypatch.setattr(development_tasks, "CACHE_PATH", tmp_path / "tasks.json")

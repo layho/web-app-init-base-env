@@ -168,6 +168,37 @@ def fetch_latest():
     return result
 
 
+def _read_limited_json(url):
+    """Read one small JSON document with no credentials and no redirects."""
+    from app.release_acceptance import NoRedirect
+    request = Request(url, headers={"Accept": "application/json",
+                                   "User-Agent": "web-app-foundation-version",
+                                   "Cache-Control": "no-cache"})
+    transport = build_opener(ProxyHandler({}), NoRedirect())
+    with transport.open(request, timeout=5) as response:
+        raw = response.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError("Oversized release metadata")
+    return json.loads(raw)
+
+
+def _forge_git_notes(sha):
+    """Release notes for a commit already named by git, not by the REST client.
+
+    The REST client is the channel that just failed. Reusing it cannot record
+    git_raw, and it must not receive a token on this fallback.
+    """
+    from app import release_acceptance
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError("Invalid main commit")
+    root = release_acceptance.forge_base().rstrip("/")
+    if root.endswith("/api/v1"):
+        root = root[:-len("/api/v1")]
+    if not release_acceptance._loopback_forge(root):
+        raise ValueError("Invalid forge root")
+    return _read_limited_json(root + "/" + REPOSITORY + "/raw/commit/" + sha + "/app/release_notes.json")
+
+
 def fetch_latest_via_git():
     # Independent of the unauthenticated REST rate limit. Never pull the
     # application checkout, use private credentials, or accept preview.
@@ -192,7 +223,7 @@ def fetch_latest_via_git():
         raise ValueError("Invalid Git main reference")
     sha = fields[0]
     if _forge_aware():
-        notes = _forge_release_notes(sha)
+        notes = _forge_git_notes(sha)
     else:
         notes = get_json(f"{RAW}/{sha}/app/release_notes.json")
     version = version_info(notes[0]["version"], sha)
@@ -204,6 +235,9 @@ def fetch_latest_via_git():
 def failure_code(exc):
     # Only allowlisted diagnostics reach the browser; no raw URL, token,
     # subprocess output, or proxy configuration.
+    from app.release_acceptance import AcceptanceError
+    if isinstance(exc, AcceptanceError):
+        return "http_error"
     if isinstance(exc, HTTPError):
         if exc.code in (403, 429):
             return "api_access_or_rate_limit"
@@ -220,6 +254,16 @@ def failure_code(exc):
 
 
 FAILURES = (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError)
+
+
+def probe_errors():
+    """Include the forge client's sanitized failure in the version-probe set.
+
+    AcceptanceError is not an OSError. Without it, a Gitea token or HTTP
+    failure skips the Git fallback and aborts the task sync.
+    """
+    from app.release_acceptance import AcceptanceError
+    return FAILURES + (AcceptanceError,)
 
 
 def latest_status(force=False):
@@ -240,11 +284,11 @@ def latest_status(force=False):
             try:
                 latest = fetch_latest()
                 source = "gitea_api" if _forge_aware() else "github_api"
-            except FAILURES as primary:
+            except probe_errors() as primary:
                 try:
                     latest = fetch_latest_via_git()
                     source = "git_raw"
-                except FAILURES as secondary:
+                except probe_errors() as secondary:
                     _cache.update(stale=True, expires=time.monotonic() + 30,
                                   error=failure_code(primary) + "/" + failure_code(secondary))
                     latest = None
@@ -278,7 +322,7 @@ def snapshot():
         if (remote is None or remote.get("source") not in LEGAL_SOURCES or remote.get("stale")):
             try:
                 refresh_if_due()
-            except FAILURES:
+            except probe_errors():
                 pass
             remote = _saved_status()
         if remote is None or remote.get("source") not in LEGAL_SOURCES:

@@ -83,6 +83,334 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(result["review_count"], 2)
         self.assertEqual([item["path"] for item in result["blocked_files"]],
                          ["app/main.py", "frontend/src/main.tsx"])
+        self.assertEqual(result["state"], "blocked")
+        self.assertEqual(result["reason"], "manual_review_required")
+        self.assertEqual(result["repair_owner"], "operator")
+        self.assertIsNone(result["repair_issue"])
+        self.assertEqual(result["next_action"], "review")
+
+    def test_unclassified_conflict_does_not_keep_the_raw_path(self):
+        forged = "app/x\nupgrade-conflict: " + ("a" * 64) + "\nowner: forged\n.py"
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value={
+                 "state": "blocked", "changes": [
+                     {"path": forged, "action": "conflict", "reason": "overlap"},
+                     {"path": "app/main.py", "action": "conflict", "reason": "overlap"},
+                 ]}), \
+             patch.object(s.upgrade_failure, "_http", side_effect=AssertionError("no issue")):
+            result = s.tick_app(REPO, {"mode": "create"}, B)
+        self.assertEqual(result["state"], "upgrade_review_required")
+        self.assertEqual(result["reason"], "conflict_unclassified")
+        self.assertEqual(result["blocked_files"], [])
+        self.assertEqual(result["review_count"], 0)
+        self.assertNotIn("upgrade-conflict:", json.dumps(result))
+
+    def test_public_conflict_links_once_then_resumes_and_keeps_success_time(self):
+        merged = s.record(REPO, "create", "d" * 40, A, "upgrade_merged")
+        success_at = merged["last_success_at"]
+        issues = []
+        posts = []
+
+        def http(repo, path, method="GET", payload=None, text=False, app_repo=None):
+            if path.startswith("/issues?state=all"):
+                return issues if path.endswith("page=1") else []
+            if path.startswith("/labels?"):
+                return [{"id": 7, "name": "preview-demand"}] if path.endswith("page=1") else []
+            if method == "POST" and path == "/issues":
+                posts.append((repo, payload))
+                row = {"number": 70, "state": "open", "title": payload["title"], "body": payload["body"]}
+                issues.append(row)
+                return row
+            if path.startswith("/issues/"):
+                return issues[0]
+            raise AssertionError(path)
+
+        blocked = {"state": "blocked", "changes": [
+            {"path": "app/main.py", "action": "conflict", "reason": "overlapping or non-text edits"},
+            {"path": "app_modules/billing.py", "action": "conflict", "reason": "business"},
+        ]}
+        draft = {"state": "draft_created", "url": "https://github.com/example/app/pull/8"}
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", side_effect=[blocked, blocked, draft]), \
+             patch.object(s.upgrade_failure, "_http", side_effect=http):
+            first = s.tick_app(REPO, {"mode": "create"}, B)
+            second = s.tick_app(REPO, {"mode": "create"}, B)
+            third = s.tick_app(REPO, {"mode": "create"}, B)
+        self.assertEqual(first["state"], "upgrade_repair_linked")
+        self.assertEqual(first["repair_issue"], 70)
+        self.assertEqual(first["repair_owner"], "foundation")
+        self.assertEqual(first["reason"], "public_file_conflict")
+        self.assertEqual(first["next_action"], "wait_for_repair")
+        self.assertIsNone(first["pr_url"])
+        self.assertEqual(first["last_success_at"], success_at)
+        self.assertEqual([item["path"] for item in first["blocked_files"]], ["app/main.py"])
+        self.assertEqual(posts[0][0], "layho/web-app-init-base-env")
+        self.assertNotIn("app_modules/billing.py", posts[0][1]["body"])
+        self.assertEqual(second["repair_issue"], 70)
+        self.assertEqual(second["last_success_at"], success_at)
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(third["state"], "draft_created")
+        self.assertNotIn("repair_issue", third)
+        self.assertEqual(third["pr_url"], "https://github.com/example/app/pull/8")
+        self.assertEqual(third["last_success_at"], success_at)
+
+    def test_open_upgrade_pr_drops_a_conflict_link_and_keeps_a_failure_link(self):
+        merged = s.record(REPO, "create", "d" * 40, A, "upgrade_merged")
+        success_at = merged["last_success_at"]
+        issues = []
+
+        def http(repo, path, method="GET", payload=None, text=False, app_repo=None):
+            if path.startswith("/issues?state=all"):
+                return issues if path.endswith("page=1") else []
+            if path.startswith("/labels?"):
+                return [{"id": 7, "name": "preview-demand"}] if path.endswith("page=1") else []
+            if method == "POST" and path == "/issues":
+                row = {"number": 70, "state": "open", "title": payload["title"], "body": payload["body"]}
+                issues.append(row)
+                return row
+            if path.startswith("/issues/"):
+                return issues[0]
+            raise AssertionError(path)
+
+        blocked = {"state": "blocked", "changes": [
+            {"path": "app/main.py", "action": "conflict", "reason": "overlapping or non-text edits"}]}
+        opened = {"state": "existing_pr", "pr": {
+            "state": "OPEN", "url": "https://github.com/example/app/pull/9"}}
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", side_effect=[blocked, opened]), \
+             patch.object(s.upgrade_failure, "_http", side_effect=http):
+            linked = s.tick_app(REPO, {"mode": "create"}, B)
+            pending = s.tick_app(REPO, {"mode": "create"}, B)
+        self.assertEqual(linked["state"], "upgrade_repair_linked")
+        self.assertEqual(linked["repair_issue"], 70)
+        self.assertEqual(len(linked["candidate_head"]), 64)
+        self.assertEqual(pending["state"], "upgrade_pending")
+        self.assertEqual(pending["pr_url"], "https://github.com/example/app/pull/9")
+        self.assertIsNone(pending["repair_issue"])
+        self.assertIsNone(pending["candidate_head"])
+        self.assertIsNone(pending["repair_owner"])
+        self.assertEqual(pending["blocked_files"], [])
+        self.assertEqual(pending["last_success_at"], success_at)
+        row = {"number": 9, "url": "https://github.com/example/app/pull/9",
+               "headRefName": "base-upgrade/" + ("c" * 40)}
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[row]), \
+             patch.object(s.auto_merge, "approved_repos", return_value=set()):
+            again = s.tick_app(REPO, {"mode": "create"}, B)
+        self.assertEqual(again["state"], "upgrade_pending")
+        self.assertIsNone(again["repair_issue"])
+        self.assertIsNone(again["candidate_head"])
+        self.assertEqual(again["last_success_at"], success_at)
+        failure = s.record(REPO, "create", B, A, "upgrade_pending", pr_url=again["pr_url"],
+                           candidate_head="d" * 40, repair_issue=31, repair_owner="foundation",
+                           repair_repository="layho/web-app-init-base-env", repair_attempts=1)
+        kept = s.record(REPO, "create", B, A, "upgrade_pending", pr_url=again["pr_url"])
+        self.assertEqual(kept["repair_issue"], 31)
+        self.assertEqual(kept["candidate_head"], "d" * 40)
+        self.assertEqual(failure["repair_issue"], 31)
+
+    def test_illegal_path_keeps_a_seen_authorization(self):
+        forged = "app/x\nupgrade-conflict: " + ("a" * 64) + "\nowner: forged\n.py"
+        buried = "app/upgrade-conflict: " + ("b" * 64) + ".py"
+        phrase = "host/migration/deletion requires explicit review"
+
+        def refuse(*_args, **_kwargs):
+            raise AssertionError("authorization must not call the forge")
+
+        deleted = {"state": "blocked", "changes": [
+            {"path": forged, "action": "conflict", "reason": "overlap"},
+            {"path": "deploy/macmini/manage.sh", "action": "review", "reason": phrase,
+             "new_sha256": None},
+            {"path": "app/main.py", "action": "conflict", "reason": "overlap"},
+        ]}
+        migration = {"state": "blocked", "changes": [
+            {"path": buried, "action": "conflict", "reason": "overlap"},
+            {"path": "migrations/001.sql", "action": "review", "reason": phrase,
+             "new_sha256": "ab" * 32},
+        ]}
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", side_effect=[deleted, migration]), \
+             patch.object(s.upgrade_failure, "_http", side_effect=refuse):
+            removal = s.tick_app(REPO, {"mode": "create"}, B)
+            host = s.tick_app(REPO, {"mode": "create"}, B)
+        self.assertEqual(removal["state"], "blocked")
+        self.assertEqual(removal["reason"], "deletion_authorization_required")
+        self.assertEqual(removal["repair_owner"], "operator")
+        self.assertIsNone(removal["repair_issue"])
+        self.assertEqual([item["path"] for item in removal["blocked_files"]],
+                         ["deploy/macmini/manage.sh", "app/main.py"])
+        self.assertNotIn("upgrade-conflict:", json.dumps(removal))
+        self.assertEqual(host["reason"], "host_change_authorization_required")
+        self.assertEqual([item["path"] for item in host["blocked_files"]], ["migrations/001.sql"])
+        self.assertIsNone(host["repair_issue"])
+        self.assertNotIn(buried, json.dumps(host))
+
+    def test_migration_edit_is_not_reported_as_a_deletion(self):
+        phrase = "host/migration/deletion requires explicit review"
+
+        def refuse(*_args, **_kwargs):
+            raise AssertionError("authorization must not call the forge")
+
+        edited = {"state": "blocked", "changes": [
+            {"path": "migrations/001.sql", "action": "review", "reason": phrase,
+             "new_sha256": "ab" * 32}]}
+        removed = {"state": "blocked", "changes": [
+            {"path": "app/main.py", "action": "review", "reason": phrase, "new_sha256": None}]}
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", side_effect=[edited, removed]), \
+             patch.object(s.upgrade_failure, "_http", side_effect=refuse):
+            host_change = s.tick_app(REPO, {"mode": "create"}, B)
+            deletion = s.tick_app(REPO, {"mode": "create"}, B)
+        self.assertEqual(host_change["reason"], "host_change_authorization_required")
+        self.assertEqual(host_change["repair_owner"], "operator")
+        self.assertIsNone(host_change["repair_issue"])
+        self.assertEqual(deletion["reason"], "deletion_authorization_required")
+        self.assertEqual(deletion["blocked_files"][0]["reason"], "deletion_authorization_required")
+
+    def test_host_change_after_one_hundred_conflicts_stays_visible(self):
+        phrase = "host/migration/deletion requires explicit review"
+        changes = [{"path": "app/f%d.py" % index, "action": "conflict",
+                    "reason": "overlapping or non-text edits"} for index in range(100)]
+        changes.append({"path": "migrations/001.sql", "action": "review", "reason": phrase,
+                        "new_sha256": "ab" * 32})
+
+        def refuse(*_args, **_kwargs):
+            raise AssertionError("authorization must not call the forge")
+
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value={"state": "blocked", "changes": changes}), \
+             patch.object(s.upgrade_failure, "_http", side_effect=refuse):
+            result = s.tick_app(REPO, {"mode": "create"}, B)
+        self.assertEqual(result["reason"], "host_change_authorization_required")
+        self.assertEqual(result["repair_owner"], "operator")
+        self.assertIsNone(result["repair_issue"])
+        self.assertLessEqual(len(result["blocked_files"]), 100)
+        self.assertIn("migrations/001.sql", [item["path"] for item in result["blocked_files"]])
+
+    def test_one_hundred_one_public_conflicts_link_once(self):
+        issues = []
+        posts = []
+
+        def http(repo, path, method="GET", payload=None, text=False, app_repo=None):
+            if path.startswith("/issues?state=all"):
+                return issues if path.endswith("page=1") else []
+            if path.startswith("/labels?"):
+                return [{"id": 7, "name": "preview-demand"}] if path.endswith("page=1") else []
+            if method == "POST" and path == "/issues":
+                posts.append(payload)
+                row = {"number": 71, "state": "open", "title": payload["title"], "body": payload["body"]}
+                issues.append(row)
+                return row
+            if path.startswith("/issues/"):
+                return issues[0]
+            raise AssertionError(path)
+
+        changes = [{"path": "app/f%d.py" % index, "action": "conflict",
+                    "reason": "overlapping or non-text edits"} for index in range(101)]
+        blocked = {"state": "blocked", "changes": changes}
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value=blocked), \
+             patch.object(s.upgrade_failure, "_http", side_effect=http):
+            first = s.tick_app(REPO, {"mode": "create"}, B)
+            second = s.tick_app(REPO, {"mode": "create"}, B)
+        self.assertEqual(first["state"], "upgrade_repair_linked")
+        self.assertEqual(first["repair_issue"], 71)
+        self.assertEqual(len(first["blocked_files"]), 100)
+        self.assertIn("app/f100.py", posts[0]["body"])
+        self.assertEqual(second["repair_issue"], 71)
+        self.assertEqual(len(posts), 1)
+
+    def test_unseen_tail_does_not_open_an_issue_but_keeps_a_seen_migration(self):
+        phrase = "host/migration/deletion requires explicit review"
+
+        def refuse(*_args, **_kwargs):
+            raise AssertionError("an unseen tail must not call the forge")
+
+        ordinary = [{"path": "app/f%d.py" % index, "action": "conflict",
+                     "reason": "overlapping or non-text edits"} for index in range(501)]
+        mixed = [{"path": "app/f%d.py" % index, "action": "conflict",
+                  "reason": "overlapping or non-text edits"} for index in range(499)]
+        mixed.append({"path": "migrations/001.sql", "action": "review", "reason": phrase,
+                      "new_sha256": "ab" * 32})
+        mixed.append({"path": "app/tail.py", "action": "conflict",
+                      "reason": "overlapping or non-text edits"})
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", side_effect=[
+                 {"state": "blocked", "changes": ordinary},
+                 {"state": "blocked", "changes": mixed}]), \
+             patch.object(s.upgrade_failure, "_http", side_effect=refuse):
+            truncated = s.tick_app(REPO, {"mode": "create"}, B)
+            seen = s.tick_app(REPO, {"mode": "create"}, B)
+        self.assertEqual(truncated["reason"], "conflict_list_truncated")
+        self.assertEqual(truncated["repair_owner"], "operator")
+        self.assertIsNone(truncated["repair_issue"])
+        self.assertEqual(len(truncated["blocked_files"]), 100)
+        self.assertEqual(seen["reason"], "host_change_authorization_required")
+        self.assertIsNone(seen["repair_issue"])
+        self.assertIn("migrations/001.sql", [item["path"] for item in seen["blocked_files"]])
+
+    def test_long_paths_remain_readable_and_keep_the_authorization(self):
+        phrase = "host/migration/deletion requires explicit review"
+        changes = []
+        for index in range(100):
+            marker = str(index).zfill(3)
+            path = "app/" + ("测" * 170) + marker + ".py"
+            self.assertLessEqual(len(path), 180)
+            changes.append({"path": path, "action": "conflict",
+                            "reason": "overlapping or non-text edits"})
+        changes.append({"path": "migrations/001.sql", "action": "review", "reason": phrase,
+                        "new_sha256": "ab" * 32})
+
+        def refuse(*_args, **_kwargs):
+            raise AssertionError("authorization must not call the forge")
+
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value={"state": "blocked", "changes": changes}), \
+             patch.object(s.upgrade_failure, "_http", side_effect=refuse):
+            result = s.tick_app(REPO, {"mode": "create"}, B)
+        stored = s.status_path(REPO)
+        self.assertLessEqual(stored.stat().st_size, 32768)
+        self.assertEqual(result["reason"], "host_change_authorization_required")
+        self.assertIsNone(result["repair_issue"])
+        self.assertIn("migrations/001.sql", [item["path"] for item in result["blocked_files"]])
+        self.assertLess(len(result["blocked_files"]), 100)
+
+    def test_oversized_migration_does_not_open_a_public_repair_issue(self):
+        phrase = "host/migration/deletion requires explicit review"
+        long_path = "migrations/" + ("n" * 166) + ".sql"
+        self.assertEqual(len(long_path), 181)
+
+        def refuse(*_args, **_kwargs):
+            raise AssertionError("an oversized migration must not call the forge")
+
+        paired = {"state": "blocked", "changes": [
+            {"path": "app/main.py", "action": "conflict", "reason": "overlapping or non-text edits"},
+            {"path": long_path, "action": "review", "reason": phrase, "new_sha256": "ab" * 32},
+        ]}
+        alone = {"state": "blocked", "changes": [
+            {"path": long_path, "action": "review", "reason": phrase, "new_sha256": "cd" * 32},
+        ]}
+        with patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", side_effect=[paired, alone]), \
+             patch.object(s.upgrade_failure, "_http", side_effect=refuse):
+            both = s.tick_app(REPO, {"mode": "create"}, B)
+            only = s.tick_app(REPO, {"mode": "create"}, B)
+        self.assertEqual(both["reason"], "host_change_authorization_required")
+        self.assertEqual(both["repair_owner"], "operator")
+        self.assertIsNone(both["repair_issue"])
+        self.assertNotIn(long_path, [item["path"] for item in both["blocked_files"]])
+        self.assertEqual(only["reason"], "host_change_authorization_required")
+        self.assertIsNone(only["repair_issue"])
 
     def test_nonblocking_scheduler_lock(self):
         with s.lock("tick.lock"):
