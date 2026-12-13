@@ -72,10 +72,10 @@ RESERVED_SHA256 = {
     # 2026-12-13: Preview app port is bound through the manager prepare and LaunchDaemon environment.
     "deploy/app-init/app_init.py": "76de9d841ed01c7ed8fff42f2309a8cd014dd559e3dd2bef6912edbfe5743541",
     "deploy/app-init/application_resources.py": "e78a364216f84726d7b89877c540970b15c7b9469116b8c1089ea616da0fe99c",
+    "deploy/app-init/upgrade_plan.py": "90fec9750e405e9244da95dff5f9681a8995163972fcca73c600b918974c4920",
     # #513 generation-bound scheduler lifecycle and auto-merge revocation.
     "deploy/app-init/upgrade_pr.py": "2954f896851685b6979aebf7450f19bb6912fac54b4cf84bcefaa206f68f30c9",
-    "deploy/app-init/upgrade_scheduler.py": "2b06759ca839ecf5a04c941aa37f519f1b3c8a1543ae7c2cd5c80b4b7731af16",
-    "deploy/app-init/upgrade_plan.py": "1a971d19740aceaf453f9a3ddcef0e4f69b7e772edb3e013430d885b2cdf1bfa",
+    "deploy/app-init/upgrade_scheduler.py": "6e3e9cfdfc3ed74faed13a479455a347b4ffc7b520bf2c58ffa620c1c6a98d19",
     "deploy/app-init/scheduler_lifecycle.py": "3b25057b65b3bef3cf444dc58f2806ade331118766b4d95b6f3d2450eda1a9e0",
     "deploy/app-init/upgrade_auto_merge.py": "e10f26d1edd9372d9cf09a5df2fe247bda2c5676d515b09e4b568d3e79a80ad4",
     "deploy/app-init/upgrade_runtime_auto.py": "c216b1e6509c3b137f7f55e5b62fd008dda1b08838ae8c8c8565aef0860ec2f7",
@@ -84,7 +84,7 @@ RESERVED_SHA256 = {
     "deploy/app-init/maintenance.py": "afb61aea9fcca89834fe59dd04702c9db4f1df3d7c8466ddb773471d52cefca3",
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
     # #512 moves version refresh I/O to the existing worker and persists status for GET reads.
-    "app/foundation_version.py": "02c8288ca7f79aca45123025d06906a28715ff54eb180eabcfab2d92c2c8cba9",
+    "app/foundation_version.py": "1b5f9dea7c2d03d3a3ed7e43dcf1cf3354d555cf2a84f105b285166d1e2d3266",
     # #213 sets new admin sessions to expire after 10 days.
     "app/auth.py": "1e5052bbf634d00d1ba22bcde0ae07ef2336775a2d40fa33082c6b8409d57df0",
     # #236 adds an allowlisted TypeScript diagnostic event; W09 isolation assertions still apply.

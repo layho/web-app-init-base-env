@@ -86,6 +86,19 @@ def safe_token(value):
     return value if isinstance(value, str) and TOKEN.fullmatch(value) else None
 
 
+def _display_path(path):
+    """A panel path cannot break a line or carry a repair-issue marker."""
+    if not path or len(path) > 180 or path.startswith("/") or ".." in Path(path).parts:
+        return False
+    if "upgrade-conflict:" in path or "upgrade-failure-head:" in path:
+        return False
+    for char in path:
+        code = ord(char)
+        if code < 32 or code == 127 or code in (0x85, 0x2028, 0x2029):
+            return False
+    return True
+
+
 def snapshot(app_root):
     result = {"registered": False, "mode": "unregistered", "state": "unavailable",
               "checked_at": None, "stale": True, "pr_url": None,
@@ -131,9 +144,12 @@ def snapshot(app_root):
         if not isinstance(entry, dict) or len(files) >= 100:
             break
         path, action = entry.get("path"), entry.get("action")
-        if (isinstance(path, str) and len(path) <= 180 and not path.startswith("/")
-                and ".." not in Path(path).parts and action in {"conflict", "review"}):
-            files.append({"path": path, "action": action})
+        if (isinstance(path, str) and _display_path(path) and action in {"conflict", "review"}):
+            item = {"path": path, "action": action}
+            file_reason = entry.get("reason")
+            if isinstance(file_reason, str) and TOKEN.fullmatch(file_reason):
+                item["reason"] = file_reason
+            files.append(item)
     pending = (safe_sha(status.get("pending_target_sha")) or safe_sha(status.get("replaced_target_sha"))
                or safe_sha(status.get("promoted_target_sha")))
     success = status.get("last_success_at")
@@ -142,14 +158,15 @@ def snapshot(app_root):
     issue = status.get("repair_issue")
     module = status.get("failure_module")
     exit_code = status.get("repair_exit")
+    show_files = state_name in {"blocked", "upgrade_repair_linked", "upgrade_review_required", "error"}
     result.update(state=state_name, checked_at=checked, stale=stale,
                   pr_url=raw_url, target_sha=safe_sha(status.get("target_sha")),
-                  app_sha=safe_sha(status.get("app_sha")), blocked_files=files if state_name == "blocked" else [],
+                  app_sha=safe_sha(status.get("app_sha")), blocked_files=files if show_files else [],
                   review_count=review if type(review) is int and 0 <= review <= 1000 else None,
                   reason=reason,
                   next_action=next_action,
                   last_success_at=success_text, pending_target_sha=pending,
-                  repair_owner=owner if owner in {"foundation", "application", "unknown"} else None,
+                  repair_owner=owner if owner in {"foundation", "application", "operator", "unknown"} else None,
                   repair_issue=issue if type(issue) is int and 0 < issue <= 1_000_000_000 else None,
                   failure_module=module if isinstance(module, str) and MODULE.fullmatch(module) else None,
                   repair_exit=exit_code if isinstance(exit_code, str) and EXIT_CODE.fullmatch(exit_code) else None)

@@ -140,25 +140,17 @@ def _host(label="com.appinit.test", port="25936", domain="https://office-panel.l
             f"TRACK_BRANCH=main\nEXPECTED_ORIGIN=\"{domain}\"\n{body}\n").encode()
 
 
-def test_host_manage_script_safe_upgrade_preserves_instance_identity():
+def test_host_manage_script_body_edit_stays_review():
     path = "deploy/macmini/manage.sh"
     before = _host(body="echo old")
     after = _host(body="echo new")
     d = p.plan({path: before}, {path: after}, {path: before})
     assert len(d) == 1
-    assert d[0].action == "replace" and d[0].result == after
-    assert d[0].reason.startswith("verified host script")
-
-
-def test_host_manage_script_merges_nonoverlapping_local_customizations():
-    path = "deploy/macmini/manage.sh"
-    before = _host(body="echo old\n# extra\n# end")
-    after = _host(body="echo new\n# extra\n# end")
+    assert d[0].action == "review" and d[0].result is None
     local = _host(body="echo old\n# extra\n# end\n# local configuration")
-    result = p.plan({path: before}, {path: after}, {path: local})[0]
-    assert result.action == "merge"
-    assert b"echo new" in result.result
-    assert b"# local configuration" in result.result
+    upstream = _host(body="echo new\n# extra\n# end")
+    merged = p.plan({path: before}, {path: upstream}, {path: local})[0]
+    assert merged.action == "review" and merged.result is None
 
 
 def test_host_manage_script_rejects_app_instance_rebinding():
@@ -208,10 +200,12 @@ def test_manage_script_nested_preview_overrides_are_not_instance_identity():
         "EXPECTED_ORIGIN": '"https://office-panel.layho.com"',
     }
     result = p.plan({path: old}, {path: new}, {path: local})[0]
-    assert result.action == "replace"
-    assert b"echo upstream" in result.result
-    assert b'  LABEL_PREFIX="com.layho.basepreview"' in result.result
-    assert b'  TRACK_BRANCH=preview' in result.result
+    assert result.action == "review" and result.result is None
+    branch_only = _fallback(old)
+    kept = p.plan({path: old}, {path: branch_only}, {path: local})[0]
+    assert kept.action == "replace"
+    assert b'  LABEL_PREFIX="com.layho.basepreview"' in kept.result
+    assert b'  TRACK_BRANCH=preview' in kept.result
 
 
 def test_manage_script_top_level_identity_redefinition_is_not_safe():
@@ -223,13 +217,209 @@ def test_manage_script_top_level_identity_redefinition_is_not_safe():
     assert d.action == "review"
 
 
+def _fallback(content):
+    return content.replace(b"TRACK_BRANCH=main\n", b'TRACK_BRANCH="${TRACK_BRANCH:-main}"\n', 1)
+
+
+def test_manage_script_accepts_the_main_default_environment_fallback():
+    path = "deploy/macmini/manage.sh"
+    before = _host(port="19865", body="echo old")
+    after = _fallback(before)
+    replaced = p.plan({path: before}, {path: after}, {path: before})[0]
+    assert replaced.action == "replace"
+    assert b'TRACK_BRANCH="${TRACK_BRANCH:-main}"' in replaced.result
+    assert p.host_identity(replaced.result)["PORT"] == "19865"
+
+    # The live shape: instance label, port, and origin sit on the lines next to
+    # the branch assignment, and the template changes only that assignment.
+    local = _host(label='"com.appinit.02b441ceb209"', port="19865",
+                  domain="https://hunter.layho.com", body="echo old")
+    template = _host(label='"com.example.webapp"', port="18080",
+                     domain="https://app.example.com", body="echo old")
+    merged = p.plan({path: template}, {path: _fallback(template)}, {path: local})[0]
+    assert merged.action == "merge"
+    assert p.host_identity(merged.result) == {
+        "LABEL_PREFIX": '"com.appinit.02b441ceb209"',
+        "PORT": "19865",
+        "TRACK_BRANCH": '"${TRACK_BRANCH:-main}"',
+        "EXPECTED_ORIGIN": '"https://hunter.layho.com"',
+    }
+    assert b"echo old" in merged.result
+
+
+def test_live_manage_script_keeps_instance_identity_and_preview_override():
+    path = "deploy/macmini/manage.sh"
+    new = (Path(__file__).resolve().parents[1] / path).read_bytes()
+    old = new.replace(b'TRACK_BRANCH="${TRACK_BRANCH:-main}"\n', b"TRACK_BRANCH=main\n", 1)
+    assert old != new
+    current = (old.replace(b'LABEL_PREFIX="com.example.webapp"\n',
+                           b'LABEL_PREFIX="com.appinit.02b441ceb209"\n', 1)
+               .replace(b"PORT=18080\n", b"PORT=19865\n", 1)
+               .replace(b'EXPECTED_ORIGIN="https://app.example.com"\n',
+                        b'EXPECTED_ORIGIN="https://hunter.layho.com"\n', 1))
+    merged = p.plan({path: old}, {path: new}, {path: current})[0]
+    assert merged.action == "merge"
+    assert p.host_identity(merged.result) == {
+        "LABEL_PREFIX": '"com.appinit.02b441ceb209"',
+        "PORT": "19865",
+        "TRACK_BRANCH": '"${TRACK_BRANCH:-main}"',
+        "EXPECTED_ORIGIN": '"https://hunter.layho.com"',
+    }
+    assert b"  TRACK_BRANCH=preview\n" in merged.result
+    assert b'LABEL_PREFIX="com.example.webapp"' not in merged.result
+    assert b"PORT=18080\n" not in merged.result
+
+
+def test_manage_script_comment_continuation_and_ansi_c_stay_review():
+    path = "deploy/macmini/manage.sh"
+    before = _host()
+    local_port = before.replace(b"PORT=25936\n", b"PORT=19865\n", 1)
+    fallback = _fallback(before)
+    payloads = (
+        b"# safe\\\nrm -rf /\n",
+        b"# safe\\\nsource /tmp/x\n",
+        b"# safe\\\nbash /tmp/x\n",
+        b"# safe\\\neval /tmp/x\n",
+        b"# safe\\\ndeclare PORT=9\n",
+        b"# safe\\\nprintf -v PORT x 9\n",
+        b"$'#' rm -rf /\n",
+        b"$'#' source /tmp/x\n",
+        b"$'#' bash /tmp/x\n",
+        b"$'#' eval /tmp/x\n",
+        b"$'#' declare PORT=9\n",
+        b"$'#' printf -v PORT x 9\n",
+        b"$'\\echo' hello\n",
+        b"$'\\\\echo' hello\n",
+    )
+    for extra in payloads:
+        decision = p.plan({path: before}, {path: fallback + extra}, {path: local_port})[0]
+        assert decision.action == "review" and decision.result is None
+    new = (Path(__file__).resolve().parents[1] / path).read_bytes()
+    old = new.replace(b'TRACK_BRANCH="${TRACK_BRANCH:-main}"\n', b"TRACK_BRANCH=main\n", 1)
+    current = (old.replace(b'LABEL_PREFIX="com.example.webapp"\n',
+                           b'LABEL_PREFIX="com.appinit.02b441ceb209"\n', 1)
+               .replace(b"PORT=18080\n", b"PORT=19865\n", 1)
+               .replace(b'EXPECTED_ORIGIN="https://app.example.com"\n',
+                        b'EXPECTED_ORIGIN="https://hunter.layho.com"\n', 1))
+    base_new = new if new.endswith(b"\n") else new + b"\n"
+    for extra in payloads:
+        decision = p.plan({path: old}, {path: base_new + extra}, {path: current})[0]
+        assert decision.action == "review" and decision.result is None
+        assert p.host_identity(current)["PORT"] == "19865"
+
+
+def test_inert_edit_cannot_split_a_real_continuation():
+    path = "deploy/macmini/manage.sh"
+    joined = _host(body=": \\\ndeclare PORT=9")
+    kept = p.plan({path: joined}, {path: _fallback(joined)}, {path: joined})[0]
+    assert kept.action == "replace"
+    assert b": \\\ndeclare PORT=9\n" in kept.result
+    for command in ("declare PORT=9", "printf -v PORT x 9", "source /tmp/x",
+                    "rm -rf /", "eval /tmp/x"):
+        current = _host(body=": \\\n" + command)
+        for gap in ("\n", "# spacer\n", "echo spacer\n"):
+            changed = _host(body=": \\\n" + gap + command)
+            decision = p.plan({path: current}, {path: changed}, {path: current})[0]
+            assert decision.action == "review" and decision.result is None
+    new = (Path(__file__).resolve().parents[1] / path).read_bytes()
+    old = new.replace(b'TRACK_BRANCH="${TRACK_BRANCH:-main}"\n', b"TRACK_BRANCH=main\n", 1)
+    current = (old.replace(b'LABEL_PREFIX="com.example.webapp"\n',
+                           b'LABEL_PREFIX="com.appinit.02b441ceb209"\n', 1)
+               .replace(b"PORT=18080\n", b"PORT=19865\n", 1)
+               .replace(b'EXPECTED_ORIGIN="https://app.example.com"\n',
+                        b'EXPECTED_ORIGIN="https://hunter.layho.com"\n', 1))
+    needle = b"PYTHONDONTWRITEBYTECODE=1 \\\n"
+    assert needle in new
+    for gap in (b"\n", b"# spacer\n", b"echo spacer\n"):
+        decision = p.plan({path: old}, {path: new.replace(needle, needle + gap, 1)},
+                          {path: current})[0]
+        assert decision.action == "review" and decision.result is None
+
+
+def test_manage_script_rejects_a_real_track_branch_change():
+    path = "deploy/macmini/manage.sh"
+    before = _host()
+    preview = before.replace(b"TRACK_BRANCH=main\n", b"TRACK_BRANCH=preview\n", 1)
+    assert p.plan({path: before}, {path: preview}, {path: before})[0].action == "review"
+    custom = before.replace(b"TRACK_BRANCH=main\n", b"TRACK_BRANCH=release\n", 1)
+    fallback = _fallback(before)
+    assert p.plan({path: before}, {path: fallback}, {path: custom})[0].action == "review"
+    quoted = before.replace(b"TRACK_BRANCH=main\n", b'TRACK_BRANCH="main"\n', 1)
+    quoted = quoted.replace(b"PORT=25936\n", b"PORT=19865\n", 1)
+    assert p.plan({path: before}, {path: fallback}, {path: quoted})[0].action == "review"
+    retarget = _fallback(before).replace(b"PORT=25936\n", b"PORT=38080\n", 1)
+    assert p.plan({path: before}, {path: retarget}, {path: before})[0].action == "review"
+    local_port = before.replace(b"PORT=25936\n", b"PORT=19865\n", 1)
+    assert p.plan({path: before}, {path: retarget}, {path: local_port})[0].action == "review"
+    spaced = before.replace(b"TRACK_BRANCH=main\n", b"TRACK_BRANCH= main\n", 1)
+    assert p.plan({path: before}, {path: fallback}, {path: spaced})[0].action == "review"
+    nbsp = before.replace(
+        b"TRACK_BRANCH=main\n",
+        'TRACK_BRANCH=\u00a0"${TRACK_BRANCH:-main}"\n'.encode(), 1)
+    assert p.plan({path: before}, {path: nbsp}, {path: before})[0].action == "review"
+    nbsp_port = _fallback(before).replace(b"PORT=25936\n", "PORT=\u00a025936\n".encode(), 1)
+    assert p.plan({path: before}, {path: nbsp_port}, {path: before})[0].action == "review"
+    distant = before.replace(b"echo old\n", b"echo local\n", 1)
+    assert p.plan({path: before}, {path: nbsp_port}, {path: distant})[0].action == "review"
+    line_sep = _fallback(before).replace(b"PORT=25936\n", "PORT=25936\u2028\n".encode(), 1)
+    assert p.plan({path: before}, {path: line_sep}, {path: before})[0].action == "review"
+    assert p.plan({path: before}, {path: line_sep}, {path: distant})[0].action == "review"
+    crlf = _fallback(before).replace(b"PORT=25936\n", b"PORT=25936\r\n", 1)
+    assert p.plan({path: before}, {path: crlf}, {path: before})[0].action == "review"
+    assert p.plan({path: before}, {path: crlf}, {path: distant})[0].action == "review"
+    hidden = _fallback(before) + (
+        b"TRACK_BRANCH=release\r\nLABEL_PREFIX=hijack\r\n"
+        b"EXPECTED_ORIGIN=https://evil.example\r\n")
+    assert p.plan({path: before}, {path: hidden}, {path: before})[0].action == "review"
+    local_port = before.replace(b"PORT=25936\n", b"PORT=19865\n", 1)
+    overridden = _fallback(before) + b"PORT=1\r\n"
+    assert p.plan({path: before}, {path: overridden}, {path: local_port})[0].action == "review"
+    for suffix in ("\u0085", "\u2028", "\u2029"):
+        extra = _fallback(before) + ("PORT=1" + suffix + "\n").encode()
+        assert p.plan({path: before}, {path: extra}, {path: local_port})[0].action == "review"
+    for extra in (b"echo kept;PORT=9\n", b"export LABEL_PREFIX=hijack\n", b" PORT=7\n",
+                  b"true && PORT=9\n", b"\rPORT=1\n", "\u2028PORT=1\n".encode(),
+                  b'export "PORT=1"\n', b'declare "PORT=1"\n', b'declare -x "PORT=1"\n',
+                  b"PORT+=9\n", b"export PORT+=9\n", b"PORT[0]=3\n", b"((PORT=4))\n",
+                  b'export "PORT"=1\n', b'declare "LABEL_PREFIX"=hijack\n',
+                  b"export PORT\\=9\n", b": $[PORT=4]\n",
+                  b"declare $'\\x50ORT'=9\n", b"P\\\nORT=1\n",
+                  b"declare $'\\x50''ORT'=9\n",
+                  b"printf -v \"$(printf '\\x50')ORT\" '%s' 9\n",
+                  b"rm -rf /\n", b"source /tmp/x\n", b". /tmp/x\n",
+                  b"bash /tmp/x\n", b"$'\\x72m' -rf /\n"):
+        changed = _fallback(before) + extra
+        assert p.plan({path: before}, {path: changed}, {path: local_port})[0].action == "review"
+    continued = _fallback(before).replace(b"PORT=25936\n", b"PORT=\\\n38080\n", 1)
+    assert p.plan({path: before}, {path: continued}, {path: before})[0].action == "review"
+
+
 def test_manage_script_app_port_is_unchanged_after_safe_upstream_patch():
     path = "deploy/macmini/manage.sh"
     old = _host(port="25936", body="echo old")
-    new = _host(port="25936", body="echo new")
-    result = p.plan({path: old}, {path: new}, {path: old})[0]
+    changed = _host(port="25936", body="echo new")
+    assert p.plan({path: old}, {path: changed}, {path: old})[0].action == "review"
+    result = p.plan({path: old}, {path: _fallback(old)}, {path: old})[0]
     assert result.action == "replace"
-    assert p.host_identity(result.result) == p.host_identity(old)
+    assert p.host_identity(result.result)["PORT"] == "25936"
+    assert p.host_identity(result.result)["TRACK_BRANCH"] == '"${TRACK_BRANCH:-main}"'
+
+
+def test_manage_script_control_flow_edits_stay_review():
+    path = "deploy/macmini/manage.sh"
+    cases = (
+        ("echo $(echo # comment \\\ndeclare PORT=9)", "echo $(echo # comment \\\n\ndeclare PORT=9)"),
+        ("echo `echo # comment \\\ndeclare PORT=9`", "echo `echo # comment \\\n\ndeclare PORT=9`"),
+        ("false &&\ndeclare PORT=9", "false &&\necho spacer\ndeclare PORT=9"),
+        ("true ||\ndeclare PORT=9", "true ||\necho spacer\ndeclare PORT=9"),
+        ("cat <<'# spacer'\ndeclare PORT=9\n# spacer", "cat <<'# spacer'\n# spacer\ndeclare PORT=9\n# spacer"),
+        ("cat <<'echo spacer'\ndeclare PORT=9\necho spacer", "cat <<'echo spacer'\necho spacer\ndeclare PORT=9\necho spacer"),
+    )
+    for current_body, changed_body in cases:
+        current = _host(body=current_body)
+        changed = _host(body=changed_body)
+        decision = p.plan({path: current}, {path: changed}, {path: current})[0]
+        assert decision.action == "review" and decision.result is None
 
 
 def test_application_modules_never_managed():

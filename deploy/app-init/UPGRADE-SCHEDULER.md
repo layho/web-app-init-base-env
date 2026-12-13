@@ -182,7 +182,11 @@ For \`manage.sh\`, the earlier identity checker matched both the true,
 unindented instance declarations and indented temporary assignments inside
 the preview and acceptance conditionals. It now verifies only unindented
 instance settings; it **still** rejects duplicated top-level declarations,
-changed port/label/branch/origin, invalid Bash and overlapping three-way edits.
+changed port/label/origin, a custom branch, invalid Bash and overlapping
+three-way edits. The one accepted branch change is the template spelling
+`TRACK_BRANCH=main` becoming `TRACK_BRANCH="${TRACK_BRANCH:-main}"` when the
+application branch is still exactly `main` and its label, port, and origin
+stay unchanged.
 
 For \`tests/test_auth.py\`, the official foundation test source is identical
 between Panel's registered old source and the newer target. Only
@@ -256,3 +260,52 @@ This opt-in mechanism is additive; existing registrations and the original
 five-minute app PR scan remain unchanged. Never manually edit the controls to
 fake a successful update. A fresh acceptance release and observed host runtime
 SHA are required to verify an actual self-update.
+
+
+## Plan conflicts
+
+A blocked plan is classified before it is recorded.
+
+- `deploy/macmini/manage.sh` auto-merges when the label, port, and origin
+  lines are unchanged and the only line that differs is the exact spelling
+  `TRACK_BRANCH=main` to `TRACK_BRANCH="${TRACK_BRANCH:-main}"`. A blank
+  line, comment, `echo`, or any other edit stays review. That safe merge is
+  not a repair issue.
+- Any other host script, migration, deletion, or protected application config
+  stays `blocked`. The status reason is one of
+  `host_identity_authorization_required`, `host_change_authorization_required`,
+  `deletion_authorization_required`, `app_config_authorization_required`, or
+  `manual_review_required`, or `conflict_list_truncated`.
+  No issue is opened and the file is not overwritten. `repair_owner` is
+  `operator`. `conflict_list_truncated` means classification stopped after 500
+  paths, so a later unseen path might be a host script, migration, or deletion.
+- The status file stores at most 100 paths, and fewer when that would encode
+  past 32KiB. When a host, migration, deletion, or protected-config path is
+  past that prefix, the stored list keeps that path. A complete list of ordinary
+  conflicts still opens one issue when it has more than 100 paths; the issue
+  body lists every path.
+- A managed path longer than 180 characters cannot be shown. It makes the
+  classified list incomplete, so no repair issue is opened. When that path is
+  a host script, migration, deletion, or protected config, the status reason
+  is that authorization. A path containing a control character, DEL, a
+  Unicode line separator, `upgrade-conflict:`, or `upgrade-failure-head:` is
+  not stored or shown and does not open a repair issue. A deletion, host
+  script, migration, or protected config in the same list still records that
+  authorization and omits the illegal path. An ordinary conflict mixed only
+  with such a path stays `conflict_unclassified` and does not open an issue.
+- An ordinary conflict on a public managed file opens or reuses one
+  `preview-demand` issue in the foundation repository. An application-owned
+  path or `app/verify.py` opens that one issue in the application repository.
+  The marker is one whole line, `upgrade-conflict:` plus a fingerprint of the
+  repository and the classified paths. A path that merely contains that text
+  does not count. A second tick for the same fingerprint does not create
+  another issue. Two failed reads or creates stop with `repair_attempt_limit`.
+  Closing the issue while the conflict remains stops with
+  `repair_closed_unresolved`.
+- The scheduler still re-plans on the next tick. When the tested fix reaches
+  official foundation main, or the application fix reaches application main,
+  the plan no longer reports the conflict and the normal draft path continues.
+  An open upgrade PR recorded as `upgrade_pending` drops a conflict fingerprint.
+  An exact-candidate failure repair stays linked across that state.
+  Business files outside the managed planner and other applications are not
+  changed. The status file keeps `last_success_at` across these writes.

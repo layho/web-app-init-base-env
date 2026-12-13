@@ -1,4 +1,8 @@
-"""One repair issue for one terminal exact-candidate failure. Does not merge or publish."""
+"""One repair issue for one terminal exact-candidate failure or one plan conflict.
+
+Does not merge, publish, overwrite a file, or skip a conflict.
+"""
+import hashlib
 import json
 import re
 from urllib.error import HTTPError, URLError
@@ -7,8 +11,16 @@ from urllib.request import Request, build_opener, ProxyHandler
 import upgrade_pr as upgrade
 
 MARKER = "upgrade-failure-head:"
+CONFLICT_MARKER = "upgrade-conflict:"
 LABEL = "preview-demand"
 MAX_ATTEMPTS = 2
+_AUTH_PRIORITY = (
+    "deletion_authorization_required",
+    "host_identity_authorization_required",
+    "host_change_authorization_required",
+    "app_config_authorization_required",
+    "manual_review_required",
+)
 _EXIT = re.compile(r"##\[error\]Process completed with exit code ([1-9][0-9]{0,2})\.")
 _MODULE = re.compile(r"No module named ['\"](deploy(?:\.[A-Za-z_][A-Za-z0-9_]{0,40}){0,4})['\"]")
 _NODE = re.compile(
@@ -179,9 +191,14 @@ def _pages(transport, repo, prefix):
     return _collect(transport, repo, prefix)
 
 
-def _marker(row, head):
+def _text_has(row, token):
+    """Match the marker only as its own line, not inside a file path."""
     text = (row.get("title") or "") + "\n" + (row.get("body") or "")
-    return (MARKER + " " + head) in text
+    return token in text.split("\n")
+
+
+def _marker(row, head):
+    return _text_has(row, MARKER + " " + head)
 
 
 def _label_id(transport, repo):
@@ -202,11 +219,11 @@ def _issue_state(row):
     return None
 
 
-def _find(transport, repo, head):
+def _find_token(transport, repo, token):
     rows = _pages(transport, repo, "/issues?state=all&type=issues&limit=50&page=")
     if rows is None:
         return "incomplete", None
-    matches = [row for row in rows if _marker(row, head) and _issue_state(row)]
+    matches = [row for row in rows if _text_has(row, token) and _issue_state(row)]
     open_rows = [row for row in matches if _issue_state(row) == "open"]
     if len(open_rows) == 1 and type(open_rows[0].get("number")) is int:
         return "open", open_rows[0]["number"]
@@ -217,6 +234,10 @@ def _find(transport, repo, head):
         number = closed[0].get("number")
         return "closed", number if type(number) is int else None
     return "absent", None
+
+
+def _find(transport, repo, head):
+    return _find_token(transport, repo, MARKER + " " + head)
 
 
 def _body(app_repo, number, head, app_sha, target, receipt, run):
@@ -385,3 +406,247 @@ def reconcile(app_repo, number, head, app_sha, target, previous, *, transport=No
         return _review("repair_create_failed", head, attempts + 1, **receipt_fields)
     return _linked(receipt["owner"], receipt["reason"], created_number, repair_repo, head,
                    attempts + 1, module, receipt["exit_code"])
+
+
+def _plain_conflict_path(path):
+    """Reject controls so a path cannot add lines to the repair-issue body."""
+    if not isinstance(path, str) or not path or len(path) > 180:
+        return False
+    if path.startswith("/") or ".." in path.split("/"):
+        return False
+    if "upgrade-conflict:" in path or "upgrade-failure-head:" in path:
+        return False
+    for char in path:
+        code = ord(char)
+        if code < 32 or code == 127 or code in (0x85, 0x2028, 0x2029):
+            return False
+    return True
+
+
+def classify_blocked(path, action, reason, deleted=False):
+    """Classify one planner block without reading or changing the file.
+
+    Public code conflicts can be handed to an agent. Host identity, migrations,
+    deletions, and application config stay unauthorized until a person approves
+    them. The returned reason is a stable code, not file content.
+    """
+    if not isinstance(path, str) or action not in {"conflict", "review"}:
+        return None
+    if not _plain_conflict_path(path):
+        return None
+    text = reason if isinstance(reason, str) else ""
+    protected = path in upgrade.planner.PROTECTED
+    if protected or action == "review" or path.startswith(("deploy/macmini/", "migrations/")):
+        # The planner uses one phrase for host edits, migrations, and deletions.
+        # Only an absent target blob is a deletion.
+        if deleted is True:
+            code = "deletion_authorization_required"
+        elif path == "deploy/macmini/manage.sh" or "host script" in text:
+            code = "host_identity_authorization_required"
+        elif protected:
+            code = "app_config_authorization_required"
+        elif path.startswith(("deploy/macmini/", "migrations/")):
+            code = "host_change_authorization_required"
+        else:
+            code = "manual_review_required"
+        kind = "config" if protected else "sensitive"
+        return {"path": path, "action": action, "class": kind, "owner": "operator",
+                "disposition": "authorize", "reason": code}
+    if upgrade.planner.app_owned(path):
+        return {"path": path, "action": action, "class": "business", "owner": "application",
+                "disposition": "repair", "reason": "application_owned_conflict"}
+    if path == "app/verify.py":
+        return {"path": path, "action": action, "class": "business", "owner": "application",
+                "disposition": "repair", "reason": "application_verifier_conflict"}
+    return {"path": path, "action": action, "class": "public", "owner": "foundation",
+            "disposition": "repair", "reason": "public_file_conflict"}
+
+
+def _file_reasons(items):
+    return [{"path": item["path"], "action": item["action"], "reason": item["reason"]} for item in items]
+
+
+def _classified(blocked):
+    """Return classified rows and whether any row was rejected.
+
+    An illegal path or a non-dict does not erase a deletion, host script, or
+    migration that did classify. ``None`` means the list itself is unusable
+    or nothing in it classified.
+    """
+    if not isinstance(blocked, list) or not blocked or len(blocked) > 500:
+        return None, False
+    items = []
+    rejected = False
+    for entry in blocked:
+        if not isinstance(entry, dict):
+            rejected = True
+            continue
+        item = classify_blocked(entry.get("path"), entry.get("action"), entry.get("reason"),
+                                deleted=entry.get("deleted") is True)
+        if item is None:
+            rejected = True
+            continue
+        items.append(item)
+    if not items:
+        return None, True
+    return items, rejected
+
+
+def _authorization(items):
+    """A sensitive file blocks the whole plan and does not open a repair issue."""
+    chosen = next(code for code in _AUTH_PRIORITY if any(item["reason"] == code for item in items))
+    return {"state": "blocked", "reason": chosen, "next_action": "review",
+            "repair_owner": "operator", "repair_issue": None, "repair_repository": None,
+            "candidate_head": None, "repair_attempts": 0, "file_reasons": _file_reasons(items)}
+
+
+def _conflict_key(app_repo, items):
+    rows = [app_repo]
+    for item in sorted(items, key=lambda row: (row["path"], row["action"], row["reason"])):
+        rows.append("\t".join((item["path"], item["action"], item["reason"], item["owner"])))
+    return hashlib.sha256("\n".join(rows).encode()).hexdigest()
+
+
+def _conflict_owner(items):
+    owners = {item["owner"] for item in items}
+    if owners == {"application"}:
+        reason = ("application_verifier_conflict"
+                  if all(item["reason"] == "application_verifier_conflict" for item in items)
+                  else "application_owned_conflict")
+        return "application", reason
+    if owners == {"foundation"}:
+        return "foundation", "public_file_conflict"
+    return "foundation", "mixed_file_conflict"
+
+
+def _conflict_body(app_repo, app_sha, target, fingerprint, owner, items):
+    lines = [CONFLICT_MARKER + " " + fingerprint, "owner: " + owner,
+             "repository: " + app_repo, "base: " + app_sha, "target: " + target, "files:"]
+    for item in items:
+        lines.append("- " + item["path"] + " class=" + item["class"]
+                     + " owner=" + item["owner"] + " reason=" + item["reason"])
+    if owner == "application":
+        lines.append("责任在应用仓库。只修复列出的应用文件，不要改基座公共代码，不要更改升级授权、实例身份或业务数据。")
+        lines.append("修复进入应用 main 后，调度器会重新规划。同一冲突只保留这一个任务。")
+    else:
+        lines.append("责任在基座仓库。在基座公共升级逻辑中把列出的公共冲突变成可以安全自动合并的结果。")
+        lines.append("不要手推 main，不要覆盖应用身份、业务代码或业务数据，不要删除文件。")
+        if any(item["owner"] == "application" for item in items):
+            lines.append("class=business 的路径由应用 Agent 在应用仓库修复。基座 Agent 不修改这些路径。")
+        lines.append("修复经过现有精确候选并进入正式 main 后，调度器会重新规划并继续升级。同一冲突只保留这一个任务。")
+    return "\n".join(lines)
+
+
+def _conflict_linked(owner, reason, number, repair_repo, fingerprint, attempts, items):
+    return {"state": "upgrade_repair_linked", "reason": reason, "next_action": "wait_for_repair",
+            "repair_owner": owner, "repair_issue": number, "repair_repository": repair_repo,
+            "candidate_head": fingerprint, "repair_attempts": attempts,
+            "file_reasons": _file_reasons(items)}
+
+
+def _conflict_review(reason, owner, fingerprint, attempts, items, issue=None, repair_repo=None):
+    return {"state": "upgrade_review_required", "reason": reason, "next_action": "review",
+            "repair_owner": owner, "repair_issue": issue, "repair_repository": repair_repo,
+            "candidate_head": fingerprint, "repair_attempts": attempts,
+            "file_reasons": _file_reasons(items)}
+
+
+def _conflict_budget(reason, owner, fingerprint, attempts, items, issue=None, repair_repo=None):
+    """A failed read or create counts once. The same conflict stops at two tries."""
+    nxt = attempts + 1
+    fields = _conflict_review(reason, owner, fingerprint, nxt, items, issue, repair_repo)
+    if nxt >= MAX_ATTEMPTS:
+        return fields
+    fields["state"] = "error"
+    fields["next_action"] = "retry"
+    return fields
+
+
+def reconcile_conflict(app_repo, app_sha, target, blocked, previous, *, transport=None, complete=True):
+    """Link one repair issue for an ordinary conflict, or say why a person must authorize it.
+
+    The same fingerprint never creates a second issue. Closing that issue without
+    clearing the conflict stops automatic task creation. A later plan that no
+    longer reports the conflict resumes through the normal scheduler tick.
+    ``complete=False`` means the caller did not see every blocked path. An
+    ordinary-looking prefix then must not open an issue, because a later unseen
+    path may be a host script, migration, or deletion.
+    """
+    items, rejected = _classified(blocked)
+    if items is None or (rejected and not any(item["disposition"] == "authorize" for item in items)):
+        # An ordinary-looking prefix beside an illegal path must not open an
+        # issue, and the illegal path is not stored. A real authorization in
+        # the same list is handled below and omits that path.
+        return {"state": "upgrade_review_required", "reason": "conflict_unclassified",
+                "next_action": "review", "repair_owner": "unknown", "repair_issue": None,
+                "repair_repository": None, "candidate_head": None, "repair_attempts": 0}
+    if any(item["disposition"] == "authorize" for item in items):
+        return _authorization(items)
+    if complete is not True:
+        return {"state": "blocked", "reason": "conflict_list_truncated", "next_action": "review",
+                "repair_owner": "operator", "repair_issue": None, "repair_repository": None,
+                "candidate_head": None, "repair_attempts": 0, "file_reasons": _file_reasons(items)}
+    if (not upgrade.SHA.fullmatch(app_sha) or not upgrade.SHA.fullmatch(target)
+            or not upgrade.REPO.fullmatch(app_repo)):
+        return _conflict_review("conflict_identity_invalid", "unknown", "0" * 40, 0, items)
+    owner, reason = _conflict_owner(items)
+    repair_repo = app_repo if owner == "application" else upgrade.FOUNDATION
+    fingerprint = _conflict_key(app_repo, items)
+    attempts = _attempts(previous, fingerprint)
+    if transport is None:
+        def transport(method, repo, path, payload=None):
+            return _http(repo, path, method, payload, app_repo=app_repo)
+    known = _known(previous, fingerprint)
+    if known is not None and known[0] != repair_repo:
+        known = None
+    kept_issue = known[1] if known is not None else None
+    kept_repo = known[0] if known is not None else None
+    if attempts >= MAX_ATTEMPTS:
+        return _conflict_review("repair_attempt_limit", owner, fingerprint, attempts, items,
+                                kept_issue, kept_repo)
+    fields = {"owner": owner, "fingerprint": fingerprint, "attempts": attempts, "items": items}
+    if known is not None:
+        try:
+            row = transport("GET", known[0], "/issues/" + str(known[1]))
+        except ValueError:
+            return _conflict_budget("repair_read_failed", owner, fingerprint, attempts, items,
+                                    known[1], known[0])
+        if not isinstance(row, dict) or row.get("pull_request") is not None or not _text_has(row, CONFLICT_MARKER + " " + fingerprint):
+            return _conflict_review("repair_issue_unreadable", owner, fingerprint, attempts, items,
+                                    known[1], known[0])
+        if row.get("state") == "open":
+            return _conflict_linked(owner, reason, known[1], known[0], fingerprint, attempts, items)
+        if row.get("state") == "closed":
+            return _conflict_review("repair_closed_unresolved", owner, fingerprint, attempts, items,
+                                    known[1], known[0])
+        return _conflict_review("repair_issue_unreadable", owner, fingerprint, attempts, items,
+                                known[1], known[0])
+    try:
+        kind, issue = _find_token(transport, repair_repo, CONFLICT_MARKER + " " + fingerprint)
+        if kind == "open":
+            return _conflict_linked(owner, reason, issue, repair_repo, fingerprint, attempts, items)
+        if kind == "closed":
+            return _conflict_review("repair_closed_unresolved", owner, fingerprint, attempts, items,
+                                    issue, repair_repo)
+        if kind == "duplicate":
+            return _conflict_review("repair_issue_ambiguous", owner, fingerprint, attempts, items)
+        if kind != "absent":
+            return _conflict_budget("issue_search_incomplete", owner, fingerprint, attempts, items)
+        label = _label_id(transport, repair_repo)
+        if label == "incomplete":
+            return _conflict_budget("label_search_incomplete", owner, fingerprint, attempts, items)
+        if label is None:
+            return _conflict_budget("repair_label_missing", owner, fingerprint, attempts, items)
+    except ValueError:
+        return _conflict_budget("repair_read_failed", **fields, issue=None, repair_repo=repair_repo)
+    try:
+        created = transport("POST", repair_repo, "/issues", {
+            "title": "升级冲突待修复 " + fingerprint[:12],
+            "body": _conflict_body(app_repo, app_sha, target, fingerprint, owner, items),
+            "labels": [label]})
+    except ValueError:
+        return _conflict_budget("repair_create_failed", **fields, issue=None, repair_repo=repair_repo)
+    created_number = created.get("number") if isinstance(created, dict) else None
+    if type(created_number) is not int or created_number <= 0 or created.get("state") != "open":
+        return _conflict_budget("repair_create_failed", **fields, issue=None, repair_repo=repair_repo)
+    return _conflict_linked(owner, reason, created_number, repair_repo, fingerprint, attempts, items)
