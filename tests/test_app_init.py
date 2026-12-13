@@ -1237,6 +1237,9 @@ def test_agent_lifecycle_enrollment_persists_retry_ids_and_checks_identity(tmp_p
     application_resources.create_manifest(main, main_meta, provider="gitea", preview_meta=preview_meta)
     monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
     monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    service_socket = tmp_path / "agent-service.sock"
+    service_socket.touch()
+    monkeypatch.setattr(app_init, "_agent_service_socket_path", lambda: service_socket)
     monkeypatch.setattr(app_init, "run_sudo", lambda args, **kwargs: subprocess.CompletedProcess(
         args, 0, stdout="controller-token\n" if args[-1].endswith("controller-token") else "", stderr=""))
     calls = []
@@ -1291,6 +1294,9 @@ def test_agent_registration_lost_reply_is_journaled_for_uninstall_recovery(tmp_p
     application_resources.create_manifest(main, main_meta, provider="gitea", preview_meta=preview_meta)
     monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
     monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    service_socket = tmp_path / "agent-service.sock"
+    service_socket.touch()
+    monkeypatch.setattr(app_init, "_agent_service_socket_path", lambda: service_socket)
     monkeypatch.setattr(app_init, "run_sudo", lambda args, **kwargs: subprocess.CompletedProcess(
         args, 0, stdout="controller-token\n", stderr=""))
     calls = []

@@ -1579,6 +1579,11 @@ def _agent_project(repository):
     return project or "app"
 
 
+def _agent_service_socket_path():
+    """Return the fixed local Agent Service socket; never accept a caller path."""
+    return Path("/private/var/db/base-agent/socket/service.sock")
+
+
 def _ensure_env_values(path, values):
     """Append missing key=value lines without disturbing existing secrets."""
     lines = path.read_text(encoding="utf-8").splitlines()
@@ -1599,7 +1604,7 @@ def enroll_agent_service(root, meta):
         return "unavailable"
     finally:
         sys.path.pop(0)
-    socket_path = Path("/private/var/db/base-agent/socket/service.sock")
+    socket_path = _agent_service_socket_path()
     if not socket_path.exists():
         print("公共 Agent Service 未接入（unavailable）；应用仍可手动运行。", flush=True)
         return "unavailable"
@@ -1767,7 +1772,7 @@ def register_app_source(repository, project, token, *, root=None, meta=None):
             raise RuntimeError("Agent lifecycle registration missing or identity mismatch")
         source_journal = application_resources.record_lifecycle(
             manifest_root, "agent/preview", operation="source")
-        source_response = request(Path("/private/var/db/base-agent/socket/service.sock"),
+        source_response = request(_agent_service_socket_path(),
                 "/v1/application/lifecycle/source", token=read.stdout.strip(), data={
                     "identity": identity, "registration_generation": generation,
                     "operation_id": source_journal["operation_ids"]["source"],
@@ -2223,7 +2228,7 @@ def _preflight_lifecycle_uninstall(manifest):
         entry = manifest.get("lifecycle", {}).get("agent/preview")
         if not isinstance(entry, dict) or entry.get("identity", {}).get("repository") != manifest["repository"].lower():
             raise RuntimeError("缺少与资源清单匹配的 Agent 生命周期身份；未执行卸载")
-        socket_path = Path("/private/var/db/base-agent/socket/service.sock")
+        socket_path = _agent_service_socket_path()
         try:
             info = socket_path.lstat()
         except OSError:
@@ -2278,7 +2283,7 @@ def _recover_lifecycle_generation(manifest, service):
         if read.returncode != 0 or not re.fullmatch(r"[A-Za-z0-9_-]{43}\s*", read.stdout or ""):
             raise RuntimeError("无法取得 Agent Service 控制凭据；没有继续卸载")
         try:
-            response = request(Path("/private/var/db/base-agent/socket/service.sock"),
+            response = request(_agent_service_socket_path(),
                                "/v1/application/lifecycle/status", token=read.stdout.strip(),
                                data={"identity": identity, "registration_request_id": request_id})
         except RequestError as error:
@@ -2353,7 +2358,7 @@ def _agent_lifecycle_request(manifest, action, controller):
     phase_state = {"quiesce": "quiescing", "drain": "draining", "unregister": "unregistering"}[action]
     journal = application_resources.record_lifecycle(
         manifest["root"], "agent/preview", state=phase_state, operation=action)
-    response = request(Path("/private/var/db/base-agent/socket/service.sock"),
+    response = request(_agent_service_socket_path(),
                        f"/v1/application/lifecycle/{action}", token=controller,
                        data={"identity": identity, "registration_generation": generation,
                              "operation_id": journal["operation_ids"][action]})
@@ -2578,7 +2583,7 @@ def integration_preflight(*, gitea):
             except (OSError, RuntimeError, ValueError, HTTPError) as error:
                 report["gitea"] = f"unavailable:{getattr(error, 'code', type(error).__name__)}"
                 ok = False
-    socket_path = Path("/private/var/db/base-agent/socket/service.sock")
+    socket_path = _agent_service_socket_path()
     try:
         from deploy.agent_service.client import request as agent_request
         health = agent_request(socket_path, "/v1/health")
