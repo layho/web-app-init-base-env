@@ -108,6 +108,7 @@ CLI 参数（`app-init`）：
 - 状态：**已接入现有部署路径**（实机证据单独记录）。
 - 已实现：`dual_environment.py` 提供纯计划能力（`derive_pre_domain`、`environment_plan`、`register_plan`、`inventory_existing`、`migration_plan`、`apply_plan` 的 dry-run/journal），`port_reservation.py` 提供原子端口预留；均有专项测试。
 - 主流程分别检出应用仓库 `main`/`preview`，按 Main 端口与 `PORT_GAP` 推导端口对，并调用现有 `deploy()`。每个 checkout 建立独立 `.postgres` cluster、socket、`.env`、launchd label 和 updater 分支环境。
+- 普通应用 Preview 的 `prepare` 进程及 Web/Updater/Feedback LaunchDaemon 使用经范围校验的 `APP_INIT_PORT`，值来自 Preview 资源登记；Main 继续使用生成时的 Main 端口，基座 Preview 继续使用专属 `.base-preview.env` 端口。旧 Preview plist 仅在其余字段完全匹配时自动升级补入该端口。
 - 幂等重跑沿用 `.app-init.json` 记录的端口/域名，保留密码和数据；`logs/app-init-progress.json` 记录阶段、结果及 SHA。
 - 管理员初始化遵循已交付的凭据 DB 化设计（`app/admin_credentials.py`，`APP_ADMIN_DB_AUTH` 开关），不重新引入废弃认证路径。
 

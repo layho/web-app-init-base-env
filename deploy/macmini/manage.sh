@@ -68,6 +68,15 @@ if test -e "$ROOT/.base-preview.env" || test -L "$ROOT/.base-preview.env"; then
   EXPECTED_ORIGIN="https://base.layho.com"
   export VITE_BASE_PREVIEW=1
 fi
+if test -n "${APP_INIT_PORT:-}"; then
+  test "${TRACK_BRANCH:-main}" = preview && test "${APP_BASE_PREVIEW:-0}" != 1 &&
+    [[ "$APP_INIT_PORT" =~ ^[0-9]{5}$ ]] &&
+    test "$APP_INIT_PORT" -ge 18000 && test "$APP_INIT_PORT" -lt 29000 || {
+      echo 'Unsafe application Preview port' >&2
+      exit 2
+    }
+  PORT="$APP_INIT_PORT"
+fi
 expected_origin="$EXPECTED_ORIGIN"
 if test "$TRACK_BRANCH" = preview && test "${APP_BASE_PREVIEW:-0}" != 1; then
   expected_origin="https://pre-app.example.com"
