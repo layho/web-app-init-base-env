@@ -378,6 +378,29 @@ def test_generation_bound_lifecycle_cleanup_survives_forge_configuration_switch(
     assert call("application/lifecycle/unregister", **unregister)["state"] == "removed"
 
 
+def test_lifecycle_uninstall_before_credential_issuance_reports_no_credential(service):
+    call, *_ = service
+    identity = _lifecycle_identity("example/lifecycle-no-credential")
+    registration_request_id = str(uuid4())
+    registration = call("application/lifecycle/register", identity=identity, project="no-credential",
+                        registration_request_id=registration_request_id)
+    generation = registration["registration_generation"]
+    assert registration["authorization"]["application_credential"] == "not_issued"
+
+    quiesce = {"identity": identity, "registration_generation": generation, "operation_id": str(uuid4())}
+    assert call("application/lifecycle/quiesce", **quiesce)["state"] == "quiescing"
+    drain = {"identity": identity, "registration_generation": generation, "operation_id": str(uuid4())}
+    assert call("application/lifecycle/drain", **drain)["state"] == "drained"
+    unregister = {"identity": identity, "registration_generation": generation,
+                  "operation_id": str(uuid4())}
+    removed = call("application/lifecycle/unregister", **unregister)
+    assert removed["state"] == "removed"
+    assert removed["authorization"]["application_credential"] == "not_issued"
+    assert call("application/lifecycle/status", identity=identity,
+                registration_request_id=registration_request_id)["authorization"][
+                    "application_credential"] == "not_issued"
+
+
 def test_concurrent_ingest_restart_and_idempotent_acknowledgment(service):
     call, provision, process, start, _, _ = service
     token = provision("a", "standalone", "example/repo")
