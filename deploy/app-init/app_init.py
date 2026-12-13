@@ -930,7 +930,7 @@ def verify_login(origin, username, password):
     return headers
 
 
-def verify_feedback(root, origin, headers, repository):
+def verify_feedback(root, origin, headers, repository, token):
     receipt = root / "logs" / "init-feedback-id"
     if receipt.exists():
         feedback_id = int(receipt.read_text(encoding="utf-8"))
@@ -949,10 +949,21 @@ def verify_feedback(root, origin, headers, repository):
         for record in records:
             if record["id"] == feedback_id and record["status"] == "synced":
                 synced = record["github_issue_number"]
-                return isinstance(synced, int) and synced > 0
+                return type(synced) is int and synced > 0
         return False
 
     wait_for("代码平台反馈同步", check)
+    path = f"/repos/{repository}/issues/{synced}"
+    if _forge_provider() == "gitea":
+        issue = forge_api("GET", path, token)
+    else:
+        issue, _ = request("GET", "https://api.github.com" + path, token=token)
+    expected = [f"Source: {urlsplit(origin).hostname} admin feedback",
+                f"Internal feedback ID: {feedback_id}", "Category: acceptance"]
+    need(isinstance(issue, dict) and not issue.get("pull_request")
+         and type(issue.get("number")) is int and issue["number"] == synced
+         and isinstance(issue.get("body"), str) and issue["body"].splitlines()[:3] == expected,
+         "目标仓库 Issue 与应用来源或反馈 ID 不一致")
     return forge_issue_url(repository, synced)
 
 
@@ -1087,10 +1098,10 @@ def deploy(root, meta, password, username, token, config, *, track="main"):
         record_app_resource(root, meta, "cloudflare_dns", dns_identity)
     if mapping.get("ingress_created"):
         record_app_resource(root, meta, "cloudflare_ingress", ingress_identity)
-    verify_public(root, domain, sha, username, password, repository)
+    verify_public(root, domain, sha, username, password, repository, token)
 
 
-def verify_public(root, domain, sha, username, password, repository):
+def verify_public(root, domain, sha, username, password, repository, token):
     origin = f"https://{domain}"
 
     def check_sha():
@@ -1103,7 +1114,7 @@ def verify_public(root, domain, sha, username, password, repository):
     wait_for("公网 SHA 核对", check_sha)
     headers = verify_login(origin, username, password)
     try:
-        issue = verify_feedback(root, origin, headers, repository)
+        issue = verify_feedback(root, origin, headers, repository, token)
     finally:
         # Logout is best-effort; a slow first authenticated request must not
         # turn a fully verified installation into a failed initialization.

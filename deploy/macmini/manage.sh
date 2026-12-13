@@ -76,6 +76,7 @@ if test -n "${APP_INIT_PORT:-}"; then
       exit 2
     }
   PORT="$APP_INIT_PORT"
+  LABEL_PREFIX="$LABEL_PREFIX.preview"
 fi
 expected_origin="$EXPECTED_ORIGIN"
 if test "$TRACK_BRANCH" = preview && test "${APP_BASE_PREVIEW:-0}" != 1; then
@@ -488,9 +489,6 @@ feedback() {
   # Task refresh must run even if feedback submission fails. Both use the
   # server-only GitHub token; without it, retain the previous task snapshot.
   if test -n "$APP_GITHUB_FEEDBACK_TOKEN"; then
-    if test "${TRACK_BRANCH:-main}" = preview; then
-      export APP_PREVIEW_FEEDBACK=1
-    fi
     result="$(.venv/bin/python -m scripts.sync_feedback)" || rc=$?
     if test -n "$result"; then printf '%s\n' "$result"; fi
     if test "$rc" -ne 0; then
@@ -645,9 +643,31 @@ fetch_with_retry() {
   origin="$(git config --local --get remote.origin.url)"
   ssh_command='ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2'
   local transport=(-c http.lowSpeedLimit=1 -c http.lowSpeedTime=20)
-  # Preview auto-deploy accepts the canonical GitHub remote or the one loopback
-  # foundation repository. The display host and the contract fixture stay rejected.
-  if test "${TRACK_BRANCH:-}" = preview; then
+  # Generated apps use their own repository and existing path-scoped credentials.
+  local app_repo="example/web-app" app_base="${APP_FORGE_BASE_URL:-}"
+  if test "${TRACK_BRANCH:-}" = preview && test "${APP_BASE_PREVIEW:-0}" != 1; then
+    case "${APP_FORGE_PROVIDER:-github}" in
+      gitea)
+        if [[ ! "$app_base" =~ ^http://127[.]0[.]0[.]1:[0-9]{1,5}/api/v1$ ]] ||
+           test "$origin" != "${app_base%/api/v1}/$app_repo.git"; then
+          UPDATE_DETAIL=repository_access
+          log 'Application Preview origin mismatch'
+          return 1
+        fi
+        transport+=(-c http.proxy= -c http.followRedirects=false -c credential.useHttpPath=true)
+        bypass='localhost,127.0.0.1,::1'
+        ;;
+      github)
+        if test "$origin" != "https://github.com/$app_repo.git" &&
+           test "$origin" != "git@github.com:$app_repo.git"; then
+          UPDATE_DETAIL=repository_access
+          log 'Application Preview origin mismatch'
+          return 1
+        fi
+        ;;
+      *) UPDATE_DETAIL=repository_access; return 1 ;;
+    esac
+  elif test "${TRACK_BRANCH:-}" = preview; then
     case "$origin" in
       git@github.com:layho/web-app-init-base-env.git|https://github.com/layho/web-app-init-base-env.git|http://127.0.0.1:3000/layho/web-app-init-base-env.git) ;;
       *)

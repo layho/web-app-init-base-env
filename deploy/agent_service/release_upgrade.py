@@ -323,6 +323,11 @@ def _reviewed_files(stage, pinned_installer):
 def _verify_generation(directory, digest, inventory):
     """Confirm a live generation still hashes to its directory name."""
     candidates = [tuple(inventory)]
+    # Verify the immediately preceding release against its original inventory.
+    # The incoming artifact still requires the complete pinned manifest.
+    lifecycle = "deploy/agent_service/application_lifecycle.py"
+    if lifecycle in inventory and not os.path.lexists(directory / lifecycle):
+        candidates.append(tuple(name for name in inventory if name != lifecycle))
     budget = "deploy/agent_service/budget.py"
     quota = "deploy/agent_service/codex_quota.py"
     grok = "deploy/agent_service/grok.py"
