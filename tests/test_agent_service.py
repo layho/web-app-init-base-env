@@ -130,7 +130,7 @@ def test_source_and_project_identity_do_not_change(service):
 
 
 def test_generation_bound_application_lifecycle_fences_restores_and_tombstones(service):
-    call, *_ = service
+    call, _, _, _, socket, _ = service
     repository = "example/lifecycle"
     project = "lifecycle"
     identity = _lifecycle_identity(repository)
@@ -176,41 +176,68 @@ def test_generation_bound_application_lifecycle_fences_restores_and_tombstones(s
     with pytest.raises(RequestError, match="generation_bound_lifecycle_required"):
         call("source", project=project, source="legacy", kind="gitea", location=repository,
              scope="preview-demand", environment="preview")
+    with pytest.raises(RequestError, match="generation_bound_lifecycle_required"):
+        call("source/control", project=project, source="issues", environment="preview", action="enable")
+    with pytest.raises(RequestError, match="generation_bound_lifecycle_required"):
+        call("source/link", project=project, source="issues", external_id="1", task="task")
+    with pytest.raises(RequestError, match="generation_bound_lifecycle_required"):
+        call("application/control", project=project, environment="preview", action="disable")
+    with pytest.raises(RequestError, match="generation_bound_lifecycle_required"):
+        call("execution/automatic", project=project, environment="preview", enabled=True)
+    with pytest.raises(RequestError, match="generation_bound_lifecycle_required"):
+        call("execution/grant", agent="missing", project=project, environment="preview", enabled=True)
+    with pytest.raises(RequestError, match="generation_bound_lifecycle_required"):
+        call("execution/handoff", project=project, environment="preview", expected=None, owner="project")
+    with pytest.raises(RequestError, match="generation_bound_lifecycle_required"):
+        call("macci/credential", project=project, environment="preview", enabled=True)
+    with pytest.raises(RequestError, match="generation_bound_lifecycle_required"):
+        call("macci/candidate", project=project, environment="preview", repository=repository,
+             task="task", pr=1, head="a" * 40, base="b" * 40, merge="c" * 40, tree="d" * 40)
+    import sqlite3
+    with sqlite3.connect(socket.parent / "state" / "state.sqlite3") as db:
+        db.execute("INSERT INTO executor_autodevelop VALUES (?, ?)", (project, "preview"))
 
     event = call("events", token=app_token, source="issues", event_id="issue-1",
                  external_id="1", payload={"title": "Lifecycle task"})
     execution = call("execution/request", token=app_token, sequence=event["sequence"])
-    operation_id = str(uuid4())
-    lifecycle = {"identity": identity, "registration_generation": generation,
-                 "operation_id": operation_id}
-    quiesced = call("application/lifecycle/quiesce", **lifecycle)
+    quiesce_id = str(uuid4())
+    quiesce = {"identity": identity, "registration_generation": generation, "operation_id": quiesce_id}
+    quiesced = call("application/lifecycle/quiesce", **quiesce)
     assert quiesced["state"] == "quiescing"
     assert quiesced["fence"] == {"source_ingestion": True, "executor_claims": True}
     assert quiesced["agent"]["pending_executions"] == 0
     assert quiesced["agent"]["cancelled_executions"] == 1
     assert call("application/lifecycle/status", identity=identity,
-                registration_generation=generation)["operation_id"] == operation_id
+                registration_generation=generation)["operation_id"] == quiesce_id
+    assert call("application/lifecycle/quiesce", **quiesce)["code"] == "already_applied"
     with pytest.raises(RequestError, match="lifecycle_fenced"):
         call("events", token=app_token, source="issues", event_id="issue-2",
              external_id="2", payload={})
     with pytest.raises(RequestError, match="generation_bound_lifecycle_required"):
         call("application/control", project=project, environment="preview", action="enable")
-    drained = call("application/lifecycle/drain", **lifecycle)
+    drain = {"identity": identity, "registration_generation": generation, "operation_id": str(uuid4())}
+    drained = call("application/lifecycle/drain", **drain)
     assert drained["state"] == "drained"
     assert drained["code"] == "ok"
+    assert call("application/lifecycle/drain", **drain)["code"] == "already_applied"
 
-    restored = call("application/lifecycle/restore", **lifecycle)
+    restore = {"identity": identity, "registration_generation": generation, "operation_id": str(uuid4())}
+    restored = call("application/lifecycle/restore", **restore)
     assert restored["state"] == "active"
     assert restored["code"] == "ok"
-    assert call("application/lifecycle/restore", **lifecycle)["code"] == "already_applied"
+    assert call("application/lifecycle/restore", **restore)["code"] == "already_applied"
     assert call("execution/request", token=app_token, sequence=event["sequence"])["execution"] == execution["execution"]
     assert call("application/lifecycle/status", identity=identity,
                 registration_generation=generation)["agent"]["pending_executions"] == 1
 
+    uninstall_quiesce = {"identity": identity, "registration_generation": generation,
+                         "operation_id": str(uuid4())}
+    call("application/lifecycle/quiesce", **uninstall_quiesce)
+    uninstall_drain = {"identity": identity, "registration_generation": generation,
+                       "operation_id": str(uuid4())}
+    assert call("application/lifecycle/drain", **uninstall_drain)["state"] == "drained"
     uninstall_id = str(uuid4())
     uninstall = {"identity": identity, "registration_generation": generation, "operation_id": uninstall_id}
-    call("application/lifecycle/quiesce", **uninstall)
-    assert call("application/lifecycle/drain", **uninstall)["state"] == "drained"
     removed = call("application/lifecycle/unregister", **uninstall)
     assert removed["state"] == "removed"
     assert removed["authorization"]["application_credential"] == "revoked"
@@ -225,7 +252,8 @@ def test_generation_bound_application_lifecycle_fences_restores_and_tombstones(s
         call("identity", token=app_token)
     assert invalidated.value.status == 401
     with pytest.raises(RequestError, match="terminal_generation"):
-        call("application/lifecycle/restore", **uninstall)
+        call("application/lifecycle/restore", identity=identity,
+             registration_generation=generation, operation_id=str(uuid4()))
 
     next_request_id = str(uuid4())
     reinstalled = call("application/lifecycle/register", identity=identity, project=project,
@@ -260,9 +288,9 @@ def test_generation_bound_lifecycle_rejects_identity_generation_and_operation_re
     op_id = str(uuid4())
     call("application/lifecycle/quiesce", identity=identity,
          registration_generation=generation, operation_id=op_id)
-    with pytest.raises(RequestError, match="operation_mismatch"):
+    with pytest.raises(RequestError, match="idempotency_payload_mismatch"):
         call("application/lifecycle/drain", identity=identity,
-             registration_generation=generation, operation_id=str(uuid4()))
+             registration_generation=generation, operation_id=op_id)
     with pytest.raises(RequestError, match="idempotency_payload_mismatch"):
         call("application/lifecycle/register", identity=identity, project="other-project",
              registration_request_id=registration_request_id)
@@ -272,8 +300,9 @@ def test_generation_bound_lifecycle_rejects_identity_generation_and_operation_re
              registration_request_id=str(uuid4()))
 
 
+@pytest.mark.parametrize("service", [True], indirect=True)
 def test_generation_bound_lifecycle_waits_for_active_executor_lease(service):
-    call, *_ = service
+    call, _, _, _, socket, _ = service
     repository, project = "example/lifecycle-lease", "lifecycle-lease"
     identity = _lifecycle_identity(repository)
     registration = call("application/lifecycle/register", identity=identity, project=project,
@@ -288,16 +317,18 @@ def test_generation_bound_lifecycle_waits_for_active_executor_lease(service):
     call("application/lifecycle/source", identity=identity, registration_generation=generation,
          operation_id=str(uuid4()), source="issues", kind="gitea", location=repository,
          scope="agent-ready")
-    call("execution/automatic", project=project, environment="preview", enabled=True)
     call("resources", account="lifecycle-account", concurrency=1)
     call("resources", agent="lifecycle-agent", vendor="codex", account="lifecycle-account",
          model=None, effort=None, enabled=True)
     executor = call("execution/credential", agent="lifecycle-agent", enabled=True)["token"]
-    call("execution/grant", project=project, environment="preview", agent="lifecycle-agent", enabled=True)
+    import sqlite3
+    with sqlite3.connect(socket.parent / "state" / "state.sqlite3") as db:
+        db.execute("INSERT INTO executor_autodevelop VALUES (?, ?)", (project, "preview"))
+        db.execute("INSERT INTO executor_grants VALUES (?, ?, ?)",
+                   ("lifecycle-agent", project, "preview"))
     event = call("events", token=app_token, source="issues", event_id="lease-event",
                  external_id="1", payload={"title": "leased work"})
     call("execution/request", token=app_token, sequence=event["sequence"])
-    _, _, _, _, socket, _ = service
     assignment = ipc(socket, "/v1/execution/claim", token=executor, data={})["assignment"]
     assert assignment is not None
 
@@ -307,13 +338,44 @@ def test_generation_bound_lifecycle_waits_for_active_executor_lease(service):
     assert quiesced["state"] == "draining"
     assert quiesced["agent"]["leased_executions"] == 1
     assert ipc(socket, "/v1/execution/claim", token=executor, data={})["assignment"] is None
-    assert call("application/lifecycle/drain", **lifecycle)["code"] == "busy"
-    stopped = call("execution/stop", token=executor, id=assignment["id"],
-                   generation=assignment["generation"], lease=assignment["lease"])
-    assert stopped["state"] == "stopped"
-    drained = call("application/lifecycle/drain", **lifecycle)
+    drain = {"identity": identity, "registration_generation": generation, "operation_id": str(uuid4())}
+    assert call("application/lifecycle/drain", **drain)["code"] == "busy"
+    with sqlite3.connect(socket.parent / "state" / "state.sqlite3") as db:
+        db.execute("UPDATE executions SET expires=0 WHERE id=?", (assignment["id"],))
+    assert ipc(socket, "/v1/execution/claim", token=executor, data={})["assignment"] is None
+    drained = call("application/lifecycle/drain", **drain)
     assert drained["state"] == "drained"
     assert drained["agent"]["leased_executions"] == 0
+    assert drained["agent"]["cancelled_executions"] == 1
+
+
+def test_generation_bound_lifecycle_cleanup_survives_forge_configuration_switch(service, monkeypatch):
+    call, _, process, start, _, _ = service
+    identity = _lifecycle_identity("example/lifecycle-forge-switch")
+    project = "forge-switch"
+    registration_request_id = str(uuid4())
+    registered = call("application/lifecycle/register", identity=identity, project=project,
+                      registration_request_id=registration_request_id)
+    generation = registered["registration_generation"]
+    other_provider = "gitea" if identity["provider"] == "github" else "github"
+    other_base = "http://127.0.0.1:3000" if other_provider == "gitea" else "https://api.github.com"
+    monkeypatch.setenv("APP_FORGE_PROVIDER", other_provider)
+    monkeypatch.setenv("APP_FORGE_BASE_URL", other_base)
+    process.kill()
+    process.wait(timeout=5)
+    start()
+
+    assert call("application/lifecycle/register", identity=identity, project=project,
+                registration_request_id=registration_request_id)["code"] == "already_applied"
+    assert call("application/lifecycle/status", identity=identity,
+                registration_generation=generation)["state"] == "active"
+    operation = {"identity": identity, "registration_generation": generation}
+    quiesce = {**operation, "operation_id": str(uuid4())}
+    assert call("application/lifecycle/quiesce", **quiesce)["state"] == "quiescing"
+    drain = {**operation, "operation_id": str(uuid4())}
+    assert call("application/lifecycle/drain", **drain)["state"] == "drained"
+    unregister = {**operation, "operation_id": str(uuid4())}
+    assert call("application/lifecycle/unregister", **unregister)["state"] == "removed"
 
 
 def test_concurrent_ingest_restart_and_idempotent_acknowledgment(service):

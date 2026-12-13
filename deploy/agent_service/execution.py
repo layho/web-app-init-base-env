@@ -444,6 +444,8 @@ def provision(db, agent, enabled):
 
 def allow(db, agent, project, env, enabled):
     scope = identifier(agent), identifier(project), environment(env)
+    from .application_lifecycle import require_legacy_mutation_allowed
+    require_legacy_mutation_allowed(db, scope[1], scope[2])
     if type(enabled) is not bool:
         raise ServiceError(400, "invalid enabled value")
     if enabled:
@@ -458,6 +460,8 @@ def allow(db, agent, project, env, enabled):
 
 def automatic(db, project, env, enabled):
     project, env = identifier(project), environment(env)
+    from .application_lifecycle import require_legacy_mutation_allowed
+    require_legacy_mutation_allowed(db, project, env)
     if type(enabled) is not bool:
         raise ServiceError(400, "invalid enabled value")
     if enabled:
@@ -478,6 +482,8 @@ def owner_of(db, project, env):
 
 def handoff(db, project, env, expected, owner):
     project, env = identifier(project), environment(env)
+    from .application_lifecycle import require_legacy_mutation_allowed
+    require_legacy_mutation_allowed(db, project, env)
     if expected not in (None, "source", "project") or owner not in ("source", "project"):
         raise ServiceError(400, "invalid development owner")
     scope = project, env
@@ -886,15 +892,7 @@ def recover_expired(db, root, now):
     rows = db.execute(
         """SELECT e.*, g.path, g.inode FROM executions e JOIN execution_guards g
            ON g.execution=e.id AND g.generation=e.generation
-           WHERE e.state='leased' AND e.expires<=?
-             AND NOT EXISTS (
-               SELECT 1 FROM application_lifecycle lifecycle
-               WHERE lifecycle.project=e.project AND lifecycle.environment=e.environment
-                 AND lifecycle.registration_generation=(
-                   SELECT MAX(latest.registration_generation) FROM application_lifecycle latest
-                   WHERE latest.project=e.project AND latest.environment=e.environment)
-                 AND lifecycle.state<>'active')
-           ORDER BY expires LIMIT 64""", (now,),
+           WHERE e.state='leased' AND e.expires<=? ORDER BY expires LIMIT 64""", (now,),
     ).fetchall()
     for row in rows:
         path = fence_path(root, row["project"], row["environment"], row["task"])
@@ -902,7 +900,22 @@ def recover_expired(db, root, now):
             continue
         try:
             with hold_guard(path, row["inode"]):
-                if row["reason"] in OPERATOR_STOPS:
+                lifecycle = db.execute(
+                    """SELECT state FROM application_lifecycle WHERE project=? AND environment=?
+                       ORDER BY registration_generation DESC LIMIT 1""",
+                    (row["project"], row["environment"]),
+                ).fetchone()
+                if lifecycle is not None and lifecycle["state"] != "active":
+                    # The guard proves the previous worker has exited. During
+                    # quiesce, terminalize rather than requeue this expired lease.
+                    db.execute(
+                        """UPDATE executions SET state='stopped', expires=NULL,
+                           reason='lifecycle_quiesce' WHERE id=? AND generation=? AND state='leased'""",
+                        (row["id"], row["generation"]),
+                    )
+                    if db.execute("SELECT changes()").fetchone()[0]:
+                        record(db, row["id"], "lifecycle_quiesce")
+                elif row["reason"] in OPERATOR_STOPS:
                     db.execute("UPDATE executions SET state='stopped', expires=NULL WHERE id=?", (row["id"],))
                     record(db, row["id"], "stopped")
                 else:
@@ -1023,6 +1036,11 @@ _SCHEMA_READY = False
 def ensure_schema(db):
     """Guarded in-place column addition for state databases from before W15-C."""
     global _SCHEMA_READY
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='application_lifecycle'").fetchone() is None:
+        from .application_lifecycle import SCHEMA as LIFECYCLE_SCHEMA
+        for statement in LIFECYCLE_SCHEMA.split(";"):
+            if statement.strip():
+                db.execute(statement)
     if _SCHEMA_READY:
         return
     try:

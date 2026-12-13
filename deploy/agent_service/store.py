@@ -397,11 +397,12 @@ class Store:
             raise ServiceError(409, "lifecycle_fenced_or_stale_generation")
         return row
 
-    def _lifecycle_identity(self, value):
+    def _lifecycle_identity(self, value, *, configured=False):
         from . import application_lifecycle
         return application_lifecycle.identity_document(
-            value, provider=os.getenv("APP_FORGE_PROVIDER", "github"),
-            api_base=os.getenv("APP_FORGE_BASE_URL", "https://api.github.com"))
+            value,
+            provider=os.getenv("APP_FORGE_PROVIDER", "github") if configured else None,
+            api_base=os.getenv("APP_FORGE_BASE_URL", "https://api.github.com") if configured else None)
 
     def _lifecycle_row(self, db, identity, generation):
         from . import application_lifecycle
@@ -481,6 +482,10 @@ class Store:
             if (application_lifecycle.row_identity(prior) != identity or prior["project"] != project):
                 raise ServiceError(409, "idempotency_payload_mismatch")
             return self._lifecycle_response(db, prior, code="already_applied")
+        # Bind a new generation to the service's current Forge configuration.
+        # An idempotent retry above is resolved from its persisted request ID,
+        # even if the configured Forge endpoint changed after the response was lost.
+        self._lifecycle_identity(identity_value, configured=True)
         existing_project = db.execute("SELECT repository FROM projects WHERE id=?", (project,)).fetchone()
         if existing_project is None:
             self._register_application(db, project, identity["environment"], identity["repository"])
@@ -570,6 +575,9 @@ class Store:
         op_id = application_lifecycle.valid_uuid(operation_id)
         if row["operation_id"] == op_id:
             raise ServiceError(409, "operation_id_already_used")
+        if db.execute(
+                "SELECT 1 FROM application_lifecycle_operations WHERE operation_id=?", (op_id,)).fetchone():
+            raise ServiceError(409, "operation_id_already_used")
         payload = {"identity": identity, "registration_generation": generation,
                    "source": source, "kind": kind, "location": location, "scope": scope}
         body_hash = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -615,44 +623,54 @@ class Store:
                 raise ServiceError(409, "identity_mismatch")
         return self._lifecycle_response(db, row)
 
-    def _lifecycle_operation_row(self, db, identity_value, generation, operation_id):
+    def _lifecycle_operation_row(self, db, identity_value, generation, operation_id, action):
         from . import application_lifecycle
         identity = self._lifecycle_identity(identity_value)
         op_id = application_lifecycle.valid_uuid(operation_id)
         row = self._lifecycle_row(db, identity, generation)
-        if row["state"] == "removed":
-            if row["last_operation_id"] == op_id and row["last_operation_state"] == "removed":
-                return row, "terminal"
+        previous = db.execute(
+            "SELECT * FROM application_lifecycle_operations WHERE operation_id=?", (op_id,),
+        ).fetchone()
+        if previous is not None:
+            if (previous["app_id"] != identity["app_id"]
+                    or previous["environment"] != identity["environment"]
+                    or previous["registration_generation"] != row["registration_generation"]
+                    or previous["action"] != action):
+                raise ServiceError(409, "idempotency_payload_mismatch")
+            if row["state"] == "removed":
+                if action == "unregister":
+                    return row, "terminal"
+                raise ServiceError(409, "terminal_generation")
+            if action == "drain" and row["state"] in {"quiescing", "draining"}:
+                return row, "resume"
+            else:
+                return row, "replay"
+        elif row["state"] == "removed":
             raise ServiceError(409, "terminal_generation")
-        if (row["state"] == "active" and row["last_operation_id"] == op_id
-                and row["last_operation_state"] == "restored"):
-            return row, "restored"
-        if row["operation_id"] not in (None, op_id):
-            raise ServiceError(409, "operation_mismatch")
         if db.execute(
                 "SELECT 1 FROM application_lifecycle_source_operations WHERE operation_id=?",
                 (op_id,)).fetchone():
             raise ServiceError(409, "operation_id_already_used")
-        if row["operation_id"] is None:
-            if row["state"] != "active":
-                if row["last_operation_id"] == op_id and row["last_operation_state"] == "restored":
-                    return row, "restored"
-                raise ServiceError(409, "operation_mismatch")
-            db.execute(
-                """UPDATE application_lifecycle SET operation_id=?, updated_at=?
-                   WHERE app_id=? AND environment=? AND registration_generation=?""",
-                (op_id, application_lifecycle.now(),
-                 identity["app_id"], identity["environment"], generation),
-            )
-            row = self._lifecycle_row(db, identity, generation)
-        return row, "current"
+        db.execute(
+            """INSERT INTO application_lifecycle_operations
+               (operation_id, app_id, environment, registration_generation, action)
+               VALUES (?, ?, ?, ?, ?)""",
+            (op_id, identity["app_id"], identity["environment"], generation, action),
+        )
+        db.execute(
+            """UPDATE application_lifecycle SET operation_id=?, updated_at=?
+               WHERE app_id=? AND environment=? AND registration_generation=?""",
+            (op_id, application_lifecycle.now(), identity["app_id"], identity["environment"], generation),
+        )
+        return self._lifecycle_row(db, identity, generation), "current"
 
     def lifecycle_quiesce(self, db, identity_value, generation, operation_id):
         from . import application_lifecycle
-        row, disposition = self._lifecycle_operation_row(db, identity_value, generation, operation_id)
+        row, disposition = self._lifecycle_operation_row(
+            db, identity_value, generation, operation_id, "quiesce")
         if self._lifecycle_protected(row["project"], row["repository"]):
             raise ServiceError(409, "protected_application")
-        if disposition in {"terminal", "restored"}:
+        if disposition in {"terminal", "replay"}:
             return self._lifecycle_response(db, row, code="already_applied")
         if row["state"] == "active":
             source_states = {
@@ -708,10 +726,9 @@ class Store:
 
     def lifecycle_drain(self, db, identity_value, generation, operation_id):
         from . import application_lifecycle
-        row, disposition = self._lifecycle_operation_row(db, identity_value, generation, operation_id)
-        if disposition == "terminal":
-            return self._lifecycle_response(db, row, code="already_applied")
-        if disposition == "restored":
+        row, disposition = self._lifecycle_operation_row(
+            db, identity_value, generation, operation_id, "drain")
+        if disposition in {"terminal", "replay"}:
             return self._lifecycle_response(db, row, code="already_applied")
         if row["state"] not in {"quiescing", "draining", "drained"}:
             raise ServiceError(409, "not_quiesced")
@@ -728,7 +745,8 @@ class Store:
 
     def lifecycle_unregister(self, db, identity_value, generation, operation_id):
         from . import application_lifecycle
-        row, disposition = self._lifecycle_operation_row(db, identity_value, generation, operation_id)
+        row, disposition = self._lifecycle_operation_row(
+            db, identity_value, generation, operation_id, "unregister")
         if self._lifecycle_protected(row["project"], row["repository"]):
             raise ServiceError(409, "protected_application")
         if disposition == "terminal":
@@ -769,10 +787,11 @@ class Store:
 
     def lifecycle_restore(self, db, identity_value, generation, operation_id):
         from . import application_lifecycle
-        row, disposition = self._lifecycle_operation_row(db, identity_value, generation, operation_id)
+        row, disposition = self._lifecycle_operation_row(
+            db, identity_value, generation, operation_id, "restore")
         if disposition == "terminal":
             raise ServiceError(409, "terminal_generation")
-        if disposition == "restored":
+        if disposition == "replay":
             return self._lifecycle_response(db, row, code="already_applied")
         if row["state"] not in {"quiescing", "draining", "drained"}:
             raise ServiceError(409, "operation_mismatch")
@@ -1236,6 +1255,9 @@ class Store:
 
     def link_source(self, db, project, source, external_id, task):
         project, source, external_id, task = map(identifier, (project, source, external_id, task))
+        if self._table(db, "application_lifecycle") and db.execute(
+                "SELECT 1 FROM application_lifecycle WHERE project=? LIMIT 1", (project,)).fetchone():
+            raise ServiceError(409, "generation_bound_lifecycle_required")
         try:
             db.execute("INSERT OR IGNORE INTO source_tasks VALUES (?, ?, ?, ?)",
                        (project, source, external_id, task))

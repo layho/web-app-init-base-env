@@ -28,6 +28,10 @@ CREATE TABLE IF NOT EXISTS application_lifecycle_source_operations (
     operation_id TEXT PRIMARY KEY, app_id TEXT NOT NULL, environment TEXT NOT NULL,
     registration_generation INTEGER NOT NULL, payload_hash TEXT NOT NULL, response TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS application_lifecycle_operations (
+    operation_id TEXT PRIMARY KEY, app_id TEXT NOT NULL, environment TEXT NOT NULL,
+    registration_generation INTEGER NOT NULL, action TEXT NOT NULL
+);
 """
 
 ENVIRONMENTS = {"main", "preview"}
@@ -59,7 +63,7 @@ def canonical_api_base(value):
         raise ServiceError(400, "identity_mismatch") from None
 
 
-def identity_document(value, *, provider, api_base):
+def identity_document(value, *, provider=None, api_base=None):
     if not isinstance(value, dict) or set(value) != {
             "app_id", "provider", "forge_instance", "repository", "environment"}:
         raise ServiceError(400, "identity_mismatch")
@@ -73,9 +77,9 @@ def identity_document(value, *, provider, api_base):
         raise ServiceError(400, "identity_mismatch")
     repo = repo.lower()
     instance = canonical_api_base(value.get("forge_instance"))
-    configured_provider = str(provider or "github").strip().lower()
-    configured_instance = canonical_api_base(api_base or "https://api.github.com")
-    if actual_provider != configured_provider or instance != configured_instance:
+    if provider is not None and actual_provider != str(provider).strip().lower():
+        raise ServiceError(409, "identity_mismatch")
+    if api_base is not None and instance != canonical_api_base(api_base):
         raise ServiceError(409, "identity_mismatch")
     expected = hashlib.sha256(
         f"app-init-lifecycle-v1\n{actual_provider}\n{instance}\n{repo}".encode("utf-8")
@@ -95,6 +99,14 @@ def valid_uuid(value):
     except (ValueError, AttributeError):
         raise ServiceError(400, "invalid_payload") from None
     return value
+
+
+def require_legacy_mutation_allowed(db, project, environment):
+    """Fail closed when a generation-bound registration must use lifecycle APIs."""
+    if db.execute(
+            "SELECT 1 FROM application_lifecycle WHERE project=? AND environment=? LIMIT 1",
+            (project, environment)).fetchone():
+        raise ServiceError(409, "generation_bound_lifecycle_required")
 
 
 def now():
