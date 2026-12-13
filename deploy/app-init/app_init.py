@@ -11,6 +11,7 @@ from pathlib import Path
 import plistlib
 import pwd
 import re
+import secrets
 import shlex
 import shutil
 import socket
@@ -19,8 +20,9 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
+import uuid
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
@@ -117,6 +119,48 @@ def _forge_provider():
 
 def _forge_api_base():
     return os.getenv("APP_FORGE_BASE_URL", "https://api.github.com").strip().rstrip("/")
+
+
+def _canonical_forge_instance(value):
+    """Normalize the API base exactly as the public lifecycle services do."""
+    if not isinstance(value, str) or not value or "%" in value or "?" in value or "#" in value:
+        raise RuntimeError("Forge API base is invalid for lifecycle registration")
+    try:
+        parsed = urlsplit(value)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname.encode("idna").decode("ascii").lower() if parsed.hostname else ""
+        port = parsed.port
+    except (ValueError, UnicodeError, AttributeError):
+        raise RuntimeError("Forge API base is invalid for lifecycle registration") from None
+    if (scheme not in {"http", "https"} or not host or parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment or not parsed.netloc):
+        raise RuntimeError("Forge API base is invalid for lifecycle registration")
+    if port is not None and not 1 <= port <= 65535:
+        raise RuntimeError("Forge API base port is invalid for lifecycle registration")
+    path_parts = [part for part in parsed.path.split("/") if part]
+    if any(part in {".", ".."} for part in path_parts):
+        raise RuntimeError("Forge API base path is invalid for lifecycle registration")
+    path = "/" + "/".join(path_parts) if path_parts else ""
+    if port == (80 if scheme == "http" else 443):
+        port = None
+    rendered_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    netloc = rendered_host + (f":{port}" if port is not None else "")
+    return urlunsplit((scheme, netloc, path, "", ""))
+
+
+def _lifecycle_identity(repository, environment, *, provider=None, forge_instance=None):
+    provider = provider or _forge_provider()
+    if provider not in {"github", "gitea"} or environment not in {"main", "preview"}:
+        raise RuntimeError("Forge lifecycle identity is invalid")
+    if not re.fullmatch(REPO_PATTERN, str(repository)):
+        raise RuntimeError("Forge lifecycle repository is invalid")
+    canonical = _canonical_forge_instance(forge_instance or _forge_api_base())
+    lowered_repo = repository.lower()
+    app_id = hashlib.sha256(
+        f"app-init-lifecycle-v1\n{provider}\n{canonical}\n{lowered_repo}".encode("utf-8")
+    ).hexdigest()
+    return {"app_id": app_id, "provider": provider, "forge_instance": canonical,
+            "repository": lowered_repo, "environment": environment}
 
 
 GITEA_TOKEN_FILES = (
@@ -1494,27 +1538,35 @@ def enroll_foundation_scheduler(root, meta):
     try:
         if source.stat().st_uid != os.getuid() or source.stat().st_mode & 0o077:
             raise RuntimeError("Unsafe scheduler runtime")
-        # The installed scheduler may predate --if-absent. Inspect its existing
-        # registrations before writing so old manually chosen modes survive.
-        listing = subprocess.run([sys.executable, str(source), "list"],
-                                 check=True, timeout=30, cwd=root, capture_output=True, text=True)
-        state = json.loads(listing.stdout)
-        apps = state.get("apps")
-        if not isinstance(apps, dict):
-            raise RuntimeError("Invalid scheduler registry")
-        if meta["repository"] not in apps:
-            granted = subprocess.run(
-                [sys.executable, str(source), "register", "--repo", meta["repository"],
-                 "--mode", "create", "--authorize-merge"],
-                check=False, timeout=30, cwd=root, capture_output=True, text=True)
-            unrecognized = granted.returncode == 2 and "unrecognized arguments" in (granted.stderr or "")
-            if unrecognized:
-                subprocess.run([sys.executable, str(source), "register", "--repo", meta["repository"], "--mode", "create"],
-                               check=True, timeout=30, cwd=root)
-            elif granted.returncode != 0:
-                raise RuntimeError("Scheduler registration failed")
+        import application_resources
+        identity = _lifecycle_identity(meta["repository"], "main")
+        journal = application_resources.lifecycle_registration(root, "scheduler/main", identity)
+        application_resources.record_lifecycle(root, "scheduler/main", state="registering")
+        command = [sys.executable, str(source), "lifecycle", "register",
+                   "--app-id", identity["app_id"], "--provider", identity["provider"],
+                   "--forge-instance", identity["forge_instance"], "--repo", identity["repository"],
+                   "--environment", "main", "--registration-request-id", journal["registration_request_id"],
+                   "--mode", "create"]
+        registered = subprocess.run(command, check=False, timeout=30, cwd=root,
+                                    capture_output=True, text=True)
+        if registered.returncode != 0:
+            raise RuntimeError("Scheduler lifecycle registration failed")
+        response = json.loads(registered.stdout)
+        if (not isinstance(response, dict) or response.get("schema") != 1
+                or response.get("identity") != identity
+                or response.get("registration_request_id") != journal["registration_request_id"]
+                or type(response.get("registration_generation")) is not int
+                or response["registration_generation"] < 1
+                or response.get("state") != "active"
+                or response.get("authorization", {}).get("auto_merge") != "active"):
+            raise RuntimeError("Scheduler lifecycle registration response identity/state mismatch")
+        application_resources.record_lifecycle(root, "scheduler/main", state="active",
+                                                registration_generation=response["registration_generation"])
     except (OSError, RuntimeError, subprocess.SubprocessError):
-        print("基座调度登记未完成；可使用本机调度器补登记。", flush=True)
+        print("基座调度登记未完成；保留初始化检查点后使用同一请求标识重试。", flush=True)
+        return False
+    except (ValueError, TypeError, KeyError):
+        print("基座调度登记响应无效；保留初始化检查点后重试。", flush=True)
         return False
     print("已登记基座自动升级检查（仅创建草稿 PR）。", flush=True)
     record_app_resource(root, meta, "scheduler_registration", {"repository": meta["repository"]})
@@ -1538,7 +1590,7 @@ def _ensure_env_values(path, values):
 
 
 def enroll_agent_service(root, meta):
-    """Issue an app credential and enroll this app in the local Agent Service."""
+    """Register one Preview generation in the shared Agent Service lifecycle API."""
     sys.path.insert(0, str(SOURCE))
     try:
         from deploy.agent_service.client import RequestError, request
@@ -1552,50 +1604,92 @@ def enroll_agent_service(root, meta):
         print("公共 Agent Service 未接入（unavailable）；应用仍可手动运行。", flush=True)
         return "unavailable"
     repository = meta["repository"]
-    environment = meta.get("environment", "preview")
+    environment = "preview"
     project = _agent_project(repository)
     token_file = root / ".git" / "agent-service-token"
-    status = None
-    token = None
     try:
-        if token_file.is_file() and not token_file.is_symlink() and not token_file.stat().st_mode & 0o077:
+        import application_resources
+        identity = _lifecycle_identity(repository, environment)
+        manifest_root = _resource_manifest_root(root, meta)
+        journal = application_resources.lifecycle_registration(manifest_root, "agent/preview", identity)
+        # Persist the in-flight state before the remote registration call. If
+        # the service commits and the reply is lost, uninstall must recover by
+        # the same request UUID instead of treating this as an untouched plan.
+        journal = application_resources.record_lifecycle(
+            manifest_root, "agent/preview", state="registering")
+        controller_path = Path("/private/var/db/base-agent/config/controller-token")
+        read = run_sudo(["cat", str(controller_path)], capture=True, noninteractive=True)
+        if read.returncode != 0 or not read.stdout.strip():
+            print("公共 Agent Service 登记未完成（controller credential unavailable）；保留检查点。", flush=True)
+            return "not_configured"
+        controller = read.stdout.strip()
+        registration = request(socket_path, "/v1/application/lifecycle/register", token=controller,
+                               data={"identity": identity, "project": project,
+                                     "registration_request_id": journal["registration_request_id"]})
+        generation = _validate_lifecycle_response(registration, identity,
+                                                  registration_request_id=journal["registration_request_id"],
+                                                  expected_states={"active"})
+        application_resources.record_lifecycle(manifest_root, "agent/preview", state="active",
+                                                registration_generation=generation)
+
+        # The request ID and credential are durable before the remote mutation.
+        prior = application_resources.load_manifest(manifest_root).get("lifecycle", {}).get("agent/preview", {})
+        operation_ids = prior.get("operation_ids", {})
+        if "credential" not in operation_ids:
+            token = secrets.token_urlsafe(32)
+            token_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if token_file.parent.is_symlink() or not token_file.parent.is_dir():
+                raise RuntimeError("Agent credential directory is unsafe")
+            fd, staged = __import__("tempfile").mkstemp(prefix="agent-service-token.", dir=token_file.parent)
             try:
-                candidate = token_file.read_text(encoding="ascii").strip()
-            except PermissionError:
-                # A credential created by a previous operator as root must be
-                # handed to the application user before the app can read it.
-                run_sudo(["chown", f"{os.getuid()}:{os.getgid()}", str(token_file)],
-                         noninteractive=True)
-                candidate = token_file.read_text(encoding="ascii").strip()
-            if re.fullmatch(r"[A-Za-z0-9_-]{20,300}", candidate):
-                token = candidate
-        if token:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="ascii") as stream:
+                    stream.write(token + "\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(staged, token_file)
+            finally:
+                try:
+                    os.unlink(staged)
+                except FileNotFoundError:
+                    pass
+            journal = application_resources.record_lifecycle(
+                manifest_root, "agent/preview", operation="credential")
+            credential_request_id = journal["operation_ids"]["credential"]
+        else:
+            credential_request_id = operation_ids["credential"]
             try:
-                request(socket_path, "/v1/enroll", token=token,
-                        data={"repository": repository, "environment": environment})
-                status = "registered"
-            except RequestError:
-                token = None
-        if token is None:
-            controller_path = Path("/private/var/db/base-agent/config/controller-token")
-            read = run_sudo(["cat", str(controller_path)], capture=True, noninteractive=True)
-            if read.returncode != 0 or not read.stdout.strip():
-                print("公共 Agent Service 登记未完成（controller credential unavailable）；应用仍可手动运行。", flush=True)
-                return "not_configured"
-            controller = read.stdout.strip()
-            request(socket_path, "/v1/register", token=controller, data={
-                "project": project, "environment": environment, "repository": repository})
-            credential = request(socket_path, "/v1/credential", token=controller, data={
-                "project": project, "environment": environment, "enabled": True})
-            token = credential.get("token") if isinstance(credential, dict) else None
-            if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{20,300}", token):
-                raise RuntimeError("Agent Service 未返回有效应用凭据")
-            token_file.parent.mkdir(parents=True, exist_ok=True)
-            token_file.write_text(token + "\n", encoding="ascii")
-            token_file.chmod(0o600)
-            request(socket_path, "/v1/enroll", token=token,
-                    data={"repository": repository, "environment": environment})
-            status = "registered"
+                info = token_file.lstat()
+            except OSError:
+                raise RuntimeError("Agent credential is missing for a pending lifecycle request") from None
+            if not stat.S_ISREG(info.st_mode) or token_file.is_symlink() or info.st_mode & 0o077:
+                raise RuntimeError("Agent credential type or permissions are unsafe")
+            if info.st_uid != os.getuid():
+                if info.st_uid != 0:
+                    raise RuntimeError("Agent credential belongs to an unexpected account")
+                moved = run_sudo(["chown", f"{os.getuid()}:{os.getgid()}", str(token_file)],
+                                 noninteractive=True)
+                if moved.returncode != 0:
+                    raise RuntimeError("Agent credential ownership could not be safely recovered")
+                info = token_file.lstat()
+                if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+                    raise RuntimeError("Agent credential ownership recovery did not verify")
+            if not token_file.is_file():
+                raise RuntimeError("Agent credential is missing for a pending lifecycle request")
+            token = token_file.read_text(encoding="ascii").strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]{20,300}", token):
+                raise RuntimeError("Agent credential format is invalid")
+        credential = request(socket_path, "/v1/application/lifecycle/credential", token=controller,
+                             data={"identity": identity, "registration_generation": generation,
+                                   "project": project, "credential_request_id": credential_request_id,
+                                   "token": token})
+        _validate_lifecycle_response(credential, identity, generation=generation,
+                                     expected_states=None, request_id_field="credential_request_id",
+                                     request_id=credential_request_id)
+        enrolled = request(socket_path, "/v1/enroll", token=token,
+                           data={"repository": repository, "environment": environment})
+        _validate_lifecycle_response(enrolled, identity, generation=generation,
+                                     expected_states=None)
         _ensure_env_values(root / ".env", {
             "BASE_AGENT_SOCKET": str(socket_path),
             "BASE_AGENT_APP_TOKEN_FILE": str(token_file),
@@ -1605,12 +1699,31 @@ def enroll_agent_service(root, meta):
         record_app_resource(root, meta, "agent_application", {
             "project": project, "environment": environment, "repository": repository})
         record_app_resource(root, meta, "credential", {
-            "path": str(token_file), "purpose": "agent-service"})
+            "path": str(token_file.resolve()), "purpose": "agent-service"})
         print(f"已登记公共 Agent Service：{project}/{environment}（可在基座页面授权实例）。", flush=True)
-        return status or "registered"
-    except (OSError, RuntimeError, UnicodeError) as error:
+        return "registered"
+    except (OSError, RuntimeError, UnicodeError, RequestError, ValueError, TypeError) as error:
         print(f"公共 Agent Service 登记未完成（{type(error).__name__}）；应用仍可手动运行。", flush=True)
         return "not_configured"
+
+
+def _validate_lifecycle_response(response, identity, *, generation=None,
+                                 registration_request_id=None, expected_states=None,
+                                 request_id_field=None, request_id=None):
+    if (not isinstance(response, dict)
+            or (expected_states is not None and response.get("schema") != 1)
+            or ("schema" in response and response.get("schema") != 1)
+            or response.get("identity") != identity
+            or (expected_states is not None and response.get("state") not in expected_states)
+            or type(response.get("registration_generation")) is not int
+            or response["registration_generation"] < 1
+            or (generation is not None and response["registration_generation"] != generation)
+            or (registration_request_id is not None
+                and response.get("registration_request_id") != registration_request_id)
+            or (request_id_field is not None and response.get(request_id_field) != request_id)
+            or ("code" in response and response.get("code") not in {"ok", "already_applied"})):
+        raise RuntimeError("public lifecycle response identity or generation mismatch")
+    return response["registration_generation"]
 
 
 def register_app_source(repository, project, token, *, root=None, meta=None):
@@ -1644,11 +1757,25 @@ def register_app_source(repository, project, token, *, root=None, meta=None):
         return False
     try:
         from deploy.agent_service.client import request
-        request(Path("/private/var/db/base-agent/socket/service.sock"), "/v1/source",
-                token=read.stdout.strip(), data={
-                    "project": project, "source": "preview-demand", "kind": "gitea",
-                    "location": repository, "scope": "preview-demand",
-                    "environment": "preview"})
+        import application_resources
+        manifest_root = _resource_manifest_root(root, meta)
+        journal = application_resources.load_manifest(manifest_root)
+        identity = _lifecycle_identity(repository, "preview")
+        lifecycle = journal.get("lifecycle", {}).get("agent/preview", {})
+        generation = lifecycle.get("registration_generation")
+        if type(generation) is not int or lifecycle.get("identity") != identity:
+            raise RuntimeError("Agent lifecycle registration missing or identity mismatch")
+        source_journal = application_resources.record_lifecycle(
+            manifest_root, "agent/preview", operation="source")
+        source_response = request(Path("/private/var/db/base-agent/socket/service.sock"),
+                "/v1/application/lifecycle/source", token=read.stdout.strip(), data={
+                    "identity": identity, "registration_generation": generation,
+                    "operation_id": source_journal["operation_ids"]["source"],
+                    "source": "preview-demand", "kind": "gitea",
+                    "location": repository, "scope": "preview-demand"})
+        _validate_lifecycle_response(source_response, identity, generation=generation,
+                                     expected_states=None, request_id_field="operation_id",
+                                     request_id=source_journal["operation_ids"]["source"])
         if root is not None and meta is not None:
             record_app_resource(root, meta, "agent_source", {
                 "project": project, "environment": "preview",
@@ -1877,65 +2004,17 @@ def _verify_agent_application_identity(request, socket_path, manifest, identity,
 
 
 def _uninstall_agent(resource, manifest):
-    identity = resource["identity"]
-    socket_path = Path("/private/var/db/base-agent/socket/service.sock")
-    try:
-        socket_info = socket_path.lstat()
-    except FileNotFoundError:
-        raise RuntimeError("公共 Agent Service 不可达；无法确认应用登记已注销，卸载可在服务恢复后重试") from None
-    if not stat.S_ISSOCK(socket_info.st_mode):
-        raise RuntimeError("Agent Service socket 类型异常；拒绝将注销标记为成功")
-    preview_root = Path(manifest["root"]).with_name(Path(manifest["root"]).name + "-preview")
-    application_token_path = preview_root / ".git" / "agent-service-token"
-    try:
-        token_info = application_token_path.lstat()
-    except FileNotFoundError:
-        raise RuntimeError("缺少该应用的 Agent 身份凭据；拒绝按 project 名称注销") from None
-    try:
-        agent_uid = pwd.getpwnam("_basepreview").pw_uid
-    except KeyError:
-        raise RuntimeError("无法确认 Agent Service 账户身份；拒绝注销") from None
-    if (not stat.S_ISREG(token_info.st_mode) or application_token_path.is_symlink()
-            or token_info.st_mode & 0o077
-            or token_info.st_uid not in {os.getuid(), agent_uid}):
-        raise RuntimeError("应用 Agent 身份凭据不安全；拒绝注销")
-    try:
-        application_token = application_token_path.read_text(encoding="ascii").strip()
-    except PermissionError:
-        token_read = run_sudo(["cat", str(application_token_path)], capture=True, timeout=15)
-        if token_read.returncode != 0:
-            raise RuntimeError("无法核验应用 Agent 身份；没有执行注销") from None
-        application_token = token_read.stdout.strip()
-    if not re.fullmatch(r"[A-Za-z0-9_-]{20,300}", application_token):
-        raise RuntimeError("应用 Agent 身份凭据格式异常；拒绝注销")
-    controller_path = Path("/private/var/db/base-agent/config/controller-token")
-    read = run_sudo(["cat", str(controller_path)], capture=True, timeout=15)
-    if read.returncode != 0 or not read.stdout.strip():
-        raise RuntimeError("无法取得 Agent Service 一次性控制授权；没有执行注销")
-    sys.path.insert(0, str(SOURCE))
-    try:
-        from deploy.agent_service.client import RequestError, request
-        try:
-            _verify_agent_application_identity(request, socket_path, manifest, identity, application_token)
-        except RequestError as error:
-            raise RuntimeError(f"无法验证 Agent 应用身份（HTTP {error.status}）；没有执行注销") from None
-        try:
-            if resource["kind"] == "agent_source":
-                request(socket_path, "/v1/source/control", token=read.stdout.strip(), data={
-                    "project": identity["project"], "source": identity["source"],
-                    "environment": identity["environment"], "action": "remove"})
-            else:
-                request(socket_path, "/v1/application/control", token=read.stdout.strip(), data={
-                    "project": identity["project"], "environment": identity["environment"],
-                    "action": "remove"})
-        except RequestError as error:
-            if error.status == 404:
-                return "removed"
-            if error.status == 409:
-                raise RuntimeError("Agent Service 拒绝注销：仍有运行中任务或该项目受保护") from None
-            raise RuntimeError(f"Agent Service 注销失败（HTTP {error.status}）") from None
-    finally:
-        sys.path.pop(0)
+    import application_resources
+    current = application_resources.load_manifest(manifest["root"],
+                                                 expected_repository=manifest["repository"])
+    if resource.get("state") == "planned":
+        return "removed"
+    entry = current.get("lifecycle", {}).get("agent/preview")
+    if not isinstance(entry, dict) or entry.get("state") != "removed":
+        raise RuntimeError("公共 Agent 生命周期注销尚未确认；未标记资源已移除")
+    if (entry.get("identity", {}).get("repository") != manifest["repository"].lower()
+            or entry.get("identity", {}).get("environment") != "preview"):
+        raise RuntimeError("公共 Agent 注销身份与资源清单不匹配")
     return "removed"
 
 
@@ -2086,8 +2165,10 @@ def uninstall_application(repo, *, apply=False, purge_data=False, confirmation=N
                 current_plan, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
             if current_digest != expected_plan_sha256:
                 raise RuntimeError("应用资源在执行前发生变化；没有执行卸载，请重新审阅 dry-run")
-            _preflight_scheduler_uninstall(current)
-            result = application_resources.execute_uninstall(root, current_plan, handlers)
+            _preflight_lifecycle_uninstall(current)
+            result = application_resources.execute_uninstall(
+                root, current_plan, handlers,
+                lifecycle_gate=lambda current_manifest, _plan: _uninstall_lifecycle_gate(current_manifest))
     finally:
         sys.path.pop(0)
     return {"repository": repo, "state": result["state"], "mode": plan["mode"]}
@@ -2104,82 +2185,250 @@ def _release_app_port(resource):
 
 
 def _unregister_scheduler(resource, manifest):
-    source = Path.home() / ".local/share/macmini-foundation-upgrades/runtime/upgrade_scheduler.py"
-    if source.is_symlink():
-        raise RuntimeError("公共升级调度运行时是符号链接；无法核验注销状态")
-    if not source.is_file():
-        raise RuntimeError("公共升级调度运行时不可用；无法核验注销状态")
-    info = source.stat()
-    if info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise RuntimeError("公共升级调度运行时所有权或权限不安全；无法核验注销状态")
-    listing = subprocess.run([sys.executable, str(source), "list"], cwd=Path(manifest["root"]),
-                             check=True, timeout=30, capture_output=True, text=True)
-    try:
-        registered = json.loads(listing.stdout).get("apps", {})
-    except (ValueError, AttributeError):
-        raise RuntimeError("无法核验公共升级调度登记，未修改共享调度器") from None
-    if manifest["repository"] not in registered:
+    import application_resources
+    current = application_resources.load_manifest(manifest["root"],
+                                                  expected_repository=manifest["repository"])
+    if resource.get("state") == "planned":
         return "removed"
-    help_result = subprocess.run([sys.executable, str(source), "--help"], cwd=manifest["root"],
-                                 check=True, timeout=30, capture_output=True, text=True)
-    if "unregister" not in (help_result.stdout + help_result.stderr):
-        raise RuntimeError("公共升级调度器尚无安全注销接口；登记保持不变")
-    subprocess.run([sys.executable, str(source), "unregister", "--repo", manifest["repository"]],
-                   cwd=manifest["root"], check=True, timeout=30, capture_output=True, text=True)
-    verified = subprocess.run([sys.executable, str(source), "list"], cwd=manifest["root"],
-                              check=True, timeout=30, capture_output=True, text=True)
-    if manifest["repository"] in json.loads(verified.stdout).get("apps", {}):
-        raise RuntimeError("公共升级调度器未确认移除应用登记")
+    entry = current.get("lifecycle", {}).get("scheduler/main")
+    if not isinstance(entry, dict) or entry.get("state") != "removed":
+        raise RuntimeError("公共调度生命周期注销尚未确认；未标记资源已移除")
+    if entry.get("identity", {}).get("repository") != manifest["repository"].lower():
+        raise RuntimeError("公共调度注销身份与应用仓库不匹配")
     return "removed"
 
 
-def _preflight_scheduler_uninstall(manifest):
-    # Current foundation runtime persists app auto-merge grants separately and
-    # deliberately has no revoke operation. Never remove the scheduler row and
-    # leave that security grant active; fail before touching any app resource.
-    auth_path = Path.home() / ".local/share/macmini-foundation-upgrades/auto-merge-authorization.json"
-    if auth_path.exists() or auth_path.is_symlink():
+def _preflight_lifecycle_uninstall(manifest):
+    """Check public API availability and exact local identity without reading shared state."""
+    resources = manifest.get("resources", [])
+    scheduler_entry = manifest.get("lifecycle", {}).get("scheduler/main", {})
+    agent_entry = manifest.get("lifecycle", {}).get("agent/preview", {})
+    scheduler_present = (any(row.get("kind") == "scheduler_registration" and row.get("state") == "present"
+                             for row in resources)
+                         or scheduler_entry.get("state") not in {None, "planned", "removed"})
+    agent_present = (any(row.get("kind") in {"agent_application", "agent_source"}
+                         and row.get("state") == "present" for row in resources)
+                     or agent_entry.get("state") not in {None, "planned", "removed"})
+    if scheduler_present:
+        entry = manifest.get("lifecycle", {}).get("scheduler/main")
+        if not isinstance(entry, dict) or entry.get("identity", {}).get("repository") != manifest["repository"].lower():
+            raise RuntimeError("缺少与资源清单匹配的公共调度生命周期身份；未执行卸载")
+        source = Path.home() / ".local/share/macmini-foundation-upgrades/runtime/upgrade_scheduler.py"
+        if source.is_symlink() or not source.is_file():
+            raise RuntimeError("公共升级调度生命周期 API 不可用；未执行卸载")
+        info = source.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise RuntimeError("公共升级调度运行时所有权或权限不安全；未执行卸载")
+    if agent_present:
+        entry = manifest.get("lifecycle", {}).get("agent/preview")
+        if not isinstance(entry, dict) or entry.get("identity", {}).get("repository") != manifest["repository"].lower():
+            raise RuntimeError("缺少与资源清单匹配的 Agent 生命周期身份；未执行卸载")
+        socket_path = Path("/private/var/db/base-agent/socket/service.sock")
         try:
-            fd = os.open(auth_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "r", encoding="utf-8") as handle:
-                info = os.fstat(handle.fileno())
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                        or info.st_mode & 0o077 or info.st_size > 65536):
-                    raise RuntimeError("基座自动合并授权文件不安全；卸载未执行")
-                authorization = json.load(handle)
-        except (OSError, ValueError, UnicodeError):
-            raise RuntimeError("无法核验基座自动合并授权；卸载未执行") from None
-        grants = authorization.get("forges") if isinstance(authorization, dict) else None
-        if not isinstance(grants, dict) or any(not isinstance(grants.get(provider, []), list)
-                                                for provider in ("github", "gitea")):
-            raise RuntimeError("基座自动合并授权登记格式异常；卸载未执行")
-        if any(manifest["repository"] in grants.get(provider, []) for provider in ("github", "gitea")):
-            raise RuntimeError("该应用仍有不可撤销的基座自动合并授权；共享调度核心未提供安全注销接口，任何卸载步骤均未执行")
-    scheduler_rows = [row for row in manifest["resources"]
-                      if row.get("kind") == "scheduler_registration"
-                      and row.get("state") != "removed"]
-    if not scheduler_rows:
-        return
+            info = socket_path.lstat()
+        except OSError:
+            raise RuntimeError("公共 Agent Service 生命周期 API 不可用；未执行卸载") from None
+        if not stat.S_ISSOCK(info.st_mode):
+            raise RuntimeError("公共 Agent Service socket 类型异常；未执行卸载")
+    return True
+
+
+def _recover_lifecycle_generation(manifest, service):
+    """Resolve a lost register reply using its original durable request UUID."""
+    import application_resources
+    entry = manifest.get("lifecycle", {}).get(service)
+    if not isinstance(entry, dict):
+        return None
+    if type(entry.get("registration_generation")) is int:
+        return entry["registration_generation"]
+    identity = entry["identity"]
+    request_id = entry["registration_request_id"]
+    if service == "scheduler/main":
+        source = Path.home() / ".local/share/macmini-foundation-upgrades/runtime/upgrade_scheduler.py"
+        command = [sys.executable, str(source), "lifecycle", "status",
+                   "--app-id", identity["app_id"], "--provider", identity["provider"],
+                   "--forge-instance", identity["forge_instance"], "--repo", identity["repository"],
+                   "--environment", "main", "--registration-request-id", request_id]
+        try:
+            result = subprocess.run(command, cwd=manifest["root"], check=False, timeout=30,
+                                    capture_output=True, text=True)
+            response = json.loads(result.stdout) if result.stdout.strip() else {}
+            if isinstance(response, dict) and response.get("code") == "not_found" and result.returncode == 3:
+                application_resources.record_lifecycle(manifest["root"], service, state="removed")
+                return None
+            if result.returncode != 0 or not isinstance(response, dict):
+                raise RuntimeError("scheduler registration status is indeterminate")
+            if response.get("state") in {"registering", "register_failed"}:
+                register = [sys.executable, str(source), "lifecycle", "register",
+                            "--app-id", identity["app_id"], "--provider", identity["provider"],
+                            "--forge-instance", identity["forge_instance"], "--repo", identity["repository"],
+                            "--environment", "main", "--registration-request-id", request_id,
+                            "--mode", "create"]
+                retry = subprocess.run(register, cwd=manifest["root"], check=False, timeout=30,
+                                       capture_output=True, text=True)
+                if retry.returncode != 0 or not retry.stdout.strip():
+                    raise RuntimeError("scheduler registration could not be recovered")
+                response = json.loads(retry.stdout)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise RuntimeError("无法通过公共调度接口恢复注册代次；没有继续卸载") from None
+    else:
+        from deploy.agent_service.client import RequestError, request
+        controller_path = Path("/private/var/db/base-agent/config/controller-token")
+        read = run_sudo(["cat", str(controller_path)], capture=True, timeout=15)
+        if read.returncode != 0 or not re.fullmatch(r"[A-Za-z0-9_-]{43}\s*", read.stdout or ""):
+            raise RuntimeError("无法取得 Agent Service 控制凭据；没有继续卸载")
+        try:
+            response = request(Path("/private/var/db/base-agent/socket/service.sock"),
+                               "/v1/application/lifecycle/status", token=read.stdout.strip(),
+                               data={"identity": identity, "registration_request_id": request_id})
+        except RequestError as error:
+            if error.status == 404:
+                application_resources.record_lifecycle(manifest["root"], service, state="removed")
+                return None
+            raise RuntimeError("无法通过 Agent Service 接口恢复注册代次；没有继续卸载") from None
+    _validate_lifecycle_response(response, identity, registration_request_id=request_id,
+                                 expected_states={"registering", "register_failed", "active", "quiescing",
+                                                  "draining", "drained", "unregistering", "removed"})
+    application_resources.record_lifecycle(
+        manifest["root"], service, registration_generation=response["registration_generation"],
+        state=response["state"] if response["state"] in {"quiescing", "draining", "drained", "removed"}
+        else "active")
+    return response["registration_generation"]
+
+
+def _scheduler_lifecycle_request(manifest, action):
+    import application_resources
+    identity_entry = manifest.get("lifecycle", {}).get("scheduler/main")
+    if not isinstance(identity_entry, dict):
+        raise RuntimeError("公共调度生命周期身份缺失")
+    identity = identity_entry["identity"]
+    generation = identity_entry.get("registration_generation")
+    if type(generation) is not int:
+        raise RuntimeError("公共调度生命周期代次缺失")
     source = Path.home() / ".local/share/macmini-foundation-upgrades/runtime/upgrade_scheduler.py"
-    if source.is_symlink():
-        raise RuntimeError("公共升级调度运行时是符号链接；没有执行卸载")
-    if not source.is_file():
-        raise RuntimeError("公共升级调度运行时不可用；没有执行卸载")
-    info = source.stat()
-    if info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise RuntimeError("公共升级调度运行时所有权或权限不安全；没有执行卸载")
-    listing = subprocess.run([sys.executable, str(source), "list"], cwd=manifest["root"],
-                             check=True, timeout=30, capture_output=True, text=True)
-    state = json.loads(listing.stdout)
-    apps = state.get("apps") if isinstance(state, dict) else None
-    if not isinstance(apps, dict):
-        raise RuntimeError("公共升级调度 registry 格式异常；没有执行卸载")
-    if manifest["repository"] not in apps:
-        return
-    help_result = subprocess.run([sys.executable, str(source), "--help"], cwd=manifest["root"],
-                                 check=True, timeout=30, capture_output=True, text=True)
-    if "unregister" not in (help_result.stdout + help_result.stderr):
-        raise RuntimeError("公共升级调度器尚无安全注销接口；已在任何停服或删除动作前中止")
+    phase_state = {"quiesce": "quiescing", "drain": "draining", "unregister": "unregistering"}[action]
+    journal = application_resources.record_lifecycle(
+        manifest["root"], "scheduler/main", state=phase_state, operation=action)
+    command = [sys.executable, str(source), "lifecycle", action,
+               "--app-id", identity["app_id"], "--provider", identity["provider"],
+               "--forge-instance", identity["forge_instance"], "--repo", identity["repository"],
+               "--environment", "main", "--registration-generation", str(generation),
+               "--operation-id", journal["operation_ids"][action]]
+    try:
+        result = subprocess.run(command, cwd=manifest["root"], check=False, timeout=60,
+                                capture_output=True, text=True)
+        response = json.loads(result.stdout) if result.stdout.strip() else {}
+        if result.returncode != 0 or not isinstance(response, dict):
+            raise RuntimeError("公共调度生命周期 API 调用失败")
+        _validate_lifecycle_response(response, identity, generation=generation,
+                                     expected_states={"quiescing", "draining", "drained", "removed"})
+        if action == "quiesce" and response.get("state") not in {"quiescing", "draining", "drained"}:
+            raise RuntimeError("公共调度服务没有确认调度隔离")
+        if action == "drain":
+            counts = response.get("scheduler", {})
+            if (response.get("state") != "drained" or counts.get("actions_in_flight") != 0
+                    or counts.get("pending_upgrade_candidates") != 0):
+                raise RuntimeError("公共调度仍有在途升级动作；已隔离，卸载可安全重试")
+        if action == "unregister":
+            if (response.get("state") != "removed"
+                    or response.get("authorization", {}).get("auto_merge") != "revoked"):
+                raise RuntimeError("公共调度注销或精确自动合并授权撤销未确认")
+        application_resources.record_lifecycle(
+            manifest["root"], "scheduler/main", state=response["state"])
+        return response
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"公共调度生命周期请求无法确认（{type(error).__name__}）") from None
+
+
+def _agent_lifecycle_request(manifest, action, controller):
+    import application_resources
+    from deploy.agent_service.client import request
+    entry = manifest.get("lifecycle", {}).get("agent/preview")
+    if not isinstance(entry, dict):
+        raise RuntimeError("公共 Agent 生命周期身份缺失")
+    identity = entry["identity"]
+    generation = entry.get("registration_generation")
+    if type(generation) is not int:
+        raise RuntimeError("公共 Agent 生命周期代次缺失")
+    phase_state = {"quiesce": "quiescing", "drain": "draining", "unregister": "unregistering"}[action]
+    journal = application_resources.record_lifecycle(
+        manifest["root"], "agent/preview", state=phase_state, operation=action)
+    response = request(Path("/private/var/db/base-agent/socket/service.sock"),
+                       f"/v1/application/lifecycle/{action}", token=controller,
+                       data={"identity": identity, "registration_generation": generation,
+                             "operation_id": journal["operation_ids"][action]})
+    _validate_lifecycle_response(response, identity, generation=generation,
+                                 expected_states={"quiescing", "draining", "drained", "removed"})
+    if action == "quiesce":
+        fence = response.get("fence", {})
+        if not fence.get("source_ingestion") or not fence.get("executor_claims"):
+            raise RuntimeError("Agent Service 未确认阻止新任务来源和领取")
+    if action == "drain":
+        counts = response.get("agent", {})
+        busy = any(counts.get(field) != 0 for field in
+                   ("pending_executions", "leased_executions", "running_executions",
+                    "pending_candidates", "candidate_side_effects"))
+        if response.get("state") != "drained" or busy:
+            raise RuntimeError("Agent Service 仍有执行或候选副作用；已隔离，卸载可安全重试")
+    if action == "unregister":
+        if (response.get("state") != "removed"
+                or response.get("authorization", {}).get("application_credential") != "revoked"):
+            raise RuntimeError("Agent Service 注销或应用凭据撤销未确认")
+    application_resources.record_lifecycle(manifest["root"], "agent/preview", state=response["state"])
+    return response
+
+
+def _uninstall_lifecycle_gate(manifest):
+    """Quiesce all public automation planes before draining or removing any resource."""
+    resources = manifest.get("resources", [])
+    scheduler_entry = manifest.get("lifecycle", {}).get("scheduler/main", {})
+    agent_entry = manifest.get("lifecycle", {}).get("agent/preview", {})
+    scheduler = (any(row.get("kind") == "scheduler_registration" and row.get("state") == "present"
+                     for row in resources)
+                 or scheduler_entry.get("state") not in {None, "planned", "removed"})
+    agent = (any(row.get("kind") in {"agent_application", "agent_source"} and row.get("state") == "present"
+                 for row in resources)
+             or agent_entry.get("state") not in {None, "planned", "removed"})
+    controller = None
+    if agent:
+        controller_path = Path("/private/var/db/base-agent/config/controller-token")
+        read = run_sudo(["cat", str(controller_path)], capture=True, timeout=15)
+        if read.returncode != 0 or not re.fullmatch(r"[A-Za-z0-9_-]{43}\s*", read.stdout or ""):
+            raise RuntimeError("无法取得 Agent Service 控制凭据；卸载未执行")
+        controller = read.stdout.strip()
+    active = [("scheduler/main", "scheduler", None)] if scheduler else []
+    if agent:
+        active.append(("agent/preview", "agent", controller))
+    for key, _service, _token in active:
+        if type(manifest.get("lifecycle", {}).get(key, {}).get("registration_generation")) is not int:
+            _recover_lifecycle_generation(manifest, key)
+            import application_resources
+            refreshed = application_resources.load_manifest(manifest["root"])
+            manifest.clear()
+            manifest.update(refreshed)
+    for key, service, token in active:
+        entry = manifest.get("lifecycle", {}).get(key, {})
+        if entry.get("state") in {"planned", "removed"}:
+            continue
+        _scheduler_lifecycle_request(manifest, "quiesce") if service == "scheduler" else \
+            _agent_lifecycle_request(manifest, "quiesce", token)
+    for key, service, token in active:
+        entry = manifest.get("lifecycle", {}).get(key, {})
+        if entry.get("state") in {"planned", "removed"}:
+            continue
+        _scheduler_lifecycle_request(manifest, "drain") if service == "scheduler" else \
+            _agent_lifecycle_request(manifest, "drain", token)
+    for key, service, token in active:
+        entry = manifest.get("lifecycle", {}).get(key, {})
+        if entry.get("state") == "planned":
+            import application_resources
+            application_resources.record_lifecycle(manifest["root"], key, state="removed")
+            continue
+        if entry.get("state") == "removed":
+            continue
+        _scheduler_lifecycle_request(manifest, "unregister") if service == "scheduler" else \
+            _agent_lifecycle_request(manifest, "unregister", token)
+    return True
 
 
 def _remove_app_path(resource, root, purge_data):

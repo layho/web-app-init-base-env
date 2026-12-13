@@ -12,6 +12,8 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+import uuid
+from urllib.parse import urlsplit
 
 SCHEMA = 1
 MANIFEST = ".app-init-resources.json"
@@ -322,6 +324,21 @@ def load_manifest(root, *, expected_repository=None):
         raise ResourceError("application Preview identity is invalid")
     if data.get("provider") not in {"github", "gitea"}:
         raise ResourceError("application forge provider is invalid")
+    lifecycle = data.get("lifecycle", {})
+    if not isinstance(lifecycle, dict) or set(lifecycle) - {"scheduler/main", "agent/preview"}:
+        raise ResourceError("application lifecycle journal is invalid")
+    for key, entry in lifecycle.items():
+        if (key not in {"scheduler/main", "agent/preview"} or not isinstance(entry, dict)
+                or not _valid_lifecycle_identity(entry.get("identity"), data["repository"],
+                                                 data["provider"], key.split("/", 1)[1])
+                or not isinstance(entry.get("registration_request_id"), str)
+                or not _is_uuid(entry["registration_request_id"])
+                or entry.get("registration_generation") is not None
+                and (type(entry["registration_generation"]) is not int or entry["registration_generation"] < 1)
+                or entry.get("state") not in {"planned", "registering", "active", "quiescing", "draining",
+                                               "drained", "unregistering", "removed", "failed"}
+                or not isinstance(entry.get("operation_ids", {}), dict)):
+            raise ResourceError("application lifecycle journal identity is invalid")
     cf = identity.get("cloudflare")
     if not isinstance(cf, dict) or set(cf) != {"account_id", "zone_id", "tunnel_id"}:
         raise ResourceError("Cloudflare resource identity is invalid")
@@ -375,13 +392,122 @@ def record(root, *, state=None, resource=None, kind=None, resource_state=None, d
     return data
 
 
+def _is_uuid(value):
+    try:
+        return str(uuid.UUID(value)) == value.lower()
+    except (ValueError, AttributeError, TypeError):
+        return False
+
+
+def _valid_lifecycle_identity(identity, repository, provider, environment):
+    if (not isinstance(identity, dict)
+            or set(identity) != {"app_id", "provider", "forge_instance", "repository", "environment"}
+            or identity.get("repository") != repository.lower()
+            or identity.get("provider") != provider or identity.get("environment") != environment
+            or not isinstance(identity.get("forge_instance"), str)):
+        return False
+    base = identity["forge_instance"]
+    try:
+        parsed = urlsplit(base)
+        host = parsed.hostname.encode("idna").decode("ascii").lower() if parsed.hostname else ""
+        port = parsed.port
+    except (ValueError, UnicodeError, AttributeError):
+        return False
+    if (parsed.scheme not in {"http", "https"} or parsed.scheme != parsed.scheme.lower()
+            or not host or parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment or "?" in base or "#" in base or "%" in base
+            or port == (80 if parsed.scheme == "http" else 443)):
+        return False
+    parts = [part for part in parsed.path.split("/") if part]
+    if any(part in {".", ".."} for part in parts) or base.endswith("/") or "//" in parsed.path:
+        return False
+    rendered_host = f"[{host}]" if ":" in host else host
+    expected_netloc = rendered_host + (f":{port}" if port is not None else "")
+    expected_path = "/" + "/".join(parts) if parts else ""
+    if parsed.netloc != expected_netloc or base != f"{parsed.scheme}://{expected_netloc}{expected_path}":
+        return False
+    expected = __import__("hashlib").sha256(
+        f"app-init-lifecycle-v1\n{provider}\n{base}\n{repository.lower()}".encode("utf-8")
+    ).hexdigest()
+    return identity.get("app_id") == expected
+
+
+def lifecycle_registration(root, service, identity):
+    """Persist a stable public-service registration request before its side effect."""
+    if service not in {"scheduler/main", "agent/preview"}:
+        raise ResourceError("invalid application lifecycle service")
+    if (not isinstance(identity, dict) or not isinstance(identity.get("repository"), str)
+            or not REPOSITORY.fullmatch(identity["repository"])
+            or not _valid_lifecycle_identity(identity, identity["repository"], identity.get("provider"),
+                                             service.split("/", 1)[1])):
+        raise ResourceError("invalid public lifecycle identity")
+    data = load_manifest(root)
+    if identity["repository"].lower() != data["repository"].lower() or identity["provider"] != data["provider"]:
+        raise ResourceError("public lifecycle identity differs from the app resource manifest")
+    lifecycle = data.setdefault("lifecycle", {})
+    current = lifecycle.get(service)
+    if current:
+        if current.get("identity") != identity:
+            raise ResourceError("public lifecycle identity changed")
+        if current.get("state") == "removed":
+            # A terminal registration is never revived. A reinstall starts a fresh
+            # request and the remote service must allocate a strictly newer generation.
+            current = None
+    if current is None:
+        current = {"identity": identity, "registration_request_id": str(uuid.uuid4()),
+                   "registration_generation": None, "state": "planned", "operation_ids": {}}
+        lifecycle[service] = current
+    _atomic_json(manifest_path(root), data)
+    return dict(current)
+
+
+def record_lifecycle(root, service, *, state=None, registration_generation=None,
+                     operation=None, operation_id=None):
+    """Atomically journal lifecycle API progress and stable retry identifiers."""
+    if service not in {"scheduler/main", "agent/preview"}:
+        raise ResourceError("invalid application lifecycle service")
+    if state is not None and state not in {"planned", "registering", "active", "quiescing", "draining",
+                                          "drained", "unregistering", "removed", "failed"}:
+        raise ResourceError("invalid public lifecycle state")
+    if registration_generation is not None and (type(registration_generation) is not int
+                                                 or registration_generation < 1):
+        raise ResourceError("invalid public lifecycle generation")
+    if operation is not None and (not isinstance(operation, str)
+                                  or not re.fullmatch(r"[a-z_]{3,32}", operation)):
+        raise ResourceError("invalid public lifecycle operation")
+    if operation_id is not None and not _is_uuid(operation_id):
+        raise ResourceError("invalid public lifecycle operation id")
+    data = load_manifest(root)
+    entry = data.get("lifecycle", {}).get(service)
+    if not isinstance(entry, dict):
+        raise ResourceError("public lifecycle registration has not been journaled")
+    if registration_generation is not None:
+        previous = entry.get("registration_generation")
+        if previous is not None and previous != registration_generation:
+            raise ResourceError("public lifecycle generation changed")
+        entry["registration_generation"] = registration_generation
+    if operation is not None:
+        operations = entry.setdefault("operation_ids", {})
+        if operation_id is None:
+            operation_id = str(uuid.uuid4())
+        previous = operations.get(operation)
+        if previous is not None and previous != operation_id:
+            raise ResourceError("public lifecycle operation id changed")
+        operations[operation] = operation_id
+    if state is not None:
+        entry["state"] = state
+    _atomic_json(manifest_path(root), data)
+    return dict(entry)
+
+
 def uninstall_plan(root, *, purge_data=False):
     """Return an explicit dry-run plan; no host or remote changes are made."""
     return uninstall_plan_from_manifest(load_manifest(root), purge_data=purge_data)
 
 
 def uninstall_plan_from_manifest(data, *, purge_data=False):
-    actions = {"stop": [], "unregister": [], "delete": [], "preserve": [], "unknown": []}
+    actions = {"quiesce": [], "drain": [], "stop": [], "unregister": [], "delete": [],
+               "preserve": [], "unknown": []}
     for row in data["resources"]:
         kind, identity = row["kind"], row["identity"]
         if row.get("state", "planned") in {"planned", "blocked"}:
@@ -396,11 +522,17 @@ def uninstall_plan_from_manifest(data, *, purge_data=False):
             actions["stop"].append(row)
             actions["delete"].append(row)
         elif kind in {"agent_application", "agent_source", "scheduler_registration"}:
+            actions["quiesce"].append(row)
+            actions["drain"].append(row)
             actions["unregister"].append(row)
         else:
             actions["delete"].append(row)
     actions["unregister"].sort(key=lambda row: {"agent_source": 0, "agent_application": 1,
                                                 "scheduler_registration": 2}.get(row["kind"], 3))
+    actions["quiesce"].sort(key=lambda row: {"scheduler_registration": 0, "agent_application": 1,
+                                              "agent_source": 2}.get(row["kind"], 3))
+    actions["drain"].sort(key=lambda row: {"scheduler_registration": 0, "agent_application": 1,
+                                            "agent_source": 2}.get(row["kind"], 3))
     actions["preserve"].extend([
         {"kind": "application_source", "identity": {"path": data["root"]}},
         {"kind": "remote_repository", "identity": {"repository": data["repository"]}},
@@ -410,7 +542,7 @@ def uninstall_plan_from_manifest(data, *, purge_data=False):
             "mode": "purge" if purge_data else "preserve-data", "state": data["state"], **actions}
 
 
-def execute_uninstall(root, plan, handlers):
+def execute_uninstall(root, plan, handlers, *, lifecycle_gate=None):
     """Run a reviewed resource plan in order and journal each idempotent step.
 
     Host/remote handlers must verify exact ownership before mutating anything.
@@ -421,6 +553,10 @@ def execute_uninstall(root, plan, handlers):
         raise ResourceError("uninstall plan identity changed")
     record(root, state="uninstalling")
     try:
+        if lifecycle_gate is not None:
+            # Fence and drain all shared public automation before unregistering,
+            # stopping services, or deleting any application-owned resource.
+            lifecycle_gate(load_manifest(root), plan)
         for phase in ("unregister", "stop", "delete", "preserve"):
             for row in plan.get(phase, []):
                 kind, identity = row.get("kind"), row.get("identity")

@@ -70,8 +70,10 @@ RESERVED_SHA256 = {
     # Includes #512 query paths, #513 app-scoped initialization/password-file recovery, and the copied issue poll.
     # #227 makes generated project-info tests compatible with existing application guides.
     # 2026-12-13: Preview app port is bound through the manager prepare and LaunchDaemon environment.
-    "deploy/app-init/app_init.py": "76de9d841ed01c7ed8fff42f2309a8cd014dd559e3dd2bef6912edbfe5743541",
-    "deploy/app-init/application_resources.py": "e78a364216f84726d7b89877c540970b15c7b9469116b8c1089ea616da0fe99c",
+    # 2026-12-13: persist generation-bound lifecycle IDs and recover lost Agent registration replies.
+    "deploy/app-init/app_init.py": "af007ce2e50cb4e6970dedacd512cf7925395fd792af32232c6ffd349a059651",
+    # 2026-12-13: persist public lifecycle registrations and per-action idempotency keys.
+    "deploy/app-init/application_resources.py": "227178ecb398bf6dadebed2102b5a8b0d7694b21cc0b064044dea461cad84245",
     "deploy/app-init/upgrade_plan.py": "90fec9750e405e9244da95dff5f9681a8995163972fcca73c600b918974c4920",
     "deploy/app-init/upgrade_pr.py": "adbf364c5b00f37dcf86305d018ed2b12bc8979e59694155e58a9c52061e01b2",
     "deploy/app-init/upgrade_scheduler.py": "53a0e75b207d81cfb74dd63b09182a63363355a4a0140a2af6cf2f1eeb91bef8",
