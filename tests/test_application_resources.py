@@ -70,6 +70,40 @@ class ApplicationResourceManifestTests(unittest.TestCase):
         self.assertEqual(restarted["operation_ids"]["quiesce"], with_generation["operation_ids"]["quiesce"])
         self.assertEqual(restarted["registration_generation"], 3)
 
+    def test_lifecycle_operation_set_rotates_only_after_confirmed_restore(self):
+        resources.create_manifest(self.root, self.meta, provider="gitea", preview_meta=self.preview)
+        identity = _lifecycle_identity("owner/sample", "preview", "gitea", "http://127.0.0.1:3000/api/v1")
+        resources.lifecycle_registration(self.root, "agent/preview", identity)
+        resources.record_lifecycle(self.root, "agent/preview", state="active", registration_generation=3)
+
+        first = resources.record_lifecycle(self.root, "agent/preview", state="quiescing", operation="quiesce")
+        first = resources.record_lifecycle(self.root, "agent/preview", state="drained", operation="drain")
+        self.assertNotEqual(first["operation_ids"]["quiesce"], first["operation_ids"]["drain"])
+        first = resources.record_lifecycle(self.root, "agent/preview", operation="restore")
+        restore_id = first["operation_ids"]["restore"]
+        resumed = resources.record_lifecycle(self.root, "agent/preview", state="active")
+        self.assertIsNone(resumed["active_operation_set"])
+        self.assertEqual(resumed["operation_sets"][-1]["state"], "restored")
+
+        next_cycle = resources.record_lifecycle(self.root, "agent/preview", state="quiescing",
+                                                operation="quiesce")
+        self.assertNotEqual(next_cycle["operation_ids"]["quiesce"],
+                            resumed["operation_sets"][-1]["operation_ids"]["quiesce"])
+        self.assertEqual(next_cycle["operation_sets"][-1]["state"], "in_progress")
+        self.assertEqual(next_cycle["operation_sets"][-2]["operation_ids"]["restore"], restore_id)
+        replay = resources.record_lifecycle(self.root, "agent/preview", state="quiescing",
+                                            operation="quiesce")
+        self.assertEqual(replay["operation_ids"]["quiesce"], next_cycle["operation_ids"]["quiesce"])
+
+    def test_unregister_failed_is_a_persistable_fenced_state(self):
+        resources.create_manifest(self.root, self.meta, provider="gitea", preview_meta=self.preview)
+        identity = _lifecycle_identity("owner/sample", "preview", "gitea", "http://127.0.0.1:3000/api/v1")
+        resources.lifecycle_registration(self.root, "agent/preview", identity)
+        resources.record_lifecycle(self.root, "agent/preview", state="unregister_failed",
+                                   registration_generation=3)
+        self.assertEqual(resources.load_manifest(self.root)["lifecycle"]["agent/preview"]["state"],
+                         "unregister_failed")
+
     def test_public_lifecycle_identity_change_and_stale_generation_fail_closed(self):
         resources.create_manifest(self.root, self.meta, provider="gitea", preview_meta=self.preview)
         identity = _lifecycle_identity("owner/sample", "preview", "gitea", "http://127.0.0.1:3000/api/v1")

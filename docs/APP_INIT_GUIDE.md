@@ -115,6 +115,15 @@ bash deploy/app-init/app-init --gitea --uninstall --repo OWNER/REPO \
 
 如果应用仍登记在基座升级调度器，或持有持久化自动合并授权，而当前共享运行时没有安全注销/撤权命令，卸载会在任何资源变更前中止。不要手工删除调度登记文件或授权文件；需要先通过基座维护流程提供可审计的撤销操作，再重试同一卸载计划。
 
+如果卸载在公共自动化已隔离、但任何公共注册尚未注销时失败，可显式恢复原注册：
+
+```bash
+bash deploy/app-init/app-init --gitea --restore-lifecycle --repo OWNER/REPO \
+  --confirm-repository OWNER/REPO
+```
+
+该操作只适用于 `uninstalling`/`uninstall_failed` journal，要求公共 Agent Service 和调度器接口可用，并精确确认仓库身份。它先恢复 Agent 需求摄取与领取，再恢复调度及其自动合并授权。任一接口未确认时保留失败状态，使用相同命令安全重试。阶段 UUID 保存在本地 journal 中；restore 确认后，下一次卸载会创建新的阶段 UUID 轮次，旧轮次保留作审计。若任一公共注册已注销，禁止 restore；需重新初始化并取得新注册代次。
+
 ## 相关文档
 
 - [技术规范](APP_INIT_SPEC.md)

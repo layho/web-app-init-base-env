@@ -176,6 +176,47 @@ def test_uninstall_preflight_does_not_read_or_edit_shared_authorization_state(tm
     assert json.loads(grants.read_text())["forges"]["gitea"] == ["owner/sample"]
 
 
+def test_confirmed_public_tombstones_skip_api_preflight_despite_stale_resource_rows(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_init.Path, "home", lambda: tmp_path)
+    manifest = {
+        "repository": "owner/sample",
+        "resources": [
+            {"kind": "scheduler_registration", "state": "present"},
+            {"kind": "agent_application", "state": "present"},
+        ],
+        "lifecycle": {
+            "scheduler/main": {"state": "removed", "identity": {"repository": "owner/sample"}},
+            "agent/preview": {"state": "removed", "identity": {"repository": "owner/sample"}},
+        },
+    }
+
+    assert app_init._preflight_lifecycle_uninstall(manifest)
+    assert app_init._uninstall_lifecycle_gate(manifest)
+
+
+def test_uninstall_gate_skips_controller_and_remote_calls_after_tombstones(tmp_path, monkeypatch):
+    manifest = {
+        "repository": "owner/sample",
+        "root": str(tmp_path),
+        "resources": [
+            {"kind": "scheduler_registration", "state": "present"},
+            {"kind": "agent_source", "state": "present"},
+        ],
+        "lifecycle": {
+            "scheduler/main": {"state": "removed", "identity": {"repository": "owner/sample"}},
+            "agent/preview": {"state": "removed", "identity": {"repository": "owner/sample"}},
+        },
+    }
+
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("confirmed public registrations must not call the APIs again")
+
+    monkeypatch.setattr(app_init, "run_sudo", unexpected)
+    monkeypatch.setattr(app_init, "_scheduler_lifecycle_status", unexpected)
+    monkeypatch.setattr(app_init, "_agent_lifecycle_status", unexpected)
+    assert app_init._uninstall_lifecycle_gate(manifest)
+
+
 def test_uninstall_fails_closed_when_registered_scheduler_runtime_is_missing(tmp_path, monkeypatch):
     monkeypatch.setattr(app_init.Path, "home", lambda: tmp_path)
     manifest = {"repository": "owner/sample", "resources": [
@@ -223,6 +264,230 @@ def test_scheduler_resource_is_not_removed_until_public_tombstone_is_journaled(t
     assert app_init._unregister_scheduler(resource, manifest) == "removed"
 
 
+def test_scheduler_unregister_failed_remains_fenced_and_retries_same_operation_ids(tmp_path, monkeypatch):
+    import application_resources
+    root = tmp_path / "owner--sample"
+    root.mkdir()
+    label = "com.appinit." + hashlib.sha256(b"owner/sample").hexdigest()[:12]
+    meta = {"repository": "owner/sample", "label": label, "domain": "sample.example.test", "port": 18321}
+    preview = {**meta, "label": label + ".preview", "domain": "pre-sample.example.test", "port": 19321,
+               "environment": "preview"}
+    application_resources.create_manifest(root, meta, provider="gitea", preview_meta=preview)
+    identity = app_init._lifecycle_identity("owner/sample", "main", provider="gitea",
+                                            forge_instance="http://127.0.0.1:3000/api/v1")
+    application_resources.lifecycle_registration(root, "scheduler/main", identity)
+    application_resources.record_lifecycle(root, "scheduler/main", state="active", registration_generation=1)
+    monkeypatch.setattr(app_init.Path, "home", lambda: tmp_path)
+    source = tmp_path / ".local/share/macmini-foundation-upgrades/runtime/upgrade_scheduler.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("# isolated test fixture\n")
+    source.chmod(0o600)
+    responses = [
+        {"schema": 1, "identity": identity, "registration_generation": 1,
+         "state": "unregister_failed", "code": "ok",
+         "scheduler": {"actions_in_flight": 0, "pending_upgrade_candidates": 0},
+         "authorization": {"auto_merge": "active"}},
+        {"schema": 1, "identity": identity, "registration_generation": 1,
+         "state": "unregister_failed", "code": "already_applied",
+         "scheduler": {"actions_in_flight": 0, "pending_upgrade_candidates": 0},
+         "authorization": {"auto_merge": "active"}},
+        {"schema": 1, "identity": identity, "registration_generation": 1,
+         "state": "drained", "code": "ok",
+         "scheduler": {"actions_in_flight": 0, "pending_upgrade_candidates": 0},
+         "authorization": {"auto_merge": "active"}},
+        {"schema": 1, "identity": identity, "registration_generation": 1,
+         "state": "removed", "code": "ok",
+         "scheduler": {"actions_in_flight": 0, "pending_upgrade_candidates": 0},
+         "authorization": {"auto_merge": "revoked"}},
+    ]
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(responses.pop(0)), stderr="")
+
+    monkeypatch.setattr(app_init.subprocess, "run", run)
+    manifest = application_resources.load_manifest(root)
+    assert app_init._scheduler_lifecycle_request(manifest, "quiesce")["state"] == "unregister_failed"
+    manifest = application_resources.load_manifest(root)
+    assert app_init._scheduler_lifecycle_request(manifest, "quiesce")["state"] == "unregister_failed"
+    after_quiesce_retry = application_resources.load_manifest(root)["lifecycle"]["scheduler/main"]
+    assert after_quiesce_retry["state"] == "unregister_failed"
+    assert app_init._scheduler_lifecycle_request(application_resources.load_manifest(root), "drain")["state"] == "drained"
+    assert app_init._scheduler_lifecycle_request(application_resources.load_manifest(root), "unregister")["state"] == "removed"
+    ids = [command[command.index("--operation-id") + 1] for command in commands]
+    assert ids[0] == ids[1]
+    assert len(set((ids[0], ids[2], ids[3]))) == 3
+    assert application_resources.load_manifest(root)["lifecycle"]["scheduler/main"]["state"] == "removed"
+
+
+def test_scheduler_restore_replay_is_durable_and_next_quiesce_gets_fresh_id(tmp_path, monkeypatch):
+    import application_resources
+    root = tmp_path / "owner--sample"
+    root.mkdir()
+    label = "com.appinit." + hashlib.sha256(b"owner/sample").hexdigest()[:12]
+    meta = {"repository": "owner/sample", "label": label, "domain": "sample.example.test", "port": 18321}
+    preview = {**meta, "label": label + ".preview", "domain": "pre-sample.example.test", "port": 19321,
+               "environment": "preview"}
+    application_resources.create_manifest(root, meta, provider="gitea", preview_meta=preview)
+    identity = app_init._lifecycle_identity("owner/sample", "main", provider="gitea",
+                                            forge_instance="http://127.0.0.1:3000/api/v1")
+    application_resources.lifecycle_registration(root, "scheduler/main", identity)
+    application_resources.record_lifecycle(root, "scheduler/main", state="active", registration_generation=4)
+    application_resources.record_lifecycle(root, "scheduler/main", state="quiescing", operation="quiesce")
+    application_resources.record_lifecycle(root, "scheduler/main", state="drained", operation="drain")
+    monkeypatch.setattr(app_init.Path, "home", lambda: tmp_path)
+    source = tmp_path / ".local/share/macmini-foundation-upgrades/runtime/upgrade_scheduler.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("# isolated test fixture\n")
+    source.chmod(0o600)
+    responses = [
+        {"schema": 1, "identity": identity, "registration_generation": 4,
+         "state": "active", "code": "ok", "authorization": {"auto_merge": "active"}},
+        {"schema": 1, "identity": identity, "registration_generation": 4,
+         "state": "quiescing", "code": "ok", "authorization": {"auto_merge": "active"}},
+    ]
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(responses.pop(0)), stderr="")
+
+    monkeypatch.setattr(app_init.subprocess, "run", run)
+    first = application_resources.load_manifest(root)["lifecycle"]["scheduler/main"]["operation_sets"][-1]
+    assert app_init._scheduler_lifecycle_request(application_resources.load_manifest(root), "restore")["state"] == "active"
+    restored = application_resources.load_manifest(root)["lifecycle"]["scheduler/main"]
+    assert restored["operation_sets"][-1]["state"] == "restored"
+    assert app_init._scheduler_lifecycle_request(application_resources.load_manifest(root), "quiesce")["state"] == "quiescing"
+    next_entry = application_resources.load_manifest(root)["lifecycle"]["scheduler/main"]
+    assert next_entry["operation_sets"][-2]["id"] == first["id"]
+    assert next_entry["operation_sets"][-2]["operation_ids"]["quiesce"] == first["operation_ids"]["quiesce"]
+    assert next_entry["operation_sets"][-2]["operation_ids"]["restore"] == commands[0][
+        commands[0].index("--operation-id") + 1]
+    assert next_entry["operation_sets"][-1]["operation_ids"]["quiesce"] != first["operation_ids"]["quiesce"]
+
+
+def test_agent_restore_confirms_unfenced_state_and_rotates_next_quiesce_id(tmp_path, monkeypatch):
+    import application_resources
+    from deploy.agent_service import client as agent_client
+    root = tmp_path / "owner--sample"
+    root.mkdir()
+    label = "com.appinit." + hashlib.sha256(b"owner/sample").hexdigest()[:12]
+    meta = {"repository": "owner/sample", "label": label, "domain": "sample.example.test", "port": 18321}
+    preview = {**meta, "label": label + ".preview", "domain": "pre-sample.example.test", "port": 19321,
+               "environment": "preview"}
+    application_resources.create_manifest(root, meta, provider="gitea", preview_meta=preview)
+    identity = app_init._lifecycle_identity("owner/sample", "preview", provider="gitea",
+                                            forge_instance="http://127.0.0.1:3000/api/v1")
+    application_resources.lifecycle_registration(root, "agent/preview", identity)
+    application_resources.record_lifecycle(root, "agent/preview", state="active", registration_generation=2)
+    application_resources.record_lifecycle(root, "agent/preview", state="quiescing", operation="quiesce")
+    application_resources.record_lifecycle(root, "agent/preview", state="drained", operation="drain")
+    socket_path = tmp_path / "agent-service.sock"
+    monkeypatch.setattr(app_init, "_agent_service_socket_path", lambda: socket_path)
+    actions = []
+
+    def request(_socket, route, *, token, data):
+        actions.append((route, data["operation_id"]))
+        if route.endswith("/restore"):
+            return {"schema": 1, "identity": identity, "registration_generation": 2,
+                    "state": "active", "code": "ok",
+                    "fence": {"source_ingestion": False, "executor_claims": False}}
+        return {"schema": 1, "identity": identity, "registration_generation": 2,
+                "state": "quiescing", "code": "ok",
+                "fence": {"source_ingestion": True, "executor_claims": True}}
+
+    monkeypatch.setattr(agent_client, "request", request)
+    manifest = application_resources.load_manifest(root)
+    assert app_init._agent_lifecycle_request(manifest, "restore", "controller-token")["state"] == "active"
+    restored = application_resources.load_manifest(root)["lifecycle"]["agent/preview"]
+    assert restored["operation_sets"][-1]["state"] == "restored"
+    assert app_init._agent_lifecycle_request(application_resources.load_manifest(root),
+                                             "quiesce", "controller-token")["state"] == "quiescing"
+    current = application_resources.load_manifest(root)["lifecycle"]["agent/preview"]
+    assert actions[0][0] == "/v1/application/lifecycle/restore"
+    assert actions[1][0] == "/v1/application/lifecycle/quiesce"
+    assert actions[0][1] != actions[1][1]
+    assert current["operation_sets"][-2]["state"] == "restored"
+    assert current["operation_sets"][-1]["state"] == "in_progress"
+
+
+def test_uninstall_recovers_lost_unregister_reply_from_public_removed_status(tmp_path, monkeypatch):
+    import application_resources
+    root = tmp_path / "owner--sample"
+    root.mkdir()
+    label = "com.appinit." + hashlib.sha256(b"owner/sample").hexdigest()[:12]
+    meta = {"repository": "owner/sample", "label": label, "domain": "sample.example.test", "port": 18321}
+    preview = {**meta, "label": label + ".preview", "domain": "pre-sample.example.test", "port": 19321,
+               "environment": "preview"}
+    manifest = application_resources.create_manifest(root, meta, provider="gitea", preview_meta=preview)
+    identity = app_init._lifecycle_identity("owner/sample", "main", provider="gitea",
+                                            forge_instance="http://127.0.0.1:3000/api/v1")
+    application_resources.lifecycle_registration(root, "scheduler/main", identity)
+    application_resources.record_lifecycle(root, "scheduler/main", state="unregistering",
+                                           registration_generation=1, operation="unregister")
+    row = next(item for item in manifest["resources"] if item["kind"] == "scheduler_registration")
+    application_resources.record(root, resource=row["identity"], kind="scheduler_registration",
+                                 resource_state="present")
+    manifest = application_resources.load_manifest(root)
+    calls = []
+    monkeypatch.setattr(app_init, "_scheduler_lifecycle_status", lambda _manifest: (
+        application_resources.record_lifecycle(root, "scheduler/main", state="removed") or
+        {"state": "removed"}))
+    monkeypatch.setattr(app_init, "_scheduler_lifecycle_request",
+                        lambda _manifest, action: calls.append(action) or {"state": "removed"})
+    assert app_init._uninstall_lifecycle_gate(manifest)
+    assert calls == []
+    assert application_resources.load_manifest(root)["lifecycle"]["scheduler/main"]["state"] == "removed"
+
+
+def test_restore_lifecycle_requires_exact_repo_and_restores_agent_before_scheduler(tmp_path, monkeypatch):
+    import application_resources
+    home = tmp_path / "home"
+    root = home / "Projects/app-init/owner--sample"
+    root.mkdir(parents=True)
+    monkeypatch.setattr(app_init.Path, "home", lambda: home)
+    label = "com.appinit." + hashlib.sha256(b"owner/sample").hexdigest()[:12]
+    meta = {"repository": "owner/sample", "label": label, "domain": "sample.example.test", "port": 18321}
+    preview = {**meta, "label": label + ".preview", "domain": "pre-sample.example.test", "port": 19321,
+               "environment": "preview"}
+    application_resources.create_manifest(root, meta, provider="gitea", preview_meta=preview)
+    for service, environment in (("agent/preview", "preview"), ("scheduler/main", "main")):
+        identity = app_init._lifecycle_identity("owner/sample", environment, provider="gitea",
+                                                forge_instance="http://127.0.0.1:3000/api/v1")
+        application_resources.lifecycle_registration(root, service, identity)
+        application_resources.record_lifecycle(root, service, state="active", registration_generation=8)
+        application_resources.record_lifecycle(root, service, state="quiescing", operation="quiesce")
+        application_resources.record_lifecycle(root, service, state="drained", operation="drain")
+    application_resources.record(root, state="uninstall_failed")
+    monkeypatch.setattr(app_init, "_preflight_lifecycle_uninstall", lambda _manifest: True)
+    monkeypatch.setattr(app_init, "run_sudo", lambda *_args, **_kwargs: subprocess.CompletedProcess(
+        [], 0, stdout="a" * 43 + "\n", stderr=""))
+    order = []
+
+    def restore(service, action):
+        assert action == "restore"
+        order.append(service)
+        application_resources.record_lifecycle(root, service, operation="restore")
+        application_resources.record_lifecycle(root, service, state="active")
+        return {"state": "active"}
+
+    monkeypatch.setattr(app_init, "_agent_lifecycle_request",
+                        lambda _manifest, action, _token: restore("agent/preview", action))
+    monkeypatch.setattr(app_init, "_scheduler_lifecycle_request",
+                        lambda _manifest, action: restore("scheduler/main", action))
+    with pytest.raises(RuntimeError, match="精确确认"):
+        app_init.restore_application_lifecycle("owner/sample", confirmation="owner/other")
+    result = app_init.restore_application_lifecycle("owner/sample", confirmation="owner/sample")
+    assert result["state"] == "ready"
+    assert app_init.application_lock_path(root.parent, "owner/sample").is_file()
+    assert order == ["agent/preview", "scheduler/main"]
+    current = application_resources.load_manifest(root)
+    assert current["state"] == "ready"
+    assert all(current["lifecycle"][key]["operation_sets"][-1]["state"] == "restored"
+               for key in ("agent/preview", "scheduler/main"))
+
+
 def test_uninstall_fences_scheduler_and_agent_before_drain_and_unregister(tmp_path, monkeypatch):
     import application_resources
     root = tmp_path / "owner--sample"
@@ -246,6 +511,8 @@ def test_uninstall_fences_scheduler_and_agent_before_drain_and_unregister(tmp_pa
     manifest = application_resources.load_manifest(root)
     monkeypatch.setattr(app_init, "run_sudo", lambda args, **kwargs: subprocess.CompletedProcess(
         args, 0, stdout="a" * 43 + "\n", stderr=""))
+    monkeypatch.setattr(app_init, "_scheduler_lifecycle_status", lambda _manifest: {"state": "active"})
+    monkeypatch.setattr(app_init, "_agent_lifecycle_status", lambda _manifest, _token: {"state": "active"})
     calls = []
 
     def record(service, current_manifest, action):
@@ -285,6 +552,8 @@ def test_uninstall_drain_failure_leaves_both_services_fenced_and_resources_untou
     manifest = application_resources.load_manifest(root)
     monkeypatch.setattr(app_init, "run_sudo", lambda args, **kwargs: subprocess.CompletedProcess(
         args, 0, stdout="a" * 43 + "\n", stderr=""))
+    monkeypatch.setattr(app_init, "_scheduler_lifecycle_status", lambda _manifest: {"state": "active"})
+    monkeypatch.setattr(app_init, "_agent_lifecycle_status", lambda _manifest, _token: {"state": "active"})
     calls = []
 
     def record(service, action):

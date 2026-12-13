@@ -1714,7 +1714,7 @@ def enroll_agent_service(root, meta):
 
 def _validate_lifecycle_response(response, identity, *, generation=None,
                                  registration_request_id=None, expected_states=None,
-                                 request_id_field=None, request_id=None):
+                                 request_id_field=None, request_id=None, allow_busy=False):
     if (not isinstance(response, dict)
             or (expected_states is not None and response.get("schema") != 1)
             or ("schema" in response and response.get("schema") != 1)
@@ -1726,7 +1726,8 @@ def _validate_lifecycle_response(response, identity, *, generation=None,
             or (registration_request_id is not None
                 and response.get("registration_request_id") != registration_request_id)
             or (request_id_field is not None and response.get(request_id_field) != request_id)
-            or ("code" in response and response.get("code") not in {"ok", "already_applied"})):
+            or ("code" in response and response.get("code") not in
+                ({"ok", "already_applied", "busy"} if allow_busy else {"ok", "already_applied"}))):
         raise RuntimeError("public lifecycle response identity or generation mismatch")
     return response["registration_generation"]
 
@@ -2179,6 +2180,53 @@ def uninstall_application(repo, *, apply=False, purge_data=False, confirmation=N
     return {"repository": repo, "state": result["state"], "mode": plan["mode"]}
 
 
+def restore_application_lifecycle(repo, *, confirmation=None):
+    """Restore an app's fenced public automation after an explicitly confirmed uninstall abort."""
+    if not re.fullmatch(REPO_PATTERN, repo) or repo.lower() == "layho/web-app-init-base-env":
+        raise RuntimeError("不允许恢复无效仓库或公共基座")
+    if confirmation != repo:
+        raise RuntimeError("恢复自动化必须用 --confirm-repository 精确确认 owner/repo")
+    root = application_directory(Path.home(), repo)
+    with initialization_lock(application_lock_path(root.parent, repo)):
+        return _restore_application_lifecycle_locked(repo, root)
+
+
+def _restore_application_lifecycle_locked(repo, root):
+    import application_resources
+    manifest = application_resources.load_manifest(root, expected_repository=repo)
+    if manifest.get("state") not in {"uninstalling", "uninstall_failed"}:
+        raise RuntimeError("只有中断或失败的卸载可以恢复自动化")
+    entries = manifest.get("lifecycle", {})
+    _preflight_lifecycle_uninstall(manifest)
+    fenced_states = {"quiescing", "draining", "drained", "unregister_failed", "unregistering"}
+    active_services = [key for key in ("agent/preview", "scheduler/main")
+                       if isinstance(entries.get(key), dict)
+                       and entries[key].get("state") in fenced_states]
+    if not active_services:
+        raise RuntimeError("没有可恢复的公共自动化注册")
+    if any(entries[key].get("state") == "removed" for key in entries):
+        raise RuntimeError("公共授权已注销；必须重新初始化并取得新注册代次")
+    # Restore task intake first and scheduler mutations last. If the second
+    # operation fails, the durable journal makes retry idempotent and keeps
+    # the remaining fenced state visible.
+    if "agent/preview" in active_services:
+        controller_path = Path("/private/var/db/base-agent/config/controller-token")
+        read = run_sudo(["cat", str(controller_path)], capture=True, timeout=15)
+        if read.returncode != 0 or not re.fullmatch(r"[A-Za-z0-9_-]{43}\s*", read.stdout or ""):
+            raise RuntimeError("无法取得 Agent Service 控制凭据；自动化未恢复")
+        _agent_lifecycle_request(manifest, "restore", read.stdout.strip())
+    if "scheduler/main" in active_services:
+        _scheduler_lifecycle_request(manifest, "restore")
+    current = application_resources.load_manifest(root, expected_repository=repo)
+    if any(current.get("lifecycle", {}).get(key, {}).get("state") != "active"
+           for key in active_services):
+        raise RuntimeError("公共自动化恢复未全部确认；保留状态并使用相同命令安全重试")
+    application_resources.record(root, state="ready")
+    return {"repository": repo, "state": "ready", "restored": sorted(active_services),
+            "registration_generations": {key: current["lifecycle"][key]["registration_generation"]
+                                          for key in active_services}}
+
+
 def _release_app_port(resource):
     import port_reservation
     identity = resource["identity"]
@@ -2208,12 +2256,10 @@ def _preflight_lifecycle_uninstall(manifest):
     resources = manifest.get("resources", [])
     scheduler_entry = manifest.get("lifecycle", {}).get("scheduler/main", {})
     agent_entry = manifest.get("lifecycle", {}).get("agent/preview", {})
-    scheduler_present = (any(row.get("kind") == "scheduler_registration" and row.get("state") == "present"
-                             for row in resources)
-                         or scheduler_entry.get("state") not in {None, "planned", "removed"})
-    agent_present = (any(row.get("kind") in {"agent_application", "agent_source"}
-                         and row.get("state") == "present" for row in resources)
-                     or agent_entry.get("state") not in {None, "planned", "removed"})
+    scheduler_present = _lifecycle_registration_requires_api(
+        resources, {"scheduler_registration"}, scheduler_entry)
+    agent_present = _lifecycle_registration_requires_api(
+        resources, {"agent_application", "agent_source"}, agent_entry)
     if scheduler_present:
         entry = manifest.get("lifecycle", {}).get("scheduler/main")
         if not isinstance(entry, dict) or entry.get("identity", {}).get("repository") != manifest["repository"].lower():
@@ -2236,6 +2282,16 @@ def _preflight_lifecycle_uninstall(manifest):
         if not stat.S_ISSOCK(info.st_mode):
             raise RuntimeError("公共 Agent Service socket 类型异常；未执行卸载")
     return True
+
+
+def _lifecycle_registration_requires_api(resources, kinds, entry):
+    """A confirmed public tombstone wins over stale local resource rows."""
+    state = entry.get("state") if isinstance(entry, dict) else None
+    if state in {"planned", "removed"}:
+        return False
+    if state is not None:
+        return True
+    return any(row.get("kind") in kinds and row.get("state") == "present" for row in resources)
 
 
 def _recover_lifecycle_generation(manifest, service):
@@ -2293,12 +2349,58 @@ def _recover_lifecycle_generation(manifest, service):
             raise RuntimeError("无法通过 Agent Service 接口恢复注册代次；没有继续卸载") from None
     _validate_lifecycle_response(response, identity, registration_request_id=request_id,
                                  expected_states={"registering", "register_failed", "active", "quiescing",
-                                                  "draining", "drained", "unregistering", "removed"})
+                                                  "draining", "drained", "unregistering",
+                                                  "unregister_failed", "removed"})
     application_resources.record_lifecycle(
         manifest["root"], service, registration_generation=response["registration_generation"],
-        state=response["state"] if response["state"] in {"quiescing", "draining", "drained", "removed"}
+        state=response["state"] if response["state"] in {
+            "quiescing", "draining", "drained", "unregistering", "unregister_failed", "removed"}
         else "active")
     return response["registration_generation"]
+
+
+def _scheduler_lifecycle_status(manifest):
+    import application_resources
+    entry = manifest.get("lifecycle", {}).get("scheduler/main")
+    if not isinstance(entry, dict) or type(entry.get("registration_generation")) is not int:
+        raise RuntimeError("公共调度生命周期身份或代次缺失")
+    identity = entry["identity"]
+    generation = entry["registration_generation"]
+    source = Path.home() / ".local/share/macmini-foundation-upgrades/runtime/upgrade_scheduler.py"
+    command = [sys.executable, str(source), "lifecycle", "status",
+               "--app-id", identity["app_id"], "--provider", identity["provider"],
+               "--forge-instance", identity["forge_instance"], "--repo", identity["repository"],
+               "--environment", "main", "--registration-generation", str(generation)]
+    try:
+        result = subprocess.run(command, cwd=manifest["root"], check=False, timeout=30,
+                                capture_output=True, text=True)
+        response = json.loads(result.stdout) if result.stdout.strip() else {}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise RuntimeError("无法查询公共调度生命周期状态；没有继续卸载") from None
+    states = {"registering", "register_failed", "active", "quiescing", "draining", "drained",
+              "unregistering", "unregister_failed", "removed"}
+    if result.returncode != 0 or not isinstance(response, dict):
+        raise RuntimeError("公共调度生命周期状态未知；没有继续卸载")
+    _validate_lifecycle_response(response, identity, generation=generation, expected_states=states)
+    application_resources.record_lifecycle(manifest["root"], "scheduler/main", state=response["state"])
+    return response
+
+
+def _agent_lifecycle_status(manifest, controller):
+    import application_resources
+    from deploy.agent_service.client import request
+    entry = manifest.get("lifecycle", {}).get("agent/preview")
+    if not isinstance(entry, dict) or type(entry.get("registration_generation")) is not int:
+        raise RuntimeError("公共 Agent 生命周期身份或代次缺失")
+    identity = entry["identity"]
+    generation = entry["registration_generation"]
+    response = request(_agent_service_socket_path(), "/v1/application/lifecycle/status", token=controller,
+                       data={"identity": identity, "registration_generation": generation})
+    states = {"registering", "register_failed", "active", "quiescing", "draining", "drained",
+              "unregistering", "removed"}
+    _validate_lifecycle_response(response, identity, generation=generation, expected_states=states)
+    application_resources.record_lifecycle(manifest["root"], "agent/preview", state=response["state"])
+    return response
 
 
 def _scheduler_lifecycle_request(manifest, action):
@@ -2311,7 +2413,13 @@ def _scheduler_lifecycle_request(manifest, action):
     if type(generation) is not int:
         raise RuntimeError("公共调度生命周期代次缺失")
     source = Path.home() / ".local/share/macmini-foundation-upgrades/runtime/upgrade_scheduler.py"
-    phase_state = {"quiesce": "quiescing", "drain": "draining", "unregister": "unregistering"}[action]
+    phase_state = {"quiesce": "quiescing", "drain": "draining",
+                   "unregister": "unregistering", "restore": None}.get(action)
+    if action not in {"quiesce", "drain", "unregister", "restore"}:
+        raise RuntimeError("公共调度生命周期操作无效")
+    if action == "restore" and identity_entry.get("state") not in {
+            "quiescing", "draining", "drained", "unregister_failed", "unregistering"}:
+        raise RuntimeError("公共调度注册当前不可恢复")
     journal = application_resources.record_lifecycle(
         manifest["root"], "scheduler/main", state=phase_state, operation=action)
     command = [sys.executable, str(source), "lifecycle", action,
@@ -2325,9 +2433,18 @@ def _scheduler_lifecycle_request(manifest, action):
         response = json.loads(result.stdout) if result.stdout.strip() else {}
         if result.returncode != 0 or not isinstance(response, dict):
             raise RuntimeError("公共调度生命周期 API 调用失败")
+        allowed_states = ({"active"} if action == "restore" else
+                          {"quiescing", "draining", "drained", "unregister_failed", "removed"})
         _validate_lifecycle_response(response, identity, generation=generation,
-                                     expected_states={"quiescing", "draining", "drained", "removed"})
-        if action == "quiesce" and response.get("state") not in {"quiescing", "draining", "drained"}:
+                                     expected_states=allowed_states,
+                                     allow_busy=action in {"quiesce", "drain"})
+        if response.get("state") == "removed" and action in {"quiesce", "drain"}:
+            application_resources.record_lifecycle(manifest["root"], "scheduler/main", state="removed")
+            return response
+        if action == "restore" and response.get("authorization", {}).get("auto_merge") != "active":
+            raise RuntimeError("公共调度服务未恢复精确自动合并授权")
+        if action == "quiesce" and response.get("state") not in {
+                "quiescing", "draining", "drained", "unregister_failed"}:
             raise RuntimeError("公共调度服务没有确认调度隔离")
         if action == "drain":
             counts = response.get("scheduler", {})
@@ -2355,15 +2472,32 @@ def _agent_lifecycle_request(manifest, action, controller):
     generation = entry.get("registration_generation")
     if type(generation) is not int:
         raise RuntimeError("公共 Agent 生命周期代次缺失")
-    phase_state = {"quiesce": "quiescing", "drain": "draining", "unregister": "unregistering"}[action]
+    phase_state = {"quiesce": "quiescing", "drain": "draining",
+                   "unregister": "unregistering", "restore": None}.get(action)
+    if action not in {"quiesce", "drain", "unregister", "restore"}:
+        raise RuntimeError("公共 Agent 生命周期操作无效")
+    if action == "restore" and entry.get("state") not in {
+            "quiescing", "draining", "drained", "unregister_failed", "unregistering"}:
+        raise RuntimeError("公共 Agent 注册当前不可恢复")
     journal = application_resources.record_lifecycle(
         manifest["root"], "agent/preview", state=phase_state, operation=action)
     response = request(_agent_service_socket_path(),
                        f"/v1/application/lifecycle/{action}", token=controller,
                        data={"identity": identity, "registration_generation": generation,
                              "operation_id": journal["operation_ids"][action]})
+    allowed_states = ({"active"} if action == "restore" else
+                      {"quiescing", "draining", "drained", "unregister_failed", "removed"})
     _validate_lifecycle_response(response, identity, generation=generation,
-                                 expected_states={"quiescing", "draining", "drained", "removed"})
+                                 expected_states=allowed_states,
+                                 allow_busy=action in {"quiesce", "drain"})
+    if response.get("state") == "removed" and action in {"quiesce", "drain"}:
+        application_resources.record_lifecycle(manifest["root"], "agent/preview", state="removed")
+        return response
+    if action == "restore":
+        fence = response.get("fence", {})
+        if (response.get("state") != "active" or fence.get("source_ingestion")
+                or fence.get("executor_claims")):
+            raise RuntimeError("Agent Service 未确认恢复需求摄取和任务领取")
     if action == "quiesce":
         fence = response.get("fence", {})
         if not fence.get("source_ingestion") or not fence.get("executor_claims"):
@@ -2397,12 +2531,10 @@ def _uninstall_lifecycle_gate(manifest):
     resources = manifest.get("resources", [])
     scheduler_entry = manifest.get("lifecycle", {}).get("scheduler/main", {})
     agent_entry = manifest.get("lifecycle", {}).get("agent/preview", {})
-    scheduler = (any(row.get("kind") == "scheduler_registration" and row.get("state") == "present"
-                     for row in resources)
-                 or scheduler_entry.get("state") not in {None, "planned", "removed"})
-    agent = (any(row.get("kind") in {"agent_application", "agent_source"} and row.get("state") == "present"
-                 for row in resources)
-             or agent_entry.get("state") not in {None, "planned", "removed"})
+    scheduler = _lifecycle_registration_requires_api(
+        resources, {"scheduler_registration"}, scheduler_entry)
+    agent = _lifecycle_registration_requires_api(
+        resources, {"agent_application", "agent_source"}, agent_entry)
     controller = None
     if agent:
         controller_path = Path("/private/var/db/base-agent/config/controller-token")
@@ -2420,28 +2552,37 @@ def _uninstall_lifecycle_gate(manifest):
             refreshed = application_resources.load_manifest(manifest["root"])
             manifest.clear()
             manifest.update(refreshed)
+    service_states = {}
     for key, service, token in active:
         entry = manifest.get("lifecycle", {}).get(key, {})
         if entry.get("state") in {"planned", "removed"}:
+            service_states[key] = entry["state"]
             continue
-        _scheduler_lifecycle_request(manifest, "quiesce") if service == "scheduler" else \
-            _agent_lifecycle_request(manifest, "quiesce", token)
+        status = (_scheduler_lifecycle_status(manifest) if service == "scheduler"
+                  else _agent_lifecycle_status(manifest, token))
+        service_states[key] = status["state"]
     for key, service, token in active:
-        entry = manifest.get("lifecycle", {}).get(key, {})
-        if entry.get("state") in {"planned", "removed"}:
+        if service_states.get(key) in {"planned", "removed", "unregistering"}:
             continue
-        _scheduler_lifecycle_request(manifest, "drain") if service == "scheduler" else \
-            _agent_lifecycle_request(manifest, "drain", token)
+        response = (_scheduler_lifecycle_request(manifest, "quiesce") if service == "scheduler" else
+                    _agent_lifecycle_request(manifest, "quiesce", token))
+        service_states[key] = response["state"]
     for key, service, token in active:
-        entry = manifest.get("lifecycle", {}).get(key, {})
-        if entry.get("state") == "planned":
+        if service_states.get(key) in {"planned", "removed", "unregistering"}:
+            continue
+        response = (_scheduler_lifecycle_request(manifest, "drain") if service == "scheduler" else
+                    _agent_lifecycle_request(manifest, "drain", token))
+        service_states[key] = response["state"]
+    for key, service, token in active:
+        if service_states.get(key) == "planned":
             import application_resources
             application_resources.record_lifecycle(manifest["root"], key, state="removed")
             continue
-        if entry.get("state") == "removed":
+        if service_states.get(key) == "removed":
             continue
-        _scheduler_lifecycle_request(manifest, "unregister") if service == "scheduler" else \
-            _agent_lifecycle_request(manifest, "unregister", token)
+        response = (_scheduler_lifecycle_request(manifest, "unregister") if service == "scheduler" else
+                    _agent_lifecycle_request(manifest, "unregister", token))
+        service_states[key] = response["state"]
     return True
 
 
@@ -2616,6 +2757,8 @@ def main():
     parser.add_argument("--domain", help="计划模式正式域名（仅与 --plan 连用）")
     parser.add_argument("--title", help="计划模式应用显示名称（仅与 --plan 连用）")
     parser.add_argument("--uninstall", action="store_true", help="基于应用资源登记生成卸载计划；默认只读")
+    parser.add_argument("--restore-lifecycle", action="store_true",
+                        help="恢复失败/中断卸载时已隔离的公共自动化；需要精确确认仓库")
     parser.add_argument("--apply-uninstall", action="store_true", help="执行已确认的应用卸载")
     parser.add_argument("--purge-data", action="store_true", help="彻底删除本机应用源码、数据库及配置")
     parser.add_argument("--confirm-repository", help="普通卸载时精确确认 owner/repo")
@@ -2625,6 +2768,20 @@ def main():
     if args.gitea:
         os.environ.setdefault("APP_FORGE_PROVIDER", "gitea")
         os.environ.setdefault("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    if args.restore_lifecycle:
+        if not args.repo or args.confirm_repository != args.repo:
+            parser.error("--restore-lifecycle requires --repo OWNER/REPO --confirm-repository OWNER/REPO")
+        if args.uninstall or args.apply_uninstall or args.purge_data or args.confirm_purge or args.confirm_plan \
+                or args.plan or args.domain or args.title or args.seed_only or args.install_deps \
+                or args.github_https or args.host_preflight or args.control_adapter:
+            parser.error("--restore-lifecycle cannot be combined with initialization or uninstall options")
+        try:
+            result = restore_application_lifecycle(args.repo, confirmation=args.confirm_repository)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            print(f"自动化恢复未完成：{type(error).__name__}: {error}", file=sys.stderr)
+            return 1
     if args.uninstall:
         if not args.repo:
             parser.error("--uninstall requires --repo OWNER/REPO")
