@@ -887,6 +887,10 @@ def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch)
     for branch, source, owner, base_sha, allowed in (
         ("preview", "agent/task", repo_name, base, True),
         ("main", "base-upgrade/" + head, repo_name, base, True),
+        ("main", f"base-upgrade/{head}-{base}", repo_name, base, True),
+        ("main", f"base-upgrade/{head}-{head}", repo_name, base, False),
+        ("main", f"base-upgrade/{head}-{base}", "other/fork", base, False),
+        ("main", f"base-upgrade/{head}-{base}-{base}", repo_name, base, False),
         ("main", "agent/task", repo_name, base, False),
         ("main", "base-upgrade/" + head, "other/fork", base, False),
         ("main", "base-upgrade/" + head, repo_name, head, False),

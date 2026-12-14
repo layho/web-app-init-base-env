@@ -383,7 +383,7 @@ def copy_foundation(source, target, repository, title, domain, port, label):
             '\n    and (pr.get("base") or {}).get("sha") == sys.argv[2]'
             f'\n    and ((pr["base"].get("repo") or {{}}).get("full_name")) == {repository!r}'
             f'\n    and ((pr["head"].get("repo") or {{}}).get("full_name")) == {repository!r}'
-            '\n    and re.fullmatch(r"base-upgrade/[0-9a-f]{40}", pr["head"].get("ref") or "")))):'
+            '\n    and re.fullmatch(r"base-upgrade/[0-9a-f]{40}", (pr["head"].get("ref") or "").removesuffix("-" + sys.argv[2]))))):'
         )
         for line in workflow.read_text(encoding="utf-8").splitlines():
             stripped = line.strip()
