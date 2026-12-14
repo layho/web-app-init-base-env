@@ -90,6 +90,10 @@ def register_candidate(db, data):
     project, env, task = identifier(data["project"]), environment(data["environment"]), identifier(data["task"])
     from .application_lifecycle import require_legacy_mutation_allowed
     require_legacy_mutation_allowed(db, project, env)
+    return _register_exact_candidate(db, data, project, env, task)
+
+
+def _register_exact_candidate(db, data, project, env, task):
     candidate = exact(data)
     owner = db.execute(
         """SELECT p.repository FROM projects p JOIN events e ON e.project = p.id
@@ -222,10 +226,10 @@ def submit_checked_candidate(db, principal, job, data):
     ).fetchone()
     if slot and (slot["project"], slot["task"]) != (principal.project, row["task"]):
         raise ServiceError(409, "another task owns the project delivery slot")
-    result = register_candidate(db, {
-        **data, "task": row["task"], "repository": row["repository"],
-        "project": principal.project, "environment": principal.environment,
-    })
+    # Application requests are fenced by authenticated generation in the
+    # same transaction. Scope comes from that principal and its checked job.
+    result = _register_exact_candidate(db, {**data, "repository": row["repository"]},
+                                       principal.project, principal.environment, row["task"])
     db.execute(
         """INSERT INTO macci_delivery_slots VALUES (?, ?, ?, ?)
            ON CONFLICT(project, environment) DO UPDATE SET candidate=excluded.candidate""",

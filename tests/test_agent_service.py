@@ -839,7 +839,8 @@ def test_execution_routes_current_macci_failure_to_original_session(service, tmp
     assert ipc(socket, "/v1/execution/claim", token=worker, data={})["reason"] == "empty"
 
 
-def test_checked_worker_scopes_mac_ci_handoff_to_actual_committed_head(service, tmp_path):
+@pytest.mark.parametrize("managed", [False, True])
+def test_checked_worker_scopes_mac_ci_handoff_to_actual_committed_head(service, tmp_path, managed):
     import subprocess
 
     from deploy.agent_service.codex import Turn
@@ -847,14 +848,29 @@ def test_checked_worker_scopes_mac_ci_handoff_to_actual_committed_head(service, 
     from deploy.agent_service.project import git, task_branch
 
     call, provision, _, _, socket, _ = service
-    app = provision("checked", "preview", "example/checked")
+    if managed:
+        identity = _lifecycle_identity("example/checked")
+        registered = call("application/lifecycle/register", project="checked", identity=identity,
+                          registration_request_id=str(uuid4()))
+        scope = dict(identity=identity, registration_generation=registered["registration_generation"])
+        app = secrets.token_urlsafe(32)
+        call("application/lifecycle/credential", body={**scope, "project": "checked", "token": app,
+             "credential_request_id": str(uuid4())})
+        call("enroll", token=app, repository="example/checked", environment="preview")
+    else:
+        app = provision("checked", "preview", "example/checked")
     other = provision("other", "preview", "example/other")
     call("resources", account="shared", concurrency=1)
     call("resources", agent="codex", vendor="codex", account="shared", model=None, effort=None, enabled=True)
     worker = call("execution/credential", agent="codex", enabled=True)["token"]
-    call("execution/grant", project="checked", environment="preview", agent="codex", enabled=True)
-    call("source", project="checked", source="issues", kind="github", location="example/checked",
-         scope="ready", environment="preview")
+    if managed:
+        call("application/lifecycle/grant", **scope, agent="codex", enabled=True)
+        call("application/lifecycle/source", body={**scope, "operation_id": str(uuid4()), "source": "issues",
+             "kind": "github", "location": "example/checked", "scope": "ready"})
+    else:
+        call("execution/grant", project="checked", environment="preview", agent="codex", enabled=True)
+        call("source", project="checked", source="issues", kind="github", location="example/checked",
+             scope="ready", environment="preview")
     source = call("events", token=app, source="issues", external_id="7", event_id="opened",
                   payload={"title": "[V0.8.1] 可识别的任务名称"})
     call("execution/request", token=app, sequence=source["sequence"])
