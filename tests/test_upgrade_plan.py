@@ -360,7 +360,7 @@ def test_manage_script_adopts_preview_origin_and_app_fetch_without_rebinding():
         "TRACK_BRANCH": '"${TRACK_BRANCH:-main}"',
         "EXPECTED_ORIGIN": f'"{origin}"',
     }
-    assert b"https://pre-hunter.layho.com\n" in merged.result
+    assert b'expected_origin="https://pre-hunter.layho.com"\n' in merged.result
     assert b"https://pre-app.example.com" not in merged.result
     assert b"https://app.example.com" not in merged.result
     assert b'local app_repo="layho/xz-ti-hunter"' in merged.result
