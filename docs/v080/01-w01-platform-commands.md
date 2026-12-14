@@ -114,6 +114,7 @@ test_platform_registry.py 失败。
 `deploy/app-init/app_init.py` keeps two narrowly scoped elevated command
 sites because it installs root-owned launchd jobs for a new macOS application:
 
+- Interactive app-init lifecycle reads capture the command output privately and honor the caller’s timeout. Administrator authentication uses the terminal.
 - `run_sudo([...])` calls `/usr/bin/sudo -S` when `APP_INIT_SUDO_PASSWORD` is
   supplied for non-interactive verification, and otherwise uses the normal
   interactive `sudo` path.
