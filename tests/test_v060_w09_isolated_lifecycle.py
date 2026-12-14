@@ -81,7 +81,7 @@ RESERVED_SHA256 = {
     "deploy/app-init/upgrade_scheduler.py": "8177ad306ff39f3b04b8e7c520651fd5877f8e63175a792a73b7653c25ae26dc",
     "deploy/app-init/scheduler_lifecycle.py": "b3735fdd9ebfb3f42cef549773e08e5fd84324668ab9b444a01bdfb40a2836be",
     "deploy/app-init/upgrade_auto_merge.py": "e10f26d1edd9372d9cf09a5df2fe247bda2c5676d515b09e4b568d3e79a80ad4",
-    "deploy/app-init/upgrade_runtime_auto.py": "c216b1e6509c3b137f7f55e5b62fd008dda1b08838ae8c8c8565aef0860ec2f7",
+    "deploy/app-init/upgrade_runtime_auto.py": "8d0a4685bcd2416dc93c719d8af6169d5f063de486069f82bf81f29158238911",
     # Reviewed W09-A protected maintenance service entry point.
     # 2026-12-10: the three delivery labels are com.layho.delivery.*.
     "deploy/app-init/maintenance.py": "afb61aea9fcca89834fe59dd04702c9db4f1df3d7c8466ddb773471d52cefca3",

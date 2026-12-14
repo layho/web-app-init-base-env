@@ -244,8 +244,13 @@ and all application files. The opt-in writes two private 0600 controls:
 0700 scheduler root. The installer refuses unsafe existing controls.
 
 Once opted in, a scheduled tick runs a bounded updater *before* acquiring its
-own tick lock. It fetches the current official foundation main SHA; if already
-installed it does nothing. For a new version, it requires an exact matching
+own tick lock. It fetches the current official foundation main SHA. When that
+SHA is already installed, it still installs a newer tested preview that
+contains the installed runtime and has an exact-candidate receipt. A preview
+equal to main, a preview without that receipt, or a preview that does not
+contain the installed runtime does not install. After that preview is
+installed, a later tick does not put the older main back. A new main that the
+installed runtime does not already contain still requires an exact matching
 closed, owner-authored and owner-closed \`[BASE-ACCEPTANCE <SHA>]\` issue whose
 \`[BASE_ACCEPTANCE]\` JSON identifies the same immutable tested merge and
 valid original test/tree SHAs. It then obtains a fresh main checkout and runs
