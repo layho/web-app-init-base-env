@@ -75,7 +75,7 @@ RESERVED_SHA256 = {
     "deploy/app-init/app_init.py": "4ad99d383f39c1d76054d5e837999135e508d85249e37aff328184fecbd3c8b5",
     # 2026-12-13: persist generation-scoped lifecycle operation sets and restore history.
     "deploy/app-init/application_resources.py": "35d128129dec1557d4e71fb4630614a0a56bb2616b2ea422f58d74bd6bdc04a5",
-    "deploy/app-init/upgrade_plan.py": "90fec9750e405e9244da95dff5f9681a8995163972fcca73c600b918974c4920",
+    "deploy/app-init/upgrade_plan.py": "0c5a35022ae3d14af7e95e65ff6b20c0a636977c86278bc2236a98719d623302",
     # #513 generation-bound scheduler lifecycle and auto-merge revocation.
     "deploy/app-init/upgrade_pr.py": "ccdd120659a538c9981fee9a7381f819c029281fe624055e7d5f4bedc5111fcf",
     "deploy/app-init/upgrade_scheduler.py": "8177ad306ff39f3b04b8e7c520651fd5877f8e63175a792a73b7653c25ae26dc",
