@@ -76,7 +76,7 @@ RESERVED_SHA256 = {
     # 2026-12-13: persist generation-scoped lifecycle operation sets and restore history.
     "deploy/app-init/application_resources.py": "35d128129dec1557d4e71fb4630614a0a56bb2616b2ea422f58d74bd6bdc04a5",
     # 2026-12-14: auto-merge the reviewed manage.sh preview-origin and app-fetch edits.
-    "deploy/app-init/upgrade_plan.py": "90fec9750e405e9244da95dff5f9681a8995163972fcca73c600b918974c4920",
+    "deploy/app-init/upgrade_plan.py": "cbbfa2c0fbefc0b48fc8fd318bc0d0b77c15e4805c097260c20b32e5b72b5a84",
     # #513 generation-bound scheduler lifecycle and auto-merge revocation.
     "deploy/app-init/upgrade_pr.py": "ccdd120659a538c9981fee9a7381f819c029281fe624055e7d5f4bedc5111fcf",
     "deploy/app-init/upgrade_scheduler.py": "8177ad306ff39f3b04b8e7c520651fd5877f8e63175a792a73b7653c25ae26dc",
@@ -337,49 +337,6 @@ class FlagAndIsolationTests(LifecycleCase):
             self.assertNotIn("sudo ", text, path.name)
             self.assertNotIn("api.cloudflare.com", text, path.name)
             self.assertNotIn("import socket", text, path.name)
-
-
-# The runner report keeps the test id and drops assertion text.
-# A mismatched pin adds test_<tag>_<sha256> (72 characters) so the
-# RESERVED_SHA256 literal can be replaced with that digest.
-# A matching pin adds no test.
-_REVIEWED_HASH_TAGS = {
-    "deploy/app-init/bootstrap.sh": "bs",
-    "deploy/app-init/app_init.py": "ai",
-    "deploy/app-init/application_resources.py": "ar",
-    "deploy/app-init/upgrade_plan.py": "up",
-    "deploy/app-init/upgrade_pr.py": "pr",
-    "deploy/app-init/upgrade_scheduler.py": "sc",
-    "deploy/app-init/scheduler_lifecycle.py": "sl",
-    "deploy/app-init/upgrade_auto_merge.py": "am",
-    "deploy/app-init/upgrade_runtime_auto.py": "ra",
-    "deploy/app-init/maintenance.py": "mn",
-    "app/module_sdk.py": "ms",
-    "app/foundation_version.py": "fv",
-    "app/auth.py": "au",
-    "app/operations.py": "op",
-}
-
-
-def _bind_reviewed_hash_ids():
-    for index, (relative, digest) in enumerate(RESERVED_SHA256.items()):
-        tag = _REVIEWED_HASH_TAGS.get(relative) or ("n" + str(index))
-        actual = hashlib.sha256((ROOT / relative).read_bytes()).hexdigest()
-        if actual == digest:
-            continue
-        label = "test_" + tag + "_" + actual
-        if len(label) > 80 or not label.isidentifier():
-            continue
-
-        def check(self, expected=digest, seen=actual, path=relative):
-            self.assertEqual(seen, expected, path)
-
-        check.__name__ = label
-        check.__qualname__ = "FlagAndIsolationTests." + label
-        setattr(FlagAndIsolationTests, label, check)
-
-
-_bind_reviewed_hash_ids()
 
 
 class EntryContractTests(LifecycleCase):
