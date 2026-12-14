@@ -447,9 +447,9 @@ def classify_blocked(path, action, reason, deleted=False):
     if not _plain_conflict_path(path):
         return None
     protected = path in upgrade.planner.PROTECTED
-    # The safe spelling merge never reaches this function. Any other live
-    # manage.sh difference is one repair task so the upgrade does not stop
-    # for a person. Deleting the file is still an authorization.
+    # The safe branch, preview-origin, and app-fetch merge never reaches this
+    # function. Any other live manage.sh difference is one repair task so the
+    # upgrade does not stop for a person. Deleting the file is still an authorization.
     if path == "deploy/macmini/manage.sh" and deleted is not True:
         return {"path": path, "action": action, "class": "public", "owner": "foundation",
                 "disposition": "repair", "reason": "host_script_conflict"}
