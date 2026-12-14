@@ -2018,3 +2018,12 @@ def test_uninstall_dry_run_distinguishes_inaccessible_from_absent(monkeypatch, t
         raise PermissionError("owner access required")
     monkeypatch.setattr(Path, "lstat", denied)
     assert app_init._observe_resource(resource, {}) == "inspection-requires-owner"
+
+
+def test_interactive_privileged_read_honors_capture_and_timeout(monkeypatch):
+    monkeypatch.delenv("APP_INIT_SUDO_PASSWORD", raising=False)
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append((cmd, kw)))
+    app_init.run_sudo(["cat", "/fixture"], capture=True, timeout=15)
+    assert calls == [(["sudo", "cat", "/fixture"],
+                      {"text": True, "check": False, "capture_output": True, "timeout": 15})]

@@ -72,7 +72,7 @@ RESERVED_SHA256 = {
     # 2026-12-13: Preview app port is bound through the manager prepare and LaunchDaemon environment.
     # 2026-12-13: recover lifecycle registrations, retry failed revocations, rotate IDs,
     # honor confirmed tombstones, and serialize restore with init/uninstall per app.
-    "deploy/app-init/app_init.py": "f871feee83b9bfeda502eea4ce10267a4233f3273ed068f7476c3b60dcca9a7e",
+    "deploy/app-init/app_init.py": "704f336dc73920ca5c746d22ba96d3fd31c51c7289952849340eb169ae69d633",
     # 2026-12-13: persist generation-scoped lifecycle operation sets and restore history.
     "deploy/app-init/application_resources.py": "35d128129dec1557d4e71fb4630614a0a56bb2616b2ea422f58d74bd6bdc04a5",
     "deploy/app-init/upgrade_plan.py": "90fec9750e405e9244da95dff5f9681a8995163972fcca73c600b918974c4920",

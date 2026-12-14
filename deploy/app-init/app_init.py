@@ -796,7 +796,7 @@ def run_sudo(args, *, capture=False, noninteractive=False, timeout=None):
     if noninteractive:
         return subprocess.run(["/usr/bin/sudo", "-n", *args], text=True,
                               check=False, **options)
-    return subprocess.run(["sudo", *args], check=False)
+    return subprocess.run(["sudo", *args], text=True, check=False, **options)
 
 
 def install_job(root, label, args, *, interval=None, keepalive=False, watch=None, track="main", port=None):
