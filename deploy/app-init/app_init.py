@@ -1968,7 +1968,9 @@ def _observe_resource(resource, manifest):
     kind, identity = resource["kind"], resource["identity"]
     if kind == "launchd":
         path = LAUNCH_DAEMONS / f"{identity.get('label', '')}.plist"
-        if not path.is_file() or path.is_symlink():
+        if path.is_symlink():
+            return "unsafe-symlink"
+        if not path.is_file():
             return "not-found"
         active = subprocess.run(["/bin/launchctl", "print", "system/" + identity["label"]],
                                 capture_output=True, text=True, timeout=15)
@@ -1982,7 +1984,7 @@ def _observe_resource(resource, manifest):
         if item is None:
             return "not-reserved"
         return "owned-reservation" if item.get("app") == identity.get("label") else "foreign-reservation"
-    if kind == "path":
+    if kind in {"path", "credential"}:
         path = Path(identity["path"])
         try:
             mode = path.lstat().st_mode
@@ -1998,8 +2000,15 @@ def _observe_resource(resource, manifest):
 
 
 def _decorate_uninstall_plan(plan):
-    for resource in plan.get("resources", []):
-        resource["observed"] = _observe_resource(resource, plan)
+    observations = {}
+    for phase in ("quiesce", "drain", "stop", "unregister", "delete", "preserve", "unknown"):
+        for resource in plan[phase]:
+            if "state" not in resource:  # Descriptive safeguards have no registered resource.
+                continue
+            identity = (resource["kind"], json.dumps(resource["identity"], sort_keys=True))
+            if identity not in observations:
+                observations[identity] = _observe_resource(resource, plan)
+            resource["observed"] = observations[identity]
     return plan
 
 
