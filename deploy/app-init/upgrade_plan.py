@@ -1085,6 +1085,48 @@ def _exit_order_crossed(old_lines, new_lines):
     return False
 
 
+_PREVIEW_ORIGIN_HOST = re.compile(r'^\s*expected_origin="https://([^"]*)"\s*$')
+
+
+def _preview_origin_consistent(content):
+    """A preview origin host must be ``pre-`` plus this file's own origin host.
+
+    The grafted result may still name the template host. This check is for the
+    template itself, so a retargeted preview host cannot ride along with it.
+    """
+    identity = _stable_identity_lines(content)
+    lines = _physical_lines(content)
+    if not identity or lines is None:
+        return False
+    origin = re.fullmatch(r'EXPECTED_ORIGIN="https://([^"]+)"', identity["EXPECTED_ORIGIN"])
+    if origin is None:
+        return False
+    previews = [match.group(1) for line in lines if (match := _PREVIEW_ORIGIN_HOST.fullmatch(line))]
+    return not previews or all(host == "pre-" + origin.group(1) for host in previews)
+
+
+def _substitution_marks(line):
+    """Count command substitutions. Single quotes hide them; double quotes do not."""
+    count = 0
+    single = False
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if single:
+            if char == "'":
+                single = False
+            index += 1
+            continue
+        if char == "'":
+            single = True
+            index += 1
+            continue
+        if line.startswith("$(", index) or char == "`":
+            count += 1
+        index += 1
+    return count
+
+
 def _template_edit_keeps_commands(old, new):
     """Reject a template edit that can change which command runs.
 
@@ -1124,9 +1166,16 @@ def _template_edit_keeps_commands(old, new):
             return False
         if any(_operator_suffix(line) is True for line in old_span):
             return False
+        if sum(_substitution_marks(line) for line in new_span) > sum(
+                _substitution_marks(line) for line in old_span):
+            return False
         if len(old_span) == len(new_span):
             for left, right in zip(old_span, new_span):
                 if _operator_suffix(left) != _operator_suffix(right):
+                    return False
+                old_host = _PREVIEW_ORIGIN_HOST.fullmatch(left)
+                new_host = _PREVIEW_ORIGIN_HOST.fullmatch(right)
+                if old_host and new_host and old_host.group(1) != new_host.group(1):
                     return False
         elif any(_operator_suffix(line) for line in old_span):
             return False
@@ -1307,6 +1356,8 @@ def resolve_host_script(path, old, new, current):
     try:
         original_line = _exact_branch_line(current)
         if _stable_identity_lines(current) is None or original_line is None:
+            return None
+        if not _preview_origin_consistent(new):
             return None
         old_merge, current_merge = _align_default_branch_spelling(old, new, current)
         if current_merge == old_merge:

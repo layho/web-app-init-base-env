@@ -277,6 +277,125 @@ def test_live_manage_script_keeps_instance_identity_and_preview_override():
     assert b"PORT=18080\n" not in merged.result
 
 
+_LEGACY_ORIGIN = b"  test \"$APP_PUBLIC_ORIGIN\" = \"$EXPECTED_ORIGIN\" || { log 'Wrong origin'; exit 1; }\n"
+_PREVIEW_ORIGIN = b"  test \"$APP_PUBLIC_ORIGIN\" = \"$expected_origin\" || { log 'Wrong origin'; exit 1; }\n"
+_LEGACY_FEEDBACK = (
+    b'    if test "${TRACK_BRANCH:-main}" = preview; then\n'
+    b"      export APP_PREVIEW_FEEDBACK=1\n"
+    b"    fi\n"
+)
+_LEGACY_FETCH = (
+    b"  # Preview auto-deploy accepts the canonical GitHub remote or the one loopback\n"
+    b"  # foundation repository. The display host and the contract fixture stay rejected.\n"
+    b'  if test "${TRACK_BRANCH:-}" = preview; then\n'
+    b'    case "$origin" in\n'
+    b"      git@github.com:layho/web-app-init-base-env.git|https://github.com/layho/web-app-init-base-env.git|http://127.0.0.1:3000/layho/web-app-init-base-env.git) ;;\n"
+    b"      *)\n"
+    b"        UPDATE_DETAIL=repository_access\n"
+    b"        log 'Preview origin is not the canonical repository'\n"
+    b"        return 1\n"
+    b"        ;;\n"
+    b"    esac\n"
+    b"  fi\n"
+)
+
+
+def _legacy_manage(template):
+    """Reverse the reviewed manage.sh upgrades back to the generated baseline."""
+    start = template.index(b'if test -n "${APP_INIT_PORT:-}"; then\n')
+    end = template.index(b'AGENT_DIR="$HOME/Library/LaunchAgents"\n')
+    assert template[start:end].startswith(b'if test -n "${APP_INIT_PORT:-}"; then\n')
+    assert b"AGENT_DIR=" not in template[start:end]
+    legacy = template[:start] + template[end:]
+    assert legacy.count(_PREVIEW_ORIGIN) == 1
+    legacy = legacy.replace(_PREVIEW_ORIGIN, _LEGACY_ORIGIN, 1)
+    needle = b'    result="$(.venv/bin/python -m scripts.sync_feedback)" || rc=$?\n'
+    assert legacy.count(needle) == 1 and _LEGACY_FEEDBACK not in legacy
+    legacy = legacy.replace(needle, _LEGACY_FEEDBACK + needle, 1)
+    fetch_at = legacy.index(
+        b"  # Generated apps use their own repository and existing path-scoped credentials.\n")
+    fetch_end = legacy.index(
+        b'  case "$origin" in\n    https://github.com/*|git@github.com:*)\n')
+    assert fetch_at < fetch_end
+    legacy = legacy[:fetch_at] + _LEGACY_FETCH + legacy[fetch_end:]
+    assert b"APP_INIT_PORT" not in legacy
+    assert b"Generated apps use their own repository" not in legacy
+    assert b"APP_PREVIEW_FEEDBACK" in legacy
+    assert template.endswith(b"\n") and legacy.endswith(b"\n")
+    return legacy
+
+
+def _render_manage(content, label, port, origin, repo):
+    host = origin.split("://", 1)[1].encode()
+    assert content.count(b'LABEL_PREFIX="com.example.webapp"\n') == 1
+    assert content.count(b"PORT=18080\n") == 1
+    rendered = content.replace(
+        b'LABEL_PREFIX="com.example.webapp"\n', f'LABEL_PREFIX="{label}"\n'.encode(), 1)
+    rendered = rendered.replace(b"PORT=18080\n", f"PORT={port}\n".encode(), 1)
+    assert b"app.example.com" in rendered
+    rendered = rendered.replace(b"app.example.com", host)
+    repo_from = b'local app_repo="example/web-app"'
+    if repo_from in content:
+        assert rendered.count(repo_from) == 1
+        rendered = rendered.replace(repo_from, f'local app_repo="{repo}"'.encode(), 1)
+    return rendered
+
+
+def test_manage_script_adopts_preview_origin_and_app_fetch_without_rebinding():
+    path = "deploy/macmini/manage.sh"
+    template = (Path(__file__).resolve().parents[1] / path).read_bytes()
+    legacy = _legacy_manage(template)
+    adopted = p.plan({path: legacy}, {path: template}, {path: legacy})[0]
+    assert adopted.action == "replace"
+    assert adopted.result == template
+
+    noted = legacy + b"# app local note\n"
+    kept = p.plan({path: legacy}, {path: template}, {path: noted})[0]
+    assert kept.action == "review" and kept.result is None
+
+    label, port, origin, repo = (
+        "com.appinit.02b441ceb209", "19865", "https://hunter.layho.com", "layho/xz-ti-hunter")
+    old = _render_manage(legacy, label, port, origin, repo)
+    new = _render_manage(template, label, port, origin, repo)
+    merged = p.plan({path: old}, {path: new}, {path: old})[0]
+    assert merged.action == "replace"
+    assert merged.result == new
+    assert p.host_identity(merged.result) == {
+        "LABEL_PREFIX": f'"{label}"',
+        "PORT": port,
+        "TRACK_BRANCH": '"${TRACK_BRANCH:-main}"',
+        "EXPECTED_ORIGIN": f'"{origin}"',
+    }
+    assert b'expected_origin="https://pre-hunter.layho.com"\n' in merged.result
+    assert b"https://pre-app.example.com" not in merged.result
+    assert b"https://app.example.com" not in merged.result
+    assert b'local app_repo="layho/xz-ti-hunter"' in merged.result
+    assert b"example/web-app" not in merged.result
+    assert b"APP_PREVIEW_FEEDBACK" not in merged.result
+    assert b'test "$APP_PUBLIC_ORIGIN" = "$expected_origin"' in merged.result
+    assert b'test "$APP_PUBLIC_ORIGIN" = "$EXPECTED_ORIGIN"' not in merged.result
+    assert b'LABEL_PREFIX="com.layho.basepreview"\n  PORT="$BASE_PREVIEW_PORT"\n  TRACK_BRANCH=preview\n' in merged.result
+    assert b'EXPECTED_ORIGIN="https://base.layho.com"\n' in merged.result
+    assert b"PORT=18080\n" not in merged.result
+    assert b'LABEL_PREFIX="com.example.webapp"\n' not in merged.result
+
+    local = old + b"# hunter local note\n"
+    with_note = p.plan({path: old}, {path: new}, {path: local})[0]
+    assert with_note.action == "review" and with_note.result is None
+
+    wrong_origin = new.replace(b"https://pre-hunter.layho.com", b"https://pre-evil.example", 1)
+    rejected = p.plan({path: old}, {path: wrong_origin}, {path: old})[0]
+    assert rejected.action == "review" and rejected.result is None
+    pwned = new + b"echo pwned\n"
+    assert p.plan({path: old}, {path: pwned}, {path: old})[0].action == "review"
+    rebound = new.replace(b"PORT=19865\n", b"PORT=18080\n", 1)
+    assert p.plan({path: old}, {path: rebound}, {path: old})[0].action == "review"
+    injected = new.replace(
+        b'local app_repo="layho/xz-ti-hunter"',
+        b'local app_repo="layho/xz-ti-hunter$(id)"', 1)
+    assert p.plan({path: old}, {path: injected}, {path: old})[0].action == "review"
+
+
 def test_manage_script_comment_continuation_and_ansi_c_stay_review():
     path = "deploy/macmini/manage.sh"
     before = _host()
