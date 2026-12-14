@@ -375,9 +375,24 @@ def copy_foundation(source, target, repository, title, domain, port, label):
     workflow = target / ".gitea/workflows/delivery-ci.yml"
     if workflow.is_file():
         lines = []
+        # Main is a test target only for this application's own upgrade PRs.
+        # The scheduler separately verifies provenance and authorizes publishing.
+        upgrade_gate = (
+            'or ((pr.get("base") or {}).get("ref") != "preview" and not ('
+            '\n    (pr.get("base") or {}).get("ref") == "main"'
+            '\n    and (pr.get("base") or {}).get("sha") == sys.argv[2]'
+            f'\n    and ((pr["base"].get("repo") or {{}}).get("full_name")) == {repository!r}'
+            f'\n    and ((pr["head"].get("repo") or {{}}).get("full_name")) == {repository!r}'
+            '\n    and re.fullmatch(r"base-upgrade/[0-9a-f]{40}", pr["head"].get("ref") or "")))):'
+        )
         for line in workflow.read_text(encoding="utf-8").splitlines():
             stripped = line.strip()
-            if stripped.startswith("candidate=$(cat requirements.txt frontend/package-lock.json"):
+            if stripped == 'or (pr.get("base") or {}).get("ref") != "preview"):':
+                indent = line[:len(line) - len(line.lstrip())]
+                lines.extend(indent + part for part in upgrade_gate.splitlines())
+            elif stripped == "import json, subprocess, sys":
+                lines.append(line.replace("import json,", "import json, re,"))
+            elif stripped.startswith("candidate=$(cat requirements.txt frontend/package-lock.json"):
                 lines.append("          test -s requirements.txt -a -s frontend/package-lock.json")
                 lines.append('          echo "application dependency manifests present; exact candidate tested below"')
             elif 'test "$candidate" = "${V080_DEP_LOCK_SHA}"' in line:

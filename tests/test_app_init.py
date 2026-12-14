@@ -847,6 +847,28 @@ def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch)
         for source_file in files:
             assert (repo / source_file.relative_to(SOURCE)).is_file(), source_file
     workflow = (repo / ".gitea/workflows/delivery-ci.yml").read_text(encoding="utf-8")
+    # Execute the generated prepare predicate with the same fetched SHA inputs.
+    import textwrap
+    guard = textwrap.dedent(workflow.split("          pr = event.get", 1)[1].split("          parser =", 1)[0].split("\n", 1)[1])
+    import re
+    from types import SimpleNamespace
+    repo_name = json.loads((repo / ".app-init.json").read_text())["repository"]
+    head, base = "a" * 40, "b" * 40
+    for branch, source, owner, base_sha, allowed in (
+        ("preview", "agent/task", repo_name, base, True),
+        ("main", "base-upgrade/" + head, repo_name, base, True),
+        ("main", "agent/task", repo_name, base, False),
+        ("main", "base-upgrade/" + head, "other/fork", base, False),
+        ("main", "base-upgrade/" + head, repo_name, head, False),
+    ):
+        pr = {"head": {"ref": source, "sha": head, "repo": {"full_name": owner}},
+              "base": {"ref": branch, "sha": base_sha, "repo": {"full_name": repo_name}}}
+        context = {"pr": pr, "re": re, "sys": SimpleNamespace(argv=["", "", base, head], exit=sys.exit)}
+        if allowed:
+            exec(guard, context)
+        else:
+            with pytest.raises(SystemExit):
+                exec(guard, context)
     assert workflow.count("V080_DEP_LOCK_SHA") == 0
     assert "application dependency manifests present" in workflow
     assert "R-APP-CI" in (repo / "app/verify.py").read_text(encoding="utf-8")
