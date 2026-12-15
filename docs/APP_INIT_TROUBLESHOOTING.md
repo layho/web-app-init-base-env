@@ -46,4 +46,6 @@ bash deploy/app-init/app-init --gitea --uninstall --repo OWNER/REPO
 
 没有资源清单的旧版/部分安装不会自动按名称猜测资源；先用其 `.app-init.json` 做只读盘点，并将清单化迁移纳入初始化恢复。若公共升级调度器仍登记该仓库而安装版本未提供 `unregister`，或记录的 scheduler 运行时缺失、为符号链接、所有者/权限不安全，卸载会在停服前中止并保留 journal。恢复经现有发布机制安装的安全 scheduler runtime 后，重新生成并核对 dry-run 计划再继续；不要手动编辑共享 registry 或授权文件。Agent Service 返回 HTTP 409 表示应用仍受保护或有在途任务，卸载不会继续处理后续资源；待任务完成或保护解除后，重新生成 dry-run，重新核对计划 SHA，再继续同一应用身份的卸载。主机 Cloudflare 凭据、公共 Agent Service、HostOps、Gitea、MacCI、Tunnel 守护进程及其他应用永远不由单个应用卸载。
 
+彻底卸载时，受限的应用 Agent 工作区、日志和凭据由管理员授权后的清理进程核对逐级目录、资源所有者及文件类型。应用专属 Git 凭据脚本也列入清单。若核对不通过，修正现场后重新生成计划并沿用卸载 journal。
+
 卸载失败后若 journal 为 `uninstalling`/`uninstall_failed`，且公共注册未变为 `removed`，可以运行 `--restore-lifecycle --repo OWNER/REPO --confirm-repository OWNER/REPO` 通过公共接口恢复已隔离的自动化。接口不可用、身份不符或注册已注销时保留现场；不要手改 manifest 或共享登记。恢复重试沿用同一 restore UUID；确认成功后新卸载轮次会使用全新 UUID。
