@@ -1762,6 +1762,8 @@ def recover_stale_candidate(token, pr, dry_run=False):
             "ever_tested": receipt is not None,
             "contains_main": contained(main, head),
             "contains_preview": contained(preview, head),
+            "preview_contains_head": contained(head, preview),
+            "main_contains_head": contained(head, main),
             "receipt_head": (receipt or {}).get("head") or "",
             "receipt_base": (receipt or {}).get("base") or "",
             "receipt_merge": (receipt or {}).get("merge") or "",
