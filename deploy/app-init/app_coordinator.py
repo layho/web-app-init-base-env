@@ -1,24 +1,38 @@
-"""Per-application tested-candidate coordinator.
+"""Per-application delivery queue.
 
-Only advances an initialized application's main/preview branches to a
-deterministic merge whose exact head/base pair has a successful
-delivery-ci/exact-candidate receipt. The repository and token are fixed by
-the installed service, never by browser input.
+Business pull requests and foundation-upgrade pull requests share one lane.
+The lane fast-forwards Preview only to a tested candidate, then fast-forwards
+Main when Main is an ancestor of that candidate. A moved Preview or Main
+baseline rebuilds the candidate on the pull-request branch and waits for a new
+test. A non-fast-forward push is not retried with force. A conflict opens one
+preview-demand repair task.
 """
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
 
+import delivery_lane
+
 os.environ["TZ"] = "UTC"
 time.tzset()
+
+_RECEIPT = re.compile(r"\bhead=([0-9a-f]{40}) base=([0-9a-f]{40}) merge=([0-9a-f]{40})")
+_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,160}\Z")
+_WIP = re.compile(r"(?i)^(?:wip\s*[:：]|draft\b)")
+_PRIORITY = {"publish_main": 0, "publish_preview": 1, "recover_merge": 2,
+             "retarget_preview": 3, "repair": 4}
+_ACT = {"publish_main", "publish_preview", "recover_merge", "retarget_preview", "repair"}
 
 
 def load_merge_module(path):
@@ -28,12 +42,20 @@ def load_merge_module(path):
     return module
 
 
+def _source_digest():
+    digest = hashlib.sha256()
+    for path in (Path(__file__).resolve(), Path(delivery_lane.__file__).resolve()):
+        digest.update(path.read_bytes())
+    return digest.digest()
+
+
 class Coordinator:
-    def __init__(self, repository, web, token_file, merge_module):
+    def __init__(self, repository, web, token_file, merge_module, lane=delivery_lane):
         self.repo = repository
         self.web = web.rstrip("/")
         self.token = Path(token_file).read_text(encoding="ascii").strip()
         self.merge = merge_module
+        self.lane = lane
         self.api_base = self.web + "/api/v1/repos/" + self.repo
         self.remote = self.web + "/" + self.repo + ".git"
 
@@ -58,69 +80,323 @@ class Coordinator:
             return self.remote.replace("http://", "http://layho:" + self.token + "@", 1)
         return self.remote
 
-    def git(self, args, cwd=None):
+    def git(self, args, cwd=None, env=None):
+        outer = env if env is not None else {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
         return subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True,
-                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+                              env=outer)
 
-    def candidate(self, pr, base):
-        head = pr["head"]["sha"]
-        statuses = self.api("GET", f"/commits/{head}/statuses?per_page=100") or []
+    def _branch(self, name):
+        payload = self.api("GET", "/branches/" + name)
+        commit = (payload or {}).get("commit") or {}
+        value = commit.get("id") or commit.get("sha")
+        return value if self.lane.sha(value) else None
+
+    def _receipt(self, head):
+        statuses = self.api("GET", f"/commits/{head}/statuses?limit=50") or []
+        if not isinstance(statuses, list):
+            return None
         for item in sorted(statuses, key=lambda row: row.get("created_at") or "", reverse=True):
-            if item.get("context") != "delivery-ci/exact-candidate" or item.get("status") != "success":
+            if not isinstance(item, dict):
                 continue
-            match = re.search(r"\bhead=([0-9a-f]{40}) base=([0-9a-f]{40}) merge=([0-9a-f]{40})",
-                              item.get("description") or "")
-            if match and match.group(1) == head and match.group(2) == base:
-                return match.group(3)
+            state = item.get("status") or item.get("state")
+            if item.get("context") != "delivery-ci/exact-candidate" or state != "success":
+                continue
+            match = _RECEIPT.search(item.get("description") or "")
+            if match and match.group(1) == head:
+                return {"head": match.group(1), "base": match.group(2), "merge": match.group(3)}
         return None
 
-    def integrate(self, pr, receipt_merge):
-        head = pr["head"]["sha"]
-        with tempfile.TemporaryDirectory(prefix="app-coordinator-") as folder:
-            result = self.git(["init", "--bare", folder])
-            if result.returncode:
-                return False, result.stderr
-            remote = self.auth_remote()
-            for ref in ("main", "preview"):
-                result = self.git(["--git-dir", folder, "fetch", "-q", remote,
-                                   f"+refs/heads/{ref}:refs/heads/{ref}"])
-                if result.returncode:
-                    return False, result.stderr
+    def _fetch(self, commits):
+        folder = tempfile.mkdtemp(prefix="app-coordinator-")
+        result = self.git(["init", "--bare", "--quiet", folder])
+        if result.returncode:
+            raise RuntimeError("repository")
+        remote = self.auth_remote()
+        for ref in ("main", "preview"):
             result = self.git(["--git-dir", folder, "fetch", "-q", remote,
-                               f"+{head}:refs/coordinator/head"])
+                               f"+refs/heads/{ref}:refs/heads/{ref}"])
             if result.returncode:
-                return False, result.stderr
-            preview = self.git(["--git-dir", folder, "rev-parse", "preview"]).stdout.strip()
-            candidate = self.merge.deterministic_merge(folder, preview, head)
-            if not candidate:
-                return False, "exact candidate does not merge cleanly"
-            if candidate != receipt_merge:
-                return False, "computed candidate differs from the tested receipt"
-            result = self.git(["--git-dir", folder, "merge-base", "--is-ancestor", preview, candidate])
+                raise RuntimeError("fetch")
+        missing = set()
+        for commit in commits:
+            if not self.lane.sha(commit):
+                continue
+            result = self.git(["--git-dir", folder, "fetch", "-q", remote,
+                               "+" + commit + ":refs/coordinator/" + commit])
+            # One unreachable head must not stop Main resume or the other requests.
             if result.returncode:
-                return False, "candidate is not descended from current preview"
-            for branch in ("preview", "main"):
-                result = self.git(["--git-dir", folder, "push", remote,
-                                   candidate + ":refs/heads/" + branch])
-                if result.returncode:
-                    return False, result.stderr
-        return True, candidate
+                missing.add(commit)
+                print("deferred fetch " + commit, flush=True)
+        return folder, missing
+
+    def _ancestor(self, folder, older, newer):
+        result = self.git(["--git-dir", folder, "merge-base", "--is-ancestor", older, newer])
+        if result.returncode == 0:
+            return True
+        if result.returncode == 1:
+            return False
+        raise RuntimeError("ancestry")
+
+    def _run(self, folder):
+        def run(args, env=None):
+            return self.git(["--git-dir", folder, *args], env=env)
+        return run
+
+    def _decision(self, pr, preview, main, folder):
+        head_obj = pr.get("head") or {}
+        base_obj = pr.get("base") or {}
+        head, ref = head_obj.get("sha"), head_obj.get("ref")
+        base_ref = base_obj.get("ref")
+        if not self.lane.sha(head) or not isinstance(ref, str) or not _REF.fullmatch(ref):
+            return None
+        upgrade = ref.startswith("base-upgrade/")
+        if base_ref == "main" and not upgrade:
+            return None
+        if base_ref not in {"preview", "main"}:
+            return None
+        receipt = self._receipt(head) or {}
+        contains_main = self._ancestor(folder, main, head)
+        contains_preview = self._ancestor(folder, preview, head)
+        computed = ""
+        preview_conflict = False
+        main_can_fast_forward = False
+        if receipt.get("base") == preview and contains_main:
+            built = self.merge.deterministic_merge(folder, preview, head)
+            if built and self.lane.sha(built):
+                computed = built
+                main_can_fast_forward = self._ancestor(folder, main, built)
+            else:
+                preview_conflict = True
+        return self.lane.queue_action({
+            "policy": "auto_main",
+            "preview": preview, "main": main, "head": head,
+            "base_ref": base_ref, "upgrade": upgrade,
+            "ever_tested": bool(receipt),
+            "contains_main": contains_main, "contains_preview": contains_preview,
+            "receipt_head": receipt.get("head") or "",
+            "receipt_base": receipt.get("base") or "",
+            "receipt_merge": receipt.get("merge") or "",
+            "computed_merge": computed,
+            "preview_conflict": preview_conflict,
+            "recovery_conflict": False,
+            "main_can_fast_forward": main_can_fast_forward,
+            "acceptance_ready": False,
+        })
+
+    def _push(self, folder, commit, ref):
+        return self._push_refs(folder, commit, [ref])
+
+    def _push_refs(self, folder, commit, refs):
+        if not self.lane.sha(commit) or not refs or any(not _REF.fullmatch(ref) for ref in refs):
+            return False
+        args = ["--git-dir", folder, "push"]
+        if len(refs) > 1:
+            args.append("--atomic")
+        args.append(self.auth_remote())
+        args.extend(commit + ":refs/heads/" + ref for ref in refs)
+        result = self.git(args)
+        if result.returncode == 0:
+            return True
+        # The remote URL embeds the credential. Keep the rejection class only.
+        text = (result.stderr or "") + (result.stdout or "")
+        kind = "non-fast-forward" if "non-fast-forward" in text or "fetch first" in text else "push rejected"
+        print("deferred push " + " ".join(refs) + ": " + kind, flush=True)
+        return False
+
+    def _resume_main(self, folder, preview, main):
+        """Publish Main when Preview already is the tested candidate and Main can move.
+
+        A restart, or a Preview push that closed the request before Main moved,
+        still finishes from the recorded receipt. A non-fast-forward does not push.
+        """
+        if preview == main or not self._ancestor(folder, main, preview):
+            return False
+        shown = self.git(["--git-dir", folder, "rev-parse", "refs/heads/preview",
+                          preview + "^1", preview + "^2"])
+        if shown.returncode:
+            return False
+        rows = (shown.stdout or "").split()
+        if rows != [preview, *rows[1:]] or len(rows) != 3 or not all(self.lane.sha(item) for item in rows):
+            return False
+        base, head = rows[1], rows[2]
+        receipt = self._receipt(head) or {}
+        if receipt.get("head") != head or receipt.get("base") != base or receipt.get("merge") != preview:
+            return False
+        if not self._push(folder, preview, "main"):
+            return False
+        print("published main " + preview, flush=True)
+        return True
+
+    def _label_id(self):
+        rows = self.api("GET", "/labels?limit=50") or []
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            if isinstance(row, dict) and row.get("name") == "preview-demand" and type(row.get("id")) is int:
+                return row["id"]
+        return None
+
+    def _repair_open(self, fingerprint):
+        marker = "delivery-conflict: " + fingerprint
+        for page in range(1, 6):
+            rows = self.api("GET", "/issues?state=open&limit=50&page=" + str(page))
+            if not isinstance(rows, list):
+                return None
+            for row in rows:
+                body = row.get("body") if isinstance(row, dict) else ""
+                if isinstance(body, str) and marker in body.splitlines():
+                    return True
+            if len(rows) < 50:
+                return False
+        return None
+
+    def _repair(self, number, preview, main, head, paths):
+        fingerprint = self.lane.conflict_fingerprint(self.repo, number, preview, main, head, paths)
+        existing = self._repair_open(fingerprint)
+        if existing is None or existing:
+            print("repair " + str(number) + ": already open or unreadable", flush=True)
+            return
+        label = self._label_id()
+        if label is None:
+            print("repair " + str(number) + ": preview-demand label missing", flush=True)
+            return
+        shown = [path for path in paths if self.lane.plain_path(path)][:20]
+        body = "\n".join([
+            "delivery-conflict: " + fingerprint,
+            "repository: " + self.repo,
+            "pull: " + str(number),
+            "preview: " + preview,
+            "main: " + main,
+            "head: " + head,
+            "paths:",
+            *["- " + path for path in shown],
+            "",
+            "The delivery queue could not rebuild this candidate because the current Main and Preview baselines conflict with the branch.",
+            "Do not force-push. Resolve the conflict on this branch so the exact-candidate test can run again.",
+        ])
+        created = self.api("POST", "/issues", {
+            "title": "delivery conflict on PR #" + str(number),
+            "body": body,
+            "labels": [label],
+        })
+        if not isinstance(created, dict) or type(created.get("number")) is not int:
+            print("repair " + str(number) + ": create failed", flush=True)
+            return
+        print("repair " + str(number) + ": issue " + str(created["number"]), flush=True)
+
+    def _execute(self, action, pr, preview, main, folder):
+        number = pr.get("number")
+        head = pr["head"]["sha"]
+        ref = pr["head"]["ref"]
+        if action == "retarget_preview":
+            updated = self.api("PATCH", "/pulls/" + str(number), {"base": "preview"})
+            base = ((updated or {}).get("base") or {}).get("ref")
+            print(("retargeted " if base == "preview" else "deferred ") + str(number), flush=True)
+            return
+        if action == "recover_merge":
+            new, paths = self.lane.combine(self._run(folder), head, [main, preview])
+            if paths:
+                self._repair(number, preview, main, head, paths)
+                return
+            if new == head:
+                receipt = self._receipt(head) or {}
+                if receipt.get("base") == preview:
+                    return
+                new = self.lane.same_tree_commit(
+                    self._run(folder), head, "Retest " + preview + " " + main)
+                if new == head:
+                    return
+            if not self._push(folder, new, ref):
+                return
+            print("rebuilt " + str(number) + " " + new, flush=True)
+            return
+        if action == "repair":
+            self._repair(number, preview, main, head, ["conflict"])
+            return
+        if action in {"publish_preview", "publish_main"}:
+            branch = "preview" if action == "publish_preview" else "main"
+            current = self._branch(branch)
+            expected = preview if branch == "preview" else main
+            if current != expected:
+                print("deferred " + str(number) + ": baseline moved", flush=True)
+                return
+            receipt = self._receipt(head) or {}
+            built = self.merge.deterministic_merge(folder, preview, head)
+            if built != receipt.get("merge"):
+                print("deferred " + str(number) + ": receipt moved", flush=True)
+                return
+            if not self._ancestor(folder, expected, built):
+                print("deferred " + str(number) + ": not a fast-forward", flush=True)
+                return
+            refs = [branch]
+            if branch == "preview" and main != built:
+                current_main = self._branch("main")
+                if current_main != main or not self._ancestor(folder, main, built):
+                    print("deferred " + str(number) + ": main moved", flush=True)
+                    return
+                refs.append("main")
+            if self._push_refs(folder, built, refs):
+                print("published " + " ".join(refs) + " " + str(number) + " " + built, flush=True)
+
+    def _eligible(self, pr):
+        if not isinstance(pr, dict) or type(pr.get("number")) is not int or pr.get("number") <= 0:
+            return False
+        if pr.get("draft") is True:
+            return False
+        title = pr.get("title") if isinstance(pr.get("title"), str) else ""
+        if _WIP.match(title.strip()):
+            return False
+        return True
 
     def tick(self):
-        preview = self.api("GET", "/branches/preview")
-        if not preview:
+        held = self.lane.try_lock(self.repo)
+        if held is None:
+            print("held " + self.repo, flush=True)
             return
-        base = preview["commit"]["id"]
-        pulls = self.api("GET", "/pulls?state=open&limit=20") or []
-        for pr in sorted(pulls, key=lambda row: row.get("number", 0)):
-            if (pr.get("base") or {}).get("ref") != "preview":
+        try:
+            self._tick_locked()
+        finally:
+            held.release()
+
+    def _tick_locked(self):
+        preview, main = self._branch("preview"), self._branch("main")
+        if preview is None or main is None:
+            return
+        pulls = self.api("GET", "/pulls?state=open&limit=50") or []
+        if not isinstance(pulls, list):
+            return
+        heads = []
+        eligible = []
+        for pr in pulls:
+            if not self._eligible(pr):
                 continue
-            receipt = self.candidate(pr, base)
-            if not receipt:
-                continue
-            ok, detail = self.integrate(pr, receipt)
-            print(("integrated " if ok else "deferred ") + str(pr["number"]) + ": " + str(detail),
-                  flush=True)
+            head = (pr.get("head") or {}).get("sha")
+            if self.lane.sha(head):
+                heads.append(head)
+                eligible.append(pr)
+        folder, missing = self._fetch(heads)
+        try:
+            if self._resume_main(folder, preview, main):
+                return
+            eligible = [pr for pr in eligible if (pr.get("head") or {}).get("sha") not in missing]
+            if not eligible:
+                return
+            ranked = []
+            for pr in eligible:
+                try:
+                    action = self._decision(pr, preview, main, folder)
+                except (RuntimeError, ValueError, OSError):
+                    continue
+                if action not in _ACT:
+                    continue
+                ranked.append((_PRIORITY[action], pr["number"], action, pr))
+            if not ranked:
+                return
+            ranked.sort()
+            _, _, action, pr = ranked[0]
+            self._execute(action, pr, preview, main, folder)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def main():
@@ -130,14 +406,20 @@ def main():
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--merge-refresh", type=Path, required=True)
     parser.add_argument("--interval", type=int, default=15)
+    parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
+    stamp = _source_digest()
     coordinator = Coordinator(args.repository, args.web, args.token_file,
                               load_merge_module(args.merge_refresh))
     while True:
+        if _source_digest() != stamp:
+            os.execv(sys.executable, [sys.executable, *sys.argv])
         try:
             coordinator.tick()
         except Exception as error:
-            print("coordinator error: " + type(error).__name__ + ": " + str(error), flush=True)
+            print("coordinator error: " + type(error).__name__, flush=True)
+        if args.once:
+            return
         time.sleep(max(5, args.interval))
 
 

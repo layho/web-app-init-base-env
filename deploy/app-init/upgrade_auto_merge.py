@@ -7,6 +7,7 @@ import json
 import re
 from urllib.request import Request, build_opener, ProxyHandler
 from urllib.error import HTTPError, URLError
+import delivery_lane
 import upgrade_pr as upgrade
 
 APPROVED_REPOS = {"layho/macmini-office-app-panel"}
@@ -267,6 +268,31 @@ def promotion_gate(repo, number, app_sha, foundation_sha):
     return validated_upgrade(repo, number, app_sha, foundation_sha, require_macci=True)
 
 
+def _main_only_action(repo, head, app_sha):
+    """Queue decision for a repository whose only published branch is Main.
+
+    Preview in the shared facts is the current Main baseline. The tested merge
+    is the candidate. publish_preview here means fast-forward that only branch.
+    """
+    statuses = api("/repos/" + repo + "/commits/" + head + "/statuses")
+    if not isinstance(statuses, list):
+        return ""
+    current = next((item for item in statuses if isinstance(item, dict) and item.get("context") == CONTEXT), None)
+    description = current.get("description") if isinstance(current, dict) else ""
+    match = re.fullmatch(r"base=([0-9a-f]{40}) merge=([0-9a-f]{40}) passed", description or "")
+    if match is None or match[1] != app_sha:
+        return ""
+    return delivery_lane.queue_action({
+        "policy": "auto_main",
+        "preview": app_sha, "main": app_sha, "head": head,
+        "base_ref": "preview", "upgrade": True, "ever_tested": True,
+        "contains_main": True, "contains_preview": True,
+        "receipt_head": head, "receipt_base": app_sha, "receipt_merge": match[2],
+        "computed_merge": match[2], "preview_conflict": False, "recovery_conflict": False,
+        "main_can_fast_forward": True, "acceptance_ready": False,
+    })
+
+
 def promote(repo, row, app_sha, target_sha):
     """Only a fully validated Panel PR may be merged; never force a change."""
     deny("not_checked")
@@ -300,11 +326,17 @@ def promote(repo, row, app_sha, target_sha):
     pr = api(prefix + "/pulls/" + str(number))
     if pr.get("head", {}).get("sha") != head or pr.get("base", {}).get("sha") != app_sha or pr.get("draft"):
         return bool(deny("ready_ref_changed"))
+    # Main-only repositories have no Preview coordinator. The shared decision
+    # still chooses the action. A fast-forward merge of the tested candidate
+    # is that action; this is not a second delivery policy.
+    action = _main_only_action(repo, head, app_sha)
+    if action not in {"publish_preview", "publish_main"}:
+        return bool(deny("delivery_not_ready"))
     result = api(prefix + "/pulls/" + str(number) + "/merge", method="PUT",
                  payload={"merge_method": "merge", "sha": head})
     if result.get("merged") is True:
         deny("merged")
-        return True
+        return "published"
     return bool(deny("merge_not_completed"))
 
 

@@ -8,6 +8,7 @@ import re
 import signal
 import stat
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from urllib.error import URLError
 from urllib.request import Request, build_opener, ProxyHandler
@@ -164,6 +165,50 @@ def ancestor(folder, older, newer):
         raise
 
 
+def _delivery_lane():
+    try:
+        folder = str(Path(__file__).resolve().parents[1] / "app-init")
+        if folder not in sys.path:
+            sys.path.append(folder)
+        return __import__("delivery_lane")
+    except (ImportError, OSError, ValueError):
+        return None
+
+
+def _main_action(folder, candidate, preview, current, expected):
+    """Same Main decision as every derived application, with the acceptance gate."""
+    facts = {
+        "policy": "acceptance",
+        "preview_contains_candidate": ancestor(folder, candidate, preview),
+        "main_contains_candidate": ancestor(folder, candidate, current),
+        "acceptance_ready": True,
+        "baseline_matches": current == expected,
+        "expected_is_ancestor": ancestor(folder, expected, candidate) if current == expected else False,
+        "main_can_fast_forward": ancestor(folder, current, candidate),
+    }
+    lane = _delivery_lane()
+    if lane is None:
+        if not facts["preview_contains_candidate"]:
+            return "wait"
+        if facts["main_contains_candidate"]:
+            return "acknowledge"
+        if not facts["baseline_matches"] or not facts["expected_is_ancestor"]:
+            return "supersede"
+        return "publish_main"
+    return lane.main_publish_action(facts)
+
+
+def _main_rejected(exc):
+    if not isinstance(exc, subprocess.CalledProcessError) or not isinstance(exc.output, str):
+        return False
+    ref = "refs/heads/" + m.branch_name("main")
+    rows = [line.split("\t") for line in exc.output.splitlines() if "\t" in line]
+    return (len(rows) == 1 and len(rows[0]) == 3 and rows[0][0] == "!"
+            and rows[0][1].endswith(":" + ref)
+            and rows[0][2] in ("[rejected] (non-fast-forward)", "[rejected] (fetch first)",
+                               "[remote rejected] (pre-receive hook declined)"))
+
+
 def write_api(token, path, method, payload):
     from runner import gitea_api
     if m.forge_mode() != "github":
@@ -233,18 +278,21 @@ def publish_one(token, number, dry_run=False):
                 or m.git(folder, "rev-parse", "refs/macci/preview") != preview):
             return False
         # Also recover if the push succeeded earlier but the receipt update failed.
-        if not ancestor(folder, candidate, preview):
+        action = _main_action(folder, candidate, preview, current, expected)
+        if action == "wait":
             return False
-        if ancestor(folder, candidate, current):
+        if action == "acknowledge":
             if not dry_run and ref(token, "main") == current and accepted(token, number) == data:
                 acknowledge(token, number, candidate, current)
                 return True
             return False
-        if current != expected or not ancestor(folder, expected, candidate):
+        if action == "supersede":
             print(f"Acceptance #{number}: main baseline changed; no release", flush=True)
             # The stale authorization must not silently block the site from a
             # fresh acceptance of the same running candidate.
             supersede(token, number, candidate, current)
+            return False
+        if action != "publish_main":
             return False
         if not evidence(token, data):
             print(f"Acceptance #{number}: test/PR evidence missing or stale", flush=True)
@@ -260,9 +308,17 @@ def publish_one(token, number, dry_run=False):
         if dry_run:
             print(f"Acceptance #{number}: dry run verified {candidate}; no push", flush=True)
             return False
-        # Fixed destination, exact accepted commit, never force. GitHub rules apply.
-        m.git(folder, "push", "--porcelain", m.remote_url(),
-              candidate + ":refs/heads/" + m.branch_name("main"))
+        # Fixed destination, exact accepted commit, never force. A rejected
+        # fast-forward supersedes the acceptance instead of retrying forever.
+        try:
+            m.git(folder, "push", "--porcelain", m.remote_url(),
+                  candidate + ":refs/heads/" + m.branch_name("main"))
+        except subprocess.CalledProcessError as exc:
+            if _main_rejected(exc):
+                print(f"Acceptance #{number}: non-fast-forward; no force", flush=True)
+                supersede(token, number, candidate, current)
+                return False
+            raise
         actual = ref(token, "main")
         if actual != candidate:
             print(f"Acceptance #{number}: main changed after push; reconcile next tick", flush=True)

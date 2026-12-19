@@ -1665,6 +1665,130 @@ def read_token():
         return token
 
 
+def _delivery_lane():
+    """The shared decision module. An installed single-file copy may not have it."""
+    try:
+        folder = str(Path(__file__).resolve().parents[1] / "app-init")
+        if folder not in sys.path:
+            sys.path.append(folder)
+        return __import__("delivery_lane")
+    except (ImportError, OSError, ValueError):
+        return None
+
+
+class _GitText:
+    def __init__(self, returncode, stdout):
+        self.returncode = returncode
+        self.stdout = stdout or ""
+
+
+def recover_stale_candidate(token, pr, dry_run=False):
+    """Rebuild a tested branch after Preview or Main moves. Never force-push.
+
+    Pull requests without a head SHA are ignored. The installed preview
+    coordinator's unit fixtures use that shape, and a dry run must not push.
+    """
+    if dry_run or not isinstance(pr, dict):
+        return False
+    head_obj = pr.get("head") if isinstance(pr.get("head"), dict) else None
+    if head_obj is None:
+        return False
+    head, ref = head_obj.get("sha"), head_obj.get("ref")
+    number = pr.get("number")
+    if not isinstance(head, str) or not SHA.fullmatch(head):
+        return False
+    if not isinstance(ref, str) or not _REF_NAME.fullmatch(ref) or type(number) is not int:
+        return False
+    lane = _delivery_lane()
+    if lane is None:
+        return False
+    preview = branch_commit_sha(api(token, "/branches/" + branch_name("preview")))
+    main = branch_commit_sha(api(token, "/branches/" + branch_name("main")))
+    if not SHA.fullmatch(preview or "") or not SHA.fullmatch(main or ""):
+        return False
+    statuses = api(token, "/commits/" + head + "/statuses?per_page=100")
+    receipt = None
+    rows = statuses if isinstance(statuses, list) else []
+    for item in sorted(rows, key=lambda row: (row or {}).get("created_at") or "", reverse=True):
+        if not isinstance(item, dict):
+            continue
+        state = item.get("state") or item.get("status")
+        if item.get("context") != ACTIONS_CONTEXT or state != "success":
+            continue
+        match = re.search(r"\bhead=([0-9a-f]{40}) base=([0-9a-f]{40}) merge=([0-9a-f]{40})",
+                          item.get("description") or "")
+        if match and match.group(1) == head:
+            receipt = {"head": head, "base": match.group(2), "merge": match.group(3)}
+            break
+    with TemporaryDirectory(prefix="delivery-recover-") as folder:
+        git(folder, "init", "--bare", "--quiet")
+        git(folder, "fetch", "--no-tags", remote_url(),
+            "refs/heads/" + branch_name("preview") + ":refs/recover/preview",
+            "refs/heads/" + branch_name("main") + ":refs/recover/main",
+            "refs/heads/" + ref + ":refs/recover/head")
+        if (git(folder, "rev-parse", "refs/recover/preview") != preview
+                or git(folder, "rev-parse", "refs/recover/main") != main
+                or git(folder, "rev-parse", "refs/recover/head") != head):
+            return False
+
+        def run(args, env=None):
+            previous = {}
+            if env:
+                for key in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME",
+                            "GIT_COMMITTER_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"):
+                    previous[key] = os.environ.get(key)
+                    if key in env:
+                        os.environ[key] = env[key]
+            try:
+                try:
+                    return _GitText(0, git(folder, *args))
+                except subprocess.CalledProcessError as exc:
+                    return _GitText(exc.returncode, exc.output if isinstance(exc.output, str) else "")
+            finally:
+                for key, value in previous.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+
+        def contained(older, newer):
+            return run(["merge-base", "--is-ancestor", older, newer]).returncode == 0
+
+        action = lane.queue_action({
+            "policy": "acceptance",
+            "preview": preview, "main": main, "head": head,
+            "base_ref": "preview",
+            "upgrade": ref.startswith("base-upgrade/"),
+            "ever_tested": receipt is not None,
+            "contains_main": contained(main, head),
+            "contains_preview": contained(preview, head),
+            "receipt_head": (receipt or {}).get("head") or "",
+            "receipt_base": (receipt or {}).get("base") or "",
+            "receipt_merge": (receipt or {}).get("merge") or "",
+            "computed_merge": "",
+            "preview_conflict": False,
+            "recovery_conflict": False,
+            "main_can_fast_forward": False,
+            "acceptance_ready": False,
+        })
+        if action != "recover_merge":
+            return False
+        new, paths = lane.combine(run, head, [main, preview])
+        if paths:
+            print(f"PR #{number}: baseline conflict; repair stays with the application queue", flush=True)
+            return False
+        if new == head and receipt is not None and receipt.get("base") != preview:
+            new = lane.same_tree_commit(run, head, "Retest " + preview + " " + main)
+        if new == head:
+            return False
+        try:
+            git(folder, "push", remote_url(), new + ":refs/heads/" + ref)
+        except subprocess.CalledProcessError:
+            print(f"PR #{number}: rebuild was not a fast-forward; no force", flush=True)
+            return False
+    return True
+
+
 def _advance_locked(token, args):
     journal = None
     managed_queue = os.getenv("MACCI_MANAGED_QUEUE") == "1"
@@ -1702,6 +1826,12 @@ def _advance_locked(token, args):
         if not _another_candidate_fits():
             print("Preview coordinator: shared budget reserved the remaining candidates", flush=True)
             return 0
+        try:
+            if recover_stale_candidate(token, pr, dry_run=args.dry_run):
+                print(f"PR #{number}: baseline changed; rebuilt the candidate on its branch", flush=True)
+                return 0
+        except (ValueError, KeyError, TypeError, OSError, URLError, subprocess.SubprocessError):
+            print(f"PR #{number}: baseline recovery skipped", flush=True)
         try:
             if merge_one(token, number, args.dry_run, journal=journal, managed_queue=managed_queue):
                 return 0  # New base requires fresh tests for following PRs.

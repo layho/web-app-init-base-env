@@ -30,9 +30,10 @@ After successful installation or re-verification, `app-init` registers the app i
 New app-init integrations use the separate `lifecycle` command group; they do
 not use the legacy repository-only `register` command. The scheduler owns the
 generation high-water mark and lifecycle journal in its private runtime
-directory. Its registration is for the app's **main** environment because the
-upgrade scheduler reads and updates the app repository's `main`; Preview is
-handled by the application's existing delivery pipeline. Agent Service task
+directory. Its registration is for the app's **main** environment because
+upgrade pull requests are opened against that repository. The scheduler does
+not merge them. The application delivery queue fast-forwards Preview, then
+Main, after the exact candidate passes. Agent Service task
 admission and execution are fenced independently by that service.
 
 The caller persists a UUID `registration-request-id` before registering and
@@ -96,7 +97,7 @@ auto-merge authorization files directly.
 
 ## Panel trusted automatic upgrade (opt-in pilot)
 
-For the explicitly authorized `layho/macmini-office-app-panel`, a registered `create` scheduler also examines its pending `base-upgrade/<official-main-SHA>` PR. It **does not** auto-merge non-Panel repositories. To promote, the scheduler must verify all of the following at execution time: OWNER-created PR in the app repository, exact current main base and official foundation SHA, matching and safe three-way planned file set (no conflict or manual review), latest trusted `macmini/isolated-tests-v1` success for that exact head/base/merge, and unchanged PR and refs after rechecking. It then marks the draft ready and merges using the expected head SHA. A missing token scope, failed MacCI, stale ref, unexpected file, blocked plan, or API error leaves the draft for manual review. No GitHub Actions or direct application data access is used.
+For the explicitly authorized `layho/macmini-office-app-panel`, a registered `create` scheduler also examines its pending `base-upgrade/<official-main-SHA>` PR. It does not auto-merge any other repository, and it does not fast-forward Main by a side path. To promote, the scheduler must verify all of the following at execution time: OWNER-created PR in the app repository, exact current main base and official foundation SHA, matching and safe three-way planned file set (no conflict or manual review), latest trusted `macmini/isolated-tests-v1` success for that exact head/base/merge, and unchanged PR and refs after rechecking. The shared delivery decision then fast-forwards that repository's only published branch to the tested merge. A Gitea application with a delivery coordinator is only queued here; that coordinator fast-forwards Preview and Main. A missing token scope, failed MacCI, stale ref, unexpected file, blocked plan, or API error leaves the draft for manual review. No GitHub Actions or direct application data access is used.
 
 The Panel web deployment remains owned by its existing Mac mini five-minute updater, independent from the upgrade scheduler. GitHub merge alone is **not** proof of a successful rollout; verify application main, running SHA, and website before claiming completion.
 

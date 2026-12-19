@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -23,6 +24,7 @@ import upgrade_auto_merge as auto_merge
 import upgrade_auto_merge_gitea as gitea_merge
 import upgrade_failure
 import scheduler_lifecycle as lifecycle
+import delivery_lane
 
 ROOT = Path.home() / ".local/share/macmini-foundation-upgrades"
 INTERVAL = 300
@@ -156,10 +158,12 @@ _NEXT = {
     "upgrade_waiting_verification": "wait_for_exact_candidate",
     "upgrade_repair_linked": "wait_for_repair",
     "upgrade_pending": "wait_for_exact_candidate", "draft_created": "wait_for_exact_candidate",
+    "upgrade_queued": "wait_for_delivery", "delivery_held": "retry",
     "error": "retry", "no_main": "retry",
     "upgrade_review_required": "review", "blocked": "review",
 }
-_ACTIONS = {"plan_latest_on_next_tick", "wait_for_exact_candidate", "wait_for_repair", "review", "retry", "none"}
+_ACTIONS = {"plan_latest_on_next_tick", "wait_for_exact_candidate", "wait_for_delivery",
+            "wait_for_repair", "review", "retry", "none"}
 _TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:\+\-\.Z]{8,32}\Z")
 
 
@@ -523,6 +527,19 @@ def _cap_blocked(items):
 
 
 def tick_app(repo, entry, target, force=False, *, lifecycle_context=None):
+    """One application at a time. A different application uses another lock."""
+    mode = entry["mode"] if isinstance(entry, dict) else None
+    held = delivery_lane.try_lock(repo)
+    if held is None:
+        return record(repo, mode, target, None, "delivery_held",
+                      reason="delivery_busy", next_action="retry")
+    try:
+        return _tick_app_locked(repo, entry, target, force, lifecycle_context=lifecycle_context)
+    finally:
+        held.release()
+
+
+def _tick_app_locked(repo, entry, target, force=False, *, lifecycle_context=None):
     mode = entry["mode"]
     auto_merge.deny("not_checked")
     gitea_merge.deny("not_checked")
@@ -556,11 +573,15 @@ def tick_app(repo, entry, target, force=False, *, lifecycle_context=None):
                         lambda: gitea_merge.promote(repo, row, app_sha, pending_target))
                     if not allowed:
                         return _lifecycle_fenced(repo, mode, target)
+                    if promoted == "queued":
+                        return record(repo, mode, target, app_sha, "upgrade_queued",
+                                      pr_url=url, pending_target_sha=pending_target,
+                                      reason="queued_for_delivery",
+                                      next_action="wait_for_delivery")
                     if promoted:
-                        return record(repo, mode, target, app_sha, "upgrade_merged",
-                                      pr_url=url, merged_now=True, promoted_target_sha=pending_target,
-                                      reason="promoted_tested_candidate",
-                                      next_action="plan_latest_on_next_tick")
+                        return record(repo, mode, target, app_sha, "upgrade_review_required",
+                                      pr_url=url, pending_target_sha=pending_target,
+                                      reason="unexpected_promote_result", next_action="review")
                     replaced = False
                     if (gitea_merge.last_reason == "exact_candidate_not_success"
                             and pending_target != target):
@@ -661,9 +682,19 @@ def tick_app(repo, entry, target, force=False, *, lifecycle_context=None):
                     lambda: auto_merge.promote(repo, row, app_sha, pending_target))
                 if not allowed:
                     return _lifecycle_fenced(repo, mode, target)
-                if promoted:
+                if promoted == "queued":
+                    return record(repo, mode, target, app_sha, "upgrade_queued",
+                                  pr_url=url, pending_target_sha=pending_target,
+                                  reason="queued_for_delivery", next_action="wait_for_delivery")
+                if promoted == "published":
                     return record(repo, mode, target, app_sha, "upgrade_merged",
-                                  pr_url=url, merged_now=True, promoted_target_sha=pending_target)
+                                  pr_url=url, pending_target_sha=pending_target,
+                                  reason="delivery_published", merged_now=True,
+                                  next_action="plan_latest_on_next_tick")
+                if promoted:
+                    return record(repo, mode, target, app_sha, "upgrade_review_required",
+                                  pr_url=url, pending_target_sha=pending_target,
+                                  reason="unexpected_promote_result", next_action="review")
                 if auto_merge.last_reason == "macci_not_success_or_untrusted":
                     # Controlled test admission (W05): the fully validated
                     # scheduler Draft is marked Ready so the normal MacCI lane
@@ -823,6 +854,96 @@ def tick_app(repo, entry, target, force=False, *, lifecycle_context=None):
                       pr_url=safe_url(repo, locals().get("url")), **carried)
 
 
+_AUTOMATION = Path("/private/var/db/base-agent-app-automation")
+_PROJECT = re.compile(r"[a-z0-9][a-z0-9-]{0,39}\Z")
+
+
+def _write_private(path, content, mode):
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        temp = Path(tmp.name)
+        try:
+            os.fchmod(tmp.fileno(), mode)
+            tmp.write(content)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp.close()
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+    os.chmod(path, mode)
+
+
+def _stop_coordinator(script):
+    """Restart only the coordinator whose argv is this installed file."""
+    completed = subprocess.run(
+        ["/bin/ps", "-axww", "-o", "pid=,uid=,command="],
+        text=True, capture_output=True, timeout=5, check=False)
+    if completed.returncode:
+        return
+    marker = str(script)
+    for line in completed.stdout.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) != 3 or not parts[0].isdigit() or parts[1] != str(os.getuid()):
+            continue
+        if marker not in parts[2].split():
+            continue
+        pid = int(parts[0])
+        if pid <= 1 or pid == os.getpid():
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            continue
+
+
+def refresh_coordinators(runtime=None, automation=None):
+    """Copy the reviewed coordinator onto applications installed earlier.
+
+    Existing apps keep their LaunchDaemon, token, and checkout. A re-init is
+    not required. Tests pass explicit directories; a pytest run of tick() does
+    not touch the installed copies.
+    """
+    explicit = runtime is not None or automation is not None
+    if not explicit and os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    runtime = Path(runtime) if runtime is not None else ROOT / "runtime"
+    automation = Path(automation) if automation is not None else _AUTOMATION
+    source = runtime / "app_coordinator.py"
+    lane = runtime / "delivery_lane.py"
+    if (not source.is_file() or source.is_symlink() or not lane.is_file() or lane.is_symlink()
+            or not automation.is_dir() or automation.is_symlink()):
+        return
+    desired = source.read_bytes()
+    lane_bytes = lane.read_bytes()
+    for child in automation.iterdir():
+        if not child.is_dir() or child.is_symlink() or not _PROJECT.fullmatch(child.name):
+            continue
+        target = child / "coordinator.py"
+        lane_target = child / "delivery_lane.py"
+        try:
+            info = target.lstat()
+        except OSError:
+            continue
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+                or target.is_symlink()):
+            continue
+        if lane_target.exists() and (lane_target.is_symlink() or not lane_target.is_file()):
+            continue
+        try:
+            changed = target.read_bytes() != desired or not lane_target.is_file() or lane_target.read_bytes() != lane_bytes
+        except OSError:
+            continue
+        if not changed:
+            continue
+        try:
+            _write_private(lane_target, lane_bytes, 0o600)
+            _write_private(target, desired, 0o700)
+        except OSError:
+            continue
+        _stop_coordinator(target)
+
+
 _STAGE = {"name": "start"}
 
 
@@ -848,6 +969,12 @@ def tick(force=False):
         except (OSError, subprocess.TimeoutExpired) as exc:
             print(json.dumps({"event":"runtime_update","reason":type(exc).__name__,
                 "checked_at":datetime.now(timezone.utc).isoformat()}),flush=True)
+    stage("coordinator_refresh")
+    try:
+        refresh_coordinators()
+    except (OSError, ValueError):
+        print(json.dumps({"event":"coordinator_refresh","reason":"unavailable",
+            "checked_at":datetime.now(timezone.utc).isoformat()}),flush=True)
     # LaunchAgent must never ask for credentials or access an interactive terminal.
     os.environ["GIT_TERMINAL_PROMPT"] = "0"
     os.environ["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"

@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -111,11 +112,15 @@ class PublishTests(unittest.TestCase):
         self.assertFalse(p.publish_one("fake",100))
         git.assert_not_called()
 
-    def run_scenario(self, main=B, dry=False, evidence=True, changed=False):
+    def run_scenario(self, main=B, dry=False, evidence=True, changed=False, reject=False):
         preview="1"*40
         git_calls=[]
         def git(folder,*args):
             git_calls.append(args)
+            if args[0]=="push" and reject:
+                raise subprocess.CalledProcessError(
+                    1, ["git", "push"],
+                    output="!\tabc:refs/heads/main\t[rejected] (non-fast-forward)\n")
             if args[:2]==("rev-parse","refs/macci/main"): return main
             if args[:2]==("rev-parse","refs/macci/preview"): return preview
             if args[:3]==("show","-s","--format=%T"): return M
@@ -152,6 +157,15 @@ class PublishTests(unittest.TestCase):
         # site can authorize the same running candidate again.
         result,pushes,acks,supersedes=self.run_scenario(main=H)
         self.assertEqual(supersedes,1)
+
+    def test_non_fast_forward_supersedes_without_force(self):
+        result, pushes, acks, supersedes = self.run_scenario(reject=True)
+        self.assertFalse(result)
+        self.assertEqual(len(pushes), 1)
+        self.assertNotIn("--force", pushes[0])
+        self.assertNotIn("--force-with-lease", pushes[0])
+        self.assertEqual(acks, 0)
+        self.assertEqual(supersedes, 1)
 
     @patch.object(p.m,"api")
     @patch.object(p.m,"all_pages")
