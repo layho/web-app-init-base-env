@@ -5,7 +5,7 @@ executor token, Web session, or legacy controller token is not a delegation.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
 import hmac
@@ -180,24 +180,26 @@ def _forward_local(request):
         raise ServiceError(503, code) from None
 
 
-def forward(token, body, *, check_business, load_grants=_read_grants, transport=_forward_local):
+def forward(token, body, *, check_business, load_grants=_read_grants, transport=_forward_local,
+            fence=None):
     """Entry for the dedicated local controller after checking business state.
 
     The route must supply a trusted business-state checker. A lost socket
     response is indeterminate and is never treated as an invitation to repeat
     the operation with a different request ID.
     """
-    request, grant = _bound_request(token, body, load_grants=load_grants)
-    if request["operation"] in REGISTRATION_OPERATIONS:
+    if type(body) is not dict or not isinstance(body.get("operation"), str):
         raise ServiceError(400, "hostops_request_invalid")
-    if check_business(grant["repository"], request) is not True:
-        raise ServiceError(409, "hostops_business_generation_unverified")
-    if not _SLOT.acquire(blocking=False):
-        raise ServiceError(503, "hostops_busy")
-    try:
+    policy_lock = nullcontext() if body["operation"] in READ_OPERATIONS else (fence or _policy_fence)()
+    with _lifecycle_slot(), policy_lock:
+        request, grant = _bound_request(token, body, load_grants=load_grants)
+        if request["operation"] in REGISTRATION_OPERATIONS:
+            raise ServiceError(400, "hostops_request_invalid")
+        if check_business(grant["repository"], request) is not True:
+            raise ServiceError(409, "hostops_business_generation_unverified")
+        if grant["expires_at"] <= int(time.time()):
+            raise ServiceError(403, "hostops_delegation_expired")
         return transport(request)
-    finally:
-        _SLOT.release()
 
 
 def match_registered_application(db, repository, request):
@@ -225,8 +227,19 @@ def match_registered_application(db, repository, request):
 
 
 @contextmanager
-def _registration_fence():
-    """Hold the host policy's shared lock until the business transaction commits."""
+def _lifecycle_slot():
+    """Serialize the bridge's privileged service and business-state operations."""
+    if not _SLOT.acquire(blocking=False):
+        raise ServiceError(503, "hostops_busy")
+    try:
+        yield
+    finally:
+        _SLOT.release()
+
+
+@contextmanager
+def _policy_fence():
+    """Hold the host policy's shared lock while dispatching a scoped write."""
     try:
         parent = ENDPOINT.parent.lstat()
         if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o077:
@@ -245,11 +258,11 @@ def _registration_fence():
 
 
 def register_application(store, token, body, *, load_grants=_read_grants,
-                         fence=_registration_fence, transport=_forward_local):
+                         fence=_policy_fence, transport=_forward_local):
     """Prepare the business generation through its existing registration transaction."""
     if type(body) is not dict:
         raise ServiceError(400, "hostops_request_invalid")
-    with fence():
+    with _lifecycle_slot(), fence():
         return _register_application(store, token, body, load_grants, transport)
 
 

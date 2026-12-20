@@ -823,3 +823,20 @@ def test_registration_authorization_checks_live_scope_before_business_write(tmp_
     assert m.serve_request(request, 499, root=tmp_path)["code"] == "AUTH_DENIED"
     registry["revision"] = 3
     assert m.serve_request(request, 499, root=tmp_path)["code"] == "POLICY_STALE"
+
+
+def test_detached_controller_cannot_start_a_previously_queued_write(tmp_path, monkeypatch):
+    import socket
+
+    (tmp_path / ".lifecycle-policy.lock").touch()
+    monkeypatch.setattr(m, "_read_lifecycle_registry", lambda root: pytest.fail("authorization reached"))
+    controller, server = socket.socketpair()
+    with server, controller:
+        server.settimeout(1)
+        m._require_lifecycle_connection(server)
+        assert server.gettimeout() == 1
+        controller.close()
+        with pytest.raises(m.LifecycleRequestError, match="CONTROLLER_DISCONNECTED"):
+            m._execute_registered_control({}, 499, tmp_path, server)
+        with pytest.raises(m.LifecycleRequestError, match="CONTROLLER_DISCONNECTED"):
+            m._cleanup_coordinator({}, 499, tmp_path, server)

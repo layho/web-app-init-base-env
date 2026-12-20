@@ -52,6 +52,47 @@ def test_forward_requires_business_registry_and_never_sends_delegation():
     assert calls[0]["environment"] == "main"
 
 
+def test_forward_serializes_delegation_revocation_and_dispatch():
+    from contextlib import contextmanager
+    import time
+
+    token = "a" * 43
+    target = {"repository": "owner/sample", "environment": "main", "generation": 2}
+    grant = {**target, "fingerprint": hashlib.sha256(token.encode()).hexdigest(),
+             "revision": 3, "expires_at": int(time.time()) + 60,
+             "permissions": {"service.stop": ["web"]}}
+    payload = {"request_id": str(uuid.uuid4()), "correlation_id": str(uuid.uuid4()),
+               "operation": "service.stop", "resource_id": "web", "target": target}
+    events = []
+
+    @contextmanager
+    def fence():
+        events.append("locked")
+        try:
+            yield
+        finally:
+            events.append("unlocked")
+
+    def load_grants():
+        assert events[-1] == "locked"
+        return [] if revoked else [grant]
+
+    def transport(request):
+        assert events[-1] == "locked"
+        events.append("dispatch")
+        return request
+
+    revoked = True
+    options = {"check_business": lambda *_: True, "load_grants": load_grants,
+               "transport": transport, "fence": fence}
+    with pytest.raises(ServiceError, match="hostops_delegation_required"):
+        hostops_lifecycle.forward(token, payload, **options)
+    assert events == ["locked", "unlocked"]
+    revoked = False
+    hostops_lifecycle.forward(token, payload, **options)
+    assert events == ["locked", "unlocked", "locked", "dispatch", "unlocked"]
+
+
 
 def test_bridge_business_check_requires_latest_generation_and_disambiguates_forge():
     import sqlite3

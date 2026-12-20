@@ -949,7 +949,23 @@ def _install_registered_definition(label, desired):
             staged.unlink(missing_ok=True)
 
 
-def _execute_registered_control(request, peer_uid, root):
+def _require_lifecycle_connection(connection):
+    if connection is None:
+        return
+    timeout = connection.gettimeout()
+    try:
+        connection.setblocking(False)
+        connection.recv(1, socket.MSG_PEEK)
+    except BlockingIOError:
+        return
+    except OSError:
+        pass
+    finally:
+        connection.settimeout(timeout)
+    raise LifecycleRequestError("CONTROLLER_DISCONNECTED")
+
+
+def _execute_registered_control(request, peer_uid, root, connection=None):
     import fcntl
 
     # The same policy lock guards approval changes and bounded dispatch. A
@@ -960,6 +976,7 @@ def _execute_registered_control(request, peer_uid, root):
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             raise LifecycleRequestError("BUSY") from None
+        _require_lifecycle_connection(connection)
         registry = _read_lifecycle_registry(root)
         label = _authorized_lifecycle_label(request, peer_uid, registry)
         scope = registry["applications"][request["app_id"]]["environments"][request["environment"]]
@@ -994,7 +1011,7 @@ def _coordinator_project(repository):
     return re.sub(r"[^a-z0-9-]+", "-", repository.rsplit("/", 1)[-1]).strip("-")[:40].strip("-") or "app"
 
 
-def _cleanup_coordinator(request, peer_uid, root):
+def _cleanup_coordinator(request, peer_uid, root, connection=None):
     import fcntl
 
     fd = os.open(_lifecycle_policy_lock(root), os.O_RDONLY | os.O_NOFOLLOW)
@@ -1003,6 +1020,7 @@ def _cleanup_coordinator(request, peer_uid, root):
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             raise LifecycleRequestError("BUSY") from None
+        _require_lifecycle_connection(connection)
         registry = _read_lifecycle_registry(root)
         _authorized_lifecycle_label(request, peer_uid, registry)
         app = registry["applications"][request["app_id"]]
@@ -1032,7 +1050,7 @@ def _cleanup_coordinator(request, peer_uid, root):
     return {"resource": LIFECYCLE_CLEANUP_ROLE, "state": "removed"}
 
 
-def _serve_lifecycle_status(request, peer_uid, root):
+def _serve_lifecycle_status(request, peer_uid, root, connection=None):
     try:
         _validate_lifecycle_status_request(request)
         registry = _read_lifecycle_registry(root)
@@ -1046,9 +1064,9 @@ def _serve_lifecycle_status(request, peer_uid, root):
             action = request["operation"].split(".", 1)[1]
             if request["resource_id"] not in env.get(action, {}):
                 raise LifecycleRequestError("AUTH_DENIED")
-            observer = lambda: _execute_registered_control(request, peer_uid, root)
+            observer = lambda: _execute_registered_control(request, peer_uid, root, connection)
         if request["operation"] == "resource.cleanup":
-            observer = lambda: _cleanup_coordinator(request, peer_uid, root)
+            observer = lambda: _cleanup_coordinator(request, peer_uid, root, connection)
         db = _open_lifecycle_ledger(root)
         try:
             return _record_lifecycle_observation(db, request, peer_uid, observer)
@@ -1114,10 +1132,10 @@ def _lifecycle_call(request):
     return response
 
 
-def serve_request(request, peer_uid, *, root=STATE_ROOT):
+def serve_request(request, peer_uid, *, root=STATE_ROOT, connection=None):
     """Validate, execute once and audit. Duplicate ids are rejected atomically."""
     if type(request) is dict and type(request.get("schema")) is int and request["schema"] == LIFECYCLE_SCHEMA:
-        return _serve_lifecycle_status(request, peer_uid, root)
+        return _serve_lifecycle_status(request, peer_uid, root, connection)
     policy = read_policy(root)
     action, component, fields = validate_request(request, peer_uid, policy)
     db = open_ledger(root)
@@ -1183,7 +1201,7 @@ def _handle_connection(connection, root, *, lifecycle=False):
             request_v2 = type(request) is dict and request.get("schema") == LIFECYCLE_SCHEMA
             if lifecycle != request_v2:
                 raise LifecycleRequestError("PROTOCOL_UNSUPPORTED")
-            response = serve_request(request, uid, root=root)
+            response = serve_request(request, uid, root=root, connection=connection)
         except (MaintenanceError, ValueError, OSError, RecursionError, sqlite3.Error) as error:
             if lifecycle:
                 code = str(error) if isinstance(error, LifecycleRequestError) else "INVALID_REQUEST"
