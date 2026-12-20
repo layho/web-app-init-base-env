@@ -805,6 +805,24 @@ def _serve_lifecycle_status(request, peer_uid, root):
         return {"schema": LIFECYCLE_SCHEMA, "accepted": False, "code": "UNAVAILABLE"}
 
 
+def lifecycle_transport_status():
+    """Discover whether the trusted endpoint exists without probing authorization."""
+    try:
+        parent = LIFECYCLE_SOCKET.parent.lstat()
+        endpoint = LIFECYCLE_SOCKET.lstat()
+    except FileNotFoundError:
+        return {"schema": LIFECYCLE_SCHEMA, "transport": "not_installed"}
+    except PermissionError:
+        return {"schema": LIFECYCLE_SCHEMA, "transport": "access_denied"}
+    except OSError:
+        return {"schema": LIFECYCLE_SCHEMA, "transport": "unavailable"}
+    if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022
+            or not stat.S_ISSOCK(endpoint.st_mode) or endpoint.st_uid != 0
+            or endpoint.st_mode & 0o007):
+        return {"schema": LIFECYCLE_SCHEMA, "transport": "unsafe"}
+    return {"schema": LIFECYCLE_SCHEMA, "transport": "present_unverified"}
+
+
 def query_lifecycle_status(request):
     """Local client for the two read-only application lifecycle operations."""
     _validate_lifecycle_status_request(request)
@@ -812,10 +830,7 @@ def query_lifecycle_status(request):
         raise LifecycleRequestError("OPERATION_UNAVAILABLE")
     payload = json.dumps(request, sort_keys=True, separators=(",", ":")).encode("ascii")
     try:
-        parent = LIFECYCLE_SOCKET.parent.lstat()
-        endpoint = LIFECYCLE_SOCKET.lstat()
-        if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022
-                or not stat.S_ISSOCK(endpoint.st_mode) or endpoint.st_uid != 0):
+        if lifecycle_transport_status()["transport"] != "present_unverified":
             raise LifecycleRequestError("UNAVAILABLE")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(12)

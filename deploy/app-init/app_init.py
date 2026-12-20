@@ -2887,6 +2887,10 @@ def integration_preflight(*, gitea):
     """Read-only checks for shared services app-init will reuse."""
     report = {"gitea": "not_requested", "actions_runners": [],
               "agent_service": "unavailable", "cloudflare_config": "unavailable"}
+    # Discovery only during migration. Existing HostOps/Forge health
+    # semantics do not depend on the new transport until lifecycle cutover.
+    from maintenance import lifecycle_transport_status
+    report["hostops_lifecycle"] = lifecycle_transport_status()
     ok = True
     if gitea:
         token = configured_gitea_token()

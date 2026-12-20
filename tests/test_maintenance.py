@@ -652,3 +652,11 @@ def test_lifecycle_restart_receipt_does_not_repeat_the_service_operation(tmp_pat
     assert first["accepted"] and first["observation"]["pid"] == 456
     assert m.serve_request(request, 789, root=tmp_path) == first
     assert len(calls) == 1
+
+
+def test_lifecycle_discovery_distinguishes_absent_from_unsafe(tmp_path, monkeypatch):
+    endpoint = tmp_path / "lifecycle.sock"
+    monkeypatch.setattr(m, "LIFECYCLE_SOCKET", endpoint)
+    assert m.lifecycle_transport_status()["transport"] == "not_installed"
+    endpoint.touch()
+    assert m.lifecycle_transport_status()["transport"] == "unsafe"
