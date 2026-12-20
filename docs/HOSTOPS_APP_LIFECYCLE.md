@@ -37,7 +37,9 @@
 
 新服务使用由登记生成的固定 Web、DB、Updater、Feedback 模板。调用只携带资源 ID。模板的运行账户、Preview 端口来自宿主策略，工作目录由仓库身份及账户主目录确定，日志写入 root 保护区域。既有定义只有内容一致才能幂等复用；未知定义需单独迁移。服务注销只移除登记的定义。
 
-首次安装或接管前，可运行 `app-init --hostops-service-plan main --repo OWNER/REPO --hostops-generation N --hostops-delegation-file FILE`。对 Preview 使用其独立委托及代次。四类服务逐一核对宿主模板、服务账户、预留端口、当前 launchd 定义和加载状态。已存在的未知定义、运行账户不符及注册端口冲突会拦截预检。该命令只读，执行安装时会重新核对资源。
+首次安装或接管前，可运行 `app-init --hostops-service-plan main --repo OWNER/REPO --hostops-generation N --hostops-delegation-file FILE`。对 Preview 使用其独立委托及代次。四类服务逐一核对宿主模板、服务账户、策略登记端口、当前 launchd 定义和加载状态。已存在的未知定义、运行账户不符及注册端口冲突会拦截预检。该命令只读，执行安装时会重新核对资源。
+
+已登记的 Web、DB 可以用 `--hostops-service-action start|stop|restart` 操作，参数包括仓库、环境、角色、代次、委托文件和稳定操作标识。后续用 `--hostops-service-action receipt` 配合原操作标识读取回执。权限与操作各自核对，回执只确认 launchd 结果，应用健康检查仍走原有探测。
 
 协调器遗留目录可以通过 `resource.cleanup` 清理。需要 Preview 撤权代次和宿主独立核准的一次性请求 ID，绑定目标目录的设备号、inode 和属主。执行器仅从固定父目录按文件描述符删除该应用的空目录。遇到内容、挂载边界或资源身份变化停止处理，业务数据仍由 app-init 原有契约管理。
 

@@ -2382,3 +2382,32 @@ def test_hostops_environment_plan_checks_every_service_and_keeps_conflicts(tmp_p
     assert calls == ["db", "web", "updater", "feedback"]
     assert not plan["accepted"]
     assert plan["services"]["db"]["code"] == "RESOURCE_MISMATCH"
+
+
+@pytest.mark.parametrize(("action", "operation"), [("restart", "service.restart"), ("receipt", "request.status")])
+def test_hostops_service_cli_uses_the_same_scoped_handle_for_action_and_receipt(
+        tmp_path, monkeypatch, capsys, action, operation):
+    from deploy.agent_service import client
+
+    delegation = tmp_path / "delegation"
+    delegation.write_text("d" * 43)
+    delegation.chmod(0o600)
+    operation_id = str(app_init.uuid.uuid4())
+    monkeypatch.setattr(app_init.sys, "argv", [
+        "app-init", "--hostops-service-action", action, "--hostops-environment", "preview",
+        "--hostops-resource", "web", "--repo", "owner/sample", "--hostops-generation", "2",
+        "--hostops-delegation-file", str(delegation), "--hostops-operation-id", operation_id,
+    ])
+    monkeypatch.setattr(app_init, "run_sudo", lambda *args, **kwargs: pytest.fail("unexpected sudo"))
+
+    def request(socket, route, *, token, data):
+        assert route == "/v1/hostops/application-lifecycle"
+        assert token == "d" * 43
+        assert data == {"operation": operation, "resource_id": "web", "request_id": operation_id,
+                        "correlation_id": operation_id,
+                        "target": {"repository": "owner/sample", "environment": "preview", "generation": 2}}
+        return {"schema": 2, "accepted": True, "request_id": operation_id, "correlation_id": operation_id}
+
+    monkeypatch.setattr(client, "request", request)
+    assert app_init.main() == 0
+    assert json.loads(capsys.readouterr().out)["request_id"] == operation_id

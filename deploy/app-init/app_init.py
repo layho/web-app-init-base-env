@@ -2966,12 +2966,16 @@ def hostops_service_status(resource, delegation_file):
                                        str(uuid.uuid4()), str(uuid.uuid4()))
 
 
-def hostops_service_plan(repository, environment, generation, delegation_file):
-    """Check every fixed service before initialization changes any host resources."""
+def _hostops_service_target(repository, environment, generation):
     need(re.fullmatch(REPO_PATTERN, repository or "") and repository == repository.lower()
          and environment in {"main", "preview"} and type(generation) is int and generation > 0,
-         "HostOps 服务预检需要规范的仓库名、环境及注册代次")
-    target = {"repository": repository, "environment": environment, "generation": generation}
+         "HostOps 服务操作需要规范的仓库名、环境及注册代次")
+    return {"repository": repository, "environment": environment, "generation": generation}
+
+
+def hostops_service_plan(repository, environment, generation, delegation_file):
+    """Check every fixed service before initialization changes any host resources."""
+    target = _hostops_service_target(repository, environment, generation)
     services = {}
     for resource in ("db", "web", "updater", "feedback"):
         request_id = str(uuid.uuid4())
@@ -3040,9 +3044,13 @@ def main():
                         help="用独立委托只读查询已登记的应用服务")
     parser.add_argument("--hostops-service-plan", choices=["main", "preview"],
                         help="预检指定环境的固定服务模板")
-    parser.add_argument("--hostops-generation", type=int, help="HostOps 服务预检的已批准注册代次")
+    parser.add_argument("--hostops-service-action", choices=["start", "stop", "restart", "receipt"],
+                        help="控制已登记的 Web 或数据库服务，或查询原操作回执")
+    parser.add_argument("--hostops-environment", choices=["main", "preview"], help="HostOps 服务控制的已批准环境")
+    parser.add_argument("--hostops-resource", choices=["web", "db"], help="HostOps 服务控制的资源")
+    parser.add_argument("--hostops-generation", type=int, help="HostOps 服务操作的已批准注册代次")
     parser.add_argument("--hostops-delegation-file", type=Path, help="专属委托的私有文件")
-    parser.add_argument("--hostops-operation-id", help="恢复 Agent 自动化时预先批准的操作标识")
+    parser.add_argument("--hostops-operation-id", help="HostOps 服务操作或恢复 Agent 自动化的稳定操作标识")
     parser.add_argument("--host-preflight", action="store_true", help="只读检查当前宿主的平台、依赖及可用磁盘")
     parser.add_argument("--control-adapter", choices=["status", "plan", "record"], help="只运行隔离生命周期适配器")
     parser.add_argument("--plan", action="store_true", help="只读生成初始化计划与冲突检测，不写入")
@@ -3071,6 +3079,25 @@ def main():
             parser.error(str(error))
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result["accepted"] else 1
+    if args.hostops_service_action:
+        service_options = {"hostops_service_action", "hostops_environment", "hostops_resource",
+                           "hostops_delegation_file", "hostops_generation", "hostops_operation_id", "repo"}
+        if any(value for key, value in vars(args).items() if key not in service_options):
+            parser.error("--hostops-service-action must run alone")
+        if not args.hostops_delegation_file or not args.hostops_resource or not args.hostops_operation_id:
+            parser.error("--hostops-service-action requires --hostops-resource, --hostops-operation-id and --hostops-delegation-file")
+        try:
+            target = _hostops_service_target(args.repo, args.hostops_environment, args.hostops_generation)
+            operation_id = str(uuid.UUID(args.hostops_operation_id))
+        except (RuntimeError, ValueError) as error:
+            parser.error(str(error))
+        operation = "request.status" if args.hostops_service_action == "receipt" else f"service.{args.hostops_service_action}"
+        result = hostops_application_request(operation, args.hostops_resource, args.hostops_delegation_file,
+                                             operation_id, operation_id, target=target)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("accepted") is True else 1
+    if args.hostops_environment or args.hostops_resource:
+        parser.error("--hostops-environment and --hostops-resource require --hostops-service-action")
     if args.hostops_generation is not None:
         parser.error("--hostops-generation requires --hostops-service-plan")
     if args.hostops_service_status or (args.hostops_delegation_file and not args.restore_lifecycle):

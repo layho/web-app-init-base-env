@@ -73,7 +73,7 @@ RESERVED_SHA256 = {
     # 2026-12-13: recover lifecycle registrations, retry failed revocations, rotate IDs,
     # honor confirmed tombstones, and serialize restore with init/uninstall per app.
     # #513: observe uninstall actions and validate the fetched app base on upgrade retries.
-    "deploy/app-init/app_init.py": "9fec75f396b8a4d8dae1bef43ffc97b932cf80f8924a50457faab301123ba2b2",
+    "deploy/app-init/app_init.py": "2369fad878df9a2c803c84c0a397d47c98fa98a710a3be7e5b6b172d49b0771f",
     # 2026-12-13: persist generation-scoped lifecycle operation sets and restore history.
     "deploy/app-init/application_resources.py": "616d24fb759c2c579af554bb0352394cba46170a47f16e4a1be9cf49b5c06b28",
     # 2026-12-14: adopt manage.sh when the app only kept its own label, port, and origin.
