@@ -892,7 +892,8 @@ def test_gitea_seed_only_records_a_local_port_without_host_enrollment(tmp_path, 
     assert meta["port"] == 18971
 
 
-def test_existing_gitea_application_resume_defines_transport_mode_before_deploy(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_existing_gitea_application_resume_defines_transport_mode_before_deploy(tmp_path, monkeypatch, scoped):
     root = tmp_path / "existing-app"
     root.mkdir()
     repository = "example/lifecycle-resume"
@@ -913,6 +914,7 @@ def test_existing_gitea_application_resume_defines_transport_mode_before_deploy(
 
     def deploy_environments(*_args, **kwargs):
         observed["github_login"] = kwargs["github_login"]
+        observed["deployment"] = kwargs.get("hostops")
         return tmp_path / "existing-app-preview", app_init.preview_metadata(meta)
 
     monkeypatch.setattr(app_init, "application_directory", lambda *_args: root)
@@ -929,7 +931,8 @@ def test_existing_gitea_application_resume_defines_transport_mode_before_deploy(
     monkeypatch.setattr(app_init, "configure_service_git", lambda *_args: None)
     monkeypatch.setattr(app_init, "sync_rollback_test_fix", lambda *_args: None)
     monkeypatch.setattr(app_init, "deploy_application_environments", deploy_environments)
-    monkeypatch.setattr(app_init, "connect_application_automation", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app_init, "connect_application_automation", lambda *_args, **kwargs:
+                        observed.update(automation=kwargs.get("hostops")))
     monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
     monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
     monkeypatch.setenv("APP_INIT_REPO", repository)
@@ -937,12 +940,30 @@ def test_existing_gitea_application_resume_defines_transport_mode_before_deploy(
     monkeypatch.setenv("APP_INIT_TITLE", "Lifecycle Resume")
     monkeypatch.setenv("APP_INIT_USERNAME", "probe-admin")
     monkeypatch.setenv("APP_INIT_PASSWORD", "not-a-real-password")
-    monkeypatch.setattr(sys, "argv", ["app_init.py", "--gitea"])
+    args = ["app_init.py", "--gitea"]
+    profile = tmp_path / "profile"
+    scopes = None
+    if scoped:
+        args += ["--hostops-init-profile", str(profile)]
+        scopes = {"main": {"generation": 2, "delegation_file": tmp_path / "main"},
+                  "preview": {"generation": 2, "delegation_file": tmp_path / "preview",
+                              "registration_ids": {"prepare": "prepared"}}}
+        monkeypatch.setattr(app_init, "_read_hostops_deployment_profile", lambda *_: scopes)
+        monkeypatch.setattr(app_init, "_approved_hostops_port", lambda repo, service, env, scope:
+                            {"main": 18971, "preview": 19971}[env])
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        config_path = tmp_path / ".config/app-init/cloudflare.json"
+        config_path.parent.mkdir(parents=True)
+        config_path.touch()
+        monkeypatch.setattr(app_init, "run_sudo", lambda *args, **kwargs: pytest.fail("unexpected sudo"))
+    monkeypatch.setattr(sys, "argv", args)
     monkeypatch.setattr(app_init.sys, "platform", "darwin")
     monkeypatch.setattr(app_init.os, "getuid", lambda: 501)
 
     assert app_init.main() == 0
     assert observed["github_login"] is False
+    assert observed["deployment"] == scopes
+    assert observed["automation"] == (scopes["preview"] if scoped else None)
 
 
 def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch):

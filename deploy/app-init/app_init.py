@@ -1901,6 +1901,7 @@ def install_app_automation(root, meta, token, *, hostops=None):
     if not app_token.is_file():
         return False
     if hostops is not None:
+        _prepare_hostops_automation(meta["repository"], hostops, app_token, token)
         _install_hostops_automation_jobs(root, meta, project, hostops)
         print("已通过 HostOps 注册应用自动化运行时。", flush=True)
         return True
@@ -3209,14 +3210,23 @@ def hostops_service_plan(repository, environment, generation, delegation_file):
             "services": services}
 
 
-def _verify_hostops_deployment_plan(meta, environment, scope):
-    plan = hostops_service_plan(meta["repository"], environment, scope["generation"], scope["delegation_file"])
+def _approved_hostops_port(repository, label, environment, scope):
+    plan = hostops_service_plan(repository, environment, scope["generation"], scope["delegation_file"])
+    ports = set()
     for role, receipt in plan["services"].items():
         observation = receipt.get("observation")
         need(receipt.get("accepted") is True and isinstance(observation, dict)
-             and observation.get("label") == f"{meta['label']}.{role}"
-             and observation.get("port") == meta["port"] and observation.get("uid") == os.getuid(),
+             and observation.get("label") == f"{label}.{role}" and observation.get("uid") == os.getuid()
+             and type(observation.get("port")) is int and 18000 <= observation["port"] < 29000,
              f"HostOps 未批准实际应用的 {environment}/{role} 安装范围")
+        ports.add(observation["port"])
+    need(len(ports) == 1, f"HostOps {environment} 的服务端口登记不一致")
+    return ports.pop()
+
+
+def _verify_hostops_deployment_plan(meta, environment, scope):
+    port = _approved_hostops_port(meta["repository"], meta["label"], environment, scope)
+    need(port == meta["port"], f"HostOps 未批准实际应用的 {environment} 部署端口")
 
 
 def _install_hostops_service(meta, environment, scope, role):
@@ -3254,6 +3264,34 @@ def _install_hostops_automation_jobs(root, meta, project, scope):
              f"HostOps 自动化服务 {role} 安装未确认（{_hostops_receipt_code(receipt)}，操作 {operation_id}）")
         record_app_resource(root, meta, "launchd", {"label": prefix + project,
                                                     "environment": "preview", "service_owner": "agent"})
+
+
+def _prepare_hostops_automation(repository, scope, application_credential, forge_token):
+    fd = os.open(application_credential, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+             and not info.st_mode & 0o077 and 0 < info.st_size <= 64, "应用自动化凭据文件身份不符")
+        application_token = stream.read(65).decode("ascii").strip()
+    need(re.fullmatch(r"[A-Za-z0-9_-]{43}", application_token)
+         and re.fullmatch(r"[A-Za-z0-9_-]{20,300}", forge_token), "应用自动化凭据格式无效")
+    operation_id = scope.get("registration_ids", {}).get("prepare")
+    need(operation_id is not None, "缺少已批准的 HostOps 自动化准备标识")
+    target = _hostops_service_target(repository, "preview", scope["generation"])
+    resource = "automation-inventory"
+    result = hostops_application_request("automation.prepare", resource, scope["delegation_file"],
+                                         operation_id, operation_id, target=target,
+                                         credentials={"application": application_token, "forge": forge_token})
+    if result.get("code") in {"UNKNOWN_OUTCOME", "HOSTOPS_UNKNOWN_OUTCOME"}:
+        lookup = hostops_application_request("request.status", resource, scope["delegation_file"],
+                                            operation_id, operation_id, target=target)
+        receipt = lookup.get("receipt")
+        if lookup.get("accepted") is True and isinstance(receipt, dict) and receipt.get("request_id") == operation_id:
+            result = receipt
+    observation = result.get("observation")
+    need(result.get("accepted") is True and isinstance(observation, dict)
+         and observation.get("resource") == resource and observation.get("state") == "prepared",
+         f"HostOps 自动化运行时准备未确认（{_hostops_receipt_code(result)}，操作 {operation_id}）")
 
 
 def _hostops_job_receipt(operation, role, delegation, operation_id, target):
@@ -3297,7 +3335,8 @@ def _read_hostops_deployment_profile(path, repository):
         _hostops_service_target(repository, environment, scope["generation"])
         if "registration_ids" in scope:
             ids = scope["registration_ids"]
-            need(type(ids) is dict and set(ids) == {"register", "credential", "source"}
+            expected = {"register", "credential", "source"}
+            need(type(ids) is dict and expected <= set(ids) <= expected | {"prepare"}
                  and all(isinstance(value, str) and str(uuid.UUID(value)) == value for value in ids.values())
                  and len(set(ids.values())) == len(ids), "HostOps Preview 注册操作标识无效")
         if "removal_ids" in scope:
@@ -3329,6 +3368,8 @@ def hostops_deploy_prepared(repository, profile):
         manifest = application_resources.load_manifest(root, expected_repository=repository)
         need(manifest["state"] in {"provisioning", "ready"} and manifest["provider"] == _forge_provider(),
              "应用清单的状态或平台与本次部署不一致")
+        if manifest["provider"] == "gitea" and "registration_ids" in scopes["preview"]:
+            need("prepare" in scopes["preview"]["registration_ids"], "缺少已批准的 HostOps 自动化准备标识")
         identity = manifest["app_identity"]
         path = root / ".app-init.json"
         need(not path.is_symlink(), "应用 metadata 文件类型不安全")
@@ -3392,7 +3433,7 @@ def hostops_agent_status(repository, generation, delegation_file):
 
 
 def hostops_application_request(operation, resource, delegation_file, request_id, correlation_id, *,
-                                target=None, application_token=None, plan=False):
+                                target=None, application_token=None, plan=False, credentials=None):
     """Use the scoped local interface and preserve journaled identifiers on retry."""
     from deploy.agent_service.client import RequestError, ServiceUnavailable, request
 
@@ -3419,9 +3460,11 @@ def hostops_application_request(operation, resource, delegation_file, request_id
         body["target"] = target
     if application_token is not None:
         body["application_token"] = application_token
+    if credentials is not None:
+        body["credentials"] = credentials
     if plan:
         body["plan"] = True
-    options = {"timeout": 32} if operation in {"resource.cleanup", "resource.cleanup.plan"} else {}
+    options = {"timeout": 32} if operation in {"resource.cleanup", "resource.cleanup.plan", "automation.prepare"} else {}
     try:
         response = request(_agent_service_socket_path(), "/v1/hostops/application-lifecycle",
                            token=token, data=body, **options)
@@ -3475,6 +3518,7 @@ def main():
     parser.add_argument("--title", help="计划模式应用显示名称（仅与 --plan 连用）")
     parser.add_argument("--uninstall", action="store_true", help="基于应用资源登记生成卸载计划；默认只读")
     parser.add_argument("--hostops-profile", type=Path, help="普通卸载的已批准 HostOps 配置")
+    parser.add_argument("--hostops-init-profile", type=Path, help="使用独立 HostOps 授权完成正常应用初始化")
     parser.add_argument("--restore-lifecycle", action="store_true",
                         help="恢复失败/中断卸载时已隔离的公共自动化；需要精确确认仓库")
     parser.add_argument("--apply-uninstall", action="store_true", help="执行已确认的应用卸载")
@@ -3553,6 +3597,9 @@ def main():
         os.environ.setdefault("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
     if args.hostops_profile and not args.uninstall:
         parser.error("--hostops-profile requires --uninstall")
+    if args.hostops_init_profile and (args.seed_only or args.uninstall or args.restore_lifecycle or args.plan
+                                     or args.host_preflight or args.control_adapter or args.install_deps):
+        parser.error("--hostops-init-profile requires the normal initialization path")
     if args.hostops_deploy_prepared:
         allowed = {"hostops_deploy_prepared", "repo", "confirm_repository", "gitea"}
         if any(value for key, value in vars(args).items() if key not in allowed):
@@ -3656,6 +3703,12 @@ def main():
         repo_name = prompt("代码平台仓库 (owner/repo)：" if gitea else "GitHub 仓库 (owner/repo)：", "APP_INIT_REPO").strip()
         need(re.fullmatch(REPO_PATTERN, repo_name), "仓库格式应为 owner/repo")
         repo_name = repo_name.lower()
+        scopes = _read_hostops_deployment_profile(args.hostops_init_profile, repo_name) if args.hostops_init_profile else None
+        deployment_options = {} if scopes is None else {"hostops": scopes}
+        automation_options = {} if scopes is None else {"hostops": scopes["preview"]}
+        if scopes is not None:
+            need(gitea and "prepare" in scopes["preview"].get("registration_ids", {}),
+                 "HostOps 无人值守初始化需要 Gitea 和完整的 Preview 自动化登记授权")
         ssh_remote = f"git@github.com:{repo_name}.git"
         https_remote = f"https://github.com/{repo_name}.git"
         remote = forge_remote(repo_name) if gitea else (https_remote if args.github_https else ssh_remote)
@@ -3674,6 +3727,13 @@ def main():
         domain = prompt("正式域名：", "APP_INIT_DOMAIN").strip().lower()
         need(re.fullmatch(DOMAIN_PATTERN, domain), "域名格式不正确")
         label = "com.appinit." + hashlib.sha256(repo_name.lower().encode()).hexdigest()[:12]
+        approved_ports = None
+        if scopes is not None:
+            approved_ports = (
+                _approved_hostops_port(repo_name, label, "main", scopes["main"]),
+                _approved_hostops_port(repo_name, label + ".preview", "preview", scopes["preview"]),
+            )
+            need(approved_ports[1] == approved_ports[0] + 1000, "HostOps 批准端口对与应用端口规则不一致")
         retained_identity = None
         metadata_path = root / ".app-init.json"
         if not metadata_path.is_file():
@@ -3707,14 +3767,19 @@ def main():
             preview_port = retained_identity["preview_port"]
             need(18000 <= port < 29000 and 18000 <= preview_port < 29000 and port != preview_port,
                  "已卸载应用端口登记无效；拒绝生成新身份")
+        elif approved_ports is not None:
+            port, preview_port = approved_ports
+            need(all(probe_port(value) == "free" for value in approved_ports), "HostOps 批准端口已被占用")
         else:
             port, preview_port = find_environment_ports(
                 18000 + int(label.rsplit(".", 1)[-1], 16) % 8000,
                 home=Path.home(), repository=repo_name,
                 resource_root=app_init_resource_root(Path.home()))
+        need(approved_ports is None or approved_ports == (port, preview_port),
+             "HostOps 批准端口与已有应用登记不一致")
         apps.mkdir(parents=True, exist_ok=True)
         if not args.seed_only and (root / "frontend/dist/index.html").is_file():
-            if input("已有构建，仅补验公网登录和反馈？[Y/n]：").strip().lower() in ("", "y", "yes"):
+            if scopes is not None or input("已有构建，仅补验公网登录和反馈？[Y/n]：").strip().lower() in ("", "y", "yes"):
                 meta = json.loads((root / ".app-init.json").read_text())
                 need(meta["repository"] == repo_name and meta["domain"] == domain, "输入与现有应用不一致")
                 username, password = existing_admin_credentials()
@@ -3729,23 +3794,27 @@ def main():
                     preview_root, preview_meta = deploy_application_environments(
                         root, meta, password, username, token, load_cloudflare_config(
                             Path.home() / ".config" / "app-init" / "cloudflare.json"), remote,
-                        github_login=(not gitea and remote == https_remote))
+                        github_login=(not gitea and remote == https_remote), **deployment_options)
                     connect_application_automation(root, preview_root, meta, preview_meta, token,
-                                                   gitea=gitea)
+                                                   gitea=gitea, **automation_options)
                 return 0
         config = None
         if not args.seed_only:
             config_path = Path.home() / ".config" / "app-init" / "cloudflare.json"
+            need(scopes is None or config_path.is_file(), "HostOps 初始化需要现有 Cloudflare 配置")
             config = load_cloudflare_config(config_path)
             # Detect domain/tunnel conflicts before creating a repository or
             # prompting for credentials. A used domain must fail cleanly while
             # the host is still untouched.
             map_domain(config, domain, port)
             map_domain(config, preview_domain(domain), preview_port)
-            username = prompt("管理员用户名：", "APP_INIT_USERNAME").strip()
-            need(0 < len(username) <= 128, "管理员用户名不能为空")
-            password = prompt("管理员密码（隐藏输入）：", "APP_INIT_PASSWORD", secret=True)
-            need(12 <= len(password) <= 256, "密码须为 12–256 个字符")
+            if scopes is not None and os.getenv("APP_INIT_PASSWORD_FILE"):
+                username, password = existing_admin_credentials()
+            else:
+                username = prompt("管理员用户名：", "APP_INIT_USERNAME").strip()
+                need(0 < len(username) <= 128, "管理员用户名不能为空")
+                password = prompt("管理员密码（隐藏输入）：", "APP_INIT_PASSWORD", secret=True)
+                need(12 <= len(password) <= 256, "密码须为 12–256 个字符")
             if gitea:
                 token = configured_gitea_token()
                 if not token:
@@ -3776,7 +3845,7 @@ def main():
             is_new_app = not root.exists()
             if (not args.seed_only and not (root / ".env").is_file()
                     and not (preview_checkout_directory(root) / ".env").is_file()):
-                if metadata_path.is_file():
+                if metadata_path.is_file() or scopes is not None:
                     try:
                         reserve_environment_ports(Path.home(), repo_name, label, port, preview_port)
                     except RuntimeError as error:
@@ -3812,10 +3881,11 @@ def main():
                     configure_service_git(root, repo_name, token, github_proxy_url())
                 sync_rollback_test_fix(root)
                 preview_root, preview_meta = deploy_application_environments(
-                    root, meta, password, username, token, config, remote, github_login=github_login)
+                    root, meta, password, username, token, config, remote,
+                    github_login=github_login, **deployment_options)
                 preview_agent_meta = dict(preview_meta, environment="preview")
                 connect_application_automation(root, preview_root, meta, preview_agent_meta, token,
-                                               gitea=gitea)
+                                               gitea=gitea, **automation_options)
             if args.seed_only:
                 record_init_progress(root, "repository_seed", "complete")
         return 0

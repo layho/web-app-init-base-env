@@ -245,3 +245,47 @@ def test_scoped_registration_reuses_business_transaction_and_rolls_back_wrong_ge
     with store.transaction() as db:
         assert db.execute("select count(*) from application_lifecycle").fetchone()[0] == 1
     assert register(status)["registration"]["state"] == "removed"
+
+
+def test_preparing_automation_excludes_shared_agent_credentials_and_cross_app_tokens(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    import time
+    from deploy.agent_service import application_lifecycle, server
+    from deploy.agent_service.store import Store
+
+    store = Store(tmp_path / "agent.sqlite3")
+    controller, delegated, application = ("c" * 43, "d" * 43, "a" * 43)
+    store.initialize("fixture-host", controller)
+    forge = "http://127.0.0.1:3000/api/v1"
+    repository = "owner/sample"
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", forge)
+    identity = {"repository": repository, "forge_instance": forge, "provider": "gitea", "environment": "preview",
+                "app_id": hashlib.sha256(f"app-init-lifecycle-v1\ngitea\n{forge}\n{repository}".encode()).hexdigest()}
+    with store.transaction() as db:
+        store.lifecycle_register(db, identity, "sample", str(uuid.uuid4()))
+        store.lifecycle_credential(db, identity, 1, "sample", str(uuid.uuid4()), application)
+        store.enroll(db, store.authenticate(db, application), repository, "preview")
+    target = {"repository": repository, "environment": "preview", "generation": 1}
+    grant = {**target, "fingerprint": hashlib.sha256(delegated.encode()).hexdigest(),
+             "revision": 1, "expires_at": int(time.time()) + 60,
+             "permissions": {"automation.prepare": ["automation-inventory"]}}
+    transmitted = []
+    original = hostops_lifecycle.forward
+    def forward(token, body, *, check_business):
+        return original(token, body, check_business=check_business, load_grants=lambda: [grant],
+                        transport=lambda request: transmitted.append(request), fence=nullcontext)
+    monkeypatch.setattr(hostops_lifecycle, "forward", forward)
+    payload = {"request_id": str(uuid.uuid4()), "correlation_id": str(uuid.uuid4()),
+               "operation": "automation.prepare", "resource_id": "automation-inventory", "target": target}
+    with pytest.raises(ServiceError, match="hostops_business_generation_unverified"):
+        server.dispatch(store, "POST", hostops_lifecycle.ROUTE, delegated,
+                        {**payload, "credentials": {"application": application, "forge": controller}})
+    with pytest.raises(ServiceError, match="hostops_business_generation_unverified"):
+        server.dispatch(store, "POST", hostops_lifecycle.ROUTE, delegated,
+                        {**payload, "credentials": {"application": controller, "forge": "f" * 40}})
+    assert not transmitted
+    server.dispatch(store, "POST", hostops_lifecycle.ROUTE, delegated,
+                    {**payload, "credentials": {"application": application, "forge": "f" * 40}})
+    assert transmitted[0]["credentials"] == {"application": application, "forge": "f" * 40}
+    assert controller not in str(transmitted) and delegated not in str(transmitted)

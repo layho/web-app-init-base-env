@@ -564,6 +564,7 @@ LIFECYCLE_WORKSPACES = Path("/private/var/db/base-agent-workspaces")
 LIFECYCLE_AGENT_LOGS = Path("/Users/_basepreview/.local/share/base-agent")
 LIFECYCLE_AGENT_FILES = Path("/Users/_basepreview/.config/basepreview/apps")
 LIFECYCLE_AUTOMATION_FILES = {"app_coordinator.py", "delivery_lane.py", "merge_refresh.py"}
+LIFECYCLE_AUTOMATION_INVENTORY = "automation-inventory"
 LIFECYCLE_FIELDS = frozenset({
     "schema", "request_id", "correlation_id", "operation", "app_id",
     "environment", "generation", "resource_id", "policy_revision",
@@ -605,8 +606,11 @@ def _automation_forge_base(value):
 
 
 def _validate_lifecycle_status_request(request):
-    if (type(request) is not dict or set(request) != LIFECYCLE_FIELDS
-            or type(request["schema"]) is not int or request["schema"] != LIFECYCLE_SCHEMA):
+    if (type(request) is not dict or type(request.get("schema")) is not int or request["schema"] != LIFECYCLE_SCHEMA
+            or not isinstance(request.get("operation"), str)):
+        raise LifecycleRequestError("INVALID_REQUEST")
+    preparing = request["operation"] == "automation.prepare"
+    if set(request) != LIFECYCLE_FIELDS | ({"credentials"} if preparing else set()):
         raise LifecycleRequestError("INVALID_REQUEST")
     for key, pattern in (("request_id", UUID), ("correlation_id", UUID), ("app_id", SHA)):
         if not isinstance(request[key], str) or not pattern.fullmatch(request[key]):
@@ -614,14 +618,14 @@ def _validate_lifecycle_status_request(request):
     if (request["environment"] not in ("main", "preview")
             or not isinstance(request["resource_id"], str)
             or request["resource_id"] not in LIFECYCLE_ROLES | LIFECYCLE_AUTOMATION.keys()
-            | LIFECYCLE_CLEANUP_ROLES | {"registration"}
+            | LIFECYCLE_CLEANUP_ROLES | {"registration", LIFECYCLE_AUTOMATION_INVENTORY}
             or not _positive_revision(request["generation"])
             or not _positive_revision(request["policy_revision"])):
         raise LifecycleRequestError("INVALID_REQUEST")
     if (not isinstance(request["operation"], str)
             or request["operation"] not in LIFECYCLE_CONTROLS | LIFECYCLE_REGISTRATION_OPERATIONS.keys()
             | {"service.status", "service.plan", "service.uninstall.plan", "request.status",
-               "resource.cleanup", "resource.cleanup.plan"}):
+               "resource.cleanup", "resource.cleanup.plan", "automation.prepare"}):
         raise LifecycleRequestError("OPERATION_UNAVAILABLE")
     if (request["resource_id"] == "registration") != (request["operation"] in LIFECYCLE_REGISTRATION_OPERATIONS):
         raise LifecycleRequestError("INVALID_REQUEST")
@@ -629,6 +633,19 @@ def _validate_lifecycle_status_request(request):
             "service.status", "request.status", "service.plan", "service.install",
             "service.uninstall.plan", "service.uninstall"}:
         raise LifecycleRequestError("OPERATION_UNAVAILABLE")
+    if preparing:
+        credentials = request["credentials"]
+        if (type(credentials) is not dict or set(credentials) != {"application", "forge"}
+                or not isinstance(credentials["application"], str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{43}", credentials["application"])
+                or not isinstance(credentials["forge"], str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{20,300}", credentials["forge"])
+                or credentials["application"] == credentials["forge"]):
+            raise LifecycleRequestError("INVALID_REQUEST")
+    if (preparing and request["resource_id"] != LIFECYCLE_AUTOMATION_INVENTORY
+            or request["resource_id"] == LIFECYCLE_AUTOMATION_INVENTORY
+            and request["operation"] not in {"automation.prepare", "request.status"}):
+        raise LifecycleRequestError("INVALID_REQUEST")
     cleanup_operations = {"resource.cleanup", "resource.cleanup.plan"}
     if (request["resource_id"] in LIFECYCLE_CLEANUP_ROLES and request["operation"] not in cleanup_operations | {"request.status"}
             or request["resource_id"] not in LIFECYCLE_CLEANUP_ROLES and request["operation"] in cleanup_operations
@@ -707,10 +724,13 @@ def _validate_lifecycle_registry(data):
             if "automation" in env:
                 automation = env["automation"]
                 if (name != "preview" or type(automation) is not dict
-                        or set(automation) != {"material", "runtime", "forge_instance"}
+                        or set(automation) not in ({"material", "runtime", "forge_instance"},
+                                                   {"material", "runtime", "forge_instance", "prepare_id"})
                         or any(not isinstance(automation[key], str) or not SHA.fullmatch(automation[key])
                                for key in ("material", "runtime"))
-                        or not isinstance(automation["forge_instance"], str)):
+                        or not isinstance(automation["forge_instance"], str)
+                        or ("prepare_id" in automation and (not isinstance(automation["prepare_id"], str)
+                                                           or not UUID.fullmatch(automation["prepare_id"])))):
                     raise LifecycleRequestError("UNAVAILABLE")
                 _automation_forge_base(automation["forge_instance"])
             if "registration" in env:
@@ -817,6 +837,11 @@ def _authorized_lifecycle_label(request, peer_uid, registry):
         if (env["state"] != "revoked" or not permit or permit["request_id"] != request["request_id"]):
             raise LifecycleRequestError("AUTH_DENIED")
         return resource
+    if request["resource_id"] == LIFECYCLE_AUTOMATION_INVENTORY:
+        if (env["state"] != "active" or request["environment"] != "preview"
+                or env.get("automation", {}).get("prepare_id") != request["request_id"]):
+            raise LifecycleRequestError("AUTH_DENIED")
+        return LIFECYCLE_AUTOMATION_INVENTORY
     if env["state"] != "active" or request["resource_id"] not in env["services"]:
         raise LifecycleRequestError("RESOURCE_MISMATCH")
     if request["resource_id"] in LIFECYCLE_AUTOMATION:
@@ -905,7 +930,8 @@ def _record_lifecycle_observation(db, request, peer, observer):
     envelope = {"schema": LIFECYCLE_SCHEMA, **audit_metadata}
     digest = hashlib.sha256(json.dumps(
         request, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
-    resumable_purge = request["operation"] == "resource.cleanup" and request["resource_id"] in LIFECYCLE_AGENT_PURGE_ROLES
+    resumable = (request["operation"] == "automation.prepare" or request["operation"] == "resource.cleanup"
+                 and request["resource_id"] in LIFECYCLE_AGENT_PURGE_ROLES)
     with db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("""SELECT digest, peer, app, environment, generation, resource, policy_revision, response
@@ -916,13 +942,13 @@ def _record_lifecycle_observation(db, request, peer, observer):
             if request["operation"] != "request.status" and row[0] != digest:
                 raise LifecycleRequestError("REQUEST_CONFLICT")
             if row[7] is None:
-                if not resumable_purge:
+                if not resumable:
                     raise LifecycleRequestError("UNKNOWN_OUTCOME")
             else:
                 result = json.loads(row[7])
                 if request["operation"] == "request.status":
                     return {**envelope, "accepted": True, "code": "OK", "receipt": result}
-                if not resumable_purge or result.get("code") not in {"UNKNOWN_OUTCOME", "BUSY", "CONTROLLER_DISCONNECTED"}:
+                if not resumable or result.get("code") not in {"UNKNOWN_OUTCOME", "BUSY", "CONTROLLER_DISCONNECTED"}:
                     return result
         else:
             if request["operation"] == "request.status":
@@ -1145,6 +1171,158 @@ def _automation_job_template(registry, request, label, *, verify_inputs=True):
     else:
         payload.update(KeepAlive=True, ThrottleInterval=10)
     return plistlib.dumps(payload), username
+
+
+def _open_inventory_parent(path, uid, denied_modes):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    current = os.open("/", flags)
+    try:
+        for part in Path(path).parts[1:]:
+            child = os.open(part, flags, dir_fd=current)
+            os.close(current)
+            current = child
+        attrs = os.fstat(current)
+        if attrs.st_uid != uid or attrs.st_mode & denied_modes:
+            raise LifecycleRequestError("RESOURCE_MISMATCH")
+        return current
+    except BaseException:
+        os.close(current)
+        raise
+
+
+def _inventory_leaf(directory, name):
+    try:
+        return os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _claim_automation_inventory(root, request, project, *, any_existing):
+    db = _open_lifecycle_ledger(root)
+    try:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("""CREATE TABLE IF NOT EXISTS lifecycle_automation_inventory (
+                project TEXT PRIMARY KEY, app TEXT NOT NULL, generation INTEGER NOT NULL, request_id TEXT NOT NULL)""")
+            row = db.execute("SELECT app, generation, request_id FROM lifecycle_automation_inventory WHERE project=?",
+                             (project,)).fetchone()
+            desired = (request["app_id"], request["generation"], request["request_id"])
+            if row is None:
+                if any_existing:
+                    raise LifecycleRequestError("RESOURCE_MISMATCH")
+                db.execute("INSERT INTO lifecycle_automation_inventory VALUES (?, ?, ?, ?)", (project, *desired))
+            elif tuple(row) != desired:
+                if row[0] != request["app_id"] or row[1] + 1 != request["generation"]:
+                    raise LifecycleRequestError("GENERATION_STALE")
+                db.execute("UPDATE lifecycle_automation_inventory SET generation=?, request_id=? WHERE project=?",
+                           (request["generation"], request["request_id"], project))
+    finally:
+        db.close()
+
+
+def _inventory_directory(parent_path, parent, project, account, *, workspace=False):
+    import tempfile
+
+    attrs = _inventory_leaf(parent, project)
+    if attrs is None:
+        with tempfile.TemporaryDirectory(prefix=".app-prep-", dir=parent_path) as scratch:
+            staging = Path(scratch) / "app"
+            staging.mkdir(mode=0o700)
+            if workspace:
+                preview = staging / "preview"
+                preview.mkdir(mode=0o700)
+                for path in (staging, preview):
+                    _set_lifecycle_acl(path, "_basecodex",
+                                       "list,add_file,search,delete,add_subdirectory,delete_child,readattr,writeattr,"
+                                       "readextattr,writeextattr,readsecurity,file_inherit,directory_inherit")
+                os.chown(preview, account.pw_uid, account.pw_gid)
+            os.chown(staging, account.pw_uid, account.pw_gid)
+            os.rename(staging, project, dst_dir_fd=parent)
+            os.fsync(parent)
+    return _open_inventory_parent(parent_path / project, account.pw_uid, 0o077)
+
+
+def _write_inventory_file(root, directory, name, account, data, mode, request_id, slot):
+    current = _inventory_leaf(directory, name)
+    if current is not None and (not stat.S_ISREG(current.st_mode) or current.st_uid != account.pw_uid
+                                or current.st_nlink != 1 or current.st_mode & 0o077):
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+    address = Path(root) / f".app-secret-{request_id}-{slot}"
+    if os.path.lexists(address):
+        previous = address.lstat()
+        if (not stat.S_ISREG(previous.st_mode) or previous.st_uid not in (0, account.pw_uid)
+                or previous.st_nlink != 1 or previous.st_mode & 0o077):
+            raise LifecycleRequestError("RESOURCE_MISMATCH")
+        address.unlink()
+    fd = os.open(address, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        try:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), mode)
+            os.fchown(stream.fileno(), account.pw_uid, account.pw_gid)
+            os.fsync(stream.fileno())
+            os.replace(address, name, dst_dir_fd=directory)
+            os.fsync(directory)
+        finally:
+            address.unlink(missing_ok=True)
+
+
+def _prepare_automation_inventory(request, peer_uid, root, connection=None):
+    import fcntl
+    import pwd
+
+    fd = os.open(_lifecycle_policy_lock(root), os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as lock, ExitStack() as stack:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise LifecycleRequestError("BUSY") from None
+        _require_lifecycle_connection(connection)
+        registry = _read_lifecycle_registry(root)
+        _authorized_lifecycle_label(request, peer_uid, registry)
+        app = registry["applications"][request["app_id"]]
+        project = _coordinator_project(app["repository"])
+        config = app["environments"]["preview"]["automation"]
+        _approved_automation_material(config["material"])
+        _approved_agent_job_runtime(config["runtime"])
+        accounts = {name: pwd.getpwnam(name) for name in ("_basepreview", "layho", "_basecodex")}
+        if (len({account.pw_uid for account in accounts.values()}) != len(accounts)
+                or any(account.pw_uid in (0, registry["controller_uid"]) or account.pw_dir != f"/Users/{name}"
+                       for name, account in accounts.items())):
+            raise LifecycleRequestError("RESOURCE_MISMATCH")
+        preview = accounts["_basepreview"]
+        operator = accounts["layho"]
+        for prefix in LIFECYCLE_AUTOMATION.values():
+            if _bounded_launchctl_print(prefix + project, strict=True)["state"] != "not_loaded":
+                raise LifecycleRequestError("BUSY")
+        credentials = request["credentials"]
+        paths = (f"{project}.token", f"{project}-forge.token", f"{project}-git-credential")
+        files = _open_inventory_parent(LIFECYCLE_AGENT_FILES, preview.pw_uid, 0o077)
+        stack.callback(os.close, files)
+        workspaces = _open_inventory_parent(LIFECYCLE_WORKSPACES, 0, 0o077)
+        stack.callback(os.close, workspaces)
+        coordinators = _open_inventory_parent(LIFECYCLE_COORDINATOR_ROOT, 0, 0o022)
+        stack.callback(os.close, coordinators)
+        existing = any(_inventory_leaf(files, name) is not None for name in paths) or any(
+            _inventory_leaf(parent, project) is not None for parent in (workspaces, coordinators))
+        _claim_automation_inventory(root, request, project, any_existing=existing)
+        workspace = _inventory_directory(LIFECYCLE_WORKSPACES, workspaces, project, preview, workspace=True)
+        os.close(workspace)
+        coordinator = _inventory_directory(LIFECYCLE_COORDINATOR_ROOT, coordinators, project, operator)
+        stack.callback(os.close, coordinator)
+        script = ("#!/bin/sh\n[ \"${1-}\" = get ] || exit 0\n"
+                  f"TOKEN_FILE={LIFECYCLE_AGENT_FILES / paths[1]}\n"
+                  "[ -r \"$TOKEN_FILE\" ] || exit 1\n"
+                  "printf 'username=_basepreview\\npassword=%s\\n' \"$(/bin/cat \"$TOKEN_FILE\")\"\n")
+        values = ((credentials["application"] + "\n", 0o600),
+                  (credentials["forge"] + "\n", 0o600), (script, 0o700))
+        for slot, (name, (content, mode)) in enumerate(zip(paths, values)):
+            _write_inventory_file(root, files, name, preview, content.encode("ascii"), mode,
+                                  request["request_id"], slot)
+        _write_inventory_file(root, coordinator, "gitea.token", operator,
+                              (credentials["forge"] + "\n").encode("ascii"), 0o600, request["request_id"], len(paths))
+    return {"resource": LIFECYCLE_AUTOMATION_INVENTORY, "state": "prepared"}
 
 
 def _service_template(registry, request, label, *, allow_missing_checkout=False):
@@ -1605,6 +1783,8 @@ def _serve_lifecycle_status(request, peer_uid, root, connection=None):
             if request["resource_id"] not in env.get(action, {}):
                 raise LifecycleRequestError("AUTH_DENIED")
             observer = lambda: _execute_registered_control(request, peer_uid, root, connection)
+        if request["operation"] == "automation.prepare":
+            observer = lambda: _prepare_automation_inventory(request, peer_uid, root, connection)
         if request["operation"] == "resource.cleanup":
             if request["resource_id"] == LIFECYCLE_CLEANUP_ROLE:
                 observer = lambda: _cleanup_coordinator(request, peer_uid, root, connection)
@@ -1878,6 +2058,9 @@ def _validated_controller_delegations(data, registry, now):
             if operation in LIFECYCLE_REGISTRATION_OPERATIONS:
                 field = LIFECYCLE_REGISTRATION_OPERATIONS[operation]
                 eligible = {"registration"} if field in entry.get("registration", {}) else set()
+            elif operation == "automation.prepare":
+                eligible = {LIFECYCLE_AUTOMATION_INVENTORY} if env["state"] == "active" and env.get(
+                    "automation", {}).get("prepare_id") else set()
             elif operation in {"resource.cleanup", "resource.cleanup.plan"}:
                 eligible = set(env.get("purge_resources", {})) if env["state"] == "revoked" else set()
                 if operation == "resource.cleanup" and env["state"] == "revoked" and env.get("cleanup"):
@@ -1888,6 +2071,8 @@ def _validated_controller_delegations(data, registry, now):
                     eligible.add(LIFECYCLE_CLEANUP_ROLE)
                 if operation == "request.status" and env["state"] == "revoked":
                     eligible.update(env.get("purge_resources", {}))
+                if operation == "request.status" and env["state"] == "active" and env.get("automation", {}).get("prepare_id"):
+                    eligible.add(LIFECYCLE_AUTOMATION_INVENTORY)
             elif operation in {"service.plan", "service.uninstall.plan"} and env["state"] == "active":
                 action = "uninstall" if operation == "service.uninstall.plan" else "install"
                 eligible = set(env.get(action, {}))

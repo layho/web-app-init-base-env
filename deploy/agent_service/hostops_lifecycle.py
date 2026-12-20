@@ -42,11 +42,12 @@ REGISTRATION_OPERATIONS = {
     "agent.drain": "drain_id", "agent.unregister": "unregister_id", "agent.restore": "restore_id",
 }
 OPERATIONS = {"service.status", "service.start", "service.stop", "service.restart",
-              "service.install", "service.uninstall", "resource.cleanup"} | READ_OPERATIONS | REGISTRATION_OPERATIONS.keys()
+              "service.install", "service.uninstall", "resource.cleanup", "automation.prepare"
+              } | READ_OPERATIONS | REGISTRATION_OPERATIONS.keys()
 RESOURCE_IDS = {"web", "db", "updater", "feedback", "agent-poll", "agent-project",
                 "agent-coordinator", "coordinator-runtime", "registration",
                 "agent-app-token", "agent-forge-token", "agent-git-helper", "agent-workspace", "coordinator-data",
-                "agent-poll-out", "agent-poll-err", "agent-project-out", "agent-project-err"}
+                "agent-poll-out", "agent-poll-err", "agent-project-out", "agent-project-err", "automation-inventory"}
 
 
 def _strict_object(fields):
@@ -201,8 +202,22 @@ def forward(token, body, *, check_business, load_grants=_read_grants, transport=
         raise ServiceError(400, "hostops_request_invalid")
     policy_lock = nullcontext() if body["operation"] in READ_OPERATIONS else (fence or _policy_fence)()
     with _lifecycle_slot(), policy_lock:
+        body = dict(body)
+        has_credentials = "credentials" in body
+        credentials = body.pop("credentials", None)
         request, grant = _bound_request(token, body, load_grants=load_grants)
         if request["operation"] in REGISTRATION_OPERATIONS:
+            raise ServiceError(400, "hostops_request_invalid")
+        if request["operation"] == "automation.prepare":
+            if (request["resource_id"] != "automation-inventory" or request["environment"] != "preview"
+                    or type(credentials) is not dict or set(credentials) != {"application", "forge"}
+                    or not isinstance(credentials["application"], str) or not TOKEN.fullmatch(credentials["application"])
+                    or not isinstance(credentials["forge"], str)
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{20,300}", credentials["forge"])
+                    or len({token, credentials["application"], credentials["forge"]}) != 3):
+                raise ServiceError(400, "hostops_request_invalid")
+            request["credentials"] = credentials
+        elif has_credentials:
             raise ServiceError(400, "hostops_request_invalid")
         if check_business(grant["repository"], request) is not True:
             raise ServiceError(409, "hostops_business_generation_unverified")

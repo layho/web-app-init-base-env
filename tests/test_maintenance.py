@@ -1085,3 +1085,43 @@ def test_automation_job_templates_use_fixed_nonroot_accounts_and_pinned_runtime(
         assert parsed["WorkingDirectory"] == str(m.AGENT_RUNTIME_ROOT / ("b" * 64))
         assert parsed["EnvironmentVariables"]["APP_FORGE_BASE_URL"] == "http://127.0.0.1:3111/api/v1"
     assert m._automation_job_template(registry, request, label, verify_inputs=False)[0] == raw
+
+
+def test_automation_inventory_cannot_claim_unmanaged_or_different_project_data(tmp_path, monkeypatch):
+    monkeypatch.setattr(m, "_open_lifecycle_ledger", lambda root: sqlite3.connect(tmp_path / "inventory.db"))
+    request = {"app_id": "a" * 64, "generation": 1, "request_id": "id"}
+    with pytest.raises(m.LifecycleRequestError, match="RESOURCE_MISMATCH"):
+        m._claim_automation_inventory(tmp_path, request, "sample", any_existing=True)
+    m._claim_automation_inventory(tmp_path, request, "sample", any_existing=False)
+    m._claim_automation_inventory(tmp_path, request, "sample", any_existing=True)
+    with pytest.raises(m.LifecycleRequestError, match="GENERATION_STALE"):
+        m._claim_automation_inventory(tmp_path, {**request, "app_id": "b" * 64, "generation": 2},
+                                     "sample", any_existing=True)
+    m._claim_automation_inventory(tmp_path, {**request, "generation": 2, "request_id": "successor"},
+                                 "sample", any_existing=True)
+
+
+def test_automation_token_files_are_private_atomic_and_never_overwrite_a_symlink(tmp_path):
+    from types import SimpleNamespace
+
+    root = tmp_path / "trusted"
+    root.mkdir(mode=0o700)
+    application = tmp_path / "app"
+    application.mkdir(mode=0o700)
+    account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+    fd = os.open(application, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        m._write_inventory_file(root, fd, "token", account, b"scoped\n", 0o600, "approved", 0)
+        target = application / "token"
+        assert target.read_bytes() == b"scoped\n"
+        assert target.stat().st_mode & 0o777 == 0o600
+        assert list(root.iterdir()) == []
+        target.unlink()
+        other = tmp_path / "other-data"
+        other.write_bytes(b"preserve\n")
+        target.symlink_to(other)
+        with pytest.raises(m.LifecycleRequestError, match="RESOURCE_MISMATCH"):
+            m._write_inventory_file(root, fd, "token", account, b"new\n", 0o600, "approved", 0)
+        assert other.read_bytes() == b"preserve\n"
+    finally:
+        os.close(fd)

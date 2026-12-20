@@ -55,6 +55,8 @@
 
 Agent 注册响应中断时，`--hostops-agent-status --repo OWNER/REPO --hostops-generation N --hostops-delegation-file FILE` 使用原始登记请求标识查询业务记录。服务核对 Forge 实例、应用和代次。接口明确返回登记不存在或当前状态，查询本身保留本地应用清单。
 
+普通初始化使用 `app-init --gitea --hostops-init-profile PROFILE`，沿用现有仓库、域名和应用管理员凭据输入。Preview 的 `registration_ids` 还需包含宿主预先批准的 `prepare` UUID。端口只能取 HostOps 批准的 Main/Preview 端口对。初始化部署、Agent 登记及自动化配置继续使用原资源清单，固定准备操作拒绝认领没有账本归属的既有自动化目录或凭据。控制器核对应用专属 Agent 凭据，拒绝把公共 Agent 控制凭据写作应用 Forge 凭据。准备操作只写固定系统目录中的应用专属资源，启动任务继续核对受信制品。
+
 ## 可信维护入口的升级与回滚
 
 `deploy/hostops/install_maintenance_entry.py` 只替换既有维护服务入口。核对当前 root 保护文件与旧策略的入口摘要，验证宿主所有者从独立可信发布渠道核准的新摘要及递增发布代次，在重启既有维护服务前持久保存旧入口和旧策略。通过进程启动时取得的入口摘要验证新进程。失败时恢复旧入口和旧策略。进程中断后的 `rollback` 使用 root 保护的日志，遇到其他管理员变更则拒绝覆盖。应用服务不在该升级的启动范围内。

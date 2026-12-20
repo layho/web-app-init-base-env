@@ -159,6 +159,20 @@ def dispatch(store, method, path, token, data, *, guard_root=None):
         def check_business(repository, request):
             # No Agent Service transaction stays open while the host operation runs.
             with store.transaction() as db:
+                if request.get("operation") == "automation.prepare":
+                    applicant = store.authenticate(db, request["credentials"]["application"])
+                    if applicant.lifecycle_generation != request["generation"] or not applicant.enrolled:
+                        return False
+                    binding = store.identity(db, applicant)
+                    if binding["repository"] != repository or binding["environment"] != "preview":
+                        return False
+                    try:
+                        store.authenticate(db, request["credentials"]["forge"])
+                    except ServiceError as error:
+                        if error.status != 401:
+                            raise
+                    else:
+                        return False
                 return hostops_lifecycle.match_registered_application(db, repository, request)
         return hostops_lifecycle.forward(token, data, check_business=check_business)
     route = ROUTES.get((method, path)) or HOST_ROUTES.get((method, path))
