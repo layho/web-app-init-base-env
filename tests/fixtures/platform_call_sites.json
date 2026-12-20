@@ -175,6 +175,9 @@
     "return subprocess.run([\"/bin/launchctl\",*args],stdin=subprocess.DEVNULL,",
     "return subprocess.run([*spec[\"ProgramArguments\"],\"--once\"],env=env,"
   ],
+  "deploy/hostops/install_maintenance_entry.py": [
+    "result = subprocess.run(command, capture_output=True, stdin=subprocess.DEVNULL,"
+  ],
   "deploy/hostops/preview_observer.py": [
     "cwd = subprocess.check_output(",
     "job = subprocess.check_output(",

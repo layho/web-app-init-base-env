@@ -123,6 +123,11 @@ launchd domain and a registered, derived app service label. It rechecks the
 policy, verified plist, and loaded non-root service identity before invoking
 launchctl and verifies the resulting service state afterward.
 
+The host-owner maintenance entry upgrade invokes only the fixed existing
+maintenance LaunchDaemon. The candidate bytes must match an independently
+approved digest. It checks the running entry identity and restores the
+previous trusted entry and policy on a failed activation.
+
 The public HTTPS verification path uses `/usr/bin/curl` with `--noproxy '*'`
 because newly mapped Cloudflare hostnames can fail TLS through a host proxy.
 

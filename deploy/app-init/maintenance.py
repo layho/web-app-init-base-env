@@ -38,6 +38,11 @@ except ImportError:  # pragma: no cover - the daemon runs from the staged runtim
     agent_install = None
     _artifact = None
 
+# Captured at process startup so an on-disk replacement cannot make an
+# already running daemon report the new release before launchd restarts it.
+RUNTIME_ENTRY_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+
 STATE_ROOT = Path("/private/var/db/base-maintenance")
 SOCKET_PATH = Path("/private/var/run/base-maintenance.sock")
 MAINTENANCE_ROOT = Path("/usr/local/libexec/base-maintenance")
@@ -377,7 +382,8 @@ def execute(action, component, policy, *, root=STATE_ROOT, fields=None):
     if action == "policy_status":
         policy = read_policy(root)
         return {"policy_version": policy["version"],
-                "authorized_uids": policy["authorized_uids"]}
+                "authorized_uids": policy["authorized_uids"],
+                "entry_sha256": RUNTIME_ENTRY_SHA256}
     if action == "health_check":
         services = {name: _bounded_launchctl_print(label, domain=_service_domain(name))
                     for name, label in SYSTEM_SERVICES.items()}

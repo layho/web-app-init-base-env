@@ -37,6 +37,18 @@
 
 应用操作授权文件位于既有维护状态目录 `application-lifecycle.json`。没有已安装的独立可信控制器和 root 登记时不可用。应用业务清单、Web 管理员会话、仓库权限、HostOps 诊断凭据及旧维护策略均不赋予此域权限。既有维护 daemon 在独立授权登记可用时加载应用专用 Unix socket，父目录由 root 持有，socket 限专属控制器组且继续核验 peer UID。旧 socket 拒绝应用协议。可信运行时提供仅 root 本机可执行的 `authorize-app-lifecycle` 登记替换入口。它仅接受结构化数据、要求策略修订递增，并保留撤权代次以阻止复用。此阶段未在宿主布设授权文件或建立控制器账户，应用写操作和可信安装仍待交付。生产控制器须使用专属账户；普通 Agent 与它共享 UID 的配置无法成立。
 
+## 可信维护入口的升级与回滚
+
+`deploy/hostops/install_maintenance_entry.py` 只替换既有维护服务入口。核对当前 root 保护文件与旧策略的入口摘要，验证宿主所有者从独立可信发布渠道核准的新摘要及递增发布代次，在重启既有维护服务前持久保存旧入口和旧策略。通过进程启动时取得的入口摘要验证新进程。失败时恢复旧入口和旧策略。进程中断后的 `rollback` 使用 root 保护的日志，遇到其他管理员变更则拒绝覆盖。应用服务不在该升级的启动范围内。
+
+宿主所有者须按现有发布授权流程独立核准安装器和候选入口。用系统 Python 隔离模式执行已放入可信位置的安装器。候选入口文件只作为数据读取，摘要匹配后才放入 root 保护目录。普通应用 PR、CI 或升级调度无法调用此入口。已有维护服务的策略、账本、依赖及 launchd 定义沿用现状。当前只验证了隔离事务，未在宿主启用新入口。
+
+```bash
+sudo /usr/bin/python3 -I /path/to/verified/install_maintenance_entry.py upgrade \
+  --entry /path/to/approved/maintenance.py --approved-sha256 APPROVED_SHA256 --generation RELEASE_GENERATION
+sudo /usr/bin/python3 -I /path/to/verified/install_maintenance_entry.py rollback
+```
+
 ## 实施检查点
 
 执行前核对 Gitea 最新 Preview 和共享文件在途候选。先完成阶段专项与两轮源码审查，再送精确候选。候选源码、实际部署、宿主可信安装和实机验收分别记录。Lifecycle Probe 保留用于实机测试。

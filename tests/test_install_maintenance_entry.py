@@ -1,0 +1,89 @@
+"""Exercise the protected upgrade transaction without changing system services."""
+import json
+import subprocess
+
+import pytest
+
+from deploy.hostops import install_maintenance_entry as installer
+
+
+@pytest.fixture
+def installed(tmp_path, monkeypatch):
+    runtime = tmp_path / "runtime"
+    state = tmp_path / "state"
+    runtime.mkdir()
+    state.mkdir()
+    entry = runtime / "maintenance.py"
+    entry.write_bytes(b"previous = True\n")
+    policy = state / "policy.json"
+    document = {"version": 5, "authorized_uids": [0, 501], "actions": ["diagnostics"],
+                "trusted_digests": {"maintenance-entry": installer._hash(entry.read_bytes()),
+                                    "maintenance": "a" * 64}}
+    policy.write_text(json.dumps(document))
+    candidate = tmp_path / "candidate.py"
+    candidate.write_bytes(b"candidate = True\n")
+    monkeypatch.setattr(installer.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(installer, "_protected_directory", lambda path: None)
+    read = installer._read
+    monkeypatch.setattr(installer, "_read", lambda path, limit, **kw: read(path, limit))
+    return runtime, state, entry, policy, candidate
+
+
+def test_upgrade_preserves_existing_authorization_and_records_runtime_identity(installed):
+    runtime, state, entry, policy, candidate = installed
+    digest = installer._hash(candidate.read_bytes())
+    old_policy = json.loads(policy.read_bytes())
+    receipt = []
+    def activate(expected, revision, **kwargs):
+        assert installer._hash(entry.read_bytes()) == expected
+        assert json.loads(policy.read_bytes())["trusted_digests"]["maintenance-entry"] == expected
+        receipt.append((expected, revision))
+    result = installer.change_entry(candidate, digest, 8, runtime=runtime, state=state, activate=activate,
+                                    status=lambda: {"policy_version": 5})
+    assert result == {"state": "applied", "generation": 8, "entry_sha256": digest}
+    old_policy["trusted_digests"]["maintenance-entry"] = digest
+    assert json.loads(policy.read_bytes()) == old_policy
+    assert receipt == [(digest, 5)]
+    assert json.loads((state / "entry-release.json").read_bytes())["state"] == "applied"
+    with pytest.raises(installer.ReleaseError, match="generation must advance"):
+        installer.change_entry(candidate, digest, 8, runtime=runtime, state=state, activate=activate)
+
+
+def test_wrong_digest_never_changes_installed_entry(installed):
+    runtime, state, entry, policy, candidate = installed
+    before = entry.read_bytes(), policy.read_bytes()
+    with pytest.raises(installer.ReleaseError, match="approved entry"):
+        installer.change_entry(candidate, "0" * 64, 1, runtime=runtime, state=state)
+    assert (entry.read_bytes(), policy.read_bytes()) == before
+    assert not (state / "entry-release.json").exists()
+
+
+def test_activation_failure_restores_old_bytes_and_preserves_receipt(installed):
+    runtime, state, entry, policy, candidate = installed
+    before = entry.read_bytes(), policy.read_bytes()
+    approved = installer._hash(candidate.read_bytes())
+    def activate(expected, revision, *, legacy=False):
+        if expected == approved:
+            raise subprocess.TimeoutExpired("launchctl", 1)
+        assert legacy and expected == installer._hash(before[0])
+    with pytest.raises(installer.ReleaseError, match="prior trusted entry restored"):
+        installer.change_entry(candidate, approved, 2, runtime=runtime, state=state, activate=activate,
+                               status=lambda: {"policy_version": 5})
+    assert (entry.read_bytes(), policy.read_bytes()) == before
+    assert json.loads((state / "entry-release.json").read_bytes())["state"] == "rolled_back"
+
+
+def test_pending_upgrade_can_be_reverted_without_using_candidate_code(installed):
+    runtime, state, entry, policy, candidate = installed
+    before = entry.read_bytes(), policy.read_bytes()
+    approved = installer._hash(candidate.read_bytes())
+    def interrupt(*_args, **_kwargs):
+        raise KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        installer.change_entry(candidate, approved, 3, runtime=runtime, state=state, activate=interrupt,
+                               status=lambda: {"policy_version": 5})
+    assert json.loads((state / "entry-release.json").read_bytes())["state"] == "pending"
+    with pytest.raises(installer.ReleaseError, match="indeterminate"):
+        installer.change_entry(candidate, approved, 4, runtime=runtime, state=state, activate=interrupt)
+    installer.change_entry(runtime=runtime, state=state, activate=lambda *_a, **_kw: None)
+    assert (entry.read_bytes(), policy.read_bytes()) == before

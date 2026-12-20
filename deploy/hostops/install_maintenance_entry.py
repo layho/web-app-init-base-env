@@ -1,0 +1,233 @@
+"""Standalone administrator upgrade for the existing macOS maintenance entry.
+
+Run with the system interpreter in isolated mode from separately reviewed
+installer bytes. The candidate is data until its approved digest is checked
+and the entry is staged in the existing root-protected runtime directory.
+"""
+import argparse
+import base64
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+
+RUNTIME = Path("/usr/local/libexec/base-maintenance")
+STATE = Path("/private/var/db/base-maintenance")
+SOCKET = Path("/private/var/run/base-maintenance.sock")
+SERVICE = "system/com.layho.base-maintenance"
+ENTRY_LIMIT = 256 * 1024
+JOURNAL_LIMIT = 2 * ENTRY_LIMIT
+DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+
+
+class ReleaseError(RuntimeError):
+    pass
+
+
+def _hash(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _protected_directory(path):
+    for current in (*reversed(path.parents), path):
+        info = current.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ReleaseError("untrusted installation directory")
+
+
+def _read(path, limit, *, protected=False):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_size > limit
+                or (protected and (info.st_uid != 0 or info.st_nlink != 1 or info.st_mode & 0o022))):
+            raise ReleaseError("unsafe release file")
+        data = stream.read(limit + 1)
+    if not data or len(data) > limit:
+        raise ReleaseError("invalid release file length")
+    return data
+
+
+def _replace(path, content, mode):
+    fd, name = tempfile.mkstemp(prefix=".maintenance-entry.", dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), mode)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _json(data):
+    return json.dumps(data, sort_keys=True).encode("ascii") + b"\n"
+
+
+def _policy_status():
+    now = int(time.time())
+    payload = {
+        "schema": 1, "transaction_id": str(uuid.uuid4()), "nonce": uuid.uuid4().hex,
+        "action": "policy_status", "component": "host-services",
+        "policy_version": 0, "created_at": now, "expires_at": now + 10,
+    }
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(2)
+        connection.connect(str(SOCKET))
+        credential = connection.getsockopt(0, socket.LOCAL_PEERCRED, 76)
+        if len(credential) < 8 or struct.unpack_from("=I", credential, 4)[0] != 0:
+            raise ReleaseError("maintenance peer is not root")
+        connection.sendall(_json(payload))
+        with connection.makefile("rb") as reader:
+            response = json.loads(reader.readline(4096))
+    if not isinstance(response, dict):
+        raise ReleaseError("invalid maintenance health response")
+    result = response.get("result")
+    if response.get("accepted") is not True or not isinstance(result, dict):
+        raise ReleaseError("maintenance service rejected its administrator health check")
+    return result
+
+
+def _activate(expected, revision, *, legacy=False):
+    command = ["/bin/launchctl", "kickstart", "-k", SERVICE]
+    result = subprocess.run(command, capture_output=True, stdin=subprocess.DEVNULL,
+                            timeout=12, check=False, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+    if result.returncode != 0:
+        raise ReleaseError("maintenance service activation failed")
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        try:
+            status = _policy_status()
+            if (status.get("policy_version") == revision
+                    and (status.get("entry_sha256") == expected or (legacy and "entry_sha256" not in status))):
+                return
+        except (OSError, ValueError, ReleaseError):
+            pass
+        time.sleep(0.2)
+    raise ReleaseError("maintenance runtime identity was not confirmed")
+
+
+def _restore(entry, policy, journal, record, activate):
+    prior_entry = base64.b64decode(record["previous_entry"], validate=True)
+    prior_policy = base64.b64decode(record["previous_policy"], validate=True)
+    data = json.loads(prior_policy)
+    previous = data["trusted_digests"]["maintenance-entry"]
+    if _hash(prior_entry) != previous:
+        raise ReleaseError("rollback receipt is corrupt")
+    current_entry = _hash(_read(entry, ENTRY_LIMIT, protected=True))
+    current_policy = json.loads(_read(policy, 16384, protected=True))
+    pin = current_policy["trusted_digests"].pop("maintenance-entry", None)
+    data["trusted_digests"].pop("maintenance-entry")
+    if (current_entry not in {previous, record["candidate"]}
+            or pin not in {previous, record["candidate"]} or current_policy != data):
+        raise ReleaseError("maintenance changed outside the recorded release; review before rollback")
+    _replace(entry, prior_entry, 0o644)
+    _replace(policy, prior_policy, 0o600)
+    activate(previous, data["version"], legacy=record["previous_legacy"])
+    record["state"] = "rolled_back"
+    _replace(journal, _json(record), 0o600)
+
+
+def change_entry(source=None, expected=None, generation=None, *, runtime=RUNTIME, state=STATE,
+                 activate=_activate, status=_policy_status):
+    """Apply a pinned entry or resume rollback from the durable prior bytes."""
+    if os.geteuid() != 0:
+        raise ReleaseError("maintenance entry changes require the host owner")
+    _protected_directory(runtime)
+    _protected_directory(state)
+    entry, policy = runtime / "maintenance.py", state / "policy.json"
+    journal = state / "entry-release.json"
+    lock_fd = os.open(state / ".entry-release.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(lock_fd, "rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            previous_record = json.loads(_read(journal, JOURNAL_LIMIT, protected=True))
+        except FileNotFoundError:
+            previous_record = None
+        if source is None:
+            if previous_record is None or previous_record["state"] not in {"pending", "applied"}:
+                raise ReleaseError("no maintenance entry release to roll back")
+            _restore(entry, policy, journal, previous_record, activate)
+            return {"state": "rolled_back", "generation": previous_record["generation"]}
+        if not isinstance(expected, str) or not DIGEST.fullmatch(expected) or type(generation) is not int or generation <= 0:
+            raise ReleaseError("an independently approved digest and positive release generation are required")
+        if previous_record:
+            if previous_record["state"] == "pending":
+                raise ReleaseError("previous upgrade is indeterminate; run rollback before retrying")
+            if generation <= previous_record["generation"]:
+                raise ReleaseError("maintenance entry release generation must advance")
+        candidate = _read(source, ENTRY_LIMIT)
+        if _hash(candidate) != expected:
+            raise ReleaseError("candidate digest differs from the approved entry")
+        prior_entry = _read(entry, ENTRY_LIMIT, protected=True)
+        prior_policy = _read(policy, 16384, protected=True)
+        configuration = json.loads(prior_policy)
+        before_hash = _hash(prior_entry)
+        if configuration["trusted_digests"].get("maintenance-entry") != before_hash:
+            raise ReleaseError("installed entry differs from its current trusted pin")
+        before = status()
+        if (before.get("policy_version") != configuration["version"]
+                or before.get("entry_sha256", before_hash) != before_hash):
+            raise ReleaseError("installed and running maintenance identities differ")
+        record = {
+            "generation": generation, "state": "pending", "candidate": expected,
+            "previous_entry": base64.b64encode(prior_entry).decode("ascii"),
+            "previous_policy": base64.b64encode(prior_policy).decode("ascii"),
+            "previous_legacy": "entry_sha256" not in before,
+        }
+        configuration["trusted_digests"]["maintenance-entry"] = expected
+        _replace(journal, _json(record), 0o600)
+        try:
+            _replace(entry, candidate, 0o644)
+            _replace(policy, _json(configuration), 0o600)
+            activate(expected, configuration["version"])
+        except (OSError, ValueError, ReleaseError, subprocess.SubprocessError):
+            _restore(entry, policy, journal, record, activate)
+            raise ReleaseError("candidate activation failed; prior trusted entry restored") from None
+        record["state"] = "applied"
+        _replace(journal, _json(record), 0o600)
+        return {"state": "applied", "generation": generation, "entry_sha256": expected}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    command = parser.add_subparsers(dest="action", required=True)
+    upgrade = command.add_parser("upgrade")
+    upgrade.add_argument("--entry", type=Path, required=True)
+    upgrade.add_argument("--approved-sha256", required=True)
+    upgrade.add_argument("--generation", type=int, required=True)
+    command.add_parser("rollback")
+    args = parser.parse_args()
+    if sys.platform != "darwin":
+        parser.error("macOS system launchd is required")
+    try:
+        result = (change_entry(args.entry, args.approved_sha256, args.generation)
+                  if args.action == "upgrade" else change_entry())
+    except (OSError, ValueError, KeyError, ReleaseError, subprocess.SubprocessError) as error:
+        print(json.dumps({"state": "failed", "detail": str(error) if isinstance(error, ReleaseError)
+                          else type(error).__name__}))
+        return 1
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
