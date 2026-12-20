@@ -1,10 +1,12 @@
 """Shared delivery queue. Local git only; no forge and no installed coordinator."""
 import importlib.util
+import io
 import os
 from pathlib import Path
 import subprocess
 import sys
 import threading
+import urllib.error
 
 import pytest
 
@@ -155,6 +157,13 @@ def load_merge():
     return module
 
 
+def _http_error(code, message):
+    body = ('{"message":"' + message + '","url":"https://git.layho.com/api/swagger"}').encode()
+    return urllib.error.HTTPError(
+        "http://127.0.0.1:3000/api/v1/repos/layho/xz-ti-hunter/pulls/35/merge",
+        code, "Bad Request", None, io.BytesIO(body))
+
+
 class Forge:
     def __init__(self, origin):
         self.origin = origin
@@ -162,6 +171,10 @@ class Forge:
         self.statuses = {}
         self.issues = []
         self.calls = []
+        self.allow_manual_merge = True
+        self.has_pull_requests = True
+        self.autodetect_manual_merge = False
+        self.merge_rejection = None
 
     def ref(self, name):
         completed = git(self.origin, "rev-parse", "refs/heads/" + name, check=False)
@@ -183,6 +196,12 @@ class Forge:
                 raise AssertionError("merge method")
             if data.get("delete_branch_after_merge") is not False:
                 raise AssertionError("delete branch")
+            if self.merge_rejection is not None:
+                raise self.merge_rejection
+            if not self.allow_manual_merge:
+                raise _http_error(
+                    400, "merge strategy is not allowed or is invalid "
+                    "[repo_id: 9, strategy: manually-merged]")
             number = int(path.split("/")[2])
             for pr in self.prs:
                 if pr["number"] == number:
@@ -190,6 +209,18 @@ class Forge:
                     pr["merged"] = True
                     return {"state": "closed", "merged": True}
             return None
+        if method == "PATCH" and path == "":
+            if set(data or {}) != {"allow_manual_merge", "has_pull_requests"}:
+                raise AssertionError("repo settings")
+            if data.get("allow_manual_merge") is not True or data.get("has_pull_requests") is not True:
+                raise AssertionError("manual merge settings")
+            self.allow_manual_merge = True
+            self.has_pull_requests = True
+            return {
+                "allow_manual_merge": True,
+                "has_pull_requests": True,
+                "autodetect_manual_merge": self.autodetect_manual_merge,
+            }
         if method == "GET" and "/statuses" in path:
             head = path.split("/commits/")[1].split("/")[0]
             return self.statuses.get(head, [])
@@ -665,3 +696,92 @@ def test_refresh_copies_bytes_and_signals_only_that_coordinator(tmp_path, monkey
     assert (project / "delivery_lane.py").read_bytes() == b"lane-bytes"
     assert (skipped / "coordinator.py").read_bytes() == b"leave"
     assert killed == [(222, sched.signal.SIGTERM)]
+
+
+def delivered(tmp_path, name):
+    work, origin = repository(tmp_path, name)
+    git(work, "checkout", "-q", "-b", "agent/business", "preview")
+    business = commit(work, "business.txt", "biz-kept\n", "business")
+    git(work, "push", "-q", "origin", "agent/business")
+    preview_before = git(origin, "rev-parse", "refs/heads/preview").stdout.strip()
+    folder = tmp_path / (name + "-calc")
+    git(folder, "init", "--bare", "-q")
+    git(folder, "fetch", "-q", str(origin),
+        "refs/heads/preview:refs/heads/preview", business + ":refs/heads/head")
+    built = load_merge().deterministic_merge(folder, preview_before, business)
+    git(folder, "update-ref", "refs/heads/built", built)
+    git(origin, "fetch", "-q", str(folder), "refs/heads/built:refs/heads/preview")
+    return origin, business, preview_before, built
+
+
+def test_recorded_merge_enables_manual_strategy_without_autodetect(tmp_path, monkeypatch):
+    monkeypatch.setattr(delivery_lane, "LOCK_ROOT", tmp_path / "locks")
+    origin, business, preview_before, built = delivered(tmp_path, "manual")
+    main_before = git(origin, "rev-parse", "refs/heads/main").stdout.strip()
+    forge = Forge(origin)
+    forge.allow_manual_merge = False
+    forge.statuses[business] = receipt(business, preview_before, built)
+    forge.prs.append({
+        "number": 35, "draft": False, "state": "open", "title": "[V0.1.1] test",
+        "head": {"sha": business, "ref": "agent/business"},
+        "base": {"ref": "preview", "sha": preview_before},
+    })
+    coordinator(tmp_path, origin, forge).tick()
+    assert forge.allow_manual_merge is True
+    assert forge.autodetect_manual_merge is False
+    assert forge.prs[0]["state"] == "closed" and forge.prs[0]["merged"] is True
+    patches = [call for call in forge.calls if call[0] == "PATCH" and call[1] == ""]
+    assert patches == [("PATCH", "", {
+        "allow_manual_merge": True, "has_pull_requests": True})]
+    merges = [call for call in forge.calls if call[0] == "POST" and str(call[1]).endswith("/merge")]
+    assert len(merges) == 2 and merges[0][2] == merges[1][2]
+    assert merges[0][2]["do"] == "manually-merged"
+    assert merges[0][2]["merge_commit_id"] == built
+    assert merges[0][2]["head_commit_id"] == business
+    assert merges[0][2]["delete_branch_after_merge"] is False
+    assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == built
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main_before
+    assert git(origin, "rev-parse", "refs/heads/agent/business").stdout.strip() == business
+    seen = len(forge.calls)
+    coordinator(tmp_path, origin, forge).tick()
+    later = forge.calls[seen:]
+    assert not any(call[0] == "POST" and str(call[1]).endswith("/merge") for call in later)
+    assert not any(call[0] == "PATCH" and call[1] == "" for call in later)
+
+
+def test_unrelated_merge_rejection_does_not_change_repo_settings(tmp_path, monkeypatch):
+    monkeypatch.setattr(delivery_lane, "LOCK_ROOT", tmp_path / "locks")
+    origin, business, preview_before, built = delivered(tmp_path, "rejected")
+    forge = Forge(origin)
+    forge.merge_rejection = _http_error(400, "head commit does not match")
+    forge.statuses[business] = receipt(business, preview_before, built)
+    forge.prs.append({
+        "number": 35, "draft": False, "state": "open", "title": "feature",
+        "head": {"sha": business, "ref": "agent/business"},
+        "base": {"ref": "preview", "sha": preview_before},
+    })
+    with pytest.raises(urllib.error.HTTPError):
+        coordinator(tmp_path, origin, forge).tick()
+    assert forge.allow_manual_merge is True
+    assert not any(call[0] == "PATCH" and call[1] == "" for call in forge.calls)
+    assert forge.prs[0].get("merged") is not True
+
+
+def test_untested_request_does_not_enable_manual_merge(tmp_path, monkeypatch):
+    monkeypatch.setattr(delivery_lane, "LOCK_ROOT", tmp_path / "locks")
+    work, origin = repository(tmp_path, "waiting")
+    git(work, "checkout", "-q", "-b", "agent/business", "preview")
+    business = commit(work, "business.txt", "biz-kept\n", "business")
+    git(work, "push", "-q", "origin", "agent/business")
+    preview = git(origin, "rev-parse", "refs/heads/preview").stdout.strip()
+    forge = Forge(origin)
+    forge.allow_manual_merge = False
+    forge.prs.append({
+        "number": 35, "draft": False, "state": "open", "title": "feature",
+        "head": {"sha": business, "ref": "agent/business"},
+        "base": {"ref": "preview", "sha": preview},
+    })
+    coordinator(tmp_path, origin, forge).tick()
+    assert forge.allow_manual_merge is False
+    assert not any(call[0] == "PATCH" and call[1] == "" for call in forge.calls)
+    assert not any(call[0] == "POST" and str(call[1]).endswith("/merge") for call in forge.calls)
