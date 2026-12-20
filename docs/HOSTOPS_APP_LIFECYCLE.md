@@ -43,6 +43,8 @@
 
 已准备好源码、资源清单及应用访问凭据后，可用 `app-init --hostops-deploy-prepared PROFILE --repo OWNER/REPO --confirm-repository OWNER/REPO --gitea` 恢复现有部署阶段。私有 JSON 配置包含 `schema=1`、`repository`、`environments.main` 和 `environments.preview`。各环境只配置已批准的 `generation` 和不同的绝对 `delegation_file`。两套环境先核对资源计划，防止端口、运行账户或 Cloudflare 登记错配。DB、Web、Updater 和 Feedback 走固定 HostOps 模板并复用稳定请求标识。数据库和公网运行 SHA 的原有验证继续执行。此命令只交付应用部署阶段，自动化运行时仍须另行接入。
 
+普通卸载使用 `--uninstall --repo OWNER/REPO --hostops-profile PROFILE` 生成 dry-run。使用同一配置加 `--apply-uninstall --confirm-repository OWNER/REPO --confirm-plan PLAN_SHA256` 执行。计划摘要包含 Main/Preview 代次。若 Agent 仍登记在 Preview，配置的 Preview 项增加 `removal_ids`，包含宿主已批准的 `quiesce`、`drain`、`unregister` 请求 UUID。执行前检查所有 launchd 目标和授权，再隔离、排空和注销 Agent 与公共调度。应用自动化的三个旧 LaunchDaemon 仅允许按独立批准的现有定义 SHA 在 Preview 注销。普通卸载保留源码、数据库、应用凭据和远程仓库。通过此配置申请彻底卸载会在执行前返回不可用，保留待接入的受控删除能力。
+
 协调器遗留目录可以通过 `resource.cleanup` 清理。需要 Preview 撤权代次和宿主独立核准的一次性请求 ID，绑定目标目录的设备号、inode 和属主。执行器仅从固定父目录按文件描述符删除该应用的空目录。遇到内容、挂载边界或资源身份变化停止处理，业务数据仍由 app-init 原有契约管理。
 
 应用操作授权文件位于既有维护状态目录 `application-lifecycle.json`。没有已安装的独立可信控制器和 root 登记时不可用。应用业务清单、Web 管理员会话、仓库权限、HostOps 诊断凭据及旧维护策略均不赋予此域权限。既有维护 daemon 在独立授权登记可用时加载应用专用 Unix socket，父目录由 root 持有，目录搜索和 socket 访问通过 ACL 精确授予专属控制器账户，仍校验 peer UID。旧 socket 拒绝应用协议。可信运行时提供仅 root 本机可执行的 `authorize-app-lifecycle` 登记替换入口。它仅接受结构化数据、要求策略修订递增，并保留撤权代次以阻止复用。此阶段未在宿主布设授权文件或建立控制器账户，应用写操作和可信安装仍待交付。生产控制器须使用专属账户；普通 Agent 与它共享 UID 的配置无法成立。

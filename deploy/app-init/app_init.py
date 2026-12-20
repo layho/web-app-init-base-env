@@ -2073,6 +2073,41 @@ def _uninstall_launchd(resource, manifest, *, apply=True):
     return "removed"
 
 
+def _uninstall_hostops_job(resource, manifest, scopes, *, apply=True):
+    identity = resource["identity"]
+    environment = identity.get("environment")
+    label = identity.get("label")
+    repository = manifest["repository"]
+    project = _agent_project(repository)
+    if identity.get("service_owner") == "agent":
+        roles = {f"com.layho.base-agent.preview-poll.{project}": "agent-poll",
+                 f"com.layho.base-agent.project.{project}": "agent-project",
+                 f"com.layho.base-agent.app-coordinator.{project}": "agent-coordinator"}
+        need(environment == "preview", "HostOps Agent 自动化服务只能属于 Preview")
+    else:
+        prefix = manifest["app_identity"]["label"] + (".preview" if environment == "preview" else "")
+        roles = {f"{prefix}.{role}": role for role in ("web", "db", "updater", "feedback")}
+    need(label in roles and environment in scopes, "HostOps 移除服务的身份与应用清单不一致")
+    role = roles[label]
+    scope = scopes[environment]
+    target = _hostops_service_target(repository, environment, scope["generation"])
+    if apply:
+        name = f"https://app-init/hostops/{repository}/{environment}/{scope['generation']}/uninstall/{role}"
+        operation_id = str(uuid.uuid5(uuid.NAMESPACE_URL, name))
+        receipt = _hostops_job_receipt("service.uninstall", role, scope["delegation_file"], operation_id, target)
+    else:
+        operation_id = str(uuid.uuid4())
+        receipt = hostops_application_request("service.uninstall.plan", role, scope["delegation_file"],
+                                             operation_id, operation_id, target=target)
+    observation = receipt.get("observation")
+    expected = {"not_loaded"} if apply else {"not_loaded", "loaded"}
+    code = _hostops_receipt_code(receipt)
+    need(receipt.get("accepted") is True and isinstance(observation, dict)
+         and observation.get("label") == label and observation.get("state") in expected,
+         f"HostOps {environment}/{role} 服务移除未确认（{code}，操作 {operation_id}）")
+    return "removed"
+
+
 def _verify_agent_application_identity(request, socket_path, manifest, identity, application_token):
     registered = request(socket_path, "/v1/identity", token=application_token)
     if (not isinstance(registered, dict)
@@ -2178,7 +2213,8 @@ def _uninstall_cloudflare_locked(resource, config, registered, *, apply=True):
     return "removed"
 
 
-def uninstall_application(repo, *, apply=False, purge_data=False, confirmation=None, expected_plan_sha256=None):
+def uninstall_application(repo, *, apply=False, purge_data=False, confirmation=None, expected_plan_sha256=None,
+                          hostops_profile=None):
     """Dry-run by default; mutation is exact-resource, journaled, and resumable."""
     if not re.fullmatch(REPO_PATTERN, repo) or repo.lower() == "layho/web-app-init-base-env":
         raise RuntimeError("不允许卸载无效仓库或公共基座")
@@ -2186,6 +2222,9 @@ def uninstall_application(repo, *, apply=False, purge_data=False, confirmation=N
         raise RuntimeError("彻底卸载必须显式输入 --confirm-purge 'DELETE owner/repo'")
     if apply and not purge_data and confirmation != repo:
         raise RuntimeError("执行普通卸载必须用 --confirm-repository 精确确认 owner/repo")
+    if hostops_profile is not None and purge_data:
+        raise RuntimeError("HostOps 彻底清理尚不可用；未执行卸载")
+    scopes = _read_hostops_deployment_profile(hostops_profile, repo) if hostops_profile is not None else None
     root = application_directory(Path.home(), repo)
     sys.path.insert(0, str(APP_INIT_DIR))
     try:
@@ -2217,6 +2256,10 @@ def uninstall_application(repo, *, apply=False, purge_data=False, confirmation=N
                     row["state"] = "blocked"
                     row["disposition"] = "external"
         plan = application_resources.uninstall_plan_from_manifest(manifest, purge_data=purge_data)
+        if scopes is not None:
+            need(not legacy_inventory, "HostOps 卸载需要现有资源清单")
+            plan["privileged_transport"] = "hostops"
+            plan["hostops_generations"] = {environment: scope["generation"] for environment, scope in scopes.items()}
         plan["resources"] = manifest["resources"]
         _decorate_uninstall_plan(plan)
     finally:
@@ -2238,7 +2281,8 @@ def uninstall_application(repo, *, apply=False, purge_data=False, confirmation=N
     registered = manifest["app_identity"]["cloudflare"]
     token = configured_gitea_token() if manifest["provider"] == "gitea" else ""
     handlers = {
-        "launchd": lambda row, phase: _uninstall_launchd(row, manifest),
+        "launchd": lambda row, phase: (_uninstall_launchd(row, manifest) if scopes is None
+                                       else _uninstall_hostops_job(row, manifest, scopes)),
         "port": lambda row, phase: _release_app_port(row),
         "cloudflare_dns": lambda row, phase: _uninstall_cloudflare(row, config, registered),
         "cloudflare_ingress": lambda row, phase: _uninstall_cloudflare(row, config, registered),
@@ -2258,13 +2302,20 @@ def uninstall_application(repo, *, apply=False, purge_data=False, confirmation=N
                        if registry_path.is_file() else manifest)
             current_plan = application_resources.uninstall_plan_from_manifest(
                 current, purge_data=purge_data)
+            if scopes is not None:
+                current_plan["privileged_transport"] = "hostops"
+                current_plan["hostops_generations"] = plan["hostops_generations"]
             current_plan["resources"] = current["resources"]
             _decorate_uninstall_plan(current_plan)
             current_digest = hashlib.sha256(json.dumps(
                 current_plan, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
             if current_digest != expected_plan_sha256:
                 raise RuntimeError("应用资源在执行前发生变化；没有执行卸载，请重新审阅 dry-run")
-            _preflight_uninstall_resources(current_plan, current, config, token, purge_data)
+            if scopes is None:
+                _preflight_uninstall_resources(current_plan, current, config, token, purge_data)
+            else:
+                _preflight_uninstall_resources(current_plan, current, config, token, purge_data, hostops=scopes)
+                _preflight_hostops_agent_removal(current, scopes["preview"])
             _preflight_lifecycle_uninstall(current)
             if not registry_path.is_file():
                 # Persist legacy ownership only after confirmation and while
@@ -2280,7 +2331,9 @@ def uninstall_application(repo, *, apply=False, purge_data=False, confirmation=N
                                 resource_state="blocked", disposition="external")
             result = application_resources.execute_uninstall(
                 root, current_plan, handlers,
-                lifecycle_gate=lambda current_manifest, _plan: _uninstall_lifecycle_gate(current_manifest))
+                lifecycle_gate=lambda current_manifest, _plan: (
+                    _uninstall_lifecycle_gate(current_manifest) if scopes is None
+                    else _uninstall_lifecycle_gate(current_manifest, hostops=scopes["preview"])))
     finally:
         sys.path.pop(0)
     return {"repository": repo, "state": result["state"], "mode": plan["mode"]}
@@ -2340,7 +2393,7 @@ def _restore_application_lifecycle_locked(repo, root, *, delegation_file=None, o
                                           for key in active_services}}
 
 
-def _preflight_uninstall_resources(plan, manifest, config, token, purge_data):
+def _preflight_uninstall_resources(plan, manifest, config, token, purge_data, *, hostops=None):
     """Validate the entire actionable inventory before fencing or removing resources."""
     check_cloudflare = []
     for phase in ("stop", "delete"):
@@ -2350,7 +2403,10 @@ def _preflight_uninstall_resources(plan, manifest, config, token, purge_data):
                     and not (purge_data and kind in {"path", "credential"})):
                 continue
             if kind == "launchd" and phase == "stop":
-                _uninstall_launchd(row, manifest, apply=False)
+                if hostops is None:
+                    _uninstall_launchd(row, manifest, apply=False)
+                else:
+                    _uninstall_hostops_job(row, manifest, hostops, apply=False)
             elif kind == "port":
                 _release_app_port(row, apply=False)
             elif kind == "forge_label":
@@ -2627,25 +2683,15 @@ def _agent_lifecycle_request(manifest, action, controller, *, delegation_file=No
             "quiescing", "draining", "drained", "unregister_failed", "unregistering"}:
         raise RuntimeError("公共 Agent 注册当前不可恢复")
     if delegation_file is not None:
-        target = {field: identity[field] for field in ("repository", "environment", "provider", "forge_instance")}
-        target["generation"] = generation
         if operation_id is None:
             operation_id = entry.get("operation_ids", {}).get(action)
         if operation_id is None:
             raise RuntimeError("HostOps Agent 生命周期缺少已批准的操作标识")
-        def scoped_request(*, plan=False):
-            receipt = hostops_application_request(f"agent.{action}", "registration", delegation_file,
-                                                 operation_id, operation_id, target=target, plan=plan)
-            if not receipt.get("accepted"):
-                code = receipt.get("code")
-                code = code if isinstance(code, str) and re.fullmatch(r"[A-Z_]{1,64}", code) else "UNKNOWN"
-                raise RuntimeError(f"HostOps Agent 生命周期操作 {action} 未确认（{code}）")
-            return receipt.get("registration")
-        scoped_request(plan=True)
+        _hostops_agent_operation(identity, generation, delegation_file, action, operation_id, plan=True)
     journal = application_resources.record_lifecycle(
         manifest["root"], "agent/preview", state=phase_state, operation=action, operation_id=operation_id)
     if delegation_file is not None:
-        response = scoped_request()
+        response = _hostops_agent_operation(identity, generation, delegation_file, action, operation_id)
     else:
         response = request(_agent_service_socket_path(),
                            f"/v1/application/lifecycle/{action}", token=controller,
@@ -2692,7 +2738,47 @@ def _agent_lifecycle_request(manifest, action, controller, *, delegation_file=No
     return response
 
 
-def _uninstall_lifecycle_gate(manifest):
+def _hostops_agent_operation(identity, generation, delegation_file, action, operation_id, *, plan=False):
+    target = {field: identity[field] for field in ("repository", "environment", "provider", "forge_instance")}
+    target["generation"] = generation
+    receipt = hostops_application_request(f"agent.{action}", "registration", delegation_file,
+                                         operation_id, operation_id, target=target, plan=plan)
+    code = _hostops_receipt_code(receipt)
+    need(receipt.get("accepted") is True, f"HostOps Agent 生命周期操作 {action} 未确认（{code}）")
+    return receipt.get("registration")
+
+
+def _scoped_agent_removal_status(manifest, scope):
+    entry = manifest["lifecycle"]["agent/preview"]
+    status = hostops_agent_status(manifest["repository"], scope["generation"], scope["delegation_file"])
+    if status.get("code") == "HOSTOPS_REGISTRATION_NOT_FOUND" and entry.get("registration_generation") is None:
+        return {"state": "removed"}
+    code = _hostops_receipt_code(status)
+    need(status.get("accepted") is True, f"HostOps Agent 生命周期状态未确认（{code}）")
+    return status["registration"]
+
+
+def _preflight_hostops_agent_removal(manifest, scope):
+    entry = manifest.get("lifecycle", {}).get("agent/preview", {})
+    if not _lifecycle_registration_requires_api(manifest["resources"], {"agent_application", "agent_source"}, entry):
+        return
+    need(isinstance(entry.get("identity"), dict), "HostOps Agent 生命周期身份缺失")
+    status = _scoped_agent_removal_status(manifest, scope)
+    if status["state"] == "removed":
+        return
+    ids = scope.get("removal_ids")
+    need(isinstance(ids, dict), "HostOps 卸载缺少已批准的 Agent 注销操作标识")
+    # A completed restore closed the old operation set. Only an in-flight or
+    # legacy set must keep the existing per-action identifiers.
+    in_flight = entry.get("active_operation_set") is not None or not entry.get("operation_sets")
+    for action in ("quiesce", "drain", "unregister"):
+        existing = entry.get("operation_ids", {}).get(action) if in_flight else None
+        need(existing in (None, ids[action]), "HostOps 注销操作标识与已有检查点不一致")
+        _hostops_agent_operation(entry["identity"], scope["generation"], scope["delegation_file"],
+                                 action, ids[action], plan=True)
+
+
+def _uninstall_lifecycle_gate(manifest, *, hostops=None):
     """Quiesce all public automation planes before draining or removing any resource."""
     resources = manifest.get("resources", [])
     scheduler_entry = manifest.get("lifecycle", {}).get("scheduler/main", {})
@@ -2702,7 +2788,7 @@ def _uninstall_lifecycle_gate(manifest):
     agent = _lifecycle_registration_requires_api(
         resources, {"agent_application", "agent_source"}, agent_entry)
     controller = None
-    if agent:
+    if agent and hostops is None:
         controller_path = Path("/private/var/db/base-agent/config/controller-token")
         read = run_sudo(["cat", str(controller_path)], capture=True, timeout=15)
         if read.returncode != 0 or not re.fullmatch(r"[A-Za-z0-9_-]{43}\s*", read.stdout or ""):
@@ -2711,10 +2797,24 @@ def _uninstall_lifecycle_gate(manifest):
     active = [("scheduler/main", "scheduler", None)] if scheduler else []
     if agent:
         active.append(("agent/preview", "agent", controller))
+
+    def lifecycle_action(service, action, token):
+        if service == "scheduler":
+            return _scheduler_lifecycle_request(manifest, action)
+        if hostops is not None:
+            return _agent_lifecycle_request(manifest, action, None, delegation_file=hostops["delegation_file"],
+                                            operation_id=hostops["removal_ids"][action])
+        return _agent_lifecycle_request(manifest, action, token)
+
     for key, _service, _token in active:
         if type(manifest.get("lifecycle", {}).get(key, {}).get("registration_generation")) is not int:
-            _recover_lifecycle_generation(manifest, key)
             import application_resources
+            if key == "agent/preview" and hostops is not None:
+                status = _scoped_agent_removal_status(manifest, hostops)
+                application_resources.record_lifecycle(manifest["root"], key, state=status["state"],
+                                                        registration_generation=status.get("registration_generation"))
+            else:
+                _recover_lifecycle_generation(manifest, key)
             refreshed = application_resources.load_manifest(manifest["root"])
             manifest.clear()
             manifest.update(refreshed)
@@ -2724,20 +2824,24 @@ def _uninstall_lifecycle_gate(manifest):
         if entry.get("state") in {"planned", "removed"}:
             service_states[key] = entry["state"]
             continue
-        status = (_scheduler_lifecycle_status(manifest) if service == "scheduler"
-                  else _agent_lifecycle_status(manifest, token))
+        if service == "scheduler":
+            status = _scheduler_lifecycle_status(manifest)
+        elif hostops is not None:
+            import application_resources
+            status = _scoped_agent_removal_status(manifest, hostops)
+            application_resources.record_lifecycle(manifest["root"], key, state=status["state"])
+        else:
+            status = _agent_lifecycle_status(manifest, token)
         service_states[key] = status["state"]
     for key, service, token in active:
         if service_states.get(key) in {"planned", "removed", "unregistering"}:
             continue
-        response = (_scheduler_lifecycle_request(manifest, "quiesce") if service == "scheduler" else
-                    _agent_lifecycle_request(manifest, "quiesce", token))
+        response = lifecycle_action(service, "quiesce", token)
         service_states[key] = response["state"]
     for key, service, token in active:
         if service_states.get(key) in {"planned", "removed", "unregistering"}:
             continue
-        response = (_scheduler_lifecycle_request(manifest, "drain") if service == "scheduler" else
-                    _agent_lifecycle_request(manifest, "drain", token))
+        response = lifecycle_action(service, "drain", token)
         service_states[key] = response["state"]
     for key, service, token in active:
         if service_states.get(key) == "planned":
@@ -2746,8 +2850,7 @@ def _uninstall_lifecycle_gate(manifest):
             continue
         if service_states.get(key) == "removed":
             continue
-        response = (_scheduler_lifecycle_request(manifest, "unregister") if service == "scheduler" else
-                    _agent_lifecycle_request(manifest, "unregister", token))
+        response = lifecycle_action(service, "unregister", token)
         service_states[key] = response["state"]
     return True
 
@@ -3009,20 +3112,28 @@ def _install_hostops_service(meta, environment, scope, role):
     target = _hostops_service_target(meta["repository"], environment, scope["generation"])
     key = f"https://app-init/hostops/{meta['repository']}/{environment}/{scope['generation']}/install/{role}"
     operation_id = str(uuid.uuid5(uuid.NAMESPACE_URL, key))
-    receipt = hostops_application_request("service.install", role, scope["delegation_file"],
-                                         operation_id, operation_id, target=target)
+    receipt = _hostops_job_receipt("service.install", role, scope["delegation_file"], operation_id, target)
+    observation = receipt.get("observation")
+    code = _hostops_receipt_code(receipt)
+    need(receipt.get("accepted") is True and isinstance(observation, dict)
+         and observation.get("label") == f"{meta['label']}.{role}" and observation.get("state") == "loaded",
+         f"HostOps {environment}/{role} 服务安装未确认（{code}，操作 {operation_id}）")
+
+
+def _hostops_job_receipt(operation, role, delegation, operation_id, target):
+    receipt = hostops_application_request(operation, role, delegation, operation_id, operation_id, target=target)
     if receipt.get("code") in {"UNKNOWN_OUTCOME", "HOSTOPS_UNKNOWN_OUTCOME"}:
-        lookup = hostops_application_request("request.status", role, scope["delegation_file"],
+        lookup = hostops_application_request("request.status", role, delegation,
                                             operation_id, operation_id, target=target)
         prior = lookup.get("receipt")
         if lookup.get("accepted") is True and isinstance(prior, dict) and prior.get("request_id") == operation_id:
             receipt = prior
-    observation = receipt.get("observation")
+    return receipt
+
+
+def _hostops_receipt_code(receipt):
     code = receipt.get("code")
-    code = code if isinstance(code, str) and re.fullmatch(r"[A-Z_]{1,64}", code) else "UNKNOWN"
-    need(receipt.get("accepted") is True and isinstance(observation, dict)
-         and observation.get("label") == f"{meta['label']}.{role}" and observation.get("state") == "loaded",
-         f"HostOps {environment}/{role} 服务安装未确认（{code}，操作 {operation_id}）")
+    return code if isinstance(code, str) and re.fullmatch(r"[A-Z_]{1,64}", code) else "UNKNOWN"
 
 
 def _read_hostops_deployment_profile(path, repository):
@@ -3040,10 +3151,17 @@ def _read_hostops_deployment_profile(path, repository):
          "HostOps 部署配置与目标仓库不匹配")
     scopes = {}
     for environment, scope in data["environments"].items():
-        need(type(scope) is dict and set(scope) == {"generation", "delegation_file"}
+        required = {"generation", "delegation_file"}
+        allowed = required | {"removal_ids"} if environment == "preview" else required
+        need(type(scope) is dict and required <= set(scope) <= allowed
              and type(scope["delegation_file"]) is str and Path(scope["delegation_file"]).is_absolute(),
              f"HostOps {environment} 委托配置无效")
         _hostops_service_target(repository, environment, scope["generation"])
+        if "removal_ids" in scope:
+            ids = scope["removal_ids"]
+            need(type(ids) is dict and set(ids) == {"quiesce", "drain", "unregister"}
+                 and all(isinstance(value, str) and str(uuid.UUID(value)) == value for value in ids.values())
+                 and len(set(ids.values())) == len(ids), "HostOps Preview 注销操作标识无效")
         scopes[environment] = {**scope, "delegation_file": Path(scope["delegation_file"])}
     need(scopes["main"]["delegation_file"] != scopes["preview"]["delegation_file"],
          "HostOps Main 和 Preview 必须使用独立委托")
@@ -3125,7 +3243,8 @@ def hostops_application_request(operation, resource, delegation_file, request_id
     """Use the scoped local interface and preserve journaled identifiers on retry."""
     from deploy.agent_service.client import RequestError, ServiceUnavailable, request
 
-    read_only = plan or operation in {"service.status", "service.plan", "request.status", "agent.status"}
+    read_only = plan or operation in {
+        "service.status", "service.plan", "service.uninstall.plan", "request.status", "agent.status"}
     if operation not in {"service.status", "request.status"} and target is None:
         return {"accepted": False, "code": "HOSTOPS_TARGET_REQUIRED"}
     try:
@@ -3200,6 +3319,7 @@ def main():
     parser.add_argument("--domain", help="计划模式正式域名（仅与 --plan 连用）")
     parser.add_argument("--title", help="计划模式应用显示名称（仅与 --plan 连用）")
     parser.add_argument("--uninstall", action="store_true", help="基于应用资源登记生成卸载计划；默认只读")
+    parser.add_argument("--hostops-profile", type=Path, help="普通卸载的已批准 HostOps 配置")
     parser.add_argument("--restore-lifecycle", action="store_true",
                         help="恢复失败/中断卸载时已隔离的公共自动化；需要精确确认仓库")
     parser.add_argument("--apply-uninstall", action="store_true", help="执行已确认的应用卸载")
@@ -3248,6 +3368,13 @@ def main():
         except (RuntimeError, ValueError) as error:
             parser.error(str(error))
         operation = "request.status" if args.hostops_service_action == "receipt" else f"service.{args.hostops_service_action}"
+        if operation == "service.uninstall":
+            plan_id = str(uuid.uuid4())
+            plan = hostops_application_request("service.uninstall.plan", args.hostops_resource,
+                                               args.hostops_delegation_file, plan_id, plan_id, target=target)
+            if plan.get("accepted") is not True:
+                print(json.dumps(plan, ensure_ascii=False))
+                return 1
         result = hostops_application_request(operation, args.hostops_resource, args.hostops_delegation_file,
                                              operation_id, operation_id, target=target)
         print(json.dumps(result, ensure_ascii=False))
@@ -3269,6 +3396,8 @@ def main():
     if args.gitea:
         os.environ.setdefault("APP_FORGE_PROVIDER", "gitea")
         os.environ.setdefault("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    if args.hostops_profile and not args.uninstall:
+        parser.error("--hostops-profile requires --uninstall")
     if args.hostops_deploy_prepared:
         allowed = {"hostops_deploy_prepared", "repo", "confirm_repository", "gitea"}
         if any(value for key, value in vars(args).items() if key not in allowed):
@@ -3317,10 +3446,11 @@ def main():
         if args.purge_data and args.apply_uninstall and args.confirm_repository:
             parser.error("use --confirm-purge instead of --confirm-repository for purge")
         try:
+            options = {} if args.hostops_profile is None else {"hostops_profile": args.hostops_profile}
             result = uninstall_application(
                 args.repo, apply=args.apply_uninstall, purge_data=args.purge_data,
                 confirmation=args.confirm_purge if args.purge_data else args.confirm_repository,
-                expected_plan_sha256=args.confirm_plan)
+                expected_plan_sha256=args.confirm_plan, **options)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:

@@ -531,6 +531,11 @@ LIFECYCLE_SCHEMA = 2
 LIFECYCLE_REGISTRY = "application-lifecycle.json"
 LIFECYCLE_SOCKET = Path("/private/var/db/base-maintenance-ipc/lifecycle.sock")
 LIFECYCLE_ROLES = frozenset({"web", "db", "updater", "feedback"})
+LIFECYCLE_AUTOMATION = {
+    "agent-poll": "com.layho.base-agent.preview-poll.",
+    "agent-project": "com.layho.base-agent.project.",
+    "agent-coordinator": "com.layho.base-agent.app-coordinator.",
+}
 LIFECYCLE_CONTROLS = frozenset({"service.start", "service.stop", "service.restart",
                                 "service.install", "service.uninstall"})
 LIFECYCLE_REGISTRATION_OPERATIONS = {
@@ -573,16 +578,20 @@ def _validate_lifecycle_status_request(request):
             raise LifecycleRequestError("INVALID_REQUEST")
     if (request["environment"] not in ("main", "preview")
             or not isinstance(request["resource_id"], str)
-            or request["resource_id"] not in LIFECYCLE_ROLES | {LIFECYCLE_CLEANUP_ROLE, "registration"}
+            or request["resource_id"] not in LIFECYCLE_ROLES | LIFECYCLE_AUTOMATION.keys()
+            | {LIFECYCLE_CLEANUP_ROLE, "registration"}
             or not _positive_revision(request["generation"])
             or not _positive_revision(request["policy_revision"])):
         raise LifecycleRequestError("INVALID_REQUEST")
     if (not isinstance(request["operation"], str)
             or request["operation"] not in LIFECYCLE_CONTROLS | LIFECYCLE_REGISTRATION_OPERATIONS.keys()
-            | {"service.status", "service.plan", "request.status", "resource.cleanup"}):
+            | {"service.status", "service.plan", "service.uninstall.plan", "request.status", "resource.cleanup"}):
         raise LifecycleRequestError("OPERATION_UNAVAILABLE")
     if (request["resource_id"] == "registration") != (request["operation"] in LIFECYCLE_REGISTRATION_OPERATIONS):
         raise LifecycleRequestError("INVALID_REQUEST")
+    if request["resource_id"] in LIFECYCLE_AUTOMATION and request["operation"] not in {
+            "service.status", "request.status", "service.uninstall.plan", "service.uninstall"}:
+        raise LifecycleRequestError("OPERATION_UNAVAILABLE")
     if (request["resource_id"] == LIFECYCLE_CLEANUP_ROLE and request["operation"] not in ("resource.cleanup", "request.status")
             or request["resource_id"] != LIFECYCLE_CLEANUP_ROLE and request["operation"] == "resource.cleanup"):
         raise LifecycleRequestError("INVALID_REQUEST")
@@ -624,6 +633,7 @@ def _validate_lifecycle_registry(data):
     if len({app_id[:12] for app_id in data["applications"]}) != len(data["applications"]):
         raise LifecycleRequestError("UNAVAILABLE")
     cleanup_owners = set()
+    automation_owners = set()
     projects_seen = set()
     project_collisions = set()
     active_ports = set()
@@ -646,9 +656,14 @@ def _validate_lifecycle_registry(data):
                                         "restart", "install", "uninstall", "template", "cleanup", "registration"}
                     or not _positive_revision(env["generation"])
                     or env["state"] not in ("active", "revoked") or type(env["services"]) is not list
-                    or any(not isinstance(role, str) or role not in LIFECYCLE_ROLES for role in env["services"])
+                    or any(not isinstance(role, str) or role not in LIFECYCLE_ROLES | LIFECYCLE_AUTOMATION.keys()
+                           for role in env["services"])
                     or len(set(env["services"])) != len(env["services"])):
                 raise LifecycleRequestError("UNAVAILABLE")
+            if set(env["services"]) & LIFECYCLE_AUTOMATION.keys():
+                if name != "preview" or project in {"app", "base", "panel"}:
+                    raise LifecycleRequestError("UNAVAILABLE")
+                automation_owners.add(project)
             if "registration" in env:
                 from urllib.parse import urlsplit
 
@@ -693,15 +708,18 @@ def _validate_lifecycle_registry(data):
                 active_ports.add(template["port"])
             for action in ("start", "stop", "restart", "install", "uninstall"):
                 grants = env.get(action, {})
-                roles = LIFECYCLE_ROLES if action in ("install", "uninstall") else {"web", "db"}
+                roles = LIFECYCLE_ROLES if action == "install" else {"web", "db"}
+                if action == "uninstall":
+                    roles = LIFECYCLE_ROLES | LIFECYCLE_AUTOMATION.keys()
                 if (type(grants) is not dict or not set(grants) <= roles
                         or not set(grants) <= set(env["services"])
                         or any(not isinstance(digest, str) or not (
                             (digest == "template" and template is not None)
-                            or (action not in {"install", "uninstall"} and SHA.fullmatch(digest)))
-                            for digest in grants.values())):
+                            or (action != "install" and SHA.fullmatch(digest)))
+                            or (role in LIFECYCLE_AUTOMATION and not SHA.fullmatch(digest))
+                            for role, digest in grants.items())):
                     raise LifecycleRequestError("UNAVAILABLE")
-    if cleanup_owners & project_collisions:
+    if (cleanup_owners | automation_owners) & project_collisions:
         raise LifecycleRequestError("UNAVAILABLE")
     return data
 
@@ -737,6 +755,8 @@ def _authorized_lifecycle_label(request, peer_uid, registry):
         return LIFECYCLE_CLEANUP_ROLE
     if env["state"] != "active" or request["resource_id"] not in env["services"]:
         raise LifecycleRequestError("RESOURCE_MISMATCH")
+    if request["resource_id"] in LIFECYCLE_AUTOMATION:
+        return LIFECYCLE_AUTOMATION[request["resource_id"]] + _coordinator_project(repository)
     label = "com.appinit." + request["app_id"][:12]
     if request["environment"] == "preview":
         label += ".preview"
@@ -982,17 +1002,26 @@ def _service_template(registry, request, label, *, allow_missing_checkout=False)
     return plistlib.dumps(payload), account.pw_name
 
 
-def _plan_service_install(request, label, registry, root):
+def _plan_registered_service(request, label, registry, root):
+    action = "uninstall" if request["operation"] == "service.uninstall.plan" else "install"
     env = registry["applications"][request["app_id"]]["environments"][request["environment"]]
-    if env.get("install", {}).get(request["resource_id"]) != "template":
+    digest = env.get(action, {}).get(request["resource_id"])
+    if not digest:
         raise LifecycleRequestError("AUTH_DENIED")
-    desired, account = _service_template(registry, request, label, allow_missing_checkout=True)
+    template = digest == "template"
+    if template:
+        desired, account = _service_template(registry, request, label, allow_missing_checkout=True)
+        digest = hashlib.sha256(desired).hexdigest()
+    else:
+        account = None
     state = _bounded_launchctl_print(label, strict=True, identity=True)
     definition = LIFECYCLE_LAUNCHD / (label + ".plist")
-    digest = hashlib.sha256(desired).hexdigest()
     exists = os.path.lexists(definition)
     if exists:
-        _registered_service_user(label, digest, registry["controller_uid"])
+        registered = _registered_service_user(label, digest, registry["controller_uid"])
+        if account is not None and account != registered:
+            raise LifecycleRequestError("RESOURCE_MISMATCH")
+        account = registered
         _check_service_binding(root, request, label, digest)
     elif state["state"] != "not_loaded":
         raise LifecycleRequestError("RESOURCE_MISMATCH")
@@ -1000,9 +1029,11 @@ def _plan_service_install(request, label, registry, root):
         raise LifecycleRequestError("RESOURCE_MISMATCH")
     if state["state"] not in {"loaded", "not_loaded"}:
         raise LifecycleRequestError("UNAVAILABLE")
-    _check_service_binding(root, request, label, digest, require_binding=exists)
-    return {"label": label, "state": state["state"], "uid": env["template"]["uid"],
-            "port": env["template"]["port"], "action": "install"}
+    _check_service_binding(root, request, label, digest, require_binding=exists and template)
+    observation = {"label": label, "state": state["state"], "action": action}
+    if template:
+        observation.update(uid=env["template"]["uid"], port=env["template"]["port"])
+    return observation
 
 
 def _install_registered_definition(label, desired):
@@ -1078,6 +1109,8 @@ def _execute_registered_control(request, peer_uid, root, connection=None):
                     raise LifecycleRequestError("RESOURCE_MISMATCH")
                 if template:
                     _bind_template_service(root, request, label, digest, definition_exists=False, release=True)
+                else:
+                    _check_service_binding(root, request, label, digest, require_binding=False)
                 return {"label": label, "state": "not_loaded", "exit_code": 0}
             if template:
                 if action == "install" and not exists and _bounded_launchctl_print(label, strict=True)["state"] != "not_loaded":
@@ -1155,8 +1188,8 @@ def _serve_lifecycle_status(request, peer_uid, root, connection=None):
         if label == "registration":
             return {"schema": LIFECYCLE_SCHEMA, "accepted": True, "code": "OK",
                     "request_id": request["request_id"], "correlation_id": request["correlation_id"]}
-        if request["operation"] == "service.plan":
-            observation = _plan_service_install(request, label, registry, root)
+        if request["operation"] in {"service.plan", "service.uninstall.plan"}:
+            observation = _plan_registered_service(request, label, registry, root)
             return {"schema": LIFECYCLE_SCHEMA, "accepted": True, "code": "OK",
                     "request_id": request["request_id"], "correlation_id": request["correlation_id"],
                     "observation": observation}
@@ -1201,7 +1234,7 @@ def lifecycle_transport_status():
 def query_lifecycle_status(request):
     """Public local reader for the two application lifecycle observations."""
     _validate_lifecycle_status_request(request)
-    if request["operation"] not in {"service.status", "service.plan", "request.status"}:
+    if request["operation"] not in {"service.status", "service.plan", "service.uninstall.plan", "request.status"}:
         raise LifecycleRequestError("OPERATION_UNAVAILABLE")
     return _lifecycle_call(request)
 
@@ -1443,8 +1476,9 @@ def _validated_controller_delegations(data, registry, now):
                 eligible = set(env["services"]) if env["state"] == "active" else set()
                 if operation == "request.status" and env["state"] == "revoked" and env.get("cleanup"):
                     eligible.add(LIFECYCLE_CLEANUP_ROLE)
-            elif operation == "service.plan" and env["state"] == "active":
-                eligible = set(env.get("install", {}))
+            elif operation in {"service.plan", "service.uninstall.plan"} and env["state"] == "active":
+                action = "uninstall" if operation == "service.uninstall.plan" else "install"
+                eligible = set(env.get(action, {}))
             elif operation in LIFECYCLE_CONTROLS and env["state"] == "active":
                 eligible = set(env.get(operation.split(".", 1)[1], {}))
             else:

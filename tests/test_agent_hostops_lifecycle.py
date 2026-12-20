@@ -111,6 +111,12 @@ def test_bridge_business_check_requires_latest_generation_and_disambiguates_forg
         db, "owner/sample", {"environment": "preview", "generation": 1, "operation": "service.install"})
     assert not hostops_lifecycle.match_registered_application(
         db, "owner/sample", {"environment": "preview", "generation": 2, "operation": "service.install"})
+    assert hostops_lifecycle.match_registered_application(
+        db, "owner/sample", {"environment": "main", "generation": 2, "operation": "service.install",
+                             "resource_id": "db"})
+    assert not hostops_lifecycle.match_registered_application(
+        db, "owner/sample", {"environment": "main", "generation": 2, "operation": "service.uninstall",
+                             "resource_id": "agent-poll"})
     row("a", 2, "gitea", "http://gitea", "active")
     request = {"environment": "preview", "generation": 2, "operation": "service.status"}
     assert hostops_lifecycle.match_registered_application(db, "owner/sample", request)

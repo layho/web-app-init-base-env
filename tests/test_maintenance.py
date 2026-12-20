@@ -866,10 +866,15 @@ def test_plan_existing_service_refuses_unmanaged_definition(tmp_path, monkeypatc
                "generation": 4, "resource_id": "web", "policy_revision": 2}
     assert m.serve_request(request, 499, root=tmp_path)["observation"] == {
         "label": label, "state": "not_loaded", "uid": 501, "port": 19101, "action": "install"}
+    removal = {**request, "operation": "service.uninstall.plan"}
+    assert m.serve_request(removal, 499, root=tmp_path)["code"] == "AUTH_DENIED"
+    policy["applications"][app_id]["environments"]["main"]["uninstall"] = {"web": "template"}
+    assert m.serve_request(removal, 499, root=tmp_path)["observation"]["action"] == "uninstall"
     assert list(tmp_path.iterdir()) == []
     new = tmp_path / (label + ".plist")
     new.write_text("unmanaged")
     assert m.serve_request(request, 499, root=tmp_path)["code"] == "RESOURCE_MISMATCH"
+    assert m.serve_request(removal, 499, root=tmp_path)["code"] == "RESOURCE_MISMATCH"
     assert new.read_text() == "unmanaged"
     environments = policy["applications"][app_id]["environments"]
     environments["preview"] = environments["main"]
@@ -899,3 +904,31 @@ def test_service_definition_binding_prevents_next_generation_from_adopting_or_re
         m._bind_template_service(tmp_path, successor, label, digest, definition_exists=False, release=True)
     m._bind_template_service(tmp_path, current, label, digest, definition_exists=False, release=True)
     m._bind_template_service(tmp_path, successor, label, digest, definition_exists=False, install=True)
+
+
+def test_legacy_automation_jobs_are_preview_only_and_require_an_exact_removal_grant(tmp_path, monkeypatch):
+    repo = "owner/sample"
+    app_id = m.hashlib.sha256(repo.encode()).hexdigest()
+    env = {"generation": 4, "state": "active", "services": ["agent-poll"],
+           "uninstall": {"agent-poll": "b" * 64}}
+    app = {"repository": repo, "environments": {"preview": env}}
+    registry = {"revision": 2, "controller_uid": 499, "applications": {app_id: app}}
+    monkeypatch.setattr(m, "_read_lifecycle_registry", lambda root: m._validate_lifecycle_registry(registry))
+    monkeypatch.setattr(m, "LIFECYCLE_LAUNCHD", tmp_path)
+    monkeypatch.setattr(m, "_bounded_launchctl_print", lambda *args, **kwargs: {"state": "not_loaded"})
+    monkeypatch.setattr(m, "_check_service_binding", lambda *args, **kwargs: None)
+    request_id = "d" * 8 + "-dddd-dddd-dddd-" + "d" * 12
+    request = {"schema": 2, "request_id": request_id, "correlation_id": request_id,
+               "operation": "service.uninstall.plan", "app_id": app_id, "environment": "preview",
+               "generation": 4, "resource_id": "agent-poll", "policy_revision": 2}
+    assert m.serve_request(request, 499, root=tmp_path)["observation"]["label"] == (
+        "com.layho.base-agent.preview-poll.sample")
+    assert m.serve_request({**request, "operation": "service.install"}, 499, root=tmp_path)[
+        "code"] == "OPERATION_UNAVAILABLE"
+    assert m.serve_request({**request, "resource_id": "agent-project"}, 499, root=tmp_path)[
+        "code"] == "RESOURCE_MISMATCH"
+    env["uninstall"]["agent-poll"] = "template"
+    assert m.serve_request(request, 499, root=tmp_path)["code"] == "UNAVAILABLE"
+    env["uninstall"]["agent-poll"] = "b" * 64
+    app["environments"]["main"] = env
+    assert m.serve_request(request, 499, root=tmp_path)["code"] == "UNAVAILABLE"

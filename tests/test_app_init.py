@@ -518,7 +518,8 @@ def test_restore_lifecycle_requires_exact_repo_and_restores_agent_before_schedul
                for key in ("agent/preview", "scheduler/main"))
 
 
-def test_uninstall_fences_scheduler_and_agent_before_drain_and_unregister(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_uninstall_fences_scheduler_and_agent_before_drain_and_unregister(tmp_path, monkeypatch, scoped):
     import application_resources
     root = tmp_path / "owner--sample"
     root.mkdir()
@@ -539,24 +540,37 @@ def test_uninstall_fences_scheduler_and_agent_before_drain_and_unregister(tmp_pa
         row = next(item for item in manifest["resources"] if item["kind"] == kind)
         application_resources.record(root, resource=row["identity"], kind=kind, resource_state="present")
     manifest = application_resources.load_manifest(root)
-    monkeypatch.setattr(app_init, "run_sudo", lambda args, **kwargs: subprocess.CompletedProcess(
-        args, 0, stdout="a" * 43 + "\n", stderr=""))
+    if scoped:
+        monkeypatch.setattr(app_init, "run_sudo", lambda *args, **kwargs: pytest.fail("unexpected sudo"))
+    else:
+        monkeypatch.setattr(app_init, "run_sudo", lambda args, **kwargs: subprocess.CompletedProcess(
+            args, 0, stdout="a" * 43 + "\n", stderr=""))
     monkeypatch.setattr(app_init, "_scheduler_lifecycle_status", lambda _manifest: {"state": "active"})
     monkeypatch.setattr(app_init, "_agent_lifecycle_status", lambda _manifest, _token: {"state": "active"})
     calls = []
 
-    def record(service, current_manifest, action):
+    def record(service, current_manifest, action, operation_id=None):
         calls.append((service, action))
         phase_state = {"quiesce": "quiescing", "drain": "drained", "unregister": "removed"}[action]
         application_resources.record_lifecycle(
-            root, service, state=phase_state, operation=action)
+            root, service, state=phase_state, operation=action, operation_id=operation_id)
         return {"state": phase_state}
 
     monkeypatch.setattr(app_init, "_scheduler_lifecycle_request",
                         lambda current, action: record("scheduler/main", current, action))
-    monkeypatch.setattr(app_init, "_agent_lifecycle_request",
-                        lambda current, action, _token: record("agent/preview", current, action))
-    assert app_init._uninstall_lifecycle_gate(manifest)
+    if scoped:
+        ids = {action: str(app_init.uuid.uuid4()) for action in ("quiesce", "drain", "unregister")}
+        scope = {"delegation_file": tmp_path / "preview", "generation": 1, "removal_ids": ids}
+        monkeypatch.setattr(app_init, "_scoped_agent_removal_status", lambda *_: {"state": "active"})
+        def agent(current, action, controller, *, delegation_file, operation_id):
+            assert controller is None and delegation_file == scope["delegation_file"] and operation_id == ids[action]
+            return record("agent/preview", current, action, operation_id)
+        monkeypatch.setattr(app_init, "_agent_lifecycle_request", agent)
+        assert app_init._uninstall_lifecycle_gate(manifest, hostops=scope)
+    else:
+        monkeypatch.setattr(app_init, "_agent_lifecycle_request",
+                            lambda current, action, _token: record("agent/preview", current, action))
+        assert app_init._uninstall_lifecycle_gate(manifest)
     assert calls == [("scheduler/main", "quiesce"), ("agent/preview", "quiesce"),
                      ("scheduler/main", "drain"), ("agent/preview", "drain"),
                      ("scheduler/main", "unregister"), ("agent/preview", "unregister")]
@@ -2176,7 +2190,8 @@ def test_cloudflare_requires_full_application_identity(changed_field):
             app_init._validate_cloudflare_uninstall_identity(row, config, stored)
 
 
-def test_cloudflare_uninstall_preflights_all_legacy_rows_and_resumes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_cloudflare_uninstall_preflights_all_legacy_rows_and_resumes(tmp_path, monkeypatch, scoped):
     monkeypatch.syspath_prepend(str(app_init.APP_INIT_DIR))
     import application_resources as resources
 
@@ -2202,9 +2217,14 @@ def test_cloudflare_uninstall_preflights_all_legacy_rows_and_resumes(tmp_path, m
     monkeypatch.setattr(app_init, "_uninstall_forge_label", lambda *_, **kw: "removed")
 
     mutations = []
-    monkeypatch.setattr(app_init, "_uninstall_lifecycle_gate", lambda _: mutations.append("fence"))
-    monkeypatch.setattr(app_init, "_uninstall_launchd", lambda *_, apply=True:
-                        (mutations.append("stop") if apply else None) or "removed")
+    monkeypatch.setattr(app_init, "_uninstall_lifecycle_gate", lambda *_, **kw: mutations.append("fence"))
+    if scoped:
+        monkeypatch.setattr(app_init, "_uninstall_launchd", lambda *args, **kw: pytest.fail("unexpected sudo path"))
+        monkeypatch.setattr(app_init, "_uninstall_hostops_job", lambda *_, apply=True:
+                            (mutations.append("stop") if apply else None) or "removed")
+    else:
+        monkeypatch.setattr(app_init, "_uninstall_launchd", lambda *_, apply=True:
+                            (mutations.append("stop") if apply else None) or "removed")
     monkeypatch.setattr(app_init, "_release_app_port", lambda *_, apply=True:
                         (mutations.append("port") if apply else None) or "removed")
 
@@ -2239,9 +2259,17 @@ def test_cloudflare_uninstall_preflights_all_legacy_rows_and_resumes(tmp_path, m
     monkeypatch.setattr(app_init, "cloudflare", cloudflare)
 
     def uninstall():
-        plan = app_init.uninstall_application(repository)
+        profile = None
+        if scoped:
+            profile = tmp_path / "hostops.json"
+            profile.write_text(json.dumps({"schema": 1, "repository": repository, "environments": {
+                environment: {"generation": 1, "delegation_file": str(tmp_path / environment)}
+                for environment in ("main", "preview")}}))
+            profile.chmod(0o600)
+        plan = app_init.uninstall_application(repository, hostops_profile=profile)
+        assert ("privileged_transport" in plan) == scoped
         return app_init.uninstall_application(repository, apply=True, confirmation=repository,
-                                              expected_plan_sha256=plan["plan_sha256"])
+                                              expected_plan_sha256=plan["plan_sha256"], hostops_profile=profile)
 
     journal = resources.manifest_path(root).read_bytes()
     with pytest.raises(RuntimeError, match="Tunnel 回源已改变"):
@@ -2504,3 +2532,22 @@ def test_hostops_deployment_profile_requires_separate_private_files_and_full_sco
     profile.chmod(0o644)
     with pytest.raises(RuntimeError, match="权限或类型不安全"):
         app_init._read_hostops_deployment_profile(profile, "owner/sample")
+
+
+def test_hostops_cli_does_not_remove_a_job_after_rejected_preflight(tmp_path, monkeypatch, capsys):
+    operation_id = str(app_init.uuid.uuid4())
+    monkeypatch.setattr(app_init.sys, "argv", [
+        "app-init", "--hostops-service-action", "uninstall", "--hostops-environment", "preview",
+        "--hostops-resource", "feedback", "--repo", "owner/sample", "--hostops-generation", "2",
+        "--hostops-delegation-file", str(tmp_path / "preview"), "--hostops-operation-id", operation_id,
+    ])
+    calls = []
+
+    def request(operation, resource, credential, *ids, target):
+        calls.append(operation)
+        return {"accepted": False, "code": "RESOURCE_MISMATCH"}
+
+    monkeypatch.setattr(app_init, "hostops_application_request", request)
+    assert app_init.main() == 1
+    assert calls == ["service.uninstall.plan"]
+    assert json.loads(capsys.readouterr().out)["code"] == "RESOURCE_MISMATCH"
