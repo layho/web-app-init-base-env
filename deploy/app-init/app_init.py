@@ -2784,8 +2784,12 @@ def _remove_app_path(resource, root, purge_data, *, apply=True):
             raise RuntimeError("彻底卸载路径不在应用白名单内")
         return _remove_protected_agent_resource(path, "_basepreview", "directory", apply=apply)
     if role == "agent-runtime":
-        allowed.add(Path("/private/var/db/base-agent-app-automation") / project)
-    elif role == "agent-log":
+        if path != Path("/private/var/db/base-agent-app-automation") / project:
+            raise RuntimeError("彻底卸载路径不在应用白名单内")
+        # The coordinator owns its files, but removing the directory entry
+        # also requires write access to the root-owned automation parent.
+        return _remove_protected_agent_resource(path, "layho", "directory", apply=apply)
+    if role == "agent-log":
         agent_logs = preview_home / ".local/share/base-agent"
         private_logs = {agent_logs / "poll-logs" / f"{project}.{stream}.log" for stream in ("out", "err")}
         private_logs.update(agent_logs / f"{project}-project.{stream}.log" for stream in ("out", "err"))
@@ -2798,16 +2802,16 @@ def _remove_app_path(resource, root, purge_data, *, apply=True):
     if not path.exists() and not path.is_symlink():
         return "removed"
     if path.is_symlink() or any(parent.is_symlink() for parent in path.absolute().parents) \
-            or (role not in {"agent-workspace", "agent-runtime", "agent-log"}
+            or (role != "agent-log"
                              and not path.resolve().is_relative_to(Path(root).resolve().parent)):
         raise RuntimeError("拒绝删除符号链接或应用目录外路径")
     info = path.lstat()
     expected_uid = os.getuid()
-    if role in {"agent-runtime", "agent-log"}:
+    if role == "agent-log":
         expected_uid = pwd.getpwnam("layho").pw_uid
     if info.st_uid != expected_uid:
         raise RuntimeError("资源所有者与应用登记不一致，拒绝彻底卸载")
-    expected_directory = (role in {"checkout", "agent-workspace", "agent-runtime"}
+    expected_directory = (role == "checkout"
                           or path.name in {".postgres", "logs"})
     if expected_directory != stat.S_ISDIR(info.st_mode):
         raise RuntimeError("资源文件类型与登记不一致，拒绝彻底卸载")
