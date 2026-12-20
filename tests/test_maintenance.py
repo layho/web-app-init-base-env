@@ -716,3 +716,65 @@ def test_service_template_uses_registered_nonroot_account_and_fixed_preview_comm
     env["template"]["uid"] = 0
     with pytest.raises(m.LifecycleRequestError, match="UNAVAILABLE"):
         m._validate_lifecycle_registry(registry)
+
+
+def test_cleanup_only_accepts_the_approved_request_and_exact_revoked_resource():
+    repo = "owner/sample"
+    app_id = m.hashlib.sha256(repo.encode()).hexdigest()
+    request_id = str(uuid.uuid4())
+    request = {"schema": 2, "request_id": request_id, "correlation_id": str(uuid.uuid4()),
+               "operation": "resource.cleanup", "app_id": app_id, "environment": "preview",
+               "generation": 2, "resource_id": "coordinator-runtime", "policy_revision": 4}
+    permit = {"request_id": request_id, "device": 1, "inode": 500, "uid": 501}
+    env = {"generation": 2, "state": "revoked", "services": [], "cleanup": permit}
+    registry = {"revision": 4, "controller_uid": 789, "applications": {
+        app_id: {"repository": repo, "environments": {"preview": env}}}}
+    m._validate_lifecycle_registry(registry)
+    m._validate_lifecycle_status_request(request)
+    assert m._authorized_lifecycle_label(request, 789, registry) == "coordinator-runtime"
+    with pytest.raises(m.LifecycleRequestError, match="AUTH_DENIED"):
+        m._authorized_lifecycle_label({**request, "request_id": str(uuid.uuid4())}, 789, registry)
+    with pytest.raises(m.LifecycleRequestError, match="INVALID_REQUEST"):
+        m._validate_lifecycle_status_request({**request, "resource_id": "web"})
+    env["state"] = "active"
+    with pytest.raises(m.LifecycleRequestError, match="UNAVAILABLE"):
+        m._validate_lifecycle_registry(registry)
+
+
+def test_cleanup_preserves_nonempty_and_other_app_directories(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    automation = tmp_path / "automation"
+    automation.mkdir()
+    current = automation / "sample"
+    current.mkdir()
+    other = automation / "other"
+    other.mkdir()
+    keep = current / "application-data"
+    keep.write_text("preserved")
+    (tmp_path / ".lifecycle-policy.lock").touch()
+    info = current.stat()
+    repo = "owner/sample"
+    app_id = m.hashlib.sha256(repo.encode()).hexdigest()
+    request = {"schema": 2, "app_id": app_id, "environment": "preview", "generation": 2,
+               "operation": "resource.cleanup", "resource_id": "coordinator-runtime",
+               "request_id": str(uuid.uuid4()), "correlation_id": str(uuid.uuid4()), "policy_revision": 4}
+    permit = {"request_id": request["request_id"], "device": info.st_dev, "inode": info.st_ino, "uid": info.st_uid}
+    registry = {"revision": 4, "controller_uid": 789, "applications": {
+        app_id: {"repository": repo, "environments": {"preview": {
+            "generation": 2, "state": "revoked", "services": [], "cleanup": permit}}}}}
+    original_fstat = os.fstat
+    monkeypatch.setattr(m, "LIFECYCLE_COORDINATOR_ROOT", automation)
+    monkeypatch.setattr(m, "_read_lifecycle_registry", lambda root: registry)
+    def fstat(fd):
+        real = original_fstat(fd)
+        return SimpleNamespace(st_uid=0, st_mode=real.st_mode, st_dev=real.st_dev)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "fstat", fstat)
+        with pytest.raises(m.LifecycleRequestError, match="RESOURCE_NOT_EMPTY"):
+            m._cleanup_coordinator(request, 789, tmp_path)
+        assert keep.read_text() == "preserved"
+        keep.unlink()
+        assert m._cleanup_coordinator(request, 789, tmp_path)["state"] == "removed"
+    assert not current.exists()
+    assert other.is_dir()

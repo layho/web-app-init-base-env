@@ -15,6 +15,7 @@ arbitrary paths, never user-writable scripts, never stored passwords.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -533,6 +534,8 @@ LIFECYCLE_ROLES = frozenset({"web", "db", "updater", "feedback"})
 LIFECYCLE_CONTROLS = frozenset({"service.start", "service.stop", "service.restart",
                                 "service.install", "service.uninstall"})
 LIFECYCLE_LAUNCHD = Path("/Library/LaunchDaemons")
+LIFECYCLE_COORDINATOR_ROOT = Path("/private/var/db/base-agent-app-automation")
+LIFECYCLE_CLEANUP_ROLE = "coordinator-runtime"
 LIFECYCLE_FIELDS = frozenset({
     "schema", "request_id", "correlation_id", "operation", "app_id",
     "environment", "generation", "resource_id", "policy_revision",
@@ -564,13 +567,17 @@ def _validate_lifecycle_status_request(request):
         if not isinstance(request[key], str) or not pattern.fullmatch(request[key]):
             raise LifecycleRequestError("INVALID_REQUEST")
     if (request["environment"] not in ("main", "preview")
-            or not isinstance(request["resource_id"], str) or request["resource_id"] not in LIFECYCLE_ROLES
+            or not isinstance(request["resource_id"], str)
+            or request["resource_id"] not in LIFECYCLE_ROLES | {LIFECYCLE_CLEANUP_ROLE}
             or not _positive_revision(request["generation"])
             or not _positive_revision(request["policy_revision"])):
         raise LifecycleRequestError("INVALID_REQUEST")
     if (not isinstance(request["operation"], str)
-            or request["operation"] not in LIFECYCLE_CONTROLS | {"service.status", "request.status"}):
+            or request["operation"] not in LIFECYCLE_CONTROLS | {"service.status", "request.status", "resource.cleanup"}):
         raise LifecycleRequestError("OPERATION_UNAVAILABLE")
+    if (request["resource_id"] == LIFECYCLE_CLEANUP_ROLE and request["operation"] not in ("resource.cleanup", "request.status")
+            or request["resource_id"] != LIFECYCLE_CLEANUP_ROLE and request["operation"] == "resource.cleanup"):
+        raise LifecycleRequestError("INVALID_REQUEST")
 
 
 def _read_lifecycle_registry(root):
@@ -608,6 +615,9 @@ def _validate_lifecycle_registry(data):
     # cannot be registered against the same launchd namespace.
     if len({app_id[:12] for app_id in data["applications"]}) != len(data["applications"]):
         raise LifecycleRequestError("UNAVAILABLE")
+    cleanup_owners = set()
+    projects_seen = set()
+    project_collisions = set()
     for app_id, item in data["applications"].items():
         if (type(item) is not dict or set(item) != {"repository", "environments"}
                 or not isinstance(item["repository"], str)
@@ -617,15 +627,29 @@ def _validate_lifecycle_registry(data):
                 or type(item["environments"]) is not dict
                 or not set(item["environments"]) <= {"main", "preview"}):
             raise LifecycleRequestError("UNAVAILABLE")
-        for env in item["environments"].values():
+        project = _coordinator_project(item["repository"])
+        if project in projects_seen:
+            project_collisions.add(project)
+        projects_seen.add(project)
+        for name, env in item["environments"].items():
             if (type(env) is not dict or not {"generation", "state", "services"} <= set(env)
                     or not set(env) <= {"generation", "state", "services", "start", "stop",
-                                        "restart", "install", "uninstall", "template"}
+                                        "restart", "install", "uninstall", "template", "cleanup"}
                     or not _positive_revision(env["generation"])
                     or env["state"] not in ("active", "revoked") or type(env["services"]) is not list
                     or any(not isinstance(role, str) or role not in LIFECYCLE_ROLES for role in env["services"])
                     or len(set(env["services"])) != len(env["services"])):
                 raise LifecycleRequestError("UNAVAILABLE")
+            if "cleanup" in env:
+                cleanup = env["cleanup"]
+                if (name != "preview" or env["state"] != "revoked" or project in cleanup_owners
+                        or type(cleanup) is not dict or set(cleanup) != {"request_id", "device", "inode", "uid"}
+                        or not isinstance(cleanup["request_id"], str) or not UUID.fullmatch(cleanup["request_id"])
+                        or any(type(cleanup[key]) is not int or not 0 < cleanup[key] < 2**63
+                               for key in ("device", "inode", "uid"))
+                        or cleanup["uid"] == data["controller_uid"]):
+                    raise LifecycleRequestError("UNAVAILABLE")
+                cleanup_owners.add(project)
             template = env.get("template")
             if template is not None and (type(template) is not dict or set(template) != {"uid", "port"}
                     or not _positive_revision(template["uid"]) or template["uid"] == data["controller_uid"]
@@ -641,6 +665,8 @@ def _validate_lifecycle_registry(data):
                             or (action not in {"install", "uninstall"} and SHA.fullmatch(digest)))
                             for digest in grants.values())):
                     raise LifecycleRequestError("UNAVAILABLE")
+    if cleanup_owners & project_collisions:
+        raise LifecycleRequestError("UNAVAILABLE")
     return data
 
 
@@ -659,14 +685,17 @@ def _authorized_lifecycle_label(request, peer_uid, registry):
             or hashlib.sha256(repository.encode("ascii")).hexdigest() != request["app_id"]):
         raise LifecycleRequestError("RESOURCE_MISMATCH")
     env = app["environments"].get(request["environment"])
-    if (type(env) is not dict or not {"generation", "state", "services"} <= set(env)
-                    or not set(env) <= {"generation", "state", "services", "start", "stop",
-                                        "restart", "install", "uninstall", "template"}
-            or env["state"] != "active" or type(env["services"]) is not list
-            or request["resource_id"] not in env["services"]):
+    if type(env) is not dict:
         raise LifecycleRequestError("RESOURCE_MISMATCH")
-    if not _positive_revision(env["generation"]) or env["generation"] != request["generation"]:
+    if not _positive_revision(env.get("generation")) or env["generation"] != request["generation"]:
         raise LifecycleRequestError("GENERATION_STALE")
+    if request["resource_id"] == LIFECYCLE_CLEANUP_ROLE:
+        permit = env.get("cleanup")
+        if (env["state"] != "revoked" or not permit or permit["request_id"] != request["request_id"]):
+            raise LifecycleRequestError("AUTH_DENIED")
+        return LIFECYCLE_CLEANUP_ROLE
+    if env["state"] != "active" or request["resource_id"] not in env["services"]:
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
     label = "com.appinit." + request["app_id"][:12]
     if request["environment"] == "preview":
         label += ".preview"
@@ -924,6 +953,48 @@ def _execute_registered_control(request, peer_uid, root):
         return result
 
 
+def _coordinator_project(repository):
+    return re.sub(r"[^a-z0-9-]+", "-", repository.rsplit("/", 1)[-1]).strip("-")[:40].strip("-") or "app"
+
+
+def _cleanup_coordinator(request, peer_uid, root):
+    import fcntl
+
+    fd = os.open(Path(root) / ".lifecycle-policy.lock", os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise LifecycleRequestError("BUSY") from None
+        registry = _read_lifecycle_registry(root)
+        _authorized_lifecycle_label(request, peer_uid, registry)
+        app = registry["applications"][request["app_id"]]
+        permit = app["environments"]["preview"]["cleanup"]
+        name = _coordinator_project(app["repository"])
+        directory = os.open(LIFECYCLE_COORDINATOR_ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            parent = os.fstat(directory)
+            if parent.st_uid != 0 or parent.st_mode & 0o022:
+                raise LifecycleRequestError("RESOURCE_MISMATCH")
+            try:
+                info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                return {"resource": LIFECYCLE_CLEANUP_ROLE, "state": "removed"}
+            if (not stat.S_ISDIR(info.st_mode) or info.st_dev != parent.st_dev
+                    or (info.st_dev, info.st_ino, info.st_uid) !=
+                       (permit["device"], permit["inode"], permit["uid"])):
+                raise LifecycleRequestError("RESOURCE_MISMATCH")
+            try:
+                os.rmdir(name, dir_fd=directory)
+            except OSError as error:
+                if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                    raise LifecycleRequestError("RESOURCE_NOT_EMPTY") from None
+                raise
+        finally:
+            os.close(directory)
+    return {"resource": LIFECYCLE_CLEANUP_ROLE, "state": "removed"}
+
+
 def _serve_lifecycle_status(request, peer_uid, root):
     try:
         _validate_lifecycle_status_request(request)
@@ -936,6 +1007,8 @@ def _serve_lifecycle_status(request, peer_uid, root):
             if request["resource_id"] not in env.get(action, {}):
                 raise LifecycleRequestError("AUTH_DENIED")
             observer = lambda: _execute_registered_control(request, peer_uid, root)
+        if request["operation"] == "resource.cleanup":
+            observer = lambda: _cleanup_coordinator(request, peer_uid, root)
         db = _open_lifecycle_ledger(root)
         try:
             return _record_lifecycle_observation(db, request, peer_uid, observer)
@@ -966,10 +1039,16 @@ def lifecycle_transport_status():
 
 
 def query_lifecycle_status(request):
-    """Local client for the two read-only application lifecycle operations."""
+    """Public local reader for the two application lifecycle observations."""
     _validate_lifecycle_status_request(request)
-    if request["operation"] in LIFECYCLE_CONTROLS:
+    if request["operation"] not in {"service.status", "request.status"}:
         raise LifecycleRequestError("OPERATION_UNAVAILABLE")
+    return _lifecycle_call(request)
+
+
+def _lifecycle_call(request):
+    """Fixed transport for the dedicated controller; authorization is server-side."""
+    _validate_lifecycle_status_request(request)
     payload = json.dumps(request, sort_keys=True, separators=(",", ":")).encode("ascii")
     try:
         if lifecycle_transport_status()["transport"] != "present_unverified":
