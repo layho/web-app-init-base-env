@@ -118,6 +118,11 @@ use the fixed noninteractive sudo form. Captured output and caller timeouts
 apply to both modes. The #515 lifecycle protocol replaces these call sites as
 fixed operations become available.
 
+The HostOps application lifecycle restart operation uses the fixed system
+launchd domain and a registered, derived app service label. It rechecks the
+policy, verified plist, and loaded non-root service identity before invoking
+launchctl and verifies the changed PID afterward.
+
 The public HTTPS verification path uses `/usr/bin/curl` with `--noproxy '*'`
 because newly mapped Cloudflare hostnames can fail TLS through a host proxy.
 

@@ -625,3 +625,30 @@ def test_lifecycle_policy_writer_rejects_nonroot_before_opening_a_file(tmp_path,
     monkeypatch.setattr(m.os, "geteuid", lambda: 501)
     with pytest.raises(m.LifecycleRequestError, match="AUTH_DENIED"):
         m.replace_lifecycle_registry(tmp_path / "missing", root=tmp_path)
+
+
+def test_lifecycle_restart_receipt_does_not_repeat_the_service_operation(tmp_path, monkeypatch):
+    repository = "owner/restartable"
+    app_id = m.hashlib.sha256(repository.encode()).hexdigest()
+    request = {"schema": 2, "request_id": str(uuid.uuid4()), "correlation_id": str(uuid.uuid4()),
+               "operation": "service.restart", "app_id": app_id, "environment": "preview",
+               "generation": 4, "resource_id": "web", "policy_revision": 2}
+    env = {"generation": 4, "state": "active", "services": ["web"]}
+    registry = {"revision": 2, "controller_uid": 789, "applications": {
+        app_id: {"repository": repository, "environments": {"preview": env}},
+    }}
+    monkeypatch.setattr(m, "_read_lifecycle_registry", lambda root: registry)
+    monkeypatch.setattr(m, "_open_lifecycle_ledger", lambda root: sqlite3.connect(tmp_path / "receipts.db"))
+    calls = []
+    def restart(*args):
+        calls.append(args)
+        return {"label": f"com.appinit.{app_id[:12]}.preview.web", "state": "loaded", "pid": 456}
+    monkeypatch.setattr(m, "_execute_registered_restart", restart)
+    assert m.serve_request(request, 789, root=tmp_path)["code"] == "AUTH_DENIED"
+    assert not calls
+    env["restart"] = {"web": "a" * 64}
+    m._validate_lifecycle_registry(registry)
+    first = m.serve_request(request, 789, root=tmp_path)
+    assert first["accepted"] and first["observation"]["pid"] == 456
+    assert m.serve_request(request, 789, root=tmp_path) == first
+    assert len(calls) == 1

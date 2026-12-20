@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import os
+import plistlib
 import shutil
 import re
 import socket
@@ -244,7 +245,7 @@ def peer_uid(connection):
     raise MaintenanceError("peer identity unavailable")
 
 
-def _bounded_launchctl_print(label, timeout=4, domain="system", *, strict=False):
+def _bounded_launchctl_print(label, timeout=4, domain="system", *, strict=False, identity=False):
     """Fixed-argv read-only launchctl print; only fixed fields escape.
 
     Raw launchctl output can carry environment values and paths, so the
@@ -252,7 +253,8 @@ def _bounded_launchctl_print(label, timeout=4, domain="system", *, strict=False)
     try:
         result = subprocess.run(["/bin/launchctl", "print", f"{domain}/{label}"],
                                 capture_output=True, text=True, timeout=timeout,
-                                stdin=subprocess.DEVNULL, check=False)
+                                stdin=subprocess.DEVNULL, check=False,
+                                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"} if strict else None)
     except (OSError, subprocess.SubprocessError):
         return {"label": label, "state": "unknown"}
     stdout = result.stdout or ""
@@ -262,10 +264,16 @@ def _bounded_launchctl_print(label, timeout=4, domain="system", *, strict=False)
         return {"label": label, "state": "unknown"}
     pid_match = re.search(r"(?m)^\s*pid = (\d+)", stdout)
     exit_match = re.search(r"(?m)^\s*last exit code = (\d+)", stdout)
-    return {"label": label, "state": "loaded" if result.returncode == 0 else "not_loaded",
-            "exit_code": result.returncode,
-            "pid": int(pid_match.group(1)) if pid_match else None,
-            "last_exit_code": int(exit_match.group(1)) if exit_match else None}
+    observation = {
+        "label": label, "state": "loaded" if result.returncode == 0 else "not_loaded",
+        "exit_code": result.returncode, "pid": int(pid_match.group(1)) if pid_match else None,
+        "last_exit_code": int(exit_match.group(1)) if exit_match else None,
+    }
+
+    if identity:
+        username = re.search(r"(?m)^\s*username = ([A-Za-z0-9_.-]+)\s*$", stdout)
+        observation["username"] = username.group(1) if username else None
+    return observation
 
 
 def _restart_service(component):
@@ -551,7 +559,7 @@ def _validate_lifecycle_status_request(request):
             or not _positive_revision(request["generation"])
             or not _positive_revision(request["policy_revision"])):
         raise LifecycleRequestError("INVALID_REQUEST")
-    if request["operation"] not in ("service.status", "request.status"):
+    if request["operation"] not in ("service.status", "request.status", "service.restart"):
         raise LifecycleRequestError("OPERATION_UNAVAILABLE")
 
 
@@ -600,11 +608,16 @@ def _validate_lifecycle_registry(data):
                 or not set(item["environments"]) <= {"main", "preview"}):
             raise LifecycleRequestError("UNAVAILABLE")
         for env in item["environments"].values():
-            if (type(env) is not dict or set(env) != {"generation", "state", "services"}
+            if (type(env) is not dict or set(env) not in ({"generation", "state", "services"}, {"generation", "state", "services", "restart"})
                     or not _positive_revision(env["generation"])
                     or env["state"] not in ("active", "revoked") or type(env["services"]) is not list
                     or any(not isinstance(role, str) or role not in LIFECYCLE_ROLES for role in env["services"])
                     or len(set(env["services"])) != len(env["services"])):
+                raise LifecycleRequestError("UNAVAILABLE")
+            restart = env.get("restart", {})
+            if (type(restart) is not dict or not set(restart) <= {"web", "db"}
+                    or not set(restart) <= set(env["services"])
+                    or any(not isinstance(digest, str) or not SHA.fullmatch(digest) for digest in restart.values())):
                 raise LifecycleRequestError("UNAVAILABLE")
     return data
 
@@ -624,7 +637,7 @@ def _authorized_lifecycle_label(request, peer_uid, registry):
             or hashlib.sha256(repository.encode("ascii")).hexdigest() != request["app_id"]):
         raise LifecycleRequestError("RESOURCE_MISMATCH")
     env = app["environments"].get(request["environment"])
-    if (type(env) is not dict or set(env) != {"generation", "state", "services"}
+    if (type(env) is not dict or set(env) not in ({"generation", "state", "services"}, {"generation", "state", "services", "restart"})
             or env["state"] != "active" or type(env["services"]) is not list
             or request["resource_id"] not in env["services"]):
         raise LifecycleRequestError("RESOURCE_MISMATCH")
@@ -669,7 +682,7 @@ def _record_lifecycle_observation(db, request, peer, observer):
         if row:
             if tuple(row[1:7]) != scope:
                 raise LifecycleRequestError("AUTH_DENIED")
-            if request["operation"] == "service.status" and row[0] != digest:
+            if request["operation"] != "request.status" and row[0] != digest:
                 raise LifecycleRequestError("REQUEST_CONFLICT")
             if row[7] is None:
                 raise LifecycleRequestError("UNKNOWN_OUTCOME")
@@ -689,11 +702,12 @@ def _record_lifecycle_observation(db, request, peer, observer):
     # is held during the bounded service observation.
     try:
         observed = observer()
+        code = {"unknown": "UNKNOWN_OUTCOME", "failed": "EXECUTION_FAILED"}.get(observed["state"], "OK")
+        result = {**envelope, "accepted": code == "OK", "code": code, "observation": observed}
+    except LifecycleRequestError as error:
+        result = {**envelope, "accepted": False, "code": str(error)}
     except (OSError, subprocess.SubprocessError):
         raise LifecycleRequestError("UNKNOWN_OUTCOME") from None
-    known = observed["state"] != "unknown"
-    result = {**envelope, "accepted": known, "code": "OK" if known else "UNKNOWN_OUTCOME",
-              "observation": observed}
     try:
         with db:
             db.execute("UPDATE lifecycle_receipts SET response = ? WHERE request_id = ?",
@@ -703,14 +717,86 @@ def _record_lifecycle_observation(db, request, peer, observer):
     return result
 
 
+def _registered_service_user(label, digest, controller_uid):
+    import pwd
+
+    parent = Path("/Library/LaunchDaemons")
+    info = parent.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+    fd = os.open(parent / (label + ".plist"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                or info.st_mode & 0o022 or info.st_size > 65536):
+            raise LifecycleRequestError("RESOURCE_MISMATCH")
+        raw = stream.read(65537)
+    if len(raw) > 65536 or hashlib.sha256(raw).hexdigest() != digest:
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+    spec = plistlib.loads(raw)
+    if type(spec) is not dict or spec.get("Label") != label or not isinstance(spec.get("UserName"), str):
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+    account = pwd.getpwnam(spec["UserName"])
+    if account.pw_uid in (0, controller_uid):
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+    return account.pw_name
+
+
+def _restart_lifecycle_service(label, account):
+    before = _bounded_launchctl_print(label, strict=True, identity=True)
+    if before["state"] != "loaded" or before.get("username") != account or not before.get("pid"):
+        return {"label": label, "state": "failed", "reason": "live_service_identity_unverified"}
+    try:
+        changed = subprocess.run(["/bin/launchctl", "kickstart", "-k", f"system/{label}"],
+                                 capture_output=True, stdin=subprocess.DEVNULL, check=False, timeout=8,
+                                 env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        return {"label": label, "state": "unknown"}
+    after = _bounded_launchctl_print(label, strict=True, identity=True)
+    if (changed.returncode != 0 or after["state"] != "loaded" or after.get("username") != account
+            or not after.get("pid") or after["pid"] == before["pid"]):
+        return {"label": label, "state": "unknown", "exit_code": changed.returncode}
+    return {"label": label, "state": "loaded", "pid": after["pid"], "exit_code": changed.returncode}
+
+
+def _execute_registered_restart(request, peer_uid, root):
+    import fcntl
+
+    # The same policy lock guards approval changes and bounded dispatch. A
+    # principal whose grant changed before dispatch cannot launch an operation.
+    fd = os.open(Path(root) / ".lifecycle-policy.lock", os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise LifecycleRequestError("BUSY") from None
+        registry = _read_lifecycle_registry(root)
+        label = _authorized_lifecycle_label(request, peer_uid, registry)
+        scope = registry["applications"][request["app_id"]]["environments"][request["environment"]]
+        digest = scope.get("restart", {}).get(request["resource_id"])
+        if not digest:
+            raise LifecycleRequestError("AUTH_DENIED")
+        try:
+            account = _registered_service_user(label, digest, registry["controller_uid"])
+        except (OSError, ValueError, KeyError, plistlib.InvalidFileException):
+            raise LifecycleRequestError("RESOURCE_MISMATCH") from None
+        return _restart_lifecycle_service(label, account)
+
+
 def _serve_lifecycle_status(request, peer_uid, root):
     try:
         _validate_lifecycle_status_request(request)
-        label = _authorized_lifecycle_label(request, peer_uid, _read_lifecycle_registry(root))
+        registry = _read_lifecycle_registry(root)
+        label = _authorized_lifecycle_label(request, peer_uid, registry)
+        observer = lambda: _bounded_launchctl_print(label, strict=True)
+        if request["operation"] == "service.restart":
+            env = registry["applications"][request["app_id"]]["environments"][request["environment"]]
+            if request["resource_id"] not in env.get("restart", {}):
+                raise LifecycleRequestError("AUTH_DENIED")
+            observer = lambda: _execute_registered_restart(request, peer_uid, root)
         db = _open_lifecycle_ledger(root)
         try:
-            return _record_lifecycle_observation(
-                db, request, peer_uid, lambda: _bounded_launchctl_print(label, strict=True))
+            return _record_lifecycle_observation(db, request, peer_uid, observer)
         finally:
             db.close()
     except LifecycleRequestError as error:
@@ -722,6 +808,8 @@ def _serve_lifecycle_status(request, peer_uid, root):
 def query_lifecycle_status(request):
     """Local client for the two read-only application lifecycle operations."""
     _validate_lifecycle_status_request(request)
+    if request["operation"] == "service.restart":
+        raise LifecycleRequestError("OPERATION_UNAVAILABLE")
     payload = json.dumps(request, sort_keys=True, separators=(",", ":")).encode("ascii")
     try:
         parent = LIFECYCLE_SOCKET.parent.lstat()
