@@ -1158,17 +1158,26 @@ def _handle_connection(connection, root, *, lifecycle=False):
             pass
 
 
-def _dedicated_controller_group(uid):
-    import grp
+def _controller_account(uid):
     import pwd
 
     account = pwd.getpwuid(uid)
-    group = grp.getgrgid(account.pw_gid)
     if (account.pw_shell not in ("/usr/bin/false", "/sbin/nologin", "/bin/false")
-            or any(member != account.pw_name for member in group.gr_mem)
-            or any(u.pw_uid != account.pw_uid and u.pw_gid == group.gr_gid for u in pwd.getpwall())):
+            or not re.fullmatch(r"_[a-z][a-z0-9_-]{1,30}", account.pw_name)):
         raise LifecycleRequestError("CONTROLLER_NOT_DEDICATED")
-    return group.gr_gid
+    return account.pw_name
+
+
+def _set_lifecycle_acl(path, account, permissions):
+    # These two entries are entirely owned by the maintenance listener.
+    # Replace any earlier grant instead of leaving access for a rotated UID.
+    commands = (["/bin/chmod", "-N", str(path)],
+                ["/bin/chmod", "+a", f"user:{account} allow {permissions}", str(path)])
+    for command in commands:
+        result = subprocess.run(command, capture_output=True, stdin=subprocess.DEVNULL,
+                                check=False, timeout=4, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+        if result.returncode:
+            raise LifecycleRequestError("UNAVAILABLE")
 
 
 def replace_lifecycle_registry(source, *, root=STATE_ROOT):
@@ -1190,7 +1199,7 @@ def replace_lifecycle_registry(source, *, root=STATE_ROOT):
     if len(raw) > 65536:
         raise LifecycleRequestError("INVALID_REQUEST")
     proposed = _validate_lifecycle_registry(json.loads(raw, object_pairs_hook=_strict_object))
-    _dedicated_controller_group(proposed["controller_uid"])
+    _controller_account(proposed["controller_uid"])
     target = root / LIFECYCLE_REGISTRY
     lock_fd = os.open(root / ".lifecycle-policy.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(lock_fd, "rb") as lock:
@@ -1240,7 +1249,7 @@ def _start_lifecycle_listener(root):
     bound = False
     try:
         registry = _read_lifecycle_registry(root)
-        group = _dedicated_controller_group(registry["controller_uid"])
+        account = _controller_account(registry["controller_uid"])
         parent = LIFECYCLE_SOCKET.parent
         ancestor = parent.parent.lstat()
         if not stat.S_ISDIR(ancestor.st_mode) or ancestor.st_uid != 0 or ancestor.st_mode & 0o022:
@@ -1249,8 +1258,8 @@ def _start_lifecycle_listener(root):
         info = parent.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             raise LifecycleRequestError("UNAVAILABLE")
-        os.chown(parent, 0, group)
-        os.chmod(parent, 0o750)
+        os.chmod(parent, 0o700)
+        _set_lifecycle_acl(parent, account, "search")
         try:
             info = LIFECYCLE_SOCKET.lstat()
             if not stat.S_ISSOCK(info.st_mode) or info.st_uid != 0:
@@ -1261,10 +1270,10 @@ def _start_lifecycle_listener(root):
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(str(LIFECYCLE_SOCKET))
         bound = True
-        os.chown(LIFECYCLE_SOCKET, 0, group)
-        os.chmod(LIFECYCLE_SOCKET, 0o660)
+        os.chmod(LIFECYCLE_SOCKET, 0o600)
+        _set_lifecycle_acl(LIFECYCLE_SOCKET, account, "read,write")
         listener.listen(8)
-    except (LifecycleRequestError, KeyError, OSError):
+    except (LifecycleRequestError, KeyError, OSError, subprocess.SubprocessError):
         if listener is not None:
             listener.close()
         if bound:
@@ -1310,7 +1319,7 @@ def serve(root=STATE_ROOT, socket_path=SOCKET_PATH):
     server.bind(str(socket_path))
     os.chmod(socket_path, 0o666)
     server.listen(8)
-    lifecycle = _start_lifecycle_listener(root) if os.geteuid() == 0 and root == STATE_ROOT else None
+    lifecycle = _start_lifecycle_listener(root) if sys.platform == "darwin" and os.geteuid() == 0 and root == STATE_ROOT else None
     try:
         while True:
             connection, _ = server.accept()
