@@ -28,6 +28,8 @@ SOCKET = Path("/private/var/run/base-maintenance.sock")
 SERVICE = "system/com.layho.base-maintenance"
 ENTRY_LIMIT = 256 * 1024
 JOURNAL_LIMIT = 2 * ENTRY_LIMIT
+AUTOMATION_LIMIT = 4 * ENTRY_LIMIT
+AUTOMATION_FILES = {"app_coordinator.py", "delivery_lane.py", "merge_refresh.py"}
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 
 
@@ -103,6 +105,75 @@ def _replace(path, content, mode):
 
 def _json(data):
     return json.dumps(data, sort_keys=True).encode("ascii") + b"\n"
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ReleaseError("duplicate automation bundle field")
+        result[key] = value
+    return result
+
+
+def stage_automation(source, expected, *, runtime=RUNTIME):
+    """Stage fixed non-root job scripts without activating any service."""
+    if os.geteuid() != 0:
+        raise ReleaseError("automation staging requires the host owner")
+    if not isinstance(expected, str) or not DIGEST.fullmatch(expected):
+        raise ReleaseError("an independently approved automation digest is required")
+    bundle = _read(source, AUTOMATION_LIMIT)
+    if _hash(bundle) != expected:
+        raise ReleaseError("automation bundle digest differs from the approved artifact")
+    document = json.loads(bundle, object_pairs_hook=_unique_object)
+    if (type(document) is not dict or set(document) != {"schema", "files"}
+            or type(document["schema"]) is not int or document["schema"] != 1
+            or type(document["files"]) is not dict or set(document["files"]) != AUTOMATION_FILES):
+        raise ReleaseError("automation bundle does not have the fixed inventory")
+    files = {}
+    for name, encoded in document["files"].items():
+        if not isinstance(encoded, str):
+            raise ReleaseError("invalid automation file content")
+        raw = base64.b64decode(encoded, validate=True)
+        if not raw or len(raw) > ENTRY_LIMIT:
+            raise ReleaseError("invalid automation file size")
+        try:
+            compile(raw, name, "exec")
+        except (SyntaxError, ValueError):
+            raise ReleaseError("automation file does not compile") from None
+        files[name] = raw
+    _protected_directory(runtime)
+    parent = runtime / "automation-material"
+    parent.mkdir(mode=0o755, exist_ok=True)
+    _protected_directory(parent)
+    target = parent / expected
+    lock_fd = os.open(parent / ".staging.lock", os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(lock_fd, "rb") as lock:
+        info = os.fstat(lock.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1 or info.st_mode & 0o077:
+            raise ReleaseError("unsafe automation staging lock")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if os.path.lexists(target):
+            _protected_directory(target)
+            if ({child.name for child in target.iterdir()} != AUTOMATION_FILES | {"bundle.json"}
+                    or _read(target / "bundle.json", AUTOMATION_LIMIT, protected=True) != bundle
+                    or any(_read(target / name, ENTRY_LIMIT, protected=True) != content
+                           for name, content in files.items())):
+                raise ReleaseError("staged automation material differs from the approved bundle")
+        else:
+            with tempfile.TemporaryDirectory(prefix=".bundle-", dir=parent) as scratch:
+                staging = Path(scratch) / "release"
+                staging.mkdir(mode=0o755)
+                for name, content in files.items():
+                    _replace(staging / name, content, 0o644)
+                _replace(staging / "bundle.json", bundle, 0o644)
+                os.rename(staging, target)
+                directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+    return {"state": "staged", "automation_sha256": expected}
 
 
 def _policy_status():
@@ -237,13 +308,20 @@ def main():
     upgrade.add_argument("--entry", type=Path, required=True)
     upgrade.add_argument("--approved-sha256", required=True)
     upgrade.add_argument("--generation", type=int, required=True)
+    automation = command.add_parser("stage-automation")
+    automation.add_argument("--bundle", type=Path, required=True)
+    automation.add_argument("--approved-sha256", required=True)
     command.add_parser("rollback")
     args = parser.parse_args()
     if sys.platform != "darwin":
         parser.error("macOS system launchd is required")
     try:
-        result = (change_entry(args.entry, args.approved_sha256, args.generation)
-                  if args.action == "upgrade" else change_entry())
+        if args.action == "upgrade":
+            result = change_entry(args.entry, args.approved_sha256, args.generation)
+        elif args.action == "stage-automation":
+            result = stage_automation(args.bundle, args.approved_sha256)
+        else:
+            result = change_entry()
     except (OSError, ValueError, KeyError, ReleaseError, subprocess.SubprocessError) as error:
         print(json.dumps({"state": "failed", "detail": str(error) if isinstance(error, ReleaseError)
                           else type(error).__name__}))

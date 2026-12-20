@@ -67,6 +67,8 @@ sudo /usr/bin/python3 -I /path/to/verified/install_maintenance_entry.py upgrade 
 sudo /usr/bin/python3 -I /path/to/verified/install_maintenance_entry.py rollback
 ```
 
+自动化运行时材料通过同一个管理员安装器的 `stage-automation` 子命令预置。宿主所有者独立核准整个 JSON bundle 的 SHA-256。bundle 只接受固定的 `app_coordinator.py`、`delivery_lane.py` 和 `merge_refresh.py`，内容为 base64。安装器只校验并原子存放材料，脚本执行及应用注册另走已授权的生命周期入口。若已存代次内容不一致，安装器拒绝覆盖。
+
 ## 实施检查点
 
 执行前核对 Gitea 最新 Preview 和共享文件在途候选。先完成阶段专项与两轮源码审查，再送精确候选。候选源码、实际部署、宿主可信安装和实机验收分别记录。Lifecycle Probe 保留用于实机测试。

@@ -1,5 +1,7 @@
 """Exercise the protected upgrade transaction without changing system services."""
+import base64
 import json
+import os
 import subprocess
 
 import pytest
@@ -93,3 +95,42 @@ def test_trusted_release_acl_rejects_write_grants():
     assert installer._readonly_acl("mode details\n 0: user:_basepreview allow list,search,readattr,readextattr")
     assert not installer._readonly_acl("mode details\n 0: user:_basepreview allow add_file,delete_child")
     assert not installer._readonly_acl("mode details\nunexpected ACL line")
+
+
+def test_automation_material_is_digest_bound_and_never_runs_the_bundled_programs(installed, monkeypatch):
+    runtime, state, entry, policy, source = installed
+    original = os.fstat
+
+    def root_file(fd):
+        values = list(original(fd))
+        values[4] = 0
+        return os.stat_result(values)
+
+    monkeypatch.setattr(installer.os, "fstat", root_file)
+    raw = b"raise RuntimeError('staging must not execute this program')\n"
+    document = {"schema": 1, "files": {name: base64.b64encode(raw).decode("ascii")
+                                       for name in installer.AUTOMATION_FILES}}
+    material = json.dumps(document).encode("ascii")
+    source.write_bytes(material)
+    expected = installer._hash(material)
+    assert installer.stage_automation(source, expected, runtime=runtime) == {
+        "state": "staged", "automation_sha256": expected}
+    assert installer.stage_automation(source, expected, runtime=runtime)["state"] == "staged"
+    target = runtime / "automation-material" / expected
+    assert (target / "app_coordinator.py").read_bytes() == raw
+    assert entry.read_bytes() == b"previous = True\n"
+    assert not (state / "entry-release.json").exists()
+    (target / "delivery_lane.py").write_bytes(b"changed = True\n")
+    with pytest.raises(installer.ReleaseError, match="differs from the approved bundle"):
+        installer.stage_automation(source, expected, runtime=runtime)
+    assert (target / "delivery_lane.py").read_bytes() == b"changed = True\n"
+
+
+def test_staging_rejects_an_unapproved_hash_or_a_noncanonical_inventory(installed):
+    runtime, _, _, _, source = installed
+    source.write_text(json.dumps({"schema": 1, "files": {"../foreign.py": "YWJj"}}))
+    with pytest.raises(installer.ReleaseError, match="differs from the approved artifact"):
+        installer.stage_automation(source, "0" * 64, runtime=runtime)
+    with pytest.raises(installer.ReleaseError, match="fixed inventory"):
+        installer.stage_automation(source, installer._hash(source.read_bytes()), runtime=runtime)
+    assert not (runtime / "automation-material").exists()
