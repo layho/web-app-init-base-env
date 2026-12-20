@@ -153,6 +153,9 @@ def dispatch(store, method, path, token, data, *, guard_root=None):
     if (method, path) == ("GET", "/v1/health"):
         return {**({"release": RELEASE} if RELEASE else {}), "protocol": PROTOCOL}
     if (method, path) == ("POST", hostops_lifecycle.ROUTE):
+        if (isinstance(data, dict) and isinstance(data.get("operation"), str)
+                and data["operation"] in hostops_lifecycle.REGISTRATION_OPERATIONS):
+            return hostops_lifecycle.register_application(store, token, data)
         def check_business(repository, request):
             # No Agent Service transaction stays open while the host operation runs.
             with store.transaction() as db:

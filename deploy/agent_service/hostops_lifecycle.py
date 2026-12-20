@@ -5,6 +5,8 @@ executor token, Web session, or legacy controller token is not a delegation.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import hmac
 import json
@@ -17,6 +19,7 @@ import struct
 from threading import BoundedSemaphore
 import time
 
+from . import application_lifecycle
 from .store import ServiceError
 
 
@@ -31,9 +34,14 @@ UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 REQUEST_FIELDS = {"request_id", "correlation_id", "operation", "resource_id"}
 GRANT_FIELDS = {"fingerprint", "repository", "environment", "generation", "revision",
                 "expires_at", "permissions"}
+REGISTRATION_OPERATIONS = {
+    "agent.register": "request_id", "agent.credential": "credential_request_id",
+    "agent.source": "source_operation_id", "agent.quiesce": "quiesce_id",
+    "agent.drain": "drain_id", "agent.unregister": "unregister_id",
+}
 OPERATIONS = {"service.status", "service.start", "service.stop", "service.restart",
-              "service.install", "service.uninstall", "request.status", "resource.cleanup"}
-RESOURCE_IDS = {"web", "db", "updater", "feedback", "coordinator-runtime"}
+              "service.install", "service.uninstall", "request.status", "resource.cleanup"} | REGISTRATION_OPERATIONS.keys()
+RESOURCE_IDS = {"web", "db", "updater", "feedback", "coordinator-runtime", "registration"}
 
 
 def _strict_object(fields):
@@ -75,7 +83,7 @@ def _verified_grant(grants, token, now):
     fingerprint = hashlib.sha256(token.encode("ascii")).hexdigest()
     matches = []
     for grant in grants:
-        if (type(grant) is not dict or set(grant) != GRANT_FIELDS
+        if (type(grant) is not dict or set(grant) not in (GRANT_FIELDS, GRANT_FIELDS | {"registration"})
                 or not isinstance(grant["fingerprint"], str) or not SHA.fullmatch(grant["fingerprint"])):
             raise ServiceError(503, "hostops_delegation_unavailable")
         if hmac.compare_digest(fingerprint, grant["fingerprint"]):
@@ -119,7 +127,7 @@ def _bound_request(token, payload, *, load_grants=_read_grants, now=None):
     request = {**payload, "schema": 2, "app_id": hashlib.sha256(grant["repository"].encode("ascii")).hexdigest(),
                "environment": grant["environment"], "generation": grant["generation"],
                "policy_revision": grant["revision"]}
-    return request, grant["repository"]
+    return request, grant
 
 
 def build_request(token, payload, *, load_grants=_read_grants, now=None):
@@ -170,8 +178,10 @@ def forward(token, body, *, check_business, load_grants=_read_grants, transport=
     response is indeterminate and is never treated as an invitation to repeat
     the operation with a different request ID.
     """
-    request, repository = _bound_request(token, body, load_grants=load_grants)
-    if check_business(repository, request) is not True:
+    request, grant = _bound_request(token, body, load_grants=load_grants)
+    if request["operation"] in REGISTRATION_OPERATIONS:
+        raise ServiceError(400, "hostops_request_invalid")
+    if check_business(grant["repository"], request) is not True:
         raise ServiceError(409, "hostops_business_generation_unverified")
     if not _SLOT.acquire(blocking=False):
         raise ServiceError(503, "hostops_busy")
@@ -198,6 +208,90 @@ def match_registered_application(db, repository, request):
     ).fetchone()
     if latest is None:
         return False
-    conditions = {"removed"} if request["operation"] == "resource.cleanup" else {"active"}
-    return (latest["registration_generation"] == request["generation"]
-            and latest["state"] in conditions)
+    conditions = {
+        "resource.cleanup": {"removed"}, "service.uninstall": {"drained", "removed"},
+        "service.stop": {"active", "drained"}, "request.status": {"active", "drained", "removed"},
+    }.get(request["operation"], {"active"})
+    return (latest["registration_generation"] == request["generation"] and latest["state"] in conditions)
+
+
+@contextmanager
+def _registration_fence():
+    """Hold the host policy's shared lock until the business transaction commits."""
+    try:
+        parent = ENDPOINT.parent.lstat()
+        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o077:
+            raise ValueError("untrusted policy lock directory")
+        fd = os.open(ENDPOINT.with_name("policy.lock"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as lock:
+            item = os.fstat(lock.fileno())
+            if not stat.S_ISREG(item.st_mode) or item.st_uid != 0 or item.st_mode & 0o077 or item.st_nlink != 1:
+                raise ValueError("untrusted policy lock")
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            yield
+    except BlockingIOError:
+        raise ServiceError(503, "hostops_busy") from None
+    except (OSError, ValueError):
+        raise ServiceError(503, "hostops_policy_fence_unavailable") from None
+
+
+def register_application(store, token, body, *, load_grants=_read_grants,
+                         fence=_registration_fence, transport=_forward_local):
+    """Prepare the business generation through its existing registration transaction."""
+    if type(body) is not dict:
+        raise ServiceError(400, "hostops_request_invalid")
+    with fence():
+        return _register_application(store, token, body, load_grants, transport)
+
+
+def _register_application(store, token, body, load_grants, transport):
+    body = dict(body)
+    application_token = body.pop("application_token", None)
+    wire, grant = _bound_request(token, body, load_grants=load_grants)
+    registration = grant.get("registration")
+    operation = wire["operation"]
+    field = REGISTRATION_OPERATIONS.get(operation)
+    if (not field or wire["resource_id"] != "registration" or type(registration) is not dict
+            or wire["request_id"] != registration.get(field)
+            or registration.get("provider") not in ("github", "gitea")
+            or (operation == "agent.credential" and (
+                not isinstance(application_token, str) or not TOKEN.fullmatch(application_token)))
+            or (operation != "agent.credential" and application_token is not None)
+            or (operation == "agent.source" and grant["environment"] != "preview")):
+        raise ServiceError(403, "hostops_registration_not_approved")
+    repository = grant["repository"]
+    provider = registration["provider"]
+    instance = application_lifecycle.canonical_api_base(registration.get("forge_instance"))
+    app_id = hashlib.sha256(f"app-init-lifecycle-v1\n{provider}\n{instance}\n{repository}".encode()).hexdigest()
+    identity = {"app_id": app_id, "repository": repository, "provider": provider,
+                "forge_instance": instance, "environment": grant["environment"]}
+    project = re.sub(r"[^a-z0-9-]+", "-", repository.rsplit("/", 1)[-1]).strip("-")[:40].strip("-") or "app"
+    authorization = transport(wire)
+    if not authorization["accepted"]:
+        if authorization.get("code") in {"POLICY_STALE", "GENERATION_STALE", "RESOURCE_MISMATCH"}:
+            raise ServiceError(409, "hostops_business_generation_unverified")
+        if authorization.get("code") in {"UNAVAILABLE", "BUSY", "OPERATION_UNAVAILABLE"}:
+            raise ServiceError(503, "hostops_registration_unavailable")
+        raise ServiceError(403, "hostops_registration_not_approved")
+    with store.transaction() as db:
+        if grant["expires_at"] <= int(time.time()):
+            raise ServiceError(403, "hostops_delegation_expired")
+        if operation == "agent.register":
+            result = store.lifecycle_register(db, identity, project, wire["request_id"])
+            if result.get("state") != "active":
+                raise ServiceError(409, "hostops_business_generation_unverified")
+        elif operation == "agent.credential":
+            result = store.lifecycle_credential(
+                db, identity, grant["generation"], project, wire["request_id"], application_token)
+        elif operation == "agent.source":
+            result = store.lifecycle_source(
+                db, identity, grant["generation"], wire["request_id"],
+                "preview-demand", provider, repository, "preview-demand")
+        else:
+            perform = {"agent.quiesce": store.lifecycle_quiesce, "agent.drain": store.lifecycle_drain,
+                       "agent.unregister": store.lifecycle_unregister}[operation]
+            result = perform(db, identity, grant["generation"], wire["request_id"])
+        if result.get("registration_generation") != grant["generation"]:
+            raise ServiceError(409, "hostops_business_generation_unverified")
+        return {"schema": 2, "accepted": True, "code": "OK", "request_id": wire["request_id"],
+                "correlation_id": wire["correlation_id"], "registration": result}

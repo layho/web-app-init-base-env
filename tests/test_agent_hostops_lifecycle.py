@@ -102,3 +102,64 @@ def test_route_checks_business_and_dispatches_outside_the_agent_transaction(monk
                              "separate-delegation", {"operation": "service.status"})
     assert result == {"accepted": True}
     assert events == ["db_open", ("database", "owner/sample", 3), "db_closed", "local_ipc"]
+
+
+def test_scoped_registration_reuses_business_transaction_and_rolls_back_wrong_generation(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    import time
+    from deploy.agent_service.store import Store
+
+    url = "http://127.0.0.1:3000/api/v1"
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", url)
+    store = Store(tmp_path / "agent.sqlite3")
+    store.initialize("fixture-host", "c" * 43)
+    token = "d" * 43
+    request_id = str(uuid.uuid4())
+    grant = {"fingerprint": hashlib.sha256(token.encode()).hexdigest(), "repository": "owner/scoped",
+             "environment": "preview", "generation": 2, "revision": 8, "expires_at": int(time.time()) + 90,
+             "permissions": {"agent.register": ["registration"]},
+             "registration": {"request_id": request_id, "provider": "gitea", "forge_instance": url}}
+    payload = {"request_id": request_id, "correlation_id": str(uuid.uuid4()),
+               "operation": "agent.register", "resource_id": "registration"}
+
+    def register(body=payload):
+        return hostops_lifecycle.register_application(
+            store, token, body, load_grants=lambda: [grant], fence=nullcontext,
+            transport=lambda _request: {"accepted": not revoked})
+
+    revoked = True
+    with pytest.raises(ServiceError, match="hostops_registration_not_approved"):
+        register()
+    revoked = False
+    with pytest.raises(ServiceError, match="hostops_registration_not_approved"):
+        register({**payload, "request_id": str(uuid.uuid4())})
+    with pytest.raises(ServiceError, match="hostops_business_generation_unverified"):
+        register()
+    with store.transaction() as db:
+        assert db.execute("select count(*) from application_lifecycle").fetchone()[0] == 0
+    grant["generation"] = 1
+    assert register()["registration"]["registration_generation"] == 1
+    assert register()["registration"]["registration_generation"] == 1
+    credential_id = str(uuid.uuid4())
+    source_id = str(uuid.uuid4())
+    grant["registration"].update(credential_request_id=credential_id, source_operation_id=source_id)
+    grant["permissions"].update({"agent.credential": ["registration"], "agent.source": ["registration"]})
+    credential = {**payload, "operation": "agent.credential", "request_id": credential_id,
+                  "application_token": "k" * 43}
+    issued = register(credential)
+    assert issued["registration"]["configured"]
+    assert credential["application_token"] not in str(issued)
+    with pytest.raises(ServiceError, match="idempotency_payload_mismatch"):
+        register({**credential, "application_token": "j" * 43})
+    source = {**payload, "operation": "agent.source", "request_id": source_id}
+    assert register(source)["registration"]["source"] == "preview-demand"
+    assert register(source)["registration"]["source"] == "preview-demand"
+    for verb, state in (("quiesce", "quiescing"), ("drain", "drained"), ("unregister", "removed")):
+        operation_id = str(uuid.uuid4())
+        operation = "agent." + verb
+        grant["registration"][verb + "_id"] = operation_id
+        grant["permissions"][operation] = ["registration"]
+        assert register({**payload, "operation": operation, "request_id": operation_id})["registration"]["state"] == state
+    with store.transaction() as db:
+        assert db.execute("select count(*) from application_lifecycle").fetchone()[0] == 1

@@ -533,6 +533,11 @@ LIFECYCLE_SOCKET = Path("/private/var/db/base-maintenance-ipc/lifecycle.sock")
 LIFECYCLE_ROLES = frozenset({"web", "db", "updater", "feedback"})
 LIFECYCLE_CONTROLS = frozenset({"service.start", "service.stop", "service.restart",
                                 "service.install", "service.uninstall"})
+LIFECYCLE_REGISTRATION_OPERATIONS = {
+    "agent.register": "request_id", "agent.credential": "credential_request_id",
+    "agent.source": "source_operation_id", "agent.quiesce": "quiesce_id",
+    "agent.drain": "drain_id", "agent.unregister": "unregister_id",
+}
 LIFECYCLE_LAUNCHD = Path("/Library/LaunchDaemons")
 LIFECYCLE_COORDINATOR_ROOT = Path("/private/var/db/base-agent-app-automation")
 LIFECYCLE_CLEANUP_ROLE = "coordinator-runtime"
@@ -568,13 +573,16 @@ def _validate_lifecycle_status_request(request):
             raise LifecycleRequestError("INVALID_REQUEST")
     if (request["environment"] not in ("main", "preview")
             or not isinstance(request["resource_id"], str)
-            or request["resource_id"] not in LIFECYCLE_ROLES | {LIFECYCLE_CLEANUP_ROLE}
+            or request["resource_id"] not in LIFECYCLE_ROLES | {LIFECYCLE_CLEANUP_ROLE, "registration"}
             or not _positive_revision(request["generation"])
             or not _positive_revision(request["policy_revision"])):
         raise LifecycleRequestError("INVALID_REQUEST")
     if (not isinstance(request["operation"], str)
-            or request["operation"] not in LIFECYCLE_CONTROLS | {"service.status", "request.status", "resource.cleanup"}):
+            or request["operation"] not in LIFECYCLE_CONTROLS | LIFECYCLE_REGISTRATION_OPERATIONS.keys()
+            | {"service.status", "request.status", "resource.cleanup"}):
         raise LifecycleRequestError("OPERATION_UNAVAILABLE")
+    if (request["resource_id"] == "registration") != (request["operation"] in LIFECYCLE_REGISTRATION_OPERATIONS):
+        raise LifecycleRequestError("INVALID_REQUEST")
     if (request["resource_id"] == LIFECYCLE_CLEANUP_ROLE and request["operation"] not in ("resource.cleanup", "request.status")
             or request["resource_id"] != LIFECYCLE_CLEANUP_ROLE and request["operation"] == "resource.cleanup"):
         raise LifecycleRequestError("INVALID_REQUEST")
@@ -634,12 +642,36 @@ def _validate_lifecycle_registry(data):
         for name, env in item["environments"].items():
             if (type(env) is not dict or not {"generation", "state", "services"} <= set(env)
                     or not set(env) <= {"generation", "state", "services", "start", "stop",
-                                        "restart", "install", "uninstall", "template", "cleanup"}
+                                        "restart", "install", "uninstall", "template", "cleanup", "registration"}
                     or not _positive_revision(env["generation"])
                     or env["state"] not in ("active", "revoked") or type(env["services"]) is not list
                     or any(not isinstance(role, str) or role not in LIFECYCLE_ROLES for role in env["services"])
                     or len(set(env["services"])) != len(env["services"])):
                 raise LifecycleRequestError("UNAVAILABLE")
+            if "registration" in env:
+                from urllib.parse import urlsplit
+
+                binding = env["registration"]
+                if (env["state"] != "active" or type(binding) is not dict
+                        or not {"request_id", "provider", "forge_instance"} <= set(binding)
+                        or not set(binding) <= {"request_id", "provider", "forge_instance",
+                                                   "credential_request_id", "source_operation_id",
+                                                   "quiesce_id", "drain_id", "unregister_id"}
+                        or any(not isinstance(binding[key], str) or not UUID.fullmatch(binding[key])
+                               for key in set(binding) - {"provider", "forge_instance"})
+                        or (name != "preview" and "source_operation_id" in binding)
+                        or not isinstance(binding["request_id"], str) or not UUID.fullmatch(binding["request_id"])
+                        or binding["provider"] not in ("gitea", "github")
+                        or not isinstance(binding["forge_instance"], str) or len(binding["forge_instance"]) > 300):
+                    raise LifecycleRequestError("UNAVAILABLE")
+                try:
+                    uri = urlsplit(binding["forge_instance"])
+                    if (uri.scheme not in {"http", "https"} or not uri.hostname or uri.username is not None
+                            or uri.password is not None or uri.query or uri.fragment
+                            or ".." in uri.path.split("/") or "%" in uri.path):
+                        raise ValueError()
+                except ValueError:
+                    raise LifecycleRequestError("UNAVAILABLE") from None
             if "cleanup" in env:
                 cleanup = env["cleanup"]
                 if (name != "preview" or env["state"] != "revoked" or project in cleanup_owners
@@ -689,6 +721,11 @@ def _authorized_lifecycle_label(request, peer_uid, registry):
         raise LifecycleRequestError("RESOURCE_MISMATCH")
     if not _positive_revision(env.get("generation")) or env["generation"] != request["generation"]:
         raise LifecycleRequestError("GENERATION_STALE")
+    if request["resource_id"] == "registration":
+        field = LIFECYCLE_REGISTRATION_OPERATIONS[request["operation"]]
+        if env["state"] != "active" or env.get("registration", {}).get(field) != request["request_id"]:
+            raise LifecycleRequestError("AUTH_DENIED")
+        return "registration"
     if request["resource_id"] == LIFECYCLE_CLEANUP_ROLE:
         permit = env.get("cleanup")
         if (env["state"] != "revoked" or not permit or permit["request_id"] != request["request_id"]):
@@ -917,7 +954,7 @@ def _execute_registered_control(request, peer_uid, root):
 
     # The same policy lock guards approval changes and bounded dispatch. A
     # principal whose grant changed before dispatch cannot launch an operation.
-    fd = os.open(Path(root) / ".lifecycle-policy.lock", os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(_lifecycle_policy_lock(root), os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -960,7 +997,7 @@ def _coordinator_project(repository):
 def _cleanup_coordinator(request, peer_uid, root):
     import fcntl
 
-    fd = os.open(Path(root) / ".lifecycle-policy.lock", os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(_lifecycle_policy_lock(root), os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -1000,6 +1037,9 @@ def _serve_lifecycle_status(request, peer_uid, root):
         _validate_lifecycle_status_request(request)
         registry = _read_lifecycle_registry(root)
         label = _authorized_lifecycle_label(request, peer_uid, registry)
+        if label == "registration":
+            return {"schema": LIFECYCLE_SCHEMA, "accepted": True, "code": "OK",
+                    "request_id": request["request_id"], "correlation_id": request["correlation_id"]}
         observer = lambda: _bounded_launchctl_print(label, strict=True)
         if request["operation"] in LIFECYCLE_CONTROLS:
             env = registry["applications"][request["app_id"]]["environments"][request["environment"]]
@@ -1180,6 +1220,24 @@ def _set_lifecycle_acl(path, account, permissions):
             raise LifecycleRequestError("UNAVAILABLE")
 
 
+def _lifecycle_policy_lock(root):
+    if Path(root) == STATE_ROOT:
+        return LIFECYCLE_SOCKET.with_name("policy.lock")
+    return Path(root) / ".lifecycle-policy.lock"
+
+
+def _prepare_lifecycle_ipc_parent():
+    parent = LIFECYCLE_SOCKET.parent
+    ancestor = parent.parent.lstat()
+    if not stat.S_ISDIR(ancestor.st_mode) or ancestor.st_uid != 0 or ancestor.st_mode & 0o022:
+        raise LifecycleRequestError("UNAVAILABLE")
+    parent.mkdir(mode=0o700, exist_ok=True)
+    info = parent.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+        raise LifecycleRequestError("UNAVAILABLE")
+    return parent
+
+
 def replace_lifecycle_registry(source, *, root=STATE_ROOT):
     """Independent host-owner entry. The daemon never invokes this from IPC."""
     import fcntl
@@ -1201,7 +1259,9 @@ def replace_lifecycle_registry(source, *, root=STATE_ROOT):
     proposed = _validate_lifecycle_registry(json.loads(raw, object_pairs_hook=_strict_object))
     _controller_account(proposed["controller_uid"])
     target = root / LIFECYCLE_REGISTRY
-    lock_fd = os.open(root / ".lifecycle-policy.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    if root == STATE_ROOT:
+        _prepare_lifecycle_ipc_parent()
+    lock_fd = os.open(_lifecycle_policy_lock(root), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(lock_fd, "rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if os.path.lexists(target):
@@ -1235,7 +1295,7 @@ def _validated_controller_delegations(data, registry, now):
         raise LifecycleRequestError("INVALID_REQUEST")
     records = set()
     for entry in data:
-        if (type(entry) is not dict or set(entry) != fields
+        if (type(entry) is not dict or set(entry) not in (fields, fields | {"registration"})
                 or not isinstance(entry["fingerprint"], str) or not SHA.fullmatch(entry["fingerprint"])
                 or entry["fingerprint"] in records or not isinstance(entry["repository"], str)
                 or entry["environment"] not in ("main", "preview")
@@ -1250,8 +1310,14 @@ def _validated_controller_delegations(data, registry, now):
         env = app.get("environments", {}).get(entry["environment"])
         if not env or env["generation"] != entry["generation"]:
             raise LifecycleRequestError("GENERATION_STALE")
+        if "registration" in entry and (env["state"] != "active"
+                or not env.get("registration") or entry["registration"] != env["registration"]):
+            raise LifecycleRequestError("AUTH_DENIED")
         for operation, resources in entry["permissions"].items():
-            if operation == "resource.cleanup":
+            if operation in LIFECYCLE_REGISTRATION_OPERATIONS:
+                field = LIFECYCLE_REGISTRATION_OPERATIONS[operation]
+                eligible = {"registration"} if field in entry.get("registration", {}) else set()
+            elif operation == "resource.cleanup":
                 eligible = {LIFECYCLE_CLEANUP_ROLE} if env["state"] == "revoked" and env.get("cleanup") else set()
             elif operation in ("service.status", "request.status"):
                 eligible = set(env["services"]) if env["state"] == "active" else set()
@@ -1287,7 +1353,7 @@ def replace_controller_delegations(source):
     if len(raw) > 65536:
         raise LifecycleRequestError("INVALID_REQUEST")
     data = json.loads(raw, object_pairs_hook=_strict_object)
-    lock_fd = os.open(STATE_ROOT / ".lifecycle-policy.lock", os.O_RDONLY | os.O_NOFOLLOW)
+    lock_fd = os.open(_lifecycle_policy_lock(STATE_ROOT), os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(lock_fd, "rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         registry = _read_lifecycle_registry(STATE_ROOT)
@@ -1335,16 +1401,15 @@ def _start_lifecycle_listener(root):
     try:
         registry = _read_lifecycle_registry(root)
         account = _controller_account(registry["controller_uid"])
-        parent = LIFECYCLE_SOCKET.parent
-        ancestor = parent.parent.lstat()
-        if not stat.S_ISDIR(ancestor.st_mode) or ancestor.st_uid != 0 or ancestor.st_mode & 0o022:
-            raise LifecycleRequestError("UNAVAILABLE")
-        parent.mkdir(mode=0o700, exist_ok=True)
-        info = parent.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
-            raise LifecycleRequestError("UNAVAILABLE")
-        os.chmod(parent, 0o700)
+        parent = _prepare_lifecycle_ipc_parent()
         _set_lifecycle_acl(parent, account, "search")
+        path = _lifecycle_policy_lock(root)
+        fd = os.open(path, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        with os.fdopen(fd, "rb") as lock:
+            item = os.fstat(lock.fileno())
+            if not stat.S_ISREG(item.st_mode) or item.st_uid != 0 or item.st_mode & 0o077 or item.st_nlink != 1:
+                raise LifecycleRequestError("UNAVAILABLE")
+            _set_lifecycle_acl(path, account, "read")
         try:
             info = LIFECYCLE_SOCKET.lstat()
             if not stat.S_ISSOCK(info.st_mode) or info.st_uid != 0:

@@ -798,3 +798,28 @@ def test_host_owner_cannot_delegate_a_resource_outside_the_installed_policy():
                                                  registry, 100)
     with pytest.raises(m.LifecycleRequestError, match="GENERATION_STALE"):
         m._validated_controller_delegations([{**grant, "generation": 2}], registry, 100)
+
+
+def test_registration_authorization_checks_live_scope_before_business_write(tmp_path, monkeypatch):
+    repo = "owner/sample"
+    app_id = m.hashlib.sha256(repo.encode()).hexdigest()
+    operation_id = "d" * 8 + "-dddd-dddd-dddd-" + "d" * 12
+    env = {"generation": 4, "state": "active", "services": [],
+           "registration": {"request_id": operation_id, "provider": "gitea",
+                            "forge_instance": "http://127.0.0.1:3000/api/v1"}}
+    registry = {"revision": 2, "controller_uid": 499, "applications": {
+        app_id: {"repository": repo, "environments": {"preview": env}},
+    }}
+    monkeypatch.setattr(m, "_read_lifecycle_registry", lambda root: m._validate_lifecycle_registry(registry))
+    request = {"schema": 2, "request_id": operation_id, "correlation_id": operation_id,
+               "operation": "agent.register", "app_id": app_id, "environment": "preview",
+               "generation": 4, "resource_id": "registration", "policy_revision": 2}
+    assert m.serve_request(request, 499, root=tmp_path)["accepted"]
+    assert m.serve_request(request, 498, root=tmp_path)["code"] == "AUTH_DENIED"
+    assert m.serve_request({**request, "operation": "agent.credential"}, 499, root=tmp_path)["code"] == "AUTH_DENIED"
+    assert m.serve_request({**request, "generation": 3}, 499, root=tmp_path)["code"] == "GENERATION_STALE"
+    env.pop("registration")
+    env["state"] = "revoked"
+    assert m.serve_request(request, 499, root=tmp_path)["code"] == "AUTH_DENIED"
+    registry["revision"] = 3
+    assert m.serve_request(request, 499, root=tmp_path)["code"] == "POLICY_STALE"
