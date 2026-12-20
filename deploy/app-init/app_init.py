@@ -2966,12 +2966,27 @@ def hostops_service_status(resource, delegation_file):
                                        str(uuid.uuid4()), str(uuid.uuid4()))
 
 
+def hostops_service_plan(repository, environment, generation, delegation_file):
+    """Check every fixed service before initialization changes any host resources."""
+    need(re.fullmatch(REPO_PATTERN, repository or "") and repository == repository.lower()
+         and environment in {"main", "preview"} and type(generation) is int and generation > 0,
+         "HostOps 服务预检需要规范的仓库名、环境及注册代次")
+    target = {"repository": repository, "environment": environment, "generation": generation}
+    services = {}
+    for resource in ("db", "web", "updater", "feedback"):
+        request_id = str(uuid.uuid4())
+        services[resource] = hostops_application_request(
+            "service.plan", resource, delegation_file, request_id, request_id, target=target)
+    return {"accepted": all(row.get("accepted") is True for row in services.values()), "target": target,
+            "services": services}
+
+
 def hostops_application_request(operation, resource, delegation_file, request_id, correlation_id, *,
                                 target=None, application_token=None, plan=False):
     """Use the scoped local interface and preserve journaled identifiers on retry."""
     from deploy.agent_service.client import RequestError, ServiceUnavailable, request
 
-    read_only = plan or operation in {"service.status", "request.status"}
+    read_only = plan or operation in {"service.status", "service.plan", "request.status"}
     if operation not in {"service.status", "request.status"} and target is None:
         return {"accepted": False, "code": "HOSTOPS_TARGET_REQUIRED"}
     try:
@@ -3023,6 +3038,9 @@ def main():
     parser.add_argument("--gitea", action="store_true", help="使用本机 Gitea 初始化新应用")
     parser.add_argument("--hostops-service-status", choices=["web", "db", "updater", "feedback"],
                         help="用独立委托只读查询已登记的应用服务")
+    parser.add_argument("--hostops-service-plan", choices=["main", "preview"],
+                        help="预检指定环境的固定服务模板")
+    parser.add_argument("--hostops-generation", type=int, help="HostOps 服务预检的已批准注册代次")
     parser.add_argument("--hostops-delegation-file", type=Path, help="专属委托的私有文件")
     parser.add_argument("--hostops-operation-id", help="恢复 Agent 自动化时预先批准的操作标识")
     parser.add_argument("--host-preflight", action="store_true", help="只读检查当前宿主的平台、依赖及可用磁盘")
@@ -3040,6 +3058,21 @@ def main():
     parser.add_argument("--confirm-purge", help="彻底卸载时输入 DELETE owner/repo")
     parser.add_argument("--confirm-plan", help="执行卸载时确认 dry-run 输出的计划 SHA256")
     args = parser.parse_args()
+    if args.hostops_service_plan:
+        plan_options = {"hostops_service_plan", "hostops_delegation_file", "hostops_generation", "repo"}
+        if any(value for key, value in vars(args).items() if key not in plan_options):
+            parser.error("--hostops-service-plan must run alone")
+        if not args.hostops_delegation_file or not args.repo or not args.hostops_generation:
+            parser.error("--hostops-service-plan requires --repo, --hostops-generation and --hostops-delegation-file")
+        try:
+            result = hostops_service_plan(args.repo, args.hostops_service_plan, args.hostops_generation,
+                                          args.hostops_delegation_file)
+        except RuntimeError as error:
+            parser.error(str(error))
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result["accepted"] else 1
+    if args.hostops_generation is not None:
+        parser.error("--hostops-generation requires --hostops-service-plan")
     if args.hostops_service_status or (args.hostops_delegation_file and not args.restore_lifecycle):
         if not (args.hostops_service_status and args.hostops_delegation_file):
             parser.error("--hostops-service-status and --hostops-delegation-file must be paired")

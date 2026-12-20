@@ -840,3 +840,34 @@ def test_detached_controller_cannot_start_a_previously_queued_write(tmp_path, mo
             m._execute_registered_control({}, 499, tmp_path, server)
         with pytest.raises(m.LifecycleRequestError, match="CONTROLLER_DISCONNECTED"):
             m._cleanup_coordinator({}, 499, tmp_path, server)
+
+
+def test_plan_existing_service_refuses_unmanaged_definition(tmp_path, monkeypatch):
+    repo = "owner/sample"
+    app_id = m.hashlib.sha256(repo.encode()).hexdigest()
+    label = f"com.appinit.{app_id[:12]}.web"
+    policy = {"revision": 2, "controller_uid": 499, "applications": {
+        app_id: {"repository": repo, "environments": {"main": {
+            "generation": 4, "state": "active", "services": ["web"], "install": {"web": "template"},
+            "template": {"uid": 501, "port": 19101},
+        }}},
+    }}
+    monkeypatch.setattr(m, "_read_lifecycle_registry", lambda root: m._validate_lifecycle_registry(policy))
+    monkeypatch.setattr(m, "LIFECYCLE_LAUNCHD", tmp_path)
+    monkeypatch.setattr(m, "_service_template", lambda *args, **kw: (b"approved", "application"))
+    monkeypatch.setattr(m, "_bounded_launchctl_print", lambda *args, **kw: {"state": "not_loaded"})
+    monkeypatch.setattr(m, "_open_lifecycle_ledger", lambda root: pytest.fail("plan wrote a receipt"))
+    request_id = "d" * 8 + "-dddd-dddd-dddd-" + "d" * 12
+    request = {"schema": 2, "request_id": request_id, "correlation_id": request_id,
+               "operation": "service.plan", "app_id": app_id, "environment": "main",
+               "generation": 4, "resource_id": "web", "policy_revision": 2}
+    assert m.serve_request(request, 499, root=tmp_path)["observation"] == {
+        "label": label, "state": "not_loaded", "uid": 501, "port": 19101, "action": "install"}
+    assert list(tmp_path.iterdir()) == []
+    new = tmp_path / (label + ".plist")
+    new.write_text("unmanaged")
+    assert m.serve_request(request, 499, root=tmp_path)["code"] == "RESOURCE_MISMATCH"
+    assert new.read_text() == "unmanaged"
+    environments = policy["applications"][app_id]["environments"]
+    environments["preview"] = environments["main"]
+    assert m.serve_request(request, 499, root=tmp_path)["code"] == "UNAVAILABLE"

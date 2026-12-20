@@ -32,7 +32,8 @@ TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 REQUEST_FIELDS = {"request_id", "correlation_id", "operation", "resource_id"}
-READ_OPERATIONS = {"service.status", "request.status"}
+UNSCOPED_READ_OPERATIONS = {"service.status", "request.status"}
+READ_OPERATIONS = UNSCOPED_READ_OPERATIONS | {"service.plan"}
 GRANT_FIELDS = {"fingerprint", "repository", "environment", "generation", "revision",
                 "expires_at", "permissions"}
 REGISTRATION_OPERATIONS = {
@@ -41,7 +42,7 @@ REGISTRATION_OPERATIONS = {
     "agent.drain": "drain_id", "agent.unregister": "unregister_id", "agent.restore": "restore_id",
 }
 OPERATIONS = {"service.status", "service.start", "service.stop", "service.restart",
-              "service.install", "service.uninstall", "request.status", "resource.cleanup"} | REGISTRATION_OPERATIONS.keys()
+              "service.install", "service.uninstall", "service.plan", "request.status", "resource.cleanup"} | REGISTRATION_OPERATIONS.keys()
 RESOURCE_IDS = {"web", "db", "updater", "feedback", "coordinator-runtime", "registration"}
 
 
@@ -135,7 +136,7 @@ def _bound_request(token, payload, *, load_grants=_read_grants, now=None):
     if ("target" in payload and (type(target) is not dict or type(target.get("generation")) is not int
                                  or target != expected)):
         raise ServiceError(403, "hostops_target_mismatch")
-    if target is None and operation not in READ_OPERATIONS:
+    if target is None and operation not in UNSCOPED_READ_OPERATIONS:
         raise ServiceError(400, "hostops_target_required")
     request = {**{field: payload[field] for field in REQUEST_FIELDS},
                "schema": 2, "app_id": hashlib.sha256(grant["repository"].encode("ascii")).hexdigest(),
@@ -223,7 +224,9 @@ def match_registered_application(db, repository, request):
         (repository, request["environment"]),
     ).fetchone()
     if latest is None:
-        return False
+        return request["operation"] == "service.plan" and request["generation"] == 1
+    if request["operation"] == "service.plan" and latest["state"] == "removed":
+        return latest["registration_generation"] + 1 == request["generation"]
     conditions = {
         "resource.cleanup": {"removed"}, "service.uninstall": {"drained", "removed"},
         "service.stop": {"active", "drained"}, "request.status": {"active", "drained", "removed"},

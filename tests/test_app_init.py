@@ -2359,3 +2359,26 @@ def test_hostops_write_receipt_cannot_turn_a_lost_or_mismatched_response_into_su
         ) == {"accepted": False, "code": "HOSTOPS_UNKNOWN_OUTCOME"}
     assert observed == [{"operation": "service.install", "resource_id": "web", "target": target,
                          "request_id": operation_id, "correlation_id": correlation_id}] * 2
+
+
+def test_hostops_environment_plan_checks_every_service_and_keeps_conflicts(tmp_path, monkeypatch):
+    from deploy.agent_service import client
+
+    delegation = tmp_path / "delegation"
+    delegation.write_text("d" * 43)
+    delegation.chmod(0o600)
+    calls = []
+
+    def request(socket, route, *, token, data):
+        calls.append(data["resource_id"])
+        assert data["operation"] == "service.plan"
+        assert data["target"] == {"repository": "owner/sample", "environment": "preview", "generation": 2}
+        accepted = data["resource_id"] != "db"
+        return {"schema": 2, "accepted": accepted, "code": "OK" if accepted else "RESOURCE_MISMATCH",
+                "request_id": data["request_id"], "correlation_id": data["correlation_id"]}
+
+    monkeypatch.setattr(client, "request", request)
+    plan = app_init.hostops_service_plan("owner/sample", "preview", 2, delegation)
+    assert calls == ["db", "web", "updater", "feedback"]
+    assert not plan["accepted"]
+    assert plan["services"]["db"]["code"] == "RESOURCE_MISMATCH"
