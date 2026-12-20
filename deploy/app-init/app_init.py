@@ -2934,12 +2934,48 @@ def integration_preflight(*, gitea):
     return report, ok
 
 
+def hostops_service_status(resource, delegation_file):
+    """Read an existing app service through a separately scoped delegation."""
+    import uuid
+    from deploy.agent_service.client import RequestError, ServiceUnavailable, request
+
+    try:
+        fd = os.open(delegation_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 64):
+                return {"accepted": False, "code": "HOSTOPS_DELEGATION_UNSAFE"}
+            token = stream.read(65).decode("ascii").strip()
+    except (OSError, UnicodeError):
+        return {"accepted": False, "code": "HOSTOPS_DELEGATION_UNAVAILABLE"}
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+        return {"accepted": False, "code": "HOSTOPS_DELEGATION_UNAVAILABLE"}
+    body = {"operation": "service.status", "resource_id": resource,
+            "request_id": str(uuid.uuid4()), "correlation_id": str(uuid.uuid4())}
+    try:
+        response = request(_agent_service_socket_path(), "/v1/hostops/application-lifecycle",
+                           token=token, data=body)
+    except RequestError as error:
+        code = {403: "HOSTOPS_AUTH_DENIED", 404: "HOSTOPS_PROTOCOL_UNSUPPORTED",
+                409: "HOSTOPS_GENERATION_UNVERIFIED"}.get(error.status, "HOSTOPS_UNAVAILABLE")
+        return {"accepted": False, "code": code}
+    except ServiceUnavailable:
+        return {"accepted": False, "code": "HOSTOPS_UNAVAILABLE"}
+    if response.get("schema") != 2:
+        return {"accepted": False, "code": "HOSTOPS_PROTOCOL_UNSUPPORTED"}
+    return response
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed-only", action="store_true", help="仅在 GitHub 初始化仓库")
     parser.add_argument("--install-deps", action="store_true", help="用 Homebrew 安装缺失的部署依赖")
     parser.add_argument("--github-https", action="store_true", help="通过 GitHub 浏览器登录初始化仓库")
     parser.add_argument("--gitea", action="store_true", help="使用本机 Gitea 初始化新应用")
+    parser.add_argument("--hostops-service-status", choices=["web", "db", "updater", "feedback"],
+                        help="用独立委托只读查询已登记的应用服务")
+    parser.add_argument("--hostops-delegation-file", type=Path, help="专属委托的私有文件")
     parser.add_argument("--host-preflight", action="store_true", help="只读检查当前宿主的平台、依赖及可用磁盘")
     parser.add_argument("--control-adapter", choices=["status", "plan", "record"], help="只运行隔离生命周期适配器")
     parser.add_argument("--plan", action="store_true", help="只读生成初始化计划与冲突检测，不写入")
@@ -2955,6 +2991,16 @@ def main():
     parser.add_argument("--confirm-purge", help="彻底卸载时输入 DELETE owner/repo")
     parser.add_argument("--confirm-plan", help="执行卸载时确认 dry-run 输出的计划 SHA256")
     args = parser.parse_args()
+    if args.hostops_service_status or args.hostops_delegation_file:
+        if not (args.hostops_service_status and args.hostops_delegation_file):
+            parser.error("--hostops-service-status and --hostops-delegation-file must be paired")
+        if any(value for key, value in vars(args).items()
+               if key not in {"hostops_service_status", "hostops_delegation_file"}):
+            parser.error("--hostops-service-status must run alone")
+        result = hostops_service_status(args.hostops_service_status, args.hostops_delegation_file)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("accepted") is True else 1
+
     if args.gitea:
         os.environ.setdefault("APP_FORGE_PROVIDER", "gitea")
         os.environ.setdefault("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")

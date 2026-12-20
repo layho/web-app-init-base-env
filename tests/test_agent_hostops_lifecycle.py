@@ -70,3 +70,35 @@ def test_bridge_business_check_requires_latest_generation_and_disambiguates_forg
         db, "owner/sample", {**request, "operation": "resource.cleanup"})
     row("b", 3, "github", "https://github", "active")
     assert not hostops_lifecycle.match_registered_application(db, "owner/sample", {**request, "generation": 3})
+
+
+def test_route_checks_business_and_dispatches_outside_the_agent_transaction(monkeypatch):
+    from contextlib import contextmanager
+    from deploy.agent_service import server
+
+    events = []
+    class Store:
+        @contextmanager
+        def transaction(self):
+            events.append("db_open")
+            yield "database"
+            events.append("db_closed")
+
+    def check(db, repo, scope):
+        events.append((db, repo, scope["generation"]))
+        return True
+
+    def forward(token, body, *, check_business):
+        assert token == "separate-delegation"
+        assert body == {"operation": "service.status"}
+        assert check_business("owner/sample", {"generation": 3})
+        assert events[-1] == "db_closed"
+        events.append("local_ipc")
+        return {"accepted": True}
+
+    monkeypatch.setattr(hostops_lifecycle, "match_registered_application", check)
+    monkeypatch.setattr(hostops_lifecycle, "forward", forward)
+    result = server.dispatch(Store(), "POST", hostops_lifecycle.ROUTE,
+                             "separate-delegation", {"operation": "service.status"})
+    assert result == {"accepted": True}
+    assert events == ["db_open", ("database", "owner/sample", 3), "db_closed", "local_ipc"]

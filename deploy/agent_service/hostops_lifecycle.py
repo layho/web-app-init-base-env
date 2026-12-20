@@ -14,6 +14,7 @@ import re
 import socket
 import stat
 import struct
+from threading import BoundedSemaphore
 import time
 
 from .store import ServiceError
@@ -21,6 +22,9 @@ from .store import ServiceError
 
 POLICY = Path("/private/var/db/base-agent/config/hostops-lifecycle.json")
 ENDPOINT = Path("/private/var/db/base-maintenance-ipc/lifecycle.sock")
+ROUTE = "/v1/hostops/application-lifecycle"
+MAX_BODY = 3072
+_SLOT = BoundedSemaphore(1)
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
@@ -169,7 +173,12 @@ def forward(token, body, *, check_business, load_grants=_read_grants, transport=
     request, repository = _bound_request(token, body, load_grants=load_grants)
     if check_business(repository, request) is not True:
         raise ServiceError(409, "hostops_business_generation_unverified")
-    return transport(request)
+    if not _SLOT.acquire(blocking=False):
+        raise ServiceError(503, "hostops_busy")
+    try:
+        return transport(request)
+    finally:
+        _SLOT.release()
 
 
 def match_registered_application(db, repository, request):

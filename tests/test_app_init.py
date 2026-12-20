@@ -2278,3 +2278,25 @@ def test_preview_reinstall_journals_application_port_owner(tmp_path, monkeypatch
     assert port_reservation.reservation(host, preview["port"]) == entry
     assert app_init._release_app_port(row) == "removed"
     assert port_reservation.reservation(host, preview["port"]) is None
+
+
+def test_hostops_status_only_passes_fixed_operation_and_separate_delegation(tmp_path, monkeypatch):
+    from deploy.agent_service import client
+
+    path = tmp_path / "delegation"
+    path.write_text("d" * 43)
+    path.chmod(0o600)
+    calls = []
+    def request(socket, route, *, token, data):
+        calls.append((route, token, data))
+        return {"schema": 2, "accepted": True, "observation": {"state": "loaded"}}
+    monkeypatch.setattr(client, "request", request)
+    assert app_init.hostops_service_status("web", path)["accepted"] is True
+    [call] = calls
+    assert call[0] == "/v1/hostops/application-lifecycle"
+    assert call[1] == "d" * 43
+    assert set(call[2]) == {"operation", "resource_id", "request_id", "correlation_id"}
+    assert call[2]["operation"] == "service.status"
+    path.chmod(0o644)
+    assert app_init.hostops_service_status("web", path)["code"] == "HOSTOPS_DELEGATION_UNSAFE"
+    assert len(calls) == 1
