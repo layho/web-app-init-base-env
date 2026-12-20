@@ -795,6 +795,40 @@ def _overlay_tree(tmp_path):
     return checkout, site, sources
 
 
+def test_page_overlay_accepts_an_in_checkout_venv_symlink(tmp_path):
+    checkout = tmp_path / "app"
+    target = checkout / ".venvs" / "py"
+    site = target / "lib" / "python3.14" / "site-packages"
+    site.mkdir(parents=True)
+    os.symlink(".venvs/py", checkout / ".venv")
+    sources = {rel: (b"# " + rel.encode() + b"\n") for rel in app_coordinator.PAGE_MODULES}
+    status = app_coordinator.write_page_overlay(
+        checkout, sources,
+        overlay_dir=checkout / ".venv" / "foundation-page-overlay",
+        sitecustomize=checkout / ".venv" / "lib" / "python3.14" / "site-packages" / "sitecustomize.py")
+    assert status == "updated"
+    assert (target / "foundation-page-overlay" / "app" / "pr_tracking.py").read_bytes() == sources["app/pr_tracking.py"]
+    assert "# foundation-page-overlay" in (site / "sitecustomize.py").read_text(encoding="utf-8")
+    assert not (checkout / "app").exists()
+
+
+def test_page_overlay_rejects_a_venv_outside_the_checkout(tmp_path):
+    checkout = tmp_path / "app"
+    checkout.mkdir()
+    outside = tmp_path / "outside"
+    site = outside / "lib" / "python3.14" / "site-packages"
+    site.mkdir(parents=True)
+    os.symlink(outside, checkout / ".venv")
+    sources = {rel: b"# x\n" for rel in app_coordinator.PAGE_MODULES}
+    with pytest.raises(ValueError, match="page overlay"):
+        app_coordinator.write_page_overlay(
+            checkout, sources,
+            overlay_dir=checkout / ".venv" / "foundation-page-overlay",
+            sitecustomize=site / "sitecustomize.py")
+    assert not (outside / "foundation-page-overlay").exists()
+    assert not (site / "sitecustomize.py").exists()
+
+
 def test_page_overlay_leaves_a_foreign_sitecustomize(tmp_path):
     checkout, site, sources = _overlay_tree(tmp_path)
     foreign = site / "sitecustomize.py"
