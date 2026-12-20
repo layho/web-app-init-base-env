@@ -470,10 +470,12 @@ def _valid_lifecycle_identity(identity, repository, provider, environment):
     return identity.get("app_id") == expected
 
 
-def lifecycle_registration(root, service, identity):
+def lifecycle_registration(root, service, identity, *, request_id=None):
     """Persist a stable public-service registration request before its side effect."""
     if service not in {"scheduler/main", "agent/preview"}:
         raise ResourceError("invalid application lifecycle service")
+    if request_id is not None and not _is_uuid(request_id):
+        raise ResourceError("invalid approved lifecycle registration request id")
     if (not isinstance(identity, dict) or not isinstance(identity.get("repository"), str)
             or not REPOSITORY.fullmatch(identity["repository"])
             or not _valid_lifecycle_identity(identity, identity["repository"], identity.get("provider"),
@@ -490,9 +492,13 @@ def lifecycle_registration(root, service, identity):
         if current.get("state") == "removed":
             # A terminal registration is never revived. A reinstall starts a fresh
             # request and the remote service must allocate a strictly newer generation.
+            if request_id is not None and request_id == current["registration_request_id"]:
+                raise ResourceError("removed registration request id cannot be reused")
             current = None
+        elif request_id is not None and request_id != current["registration_request_id"]:
+            raise ResourceError("approved registration request differs from the pending lifecycle request")
     if current is None:
-        current = {"identity": identity, "registration_request_id": str(uuid.uuid4()),
+        current = {"identity": identity, "registration_request_id": request_id or str(uuid.uuid4()),
                    "registration_generation": None, "state": "planned", "operation_ids": {},
                    "operation_sets": [], "active_operation_set": None}
         lifecycle[service] = current

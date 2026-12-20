@@ -75,9 +75,9 @@ RESERVED_SHA256 = {
     # #513: observe uninstall actions and validate the fetched app base on upgrade retries.
     # 2026-12-21: generated apps copy application_root.py with the page modules.
     # #515: prepared service deployment uses the scoped HostOps bridge.
-    "deploy/app-init/app_init.py": "e4110c70441be58db3304c5fb2ff56617055090902c4b68b2c52446a8365dbc7",
+    "deploy/app-init/app_init.py": "c02be1235640074cd78874eda7d0d50320b4fce4fa7c81c7d09aeff0b94ad023",
     # 2026-12-13: persist generation-scoped lifecycle operation sets and restore history.
-    "deploy/app-init/application_resources.py": "616d24fb759c2c579af554bb0352394cba46170a47f16e4a1be9cf49b5c06b28",
+    "deploy/app-init/application_resources.py": "14d5592d108b6227de3a7c52f9eaf48abde3d2431d5538f13643012cb5d4ba7e",
     # 2026-12-14: adopt manage.sh when the app only kept its own label, port, and origin.
     "deploy/app-init/upgrade_plan.py": "c162ffa9e286d45f4c710741642af0afe1300a0ea0d08f759d032404d1a15b65",
     # #513 generation-bound scheduler lifecycle and auto-merge revocation.

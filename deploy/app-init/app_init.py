@@ -1644,7 +1644,7 @@ def _ensure_env_values(path, values):
         path.chmod(0o600)
 
 
-def enroll_agent_service(root, meta):
+def enroll_agent_service(root, meta, *, hostops=None):
     """Register one Preview generation in the shared Agent Service lifecycle API."""
     sys.path.insert(0, str(SOURCE))
     try:
@@ -1667,24 +1667,37 @@ def enroll_agent_service(root, meta):
         import application_resources
         identity = _lifecycle_identity(repository, environment)
         manifest_root = _resource_manifest_root(root, meta)
-        journal = application_resources.lifecycle_registration(manifest_root, "agent/preview", identity)
+        ids = hostops["registration_ids"] if hostops is not None else {}
+        if hostops is not None:
+            stage = "HostOps agent.register preflight"
+            _hostops_agent_operation(identity, hostops["generation"], hostops["delegation_file"],
+                                     "register", ids["register"], plan=True)
+        journal = application_resources.lifecycle_registration(
+            manifest_root, "agent/preview", identity, request_id=ids.get("register"))
         # Persist the in-flight state before the remote registration call. If
         # the service commits and the reply is lost, uninstall must recover by
         # the same request UUID instead of treating this as an untouched plan.
         journal = application_resources.record_lifecycle(
             manifest_root, "agent/preview", state="registering")
-        controller_path = Path("/private/var/db/base-agent/config/controller-token")
-        read = run_sudo(["cat", str(controller_path)], capture=True, noninteractive=True)
-        if read.returncode != 0 or not read.stdout.strip():
-            print("公共 Agent Service 登记未完成（controller credential unavailable）；保留检查点。", flush=True)
-            return "not_configured"
-        controller = read.stdout.strip()
-        stage = "/v1/application/lifecycle/register"
-        registration = request(socket_path, stage, token=controller,
-                               data={"identity": identity, "project": project,
-                                     "registration_request_id": journal["registration_request_id"]})
+        request_id = journal["registration_request_id"]
+        if hostops is not None:
+            stage = "HostOps agent.register"
+            registration = _hostops_agent_operation(
+                identity, hostops["generation"], hostops["delegation_file"], "register", request_id)
+        else:
+            controller_path = Path("/private/var/db/base-agent/config/controller-token")
+            read = run_sudo(["cat", str(controller_path)], capture=True, noninteractive=True)
+            if read.returncode != 0 or not read.stdout.strip():
+                print("公共 Agent Service 登记未完成（controller credential unavailable）；保留检查点。", flush=True)
+                return "not_configured"
+            controller = read.stdout.strip()
+            stage = "/v1/application/lifecycle/register"
+            registration = request(socket_path, stage, token=controller,
+                                   data={"identity": identity, "project": project,
+                                         "registration_request_id": request_id})
         generation = _validate_lifecycle_response(registration, identity,
-                                                  registration_request_id=journal["registration_request_id"],
+                                                  registration_request_id=request_id,
+                                                  generation=hostops["generation"] if hostops else None,
                                                   expected_states={"active"})
         application_resources.record_lifecycle(manifest_root, "agent/preview", state="active",
                                                 registration_generation=generation)
@@ -1711,10 +1724,12 @@ def enroll_agent_service(root, meta):
                 except FileNotFoundError:
                     pass
             journal = application_resources.record_lifecycle(
-                manifest_root, "agent/preview", operation="credential")
+                manifest_root, "agent/preview", operation="credential", operation_id=ids.get("credential"))
             credential_request_id = journal["operation_ids"]["credential"]
         else:
             credential_request_id = operation_ids["credential"]
+            need(hostops is None or credential_request_id == ids["credential"],
+                 "HostOps Agent 凭据操作标识与已有检查点不一致")
             try:
                 info = token_file.lstat()
             except OSError:
@@ -1722,7 +1737,7 @@ def enroll_agent_service(root, meta):
             if not stat.S_ISREG(info.st_mode) or token_file.is_symlink() or info.st_mode & 0o077:
                 raise RuntimeError("Agent credential type or permissions are unsafe")
             if info.st_uid != os.getuid():
-                if info.st_uid != 0:
+                if hostops is not None or info.st_uid != 0:
                     raise RuntimeError("Agent credential belongs to an unexpected account")
                 moved = run_sudo(["chown", f"{os.getuid()}:{os.getgid()}", str(token_file)],
                                  noninteractive=True)
@@ -1736,11 +1751,17 @@ def enroll_agent_service(root, meta):
             token = token_file.read_text(encoding="ascii").strip()
             if not re.fullmatch(r"[A-Za-z0-9_-]{20,300}", token):
                 raise RuntimeError("Agent credential format is invalid")
-        stage = "/v1/application/lifecycle/credential"
-        credential = request(socket_path, stage, token=controller,
-                             data={"identity": identity, "registration_generation": generation,
-                                   "project": project, "credential_request_id": credential_request_id,
-                                   "token": token})
+        if hostops is not None:
+            stage = "HostOps agent.credential"
+            credential = _hostops_agent_operation(
+                identity, generation, hostops["delegation_file"], "credential", credential_request_id,
+                application_token=token)
+        else:
+            stage = "/v1/application/lifecycle/credential"
+            credential = request(socket_path, stage, token=controller,
+                                 data={"identity": identity, "registration_generation": generation,
+                                       "project": project, "credential_request_id": credential_request_id,
+                                       "token": token})
         _validate_lifecycle_response(credential, identity, generation=generation,
                                      expected_states=None, request_id_field="credential_request_id",
                                      request_id=credential_request_id)
@@ -1754,14 +1775,23 @@ def enroll_agent_service(root, meta):
             "BASE_AGENT_APP_TOKEN_FILE": str(token_file),
         })
         if meta.get("label"):
-            run_sudo(["launchctl", "kickstart", "-k", f"system/{meta['label']}.web"])
+            if hostops is None:
+                run_sudo(["launchctl", "kickstart", "-k", f"system/{meta['label']}.web"])
+            else:
+                stage = "HostOps service.restart"
+                target = _hostops_service_target(repository, environment, generation)
+                restart_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"https://app-init/hostops/{repository}/{request_id}/web-enroll"))
+                receipt = _hostops_job_receipt("service.restart", "web", hostops["delegation_file"], restart_id, target)
+                observation = receipt.get("observation", {})
+                need(receipt.get("accepted") is True and observation.get("label") == f"{meta['label']}.web"
+                     and observation.get("state") == "loaded", "HostOps 未确认 Preview Web 已重新加载应用凭据")
         record_app_resource(root, meta, "agent_application", {
             "project": project, "environment": environment, "repository": repository})
         record_app_resource(root, meta, "credential", {
             "path": str(token_file.resolve()), "purpose": "agent-service"})
         print(f"已登记公共 Agent Service：{project}/{environment}（可在基座页面授权实例）。", flush=True)
         return "registered"
-    except (OSError, RuntimeError, UnicodeError, RequestError, ValueError, TypeError) as error:
+    except (OSError, RuntimeError, UnicodeError, RequestError, ValueError, TypeError, KeyError) as error:
         reason = type(error).__name__
         if isinstance(error, RequestError):
             code = str(error) if str(error) in {"identity_mismatch", "forge_configuration_invalid",
@@ -1792,10 +1822,14 @@ def _validate_lifecycle_response(response, identity, *, generation=None,
     return response["registration_generation"]
 
 
-def register_app_source(repository, project, token, *, root=None, meta=None):
+def register_app_source(repository, project, token, *, root=None, meta=None, hostops=None):
     """Register the app's Gitea request label and Agent Service task source."""
     if _forge_provider() != "gitea":
         return False
+    if hostops is not None:
+        identity = _lifecycle_identity(repository, "preview")
+        _hostops_agent_operation(identity, hostops["generation"], hostops["delegation_file"],
+                                 "source", hostops["registration_ids"]["source"], plan=True)
     label_created = False
     try:
         forge_api("POST", "/repos/" + repository + "/labels", token, {
@@ -1817,10 +1851,11 @@ def register_app_source(repository, project, token, *, root=None, meta=None):
         if root is not None and meta is not None:
             record_app_resource(root, meta, "forge_label", {
                 "repository": repository, "name": "preview-demand"}, "preserved", "external")
-    controller_path = Path("/private/var/db/base-agent/config/controller-token")
-    read = run_sudo(["cat", str(controller_path)], capture=True, noninteractive=True)
-    if read.returncode != 0 or not read.stdout.strip():
-        return False
+    if hostops is None:
+        controller_path = Path("/private/var/db/base-agent/config/controller-token")
+        read = run_sudo(["cat", str(controller_path)], capture=True, noninteractive=True)
+        if read.returncode != 0 or not read.stdout.strip():
+            return False
     try:
         from deploy.agent_service.client import request
         import application_resources
@@ -1831,14 +1866,20 @@ def register_app_source(repository, project, token, *, root=None, meta=None):
         generation = lifecycle.get("registration_generation")
         if type(generation) is not int or lifecycle.get("identity") != identity:
             raise RuntimeError("Agent lifecycle registration missing or identity mismatch")
+        operation_id = hostops["registration_ids"]["source"] if hostops is not None else None
         source_journal = application_resources.record_lifecycle(
-            manifest_root, "agent/preview", operation="source")
-        source_response = request(_agent_service_socket_path(),
-                "/v1/application/lifecycle/source", token=read.stdout.strip(), data={
-                    "identity": identity, "registration_generation": generation,
-                    "operation_id": source_journal["operation_ids"]["source"],
-                    "source": "preview-demand", "kind": "gitea",
-                    "location": repository, "scope": "preview-demand"})
+            manifest_root, "agent/preview", operation="source", operation_id=operation_id)
+        operation_id = source_journal["operation_ids"]["source"]
+        if hostops is not None:
+            need(generation == hostops["generation"], "HostOps Agent 来源登记代次与应用清单不一致")
+            source_response = _hostops_agent_operation(
+                identity, generation, hostops["delegation_file"], "source", operation_id)
+        else:
+            source_response = request(_agent_service_socket_path(),
+                    "/v1/application/lifecycle/source", token=read.stdout.strip(), data={
+                        "identity": identity, "registration_generation": generation, "operation_id": operation_id,
+                        "source": "preview-demand", "kind": "gitea",
+                        "location": repository, "scope": "preview-demand"})
         _validate_lifecycle_response(source_response, identity, generation=generation,
                                      expected_states=None, request_id_field="operation_id",
                                      request_id=source_journal["operation_ids"]["source"])
@@ -1851,13 +1892,19 @@ def register_app_source(repository, project, token, *, root=None, meta=None):
     return {"source_registered": True, "label_created": label_created}
 
 
-def install_app_automation(root, meta, token):
+def install_app_automation(root, meta, token, *, hostops=None):
     """Install poller, project bridge and exact-candidate coordinator services."""
-    if _forge_provider() != "gitea" or not AUTOMATION_INSTALLER.is_file():
+    if _forge_provider() != "gitea":
         return False
     project = _agent_project(meta["repository"])
     app_token = root / ".git" / "agent-service-token"
     if not app_token.is_file():
+        return False
+    if hostops is not None:
+        _install_hostops_automation_jobs(root, meta, project, hostops)
+        print("已通过 HostOps 注册应用自动化运行时。", flush=True)
+        return True
+    if not AUTOMATION_INSTALLER.is_file():
         return False
     import tempfile
     with tempfile.NamedTemporaryFile("w", prefix="app-init-gitea-", delete=False) as handle:
@@ -1879,11 +1926,12 @@ def install_app_automation(root, meta, token):
     return True
 
 
-def connect_application_automation(root, preview_root, meta, preview_meta, token, *, gitea):
+def connect_application_automation(root, preview_root, meta, preview_meta, token, *, gitea, hostops=None):
     scheduler = enroll_foundation_scheduler(root, meta)
     record_init_progress(root, "foundation_upgrade_registration",
                          "complete" if scheduler else "pending")
-    agent_state = enroll_agent_service(preview_root, preview_meta)
+    hostops_options = {} if hostops is None else {"hostops": hostops}
+    agent_state = enroll_agent_service(preview_root, preview_meta, **hostops_options)
     record_init_progress(root, "agent_registration",
                          "complete" if agent_state == "registered" else "pending", agent_state)
     if gitea:
@@ -1891,7 +1939,7 @@ def connect_application_automation(root, preview_root, meta, preview_meta, token
         need(agent_state == "registered", "公共 Agent Service 未完成应用授权登记；应用仍可手动运行")
         record_init_progress(root, "gitea_task_source", "running")
         registration = register_app_source(meta["repository"], _agent_project(meta["repository"]), token,
-                                           root=preview_root, meta=preview_meta)
+                                           root=preview_root, meta=preview_meta, **hostops_options)
         need(registration and registration.get("source_registered"),
              "公共 Agent Service 任务来源登记未完成")
         record_app_resource(preview_root, preview_meta, "agent_source", {
@@ -1900,13 +1948,14 @@ def connect_application_automation(root, preview_root, meta, preview_meta, token
         if registration.get("label_created"):
             record_app_resource(preview_root, preview_meta, "forge_label", {
                 "repository": meta["repository"], "name": "preview-demand"})
-        need(install_app_automation(preview_root, preview_meta, token),
+        need(install_app_automation(preview_root, preview_meta, token, **hostops_options),
              "应用 Agent 自动化运行时未安装；保留当前环境与检查点后重试")
-        for service_label in (f"com.layho.base-agent.preview-poll.{_agent_project(meta['repository'])}",
-                              f"com.layho.base-agent.project.{_agent_project(meta['repository'])}",
-                              f"com.layho.base-agent.app-coordinator.{_agent_project(meta['repository'])}"):
-            record_app_resource(preview_root, preview_meta, "launchd", {
-                "label": service_label, "environment": "preview", "service_owner": "agent"})
+        if hostops is None:
+            for service_label in (f"com.layho.base-agent.preview-poll.{_agent_project(meta['repository'])}",
+                                  f"com.layho.base-agent.project.{_agent_project(meta['repository'])}",
+                                  f"com.layho.base-agent.app-coordinator.{_agent_project(meta['repository'])}"):
+                record_app_resource(preview_root, preview_meta, "launchd", {
+                    "label": service_label, "environment": "preview", "service_owner": "agent"})
         record_init_progress(root, "gitea_task_source", "complete")
     sys.path.insert(0, str(APP_INIT_DIR))
     try:
@@ -2749,11 +2798,13 @@ def _agent_lifecycle_request(manifest, action, controller, *, delegation_file=No
     return response
 
 
-def _hostops_agent_operation(identity, generation, delegation_file, action, operation_id, *, plan=False):
+def _hostops_agent_operation(identity, generation, delegation_file, action, operation_id, *,
+                             plan=False, application_token=None):
     target = {field: identity[field] for field in ("repository", "environment", "provider", "forge_instance")}
     target["generation"] = generation
     receipt = hostops_application_request(f"agent.{action}", "registration", delegation_file,
-                                         operation_id, operation_id, target=target, plan=plan)
+                                         operation_id, operation_id, target=target, plan=plan,
+                                         application_token=application_token)
     code = _hostops_receipt_code(receipt)
     need(receipt.get("accepted") is True, f"HostOps Agent 生命周期操作 {action} 未确认（{code}）")
     return receipt.get("registration")
@@ -3180,6 +3231,31 @@ def _install_hostops_service(meta, environment, scope, role):
          f"HostOps {environment}/{role} 服务安装未确认（{code}，操作 {operation_id}）")
 
 
+def _install_hostops_automation_jobs(root, meta, project, scope):
+    from maintenance import LIFECYCLE_AUTOMATION
+
+    repository = meta["repository"]
+    target = _hostops_service_target(repository, "preview", scope["generation"])
+    delegation = scope["delegation_file"]
+    for role, prefix in LIFECYCLE_AUTOMATION.items():
+        plan_id = str(uuid.uuid4())
+        plan = hostops_application_request("service.plan", role, delegation, plan_id, plan_id, target=target)
+        observation = plan.get("observation", {})
+        need(plan.get("accepted") is True and observation.get("label") == prefix + project
+             and observation.get("action") == "install",
+             f"HostOps 自动化服务 {role} 预检失败（{_hostops_receipt_code(plan)}）")
+    for role, prefix in LIFECYCLE_AUTOMATION.items():
+        key = f"https://app-init/hostops/{repository}/preview/{scope['generation']}/install/{role}"
+        operation_id = str(uuid.uuid5(uuid.NAMESPACE_URL, key))
+        receipt = _hostops_job_receipt("service.install", role, delegation, operation_id, target)
+        observation = receipt.get("observation", {})
+        need(receipt.get("accepted") is True and observation.get("label") == prefix + project
+             and observation.get("state") == "loaded",
+             f"HostOps 自动化服务 {role} 安装未确认（{_hostops_receipt_code(receipt)}，操作 {operation_id}）")
+        record_app_resource(root, meta, "launchd", {"label": prefix + project,
+                                                    "environment": "preview", "service_owner": "agent"})
+
+
 def _hostops_job_receipt(operation, role, delegation, operation_id, target):
     receipt = hostops_application_request(operation, role, delegation, operation_id, operation_id, target=target)
     if receipt.get("code") in {"UNKNOWN_OUTCOME", "HOSTOPS_UNKNOWN_OUTCOME"}:
@@ -3214,11 +3290,16 @@ def _read_hostops_deployment_profile(path, repository):
     scopes = {}
     for environment, scope in data["environments"].items():
         required = {"generation", "delegation_file"}
-        allowed = required | {"removal_ids", "purge_ids"} if environment == "preview" else required
+        allowed = required | {"registration_ids", "removal_ids", "purge_ids"} if environment == "preview" else required
         need(type(scope) is dict and required <= set(scope) <= allowed
              and type(scope["delegation_file"]) is str and Path(scope["delegation_file"]).is_absolute(),
              f"HostOps {environment} 委托配置无效")
         _hostops_service_target(repository, environment, scope["generation"])
+        if "registration_ids" in scope:
+            ids = scope["registration_ids"]
+            need(type(ids) is dict and set(ids) == {"register", "credential", "source"}
+                 and all(isinstance(value, str) and str(uuid.UUID(value)) == value for value in ids.values())
+                 and len(set(ids.values())) == len(ids), "HostOps Preview 注册操作标识无效")
         if "removal_ids" in scope:
             ids = scope["removal_ids"]
             need(type(ids) is dict and set(ids) == {"quiesce", "drain", "unregister"}
@@ -3275,10 +3356,15 @@ def hostops_deploy_prepared(repository, profile):
         token = configured_gitea_token() if manifest["provider"] == "gitea" else os.getenv("APP_INIT_TOKEN", "")
         need(re.fullmatch(r"[A-Za-z0-9_-]{20,300}", token), "缺少已配置的应用代码平台凭据")
         username, password = existing_admin_credentials()
-        preview_root, _ = deploy_application_environments(
+        preview_root, preview_config = deploy_application_environments(
             root, meta, password, username, token, config, remote,
             github_login=manifest["provider"] == "github" and remote.startswith("https://"), hostops=scopes)
-        return {"repository": repository, "state": "deployed",
+        state = "deployed"
+        if "registration_ids" in scopes["preview"]:
+            connect_application_automation(root, preview_root, meta, preview_config, token,
+                                           gitea=manifest["provider"] == "gitea", hostops=scopes["preview"])
+            state = "ready"
+        return {"repository": repository, "state": state,
                 "main_sha": git(root, "rev-parse", "HEAD"),
                 "preview_sha": git(preview_root, "rev-parse", "HEAD")}
 

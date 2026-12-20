@@ -1723,7 +1723,8 @@ def test_scheduler_registration_rejects_wrong_identity_generation_or_missing_aut
     assert len(calls) == 1
 
 
-def test_agent_lifecycle_enrollment_persists_retry_ids_and_checks_identity(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_agent_lifecycle_enrollment_persists_retry_ids_and_checks_identity(tmp_path, monkeypatch, scoped):
     import application_resources
     from deploy.agent_service import client
 
@@ -1744,8 +1745,17 @@ def test_agent_lifecycle_enrollment_persists_retry_ids_and_checks_identity(tmp_p
     service_socket = tmp_path / "agent-service.sock"
     service_socket.touch()
     monkeypatch.setattr(app_init, "_agent_service_socket_path", lambda: service_socket)
-    monkeypatch.setattr(app_init, "run_sudo", lambda args, **kwargs: subprocess.CompletedProcess(
-        args, 0, stdout="controller-token\n" if args[-1].endswith("controller-token") else "", stderr=""))
+    hostops = {}
+    if scoped:
+        delegation = tmp_path / "preview-delegation"
+        delegation.write_text("d" * 43)
+        delegation.chmod(0o600)
+        registered_ids = {key: str(app_init.uuid.uuid4()) for key in ("register", "credential", "source")}
+        hostops = {"hostops": {"generation": 4, "registration_ids": registered_ids, "delegation_file": delegation}}
+        monkeypatch.setattr(app_init, "run_sudo", lambda *args, **kwargs: pytest.fail("unexpected sudo"))
+    else:
+        monkeypatch.setattr(app_init, "run_sudo", lambda args, **kwargs: subprocess.CompletedProcess(
+            args, 0, stdout="controller-token\n" if args[-1].endswith("controller-token") else "", stderr=""))
     calls = []
 
     def fake_request(_socket, endpoint, *, token, data=None, **kwargs):
@@ -1754,6 +1764,23 @@ def test_agent_lifecycle_enrollment_persists_retry_ids_and_checks_identity(tmp_p
             "example/demo", "preview", provider="gitea", forge_instance="http://127.0.0.1:3000/api/v1")
         envelope = {"schema": 1, "identity": identity, "registration_generation": 4,
                     "registration_request_id": data.get("registration_request_id", "request"), "state": "active"}
+        if endpoint == "/v1/hostops/application-lifecycle":
+            assert scoped and token == "d" * 43
+            operation = data["operation"]
+            response = {"schema": 2, "accepted": True, "request_id": data["request_id"],
+                        "correlation_id": data["correlation_id"]}
+            assert data["target"]["generation"] == 4
+            if operation == "agent.register":
+                assert data["request_id"] == registered_ids["register"]
+                response["registration"] = {**envelope, "registration_request_id": data["request_id"]}
+            elif operation == "agent.credential":
+                assert data["request_id"] == registered_ids["credential"]
+                assert len(data["application_token"]) == 43
+                response["registration"] = {**envelope, "credential_request_id": data["request_id"]}
+            else:
+                assert operation == "service.restart" and data["resource_id"] == "web"
+                response["observation"] = {"label": preview_meta["label"] + ".web", "state": "loaded"}
+            return response
         if endpoint.endswith("/register"):
             return envelope
         if endpoint.endswith("/credential"):
@@ -1766,18 +1793,19 @@ def test_agent_lifecycle_enrollment_persists_retry_ids_and_checks_identity(tmp_p
         raise AssertionError(endpoint)
 
     monkeypatch.setattr(client, "request", fake_request)
-    result = app_init.enroll_agent_service(preview, preview_meta)
-    assert result == "registered"
-    first_registration = next(data["registration_request_id"] for route, _token, data in calls
-                             if route.endswith("/register"))
-    first_credential = next(data["credential_request_id"] for route, _token, data in calls
-                            if route.endswith("/credential"))
-    assert app_init.enroll_agent_service(preview, preview_meta) == "registered"
-    second_registration = next(data["registration_request_id"] for route, _token, data in calls
-                               if route.endswith("/register") and data["registration_request_id"] != "request")
-    assert first_registration == second_registration
-    assert first_credential == application_resources.load_manifest(main)["lifecycle"][
-        "agent/preview"]["operation_ids"]["credential"]
+    for _ in range(2):
+        assert app_init.enroll_agent_service(preview, preview_meta, **hostops) == "registered"
+    journal = application_resources.load_manifest(main)["lifecycle"]["agent/preview"]
+    if scoped:
+        assert journal["registration_request_id"] == registered_ids["register"]
+        assert journal["operation_ids"]["credential"] == registered_ids["credential"]
+        actual = [data for _, _, data in calls if data.get("operation") == "agent.credential"]
+        assert len(actual) == 2 and actual[0]["application_token"] == actual[1]["application_token"]
+    else:
+        registrations = [data["registration_request_id"] for route, _, data in calls if route.endswith("/register")]
+        credentials = [data["credential_request_id"] for route, _, data in calls if route.endswith("/credential")]
+        assert registrations == [journal["registration_request_id"]] * 2
+        assert credentials == [journal["operation_ids"]["credential"]] * 2
 
 
 def test_agent_registration_lost_reply_is_journaled_for_uninstall_recovery(tmp_path, monkeypatch):
