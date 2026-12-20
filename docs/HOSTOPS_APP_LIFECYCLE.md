@@ -43,7 +43,7 @@
 
 ## Agent Service 控制器桥
 
-现有 Agent Service 在实机以无登录 shell 的 `_baseagent` 身份运行。其主组还有 `_basetrial` 成员，应用特权 socket 因此限定账户 ACL 及 peer UID。不会借主组传递授权。控制器桥的独立短期凭据由宿主所有者登记，使用受保护配置中的摘要核对。请求只能携带操作、资源和请求标识，应用、环境、代次及策略修订由登记派生。独立校验、已登记业务代次核对及本机 socket 转发已经实现。现有 Agent Service 的入口挂载和 app-init 接线仍待完成。首次登记路径不能借用已注册应用的授予。
+现有 Agent Service 在实机以无登录 shell 的 `_baseagent` 身份运行。其主组还有 `_basetrial` 成员，应用特权 socket 因此限定账户 ACL 及 peer UID。不会借主组传递授权。控制器桥的独立短期凭据由宿主所有者登记，使用受保护配置中的摘要核对。请求只能携带操作、资源和请求标识，应用、环境、代次及策略修订由登记派生。可信入口提供 root 本机 `authorize-agent-delegations --grants FILE`。写入前核对当前根策略的版本、环境代次和能力范围，只有专属控制器可以读取摘要文件。空列表可撤销全部转发凭据。独立校验、已登记业务代次核对及本机 socket 转发已经实现。现有 Agent Service 的入口挂载和 app-init 接线仍待完成。首次登记路径不能借用已注册应用的授予。
 
 ## 可信维护入口的升级与回滚
 

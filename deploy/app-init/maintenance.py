@@ -1228,6 +1228,91 @@ def replace_lifecycle_registry(source, *, root=STATE_ROOT):
     return proposed["revision"]
 
 
+def _validated_controller_delegations(data, registry, now):
+    fields = {"fingerprint", "repository", "environment", "generation", "revision",
+              "expires_at", "permissions"}
+    if type(data) is not list or len(data) > 100:
+        raise LifecycleRequestError("INVALID_REQUEST")
+    records = set()
+    for entry in data:
+        if (type(entry) is not dict or set(entry) != fields
+                or not isinstance(entry["fingerprint"], str) or not SHA.fullmatch(entry["fingerprint"])
+                or entry["fingerprint"] in records or not isinstance(entry["repository"], str)
+                or entry["environment"] not in ("main", "preview")
+                or not _positive_revision(entry["generation"])
+                or not _positive_revision(entry["revision"]) or entry["revision"] != registry["revision"]
+                or type(entry["expires_at"]) is not int or entry["expires_at"] <= now
+                or type(entry["permissions"]) is not dict):
+            raise LifecycleRequestError("INVALID_REQUEST")
+        records.add(entry["fingerprint"])
+        app_id = hashlib.sha256(entry["repository"].encode("utf-8")).hexdigest()
+        app = registry["applications"].get(app_id, {})
+        env = app.get("environments", {}).get(entry["environment"])
+        if not env or env["generation"] != entry["generation"]:
+            raise LifecycleRequestError("GENERATION_STALE")
+        for operation, resources in entry["permissions"].items():
+            if operation == "resource.cleanup":
+                eligible = {LIFECYCLE_CLEANUP_ROLE} if env["state"] == "revoked" and env.get("cleanup") else set()
+            elif operation in ("service.status", "request.status"):
+                eligible = set(env["services"]) if env["state"] == "active" else set()
+                if operation == "request.status" and env["state"] == "revoked" and env.get("cleanup"):
+                    eligible.add(LIFECYCLE_CLEANUP_ROLE)
+            elif operation in LIFECYCLE_CONTROLS and env["state"] == "active":
+                eligible = set(env.get(operation.split(".", 1)[1], {}))
+            else:
+                eligible = set()
+            if (type(resources) is not list or not resources
+                    or any(not isinstance(resource, str) or resource not in eligible for resource in resources)):
+                raise LifecycleRequestError("AUTH_DENIED")
+    return data
+
+
+def replace_controller_delegations(source):
+    """Root-only provisioning of fingerprints for the existing Agent controller."""
+    import fcntl
+    import tempfile
+
+    if os.geteuid() != 0:
+        raise LifecycleRequestError("AUTH_DENIED")
+    directory = Path("/private/var/db/base-agent/config")
+    for parent in (Path("/private/var/db"), directory.parent, directory):
+        info = parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise LifecycleRequestError("UNAVAILABLE")
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise LifecycleRequestError("INVALID_REQUEST")
+        raw = stream.read(65537)
+    if len(raw) > 65536:
+        raise LifecycleRequestError("INVALID_REQUEST")
+    data = json.loads(raw, object_pairs_hook=_strict_object)
+    lock_fd = os.open(STATE_ROOT / ".lifecycle-policy.lock", os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(lock_fd, "rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        registry = _read_lifecycle_registry(STATE_ROOT)
+        account = _controller_account(registry["controller_uid"])
+        if account != "_baseagent":
+            raise LifecycleRequestError("CONTROLLER_NOT_DEDICATED")
+        _validated_controller_delegations(data, registry, int(time.time()))
+        with tempfile.NamedTemporaryFile(mode="wb", dir=directory, prefix=".hostops-grants.", delete=False) as out:
+            staged = Path(out.name)
+            try:
+                out.write(raw)
+                out.flush()
+                os.fsync(out.fileno())
+                _set_lifecycle_acl(staged, account, "read")
+                os.replace(staged, directory / "hostops-lifecycle.json")
+                parent_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(parent_fd)
+                finally:
+                    os.close(parent_fd)
+            finally:
+                staged.unlink(missing_ok=True)
+    return len(data)
+
+
 def _check_lifecycle_registry_transition(previous, proposed):
     # Keep revocation tombstones so an older grant cannot be rebuilt at a
     # reused generation, even with a newly authorized policy revision.
@@ -1503,6 +1588,8 @@ def main():
     sub.add_parser("reconcile")
     policy_command = sub.add_parser("authorize-app-lifecycle")
     policy_command.add_argument("--registry", type=Path, required=True)
+    delegation_command = sub.add_parser("authorize-agent-delegations")
+    delegation_command.add_argument("--grants", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "serve":
         serve()
@@ -1522,6 +1609,15 @@ def main():
             print(json.dumps({"accepted": False, "code": code}))
             return 1
         print(json.dumps({"accepted": True, "policy_revision": revision}))
+        return 0
+    if args.command == "authorize-agent-delegations":
+        try:
+            count = replace_controller_delegations(args.grants)
+        except (LifecycleRequestError, OSError, ValueError, KeyError, RecursionError) as error:
+            code = str(error) if isinstance(error, LifecycleRequestError) else "UNAVAILABLE"
+            print(json.dumps({"accepted": False, "code": code}))
+            return 1
+        print(json.dumps({"accepted": True, "grants": count}))
         return 0
     if args.command == "reconcile":
         print(json.dumps(reconcile(), sort_keys=True))

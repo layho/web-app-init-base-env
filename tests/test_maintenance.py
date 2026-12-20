@@ -778,3 +778,23 @@ def test_cleanup_preserves_nonempty_and_other_app_directories(tmp_path, monkeypa
         assert m._cleanup_coordinator(request, 789, tmp_path)["state"] == "removed"
     assert not current.exists()
     assert other.is_dir()
+
+
+def test_host_owner_cannot_delegate_a_resource_outside_the_installed_policy():
+    repo = "owner/sample"
+    app_id = m.hashlib.sha256(repo.encode()).hexdigest()
+    env = {"generation": 3, "state": "active", "services": ["web", "db"],
+           "restart": {"web": "a" * 64}}
+    registry = {"revision": 11, "controller_uid": 499,
+                "applications": {app_id: {"repository": repo, "environments": {"main": env}}}}
+    grant = {"fingerprint": "a" * 64, "repository": repo, "environment": "main",
+             "generation": 3, "revision": 11, "expires_at": 180,
+             "permissions": {"service.restart": ["web"]}}
+    assert m._validated_controller_delegations([grant], registry, 100) == [grant]
+    for operation, resources in (("service.restart", ["db"]), ("service.install", ["web"]),
+                                 ("resource.cleanup", ["coordinator-runtime"])):
+        with pytest.raises(m.LifecycleRequestError, match="AUTH_DENIED"):
+            m._validated_controller_delegations([{**grant, "permissions": {operation: resources}}],
+                                                 registry, 100)
+    with pytest.raises(m.LifecycleRequestError, match="GENERATION_STALE"):
+        m._validated_controller_delegations([{**grant, "generation": 2}], registry, 100)
