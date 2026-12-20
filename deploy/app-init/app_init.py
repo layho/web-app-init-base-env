@@ -2985,12 +2985,34 @@ def hostops_service_plan(repository, environment, generation, delegation_file):
             "services": services}
 
 
+def hostops_agent_status(repository, generation, delegation_file):
+    """Resolve a registration from the durable app-init request without a controller token."""
+    import application_resources
+
+    target = _hostops_service_target(repository, "preview", generation)
+    manifest = application_resources.load_manifest(application_directory(Path.home(), repository),
+                                                   expected_repository=repository)
+    entry = manifest.get("lifecycle", {}).get("agent/preview")
+    need(entry is not None, "应用清单中没有已登记的 Agent 注册请求")
+    known = entry.get("registration_generation")
+    need(known is None or known == generation, "批准代次与应用清单中的 Agent 代次不一致")
+    identity = entry["identity"]
+    request_id = entry["registration_request_id"]
+    target.update(provider=identity["provider"], forge_instance=identity["forge_instance"])
+    receipt = hostops_application_request("agent.status", "registration", delegation_file,
+                                         request_id, str(uuid.uuid4()), target=target)
+    if receipt.get("accepted") is True:
+        _validate_lifecycle_response(receipt.get("registration"), identity, generation=generation,
+                                     registration_request_id=request_id, expected_states=None)
+    return receipt
+
+
 def hostops_application_request(operation, resource, delegation_file, request_id, correlation_id, *,
                                 target=None, application_token=None, plan=False):
     """Use the scoped local interface and preserve journaled identifiers on retry."""
     from deploy.agent_service.client import RequestError, ServiceUnavailable, request
 
-    read_only = plan or operation in {"service.status", "service.plan", "request.status"}
+    read_only = plan or operation in {"service.status", "service.plan", "request.status", "agent.status"}
     if operation not in {"service.status", "request.status"} and target is None:
         return {"accepted": False, "code": "HOSTOPS_TARGET_REQUIRED"}
     try:
@@ -3019,6 +3041,8 @@ def hostops_application_request(operation, resource, delegation_file, request_id
     except RequestError as error:
         code = {403: "HOSTOPS_AUTH_DENIED", 404: "HOSTOPS_PROTOCOL_UNSUPPORTED",
                 409: "HOSTOPS_GENERATION_UNVERIFIED"}.get(error.status, "HOSTOPS_UNAVAILABLE")
+        if error.status == 404 and str(error) == "registration_not_found":
+            code = "HOSTOPS_REGISTRATION_NOT_FOUND"
         if not read_only and error.status >= 500 and str(error) not in {
                 "hostops_busy", "hostops_delegation_unavailable", "hostops_policy_fence_unavailable",
                 "hostops_registration_unavailable", "hostops_unavailable"}:
@@ -3042,6 +3066,7 @@ def main():
     parser.add_argument("--gitea", action="store_true", help="使用本机 Gitea 初始化新应用")
     parser.add_argument("--hostops-service-status", choices=["web", "db", "updater", "feedback"],
                         help="用独立委托只读查询已登记的应用服务")
+    parser.add_argument("--hostops-agent-status", action="store_true", help="核对应用清单中的 Agent 注册请求")
     parser.add_argument("--hostops-service-plan", choices=["main", "preview"],
                         help="预检指定环境的固定服务模板")
     parser.add_argument("--hostops-service-action", choices=["start", "stop", "restart", "receipt"],
@@ -3066,6 +3091,18 @@ def main():
     parser.add_argument("--confirm-purge", help="彻底卸载时输入 DELETE owner/repo")
     parser.add_argument("--confirm-plan", help="执行卸载时确认 dry-run 输出的计划 SHA256")
     args = parser.parse_args()
+    if args.hostops_agent_status:
+        status_options = {"hostops_agent_status", "hostops_delegation_file", "hostops_generation", "repo"}
+        if any(value for key, value in vars(args).items() if key not in status_options):
+            parser.error("--hostops-agent-status must run alone")
+        if not args.hostops_delegation_file or not args.repo or not args.hostops_generation:
+            parser.error("--hostops-agent-status requires --repo, --hostops-generation and --hostops-delegation-file")
+        try:
+            result = hostops_agent_status(args.repo, args.hostops_generation, args.hostops_delegation_file)
+        except (OSError, RuntimeError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("accepted") is True else 1
     if args.hostops_service_plan:
         plan_options = {"hostops_service_plan", "hostops_delegation_file", "hostops_generation", "repo"}
         if any(value for key, value in vars(args).items() if key not in plan_options):
@@ -3099,7 +3136,7 @@ def main():
     if args.hostops_environment or args.hostops_resource:
         parser.error("--hostops-environment and --hostops-resource require --hostops-service-action")
     if args.hostops_generation is not None:
-        parser.error("--hostops-generation requires --hostops-service-plan")
+        parser.error("--hostops-generation requires a HostOps status, plan or service action")
     if args.hostops_service_status or (args.hostops_delegation_file and not args.restore_lifecycle):
         if not (args.hostops_service_status and args.hostops_delegation_file):
             parser.error("--hostops-service-status and --hostops-delegation-file must be paired")

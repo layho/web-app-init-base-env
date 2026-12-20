@@ -49,6 +49,8 @@
 
 现有 Agent Service 在实机以无登录 shell 的 `_baseagent` 身份运行。其主组还有 `_basetrial` 成员，应用特权 socket 因此限定账户 ACL 及 peer UID。不会借主组传递授权。控制器桥的独立短期凭据由宿主所有者登记，使用受保护配置中的摘要核对。写请求必须声明预期的仓库、环境和注册代次。控制器先核对它们与委托一致，再从宿主登记派生实际授权范围和策略修订。请求发出后连接中断或回执标识不符时，客户端返回结果未知，保留原请求标识用于对账。可信入口提供 root 本机 `authorize-agent-delegations --grants FILE`。写入前核对当前根策略的版本、环境代次和能力范围，只有专属控制器可以读取摘要文件。空列表可撤销全部转发凭据。独立校验、已登记业务代次核对及本机 socket 转发已接入现有 Agent Service 的 `POST /v1/hostops/application-lifecycle`，调用 HostOps 前释放业务数据库事务。app-init 提供 `--hostops-service-status web --hostops-delegation-file FILE` 只读诊断。首次业务登记、应用凭据绑定与 Preview 来源登记已复用现有 Agent 事务，分别绑定宿主独立批准的请求 ID。Agent 登记、发放专属凭据、登记来源、暂停领取、排空和注销均在宿主策略锁的保护下重新核对当前授权，授权撤销与业务写入串行。转发服务写操作同样在策略锁保护下核对委托，执行器拒绝在控制器已经断开后才开始的写操作。代次与批准不符时回滚，凭据写入不返回共享 controller token。app-init 的失败卸载恢复可选用 `--restore-lifecycle --repo OWNER/REPO --confirm-repository OWNER/REPO --hostops-delegation-file FILE --hostops-operation-id UUID`。先预检该操作的宿主授权，再保存操作标识和提交；同一标识用于恢复中断。该路径不读取共享控制凭据。初始化、卸载写路径与自动化运行时安装仍待接线。
 
+Agent 注册响应中断时，`--hostops-agent-status --repo OWNER/REPO --hostops-generation N --hostops-delegation-file FILE` 使用原始登记请求标识查询业务记录。服务核对 Forge 实例、应用和代次。接口明确返回登记不存在或当前状态，查询本身保留本地应用清单。
+
 ## 可信维护入口的升级与回滚
 
 `deploy/hostops/install_maintenance_entry.py` 只替换既有维护服务入口。核对当前 root 保护文件与旧策略的入口摘要，验证宿主所有者从独立可信发布渠道核准的新摘要及递增发布代次，在重启既有维护服务前持久保存旧入口和旧策略。通过进程启动时取得的入口摘要验证新进程。失败时恢复旧入口和旧策略。进程中断后的 `rollback` 使用 root 保护的日志，遇到其他管理员变更则拒绝覆盖。应用服务不在该升级的启动范围内。

@@ -37,7 +37,7 @@ READ_OPERATIONS = UNSCOPED_READ_OPERATIONS | {"service.plan"}
 GRANT_FIELDS = {"fingerprint", "repository", "environment", "generation", "revision",
                 "expires_at", "permissions"}
 REGISTRATION_OPERATIONS = {
-    "agent.register": "request_id", "agent.credential": "credential_request_id",
+    "agent.status": "request_id", "agent.register": "request_id", "agent.credential": "credential_request_id",
     "agent.source": "source_operation_id", "agent.quiesce": "quiesce_id",
     "agent.drain": "drain_id", "agent.unregister": "unregister_id", "agent.restore": "restore_id",
 }
@@ -310,7 +310,9 @@ def _register_application(store, token, body, load_grants, transport):
     with store.transaction() as db:
         if grant["expires_at"] <= int(time.time()):
             raise ServiceError(403, "hostops_delegation_expired")
-        if operation == "agent.register":
+        if operation == "agent.status":
+            result = store.lifecycle_status(db, {"identity": identity, "registration_request_id": wire["request_id"]})
+        elif operation == "agent.register":
             result = store.lifecycle_register(db, identity, project, wire["request_id"])
             if result.get("state") != "active":
                 raise ServiceError(409, "hostops_business_generation_unverified")

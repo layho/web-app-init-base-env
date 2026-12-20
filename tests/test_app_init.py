@@ -2411,3 +2411,37 @@ def test_hostops_service_cli_uses_the_same_scoped_handle_for_action_and_receipt(
     monkeypatch.setattr(client, "request", request)
     assert app_init.main() == 0
     assert json.loads(capsys.readouterr().out)["request_id"] == operation_id
+
+
+def test_scoped_agent_status_matches_a_registration_with_a_lost_reply(tmp_path, monkeypatch):
+    import application_resources
+    from deploy.agent_service import client
+
+    root = tmp_path / "owner--sample"
+    root.mkdir()
+    monkeypatch.setattr(app_init, "application_directory", lambda *args: root)
+    label = "com.appinit." + hashlib.sha256(b"owner/sample").hexdigest()[:12]
+    meta = {"repository": "owner/sample", "label": label, "domain": "sample.example.test", "port": 18321}
+    preview = {**meta, "label": label + ".preview", "domain": "pre-sample.example.test", "port": 19321,
+               "environment": "preview"}
+    application_resources.create_manifest(root, meta, provider="gitea", preview_meta=preview)
+    identity = app_init._lifecycle_identity("owner/sample", "preview", provider="gitea",
+                                            forge_instance="http://127.0.0.1:3000/api/v1")
+    entry = application_resources.lifecycle_registration(root, "agent/preview", identity)
+    application_resources.record_lifecycle(root, "agent/preview", state="registering")
+    request_id = entry["registration_request_id"]
+    delegation = tmp_path / "delegation"
+    delegation.write_text("d" * 43)
+    delegation.chmod(0o600)
+
+    def request(socket, route, *, token, data):
+        assert data["operation"] == "agent.status" and data["request_id"] == request_id
+        assert data["target"]["generation"] == 2
+        return {"schema": 2, "accepted": True, "request_id": request_id, "correlation_id": data["correlation_id"],
+                "registration": {"schema": 1, "identity": identity, "registration_generation": 2,
+                                 "registration_request_id": request_id, "state": "active", "code": "ok"}}
+
+    monkeypatch.setattr(client, "request", request)
+    status = app_init.hostops_agent_status("owner/sample", 2, delegation)
+    assert status["registration"]["state"] == "active"
+    assert application_resources.load_manifest(root)["lifecycle"]["agent/preview"]["registration_generation"] is None

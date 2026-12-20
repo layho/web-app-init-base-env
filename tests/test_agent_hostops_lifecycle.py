@@ -193,8 +193,13 @@ def test_scoped_registration_reuses_business_transaction_and_rolls_back_wrong_ge
     assert register({**payload, "plan": True})["accepted"]
     with store.transaction() as db:
         assert db.execute("select count(*) from application_lifecycle").fetchone()[0] == 0
+    grant["permissions"]["agent.status"] = ["registration"]
+    status = {**payload, "operation": "agent.status"}
+    with pytest.raises(ServiceError, match="registration_not_found"):
+        register(status)
     assert register()["registration"]["registration_generation"] == 1
     assert register()["registration"]["registration_generation"] == 1
+    assert register(status)["registration"]["registration_request_id"] == request_id
     credential_id = str(uuid.uuid4())
     source_id = str(uuid.uuid4())
     grant["registration"].update(credential_request_id=credential_id, source_operation_id=source_id)
@@ -225,3 +230,4 @@ def test_scoped_registration_reuses_business_transaction_and_rolls_back_wrong_ge
         assert register({**payload, "operation": operation, "request_id": operation_id})["registration"]["state"] == state
     with store.transaction() as db:
         assert db.execute("select count(*) from application_lifecycle").fetchone()[0] == 1
+    assert register(status)["registration"]["state"] == "removed"

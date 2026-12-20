@@ -534,7 +534,7 @@ LIFECYCLE_ROLES = frozenset({"web", "db", "updater", "feedback"})
 LIFECYCLE_CONTROLS = frozenset({"service.start", "service.stop", "service.restart",
                                 "service.install", "service.uninstall"})
 LIFECYCLE_REGISTRATION_OPERATIONS = {
-    "agent.register": "request_id", "agent.credential": "credential_request_id",
+    "agent.status": "request_id", "agent.register": "request_id", "agent.credential": "credential_request_id",
     "agent.source": "source_operation_id", "agent.quiesce": "quiesce_id",
     "agent.drain": "drain_id", "agent.unregister": "unregister_id", "agent.restore": "restore_id",
 }
