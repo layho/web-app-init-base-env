@@ -1,5 +1,7 @@
 """Read-only evidence for base PRs; never expose raw MacCI logs or tokens."""
+from collections import deque
 from datetime import datetime, timezone
+import base64
 import json
 import os
 from pathlib import Path
@@ -8,14 +10,17 @@ import stat
 from tempfile import NamedTemporaryFile
 
 from . import operations
+from .application_root import root as application_root
 
-CACHE = Path(__file__).resolve().parents[1] / "logs" / "pr-tracking.json"
+APP_ROOT = application_root(__file__)
+CACHE = APP_ROOT / "logs" / "pr-tracking.json"
 LOG_ROOT = Path.home() / ".local/share/macmini-pr-tests"
 REPO = "layho/web-app-init-base-env"
-METADATA = Path(__file__).resolve().parents[1] / ".app-init.json"
+METADATA = APP_ROOT / ".app-init.json"
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 CONTEXT = "macmini/isolated-tests-v1"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
+VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+-]{0,39}\Z")
 STATUS = re.compile(r"base=([0-9a-f]{40}) merge=([0-9a-f]{40}|unknown) ([a-z-]+)\Z")
 PHASES = {"pending", "passed", "setup-failed", "fetch-failed", "context-failed",
           "dependencies-failed", "pytest-failed", "compile-failed", "frontend-failed",
@@ -705,19 +710,24 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None, ref_s
     latest_sha = branch_row.get("sha") or branch_row.get("id")
     if not valid_sha(latest_sha):
         raise ValueError("Invalid current branch")
-    if isinstance(ref_shas, dict):
-        ref_shas["preview" if branch == "preview" else "main"] = latest_sha
-    main_sha = latest_sha if branch == "main" else None
-    if main_sha is None:
+    def branch_tip(name):
+        from app import release_acceptance
         try:
-            main_row = github("GET", prefix + "/branches/main")["commit"]
-            candidate_main = main_row.get("sha") or main_row.get("id")
-            if valid_sha(candidate_main):
-                main_sha = candidate_main
-                if isinstance(ref_shas, dict):
-                    ref_shas["main"] = candidate_main
+            row = github("GET", prefix + "/branches/" + name)["commit"]
         except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
-            main_sha = None
+            return None
+        value = row.get("sha") or row.get("id")
+        return value if valid_sha(value) else None
+
+    if branch == "preview":
+        preview_sha, main_sha = latest_sha, branch_tip("main")
+    else:
+        main_sha, preview_sha = latest_sha, branch_tip("preview")
+    if isinstance(ref_shas, dict):
+        if valid_sha(main_sha):
+            ref_shas["main"] = main_sha
+        if valid_sha(preview_sha):
+            ref_shas["preview"] = preview_sha
     rows = []
     contained = {}
     cached = cached or {}
@@ -730,8 +740,12 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None, ref_s
         head, base = pr["head"]["sha"], pr["base"]["sha"]
         if type(number) is not int or number <= 0 or not valid_sha(head) or not valid_sha(base):
             continue
-        if pr["base"]["ref"] != branch or (pr["head"].get("repo") or {}).get("full_name") != repo:
+        # Same-repository preview and main requests both belong to this app.
+        # A preview-base delivery was invisible while the app tracked main.
+        base_ref = pr["base"].get("ref")
+        if base_ref not in {"main", "preview"} or (pr["head"].get("repo") or {}).get("full_name") != repo:
             continue
+        tip = preview_sha if base_ref == "preview" else main_sha
         # Forge conflict gate: GitHub exposes mergeable_state=dirty, Gitea only
         # mergeable=false; both mean the open PR cannot be merged as-is.
         # /pulls/N/files lists PR-changed files, not necessarily the exact
@@ -751,8 +765,8 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None, ref_s
                               if isinstance(f, dict) and isinstance(f.get("filename"), str)
                               and len(f["filename"]) <= 180 and not f["filename"].startswith("/")
                               and ".." not in Path(f["filename"]).parts][:100]
-        if pr.get("state") == "open":
-            base = latest_sha
+        if pr.get("state") == "open" and valid_sha(tip):
+            base = tip
         merged = bool(pr.get("merged_at"))
         merge = pr.get("merge_commit_sha") if merged else None
         old = cached.get(number, {})
@@ -766,18 +780,22 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None, ref_s
             # Closed PR base ref may advance. Use the actual merged parents.
             base = parents[0] if len(parents) == 2 and parents[1] == head and valid_sha(parents[0]) else None
         eligible = not merged and pr.get("state") == "open" and not pr.get("draft")
-        delivery_relation = (branch_contains_head(github, prefix, latest_sha, head, contained)
+        delivery_relation = (branch_contains_head(github, prefix, preview_sha, head, contained)
                              if eligible else False)
         delivered = delivery_relation is True
         publication_relation = (branch_contains_head(github, prefix, main_sha, head, contained)
                                 if eligible and valid_sha(main_sha) else None)
         published = publication_relation is True
+        from app import release_acceptance
+        gitea = release_acceptance.forge_provider() == "gitea"
+        cached_test = old.get("test") if isinstance(old.get("test"), dict) else {}
         if (merged and old.get("merge_sha") == merge and old.get("head") == head
                 and old.get("github_updated_at") == pr.get("updated_at")
                 and pr.get("updated_at") and old.get("base") == base
-                and old.get("test", {}).get("state") == "success"):
+                and cached_test.get("state") == "success"
+                and (not gitea or cached_test.get("delivery_evidence") is True)):
             # Historical success is display evidence, never merge authority.
-            # Manual refresh bypasses this cache.
+            # Gitea reuses it only after this head's exact-candidate stamp is stored.
             rows.append({**old, "observed_at": observed_at, "title": str(pr.get("title", ""))[:300],
                          "delivered_preview": delivered, "published_in_main": published,
                          "delivery_relation_state": "contains" if delivered else "unknown" if delivery_relation is None else "not_contains",
@@ -788,8 +806,6 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None, ref_s
         if not isinstance(statuses, list):
             raise ValueError("Invalid statuses")
         owner = repo.split("/")[0]
-        from app import release_acceptance
-        gitea = release_acceptance.forge_provider() == "gitea"
         if gitea:
             # Deterministic merge is the Actions quadruple. merge_commit_sha
             # stays empty, and a MacCI description is not a candidate.
@@ -829,9 +845,8 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None, ref_s
             test_statuses = exact_statuses
         test = evidence(test_statuses, base) if valid_sha(base) else {"state": "unknown"}
         if gitea and delivered and test.get("state") == "unknown":
-            # Preview advanced after the exact candidate was accepted. The
-            # receipt base is now an ancestor. Keep the Actions success as
-            # delivery evidence. A MacCI status cannot supply that success.
+            # Preview advanced after this open head was accepted. Keep that
+            # Actions success only when it is bound to this head.
             success_rows = [row for row in _actions_rows(test_statuses)
                             if row[3] == "success" and row[2] is not None and row[2][0] == head]
             if success_rows:
@@ -841,6 +856,14 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None, ref_s
                         "phase": "passed",
                         "tested_merge": binding[2] if valid_sha(binding[2]) else None,
                         "delivery_evidence": True}
+        elif gitea and merged and test.get("state") == "success" and test.get("delivery_evidence") is not True:
+            # The receipt base still matches. Record that this head owns the
+            # newest success so a later rebuild can rebind. An older success,
+            # or a success for another head, is not this delivery.
+            action_rows = _actions_rows(test_statuses)
+            if (action_rows and action_rows[0][3] == "success" and action_rows[0][2] is not None
+                    and action_rows[0][2][0] == head and valid_sha(action_rows[0][2][2])):
+                test["delivery_evidence"] = True
         if pr.get("state") == "open":
             if gitea:
                 test["receipt_diagnostic"] = receipt_diagnostic(statuses, base, candidate, owner)
@@ -868,7 +891,7 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None, ref_s
                      "head_status": head_status_diagnostic(statuses),
                      "merge_state": "merged" if merged else "closed" if pr.get("state") == "closed" else "draft" if pr.get("draft") else "open",
                      "merge_blocked": blocked,
-                     "conflict": {"blocked": blocked, "base_sha": latest_sha,
+                     "conflict": {"blocked": blocked, "base_sha": tip if valid_sha(tip) else latest_sha,
                                   "candidate_files": candidates,
                                   "file_scope": "PR 修改文件（非已确认的逐文件冲突）",
                                   "reason": (("目标分支存在合并冲突" if gitea else "GitHub 确认 PR 与目标分支存在合并冲突") if blocked else None)},
@@ -926,6 +949,130 @@ def _publication_error(error):
     return match.group(1) if match else type(error).__name__
 
 
+def _deployment_rows(path):
+    """Deployment evidence. Heartbeats must not evict an install or update."""
+    reader = getattr(operations, "deployment_events", None)
+    if callable(reader):
+        return reader(path)
+    return _legacy_deployment_events(path)
+
+
+def _legacy_deployment_events(path):
+    """Read deployment codes when the installed operations module lacks that filter.
+
+    Older derived apps keep every heartbeat in one 100-row window. This reader
+    keeps the same four codes and a 200-row window without replacing that module.
+    """
+    codes = {"install_ok", "update_ok", "rollback", "install_failed"}
+    events = deque(maxlen=200)
+    try:
+        stream = path.open(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    with stream:
+        for line in stream:
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) not in (3, 4):
+                continue
+            timestamp, code, sha = fields[:3]
+            if code not in codes or SHA.fullmatch(sha) is None:
+                continue
+            try:
+                stamp = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if stamp.tzinfo is None:
+                continue
+            events.append({"at": stamp.isoformat(), "code": code, "sha": sha})
+    return list(reversed(events))
+
+
+def release_note_from_contents(payload):
+    """One release note from a forge contents object. Never follow a download URL."""
+    if isinstance(payload, list) or not isinstance(payload, dict):
+        return None
+    encoding = payload.get("encoding")
+    if encoding not in {None, "base64"}:
+        return None
+    raw = payload.get("content")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    size = payload.get("size")
+    if type(size) is int and not 0 < size <= 1_000_000:
+        return None
+    try:
+        text = base64.b64decode("".join(raw.split()), validate=True)
+    except (ValueError, TypeError):
+        return None
+    if not text or len(text) > 1_000_000 or b"\x00" in text:
+        return None
+    try:
+        notes = json.loads(text)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return None
+    first = notes[0] if isinstance(notes, list) and notes else None
+    if not isinstance(first, dict):
+        return None
+    version = first.get("version")
+    title = first.get("title") if isinstance(first.get("title"), str) else ""
+    if not isinstance(version, str) or VERSION.fullmatch(version) is None:
+        return None
+    return {"version": version, "title": title[:300]}
+
+
+def attach_preview_release(projection, preview_sha, read_note):
+    """Show a derived app's preview note without enabling acceptance.
+
+    The running release list stays the checkout's own notes. A candidate row
+    needs the preview tip and the version recorded on that commit.
+    """
+    if not isinstance(projection, dict) or not valid_sha(preview_sha):
+        return projection
+    acceptance = projection.get("acceptance")
+    if not isinstance(acceptance, dict) or acceptance.get("enabled") is True:
+        return projection
+    if valid_sha(acceptance.get("preview_sha")):
+        return projection
+    try:
+        note = read_note(preview_sha) if callable(read_note) else None
+    except (OSError, ValueError, TypeError, KeyError):
+        note = None
+    if not isinstance(note, dict) or VERSION.fullmatch(str(note.get("version") or "")) is None:
+        return projection
+    acceptance["preview_sha"] = preview_sha
+    versions = projection.get("versions_by_sha")
+    if not isinstance(versions, dict):
+        versions = {}
+        projection["versions_by_sha"] = versions
+    versions.setdefault(preview_sha, note["version"])
+    updates = projection.get("candidate_updates")
+    if not isinstance(updates, dict):
+        updates = {}
+        projection["candidate_updates"] = updates
+    updates.setdefault(preview_sha, {
+        "version": note["version"],
+        "title": note.get("title") or "最新 Preview 候选",
+    })
+    return projection
+
+
+def _mark_merged_preview(row, preview_tip):
+    """A reconciled preview delivery stays delivered after the forge PR closes."""
+    if row.get("merge_state") != "merged" or row.get("delivered_preview") is True:
+        return
+    if not valid_sha(preview_tip):
+        return
+    subject = row.get("merge_sha") if valid_sha(row.get("merge_sha")) else row.get("head")
+    if not valid_sha(subject):
+        return
+    from app import release_acceptance
+    try:
+        if release_acceptance.contains(subject, preview_tip):
+            row["delivered_preview"] = True
+    except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
+        return
+
+
 def project_snapshot(data=None, *, running_sha=None):
     """Derive expensive publication/deployment evidence in a sync worker.
 
@@ -938,7 +1085,7 @@ def project_snapshot(data=None, *, running_sha=None):
     dt = instant(data.get("synced_at"))
     if current is None or dt is None or not isinstance(data.get("prs"), list):
         return data
-    events = operations.recent_operations(operations.OPERATIONS_LOG)
+    events = _deployment_rows(operations.OPERATIONS_LOG)
     running = running_sha if isinstance(running_sha, str) else os.getenv("APP_RUNNING_SHA", "unknown")
     from app import release_acceptance
     evidence = data.get("release_evidence", {}) if current == (REPO, "preview") else {}
@@ -965,7 +1112,14 @@ def project_snapshot(data=None, *, running_sha=None):
         sha = row.get("merge_sha")
         if row.get("merge_state") == "merged":
             if current != (REPO, "preview"):
-                relation = row.get("published_in_main") if type(row.get("published_in_main")) is bool else False
+                derived_main = data.get("published_main_sha")
+                if valid_sha(sha) and valid_sha(derived_main):
+                    try:
+                        relation = release_acceptance.contains(sha, derived_main)
+                    except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
+                        relation = row.get("published_in_main") if type(row.get("published_in_main")) is bool else False
+                else:
+                    relation = row.get("published_in_main") if type(row.get("published_in_main")) is bool else False
             elif (valid_sha(sha) and valid_sha(main_sha) and data.get("published_main_sha") == main_sha
                   and published.get(sha) is True):
                 relation = True
@@ -1008,10 +1162,21 @@ def project_snapshot(data=None, *, running_sha=None):
                                                    "not_published" if relation is False else "unknown")
                 relation_unknown = relation_unknown or relation is None
             else:
-                row["published_in_main"] = bool(row.get("published_in_main") is True)
+                derived_main = data.get("published_main_sha")
+                head = row.get("head")
+                relation = None
+                if valid_sha(head) and valid_sha(derived_main):
+                    try:
+                        relation = release_acceptance.contains(head, derived_main)
+                    except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
+                        relation = None
+                if relation is None:
+                    row["published_in_main"] = bool(row.get("published_in_main") is True)
+                else:
+                    row["published_in_main"] = relation is True
+                    row["published_in_main_state"] = ("published" if relation is True else "not_published")
         if row.get("published_in_main_state") == "unknown":
             row["publication_error"] = reason
-        event = next((e for e in events if sha and e["sha"] == sha and e["code"] in {"install_ok", "update_ok", "rollback", "install_failed"}), None)
         if (current == (REPO, "preview")
                 and (row.get("merge_state") == "merged" or row.get("published_in_main") is True)
                 and (valid_sha(sha) or valid_sha(row.get("head")))):
@@ -1031,21 +1196,34 @@ def project_snapshot(data=None, *, running_sha=None):
             if not saved and isinstance(row.get("acceptance"), dict):
                 saved = row["acceptance"]
             row["acceptance"] = saved
-        running_event = next((e for e in events if running_sha and e["sha"] == running_sha
-                              and e["code"] in {"install_ok", "update_ok"}), None)
+        delivered = (row.get("merge_state") == "merged" or row.get("delivered_preview") is True
+                     or row.get("published_in_main") is True)
+        deployment_ref = sha if valid_sha(sha) else row.get("head") if delivered and valid_sha(row.get("head")) else None
+        event = next((item for item in events if deployment_ref and item["sha"] == deployment_ref), None)
+        running_event = next((item for item in events if running_sha and item["sha"] == running_sha
+                              and item["code"] in {"install_ok", "update_ok"}), None)
         deployed_by_running = False
-        deployment_ref = sha if valid_sha(sha) else row.get("head")
-        if (row["merge_state"] == "merged" or row.get("published_in_main") is True)                 and valid_sha(deployment_ref) and running_sha and running_event:
+        if delivered and valid_sha(deployment_ref) and running_sha and running_event:
             try:
                 deployed_by_running = release_acceptance.contains(deployment_ref, running_sha)
             except (OSError, ValueError, KeyError, TypeError, release_acceptance.AcceptanceError):
                 deployed_by_running = False
-        row["deployment"] = {"state": "not_merged" if row["merge_state"] != "merged" else
-                             "running" if sha and sha == running and event and event["code"] in {"install_ok", "update_ok"} else
-                             "running" if deployed_by_running else
-                             "deployed" if event and event["code"] in {"install_ok", "update_ok"} else
-                             "failed" if event else "unverified",
-                             "at": running_event["at"] if deployed_by_running else event["at"] if event else None}
+        installed = event is not None and event["code"] in {"install_ok", "update_ok"}
+        if not delivered:
+            deploy_state = "not_merged"
+        elif deployed_by_running or (deployment_ref == running and installed):
+            deploy_state = "running"
+        elif installed:
+            deploy_state = "deployed"
+        elif event is not None:
+            deploy_state = "failed"
+        else:
+            deploy_state = "unverified"
+        row["deployment"] = {
+            "state": deploy_state,
+            "at": running_event["at"] if deployed_by_running and running_event else event["at"] if event else None,
+        }
+        _mark_merged_preview(row, data.get("preview_sha"))
     data["projection_stale"] = relation_unknown
     active_stamp = instant(data.get("active_synced_at"))
     stale = ((datetime.now(timezone.utc) - dt).total_seconds() > 600 or relation_unknown)

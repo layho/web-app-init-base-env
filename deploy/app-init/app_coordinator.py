@@ -1,8 +1,8 @@
 """Per-application delivery queue.
 
 Business pull requests and foundation-upgrade pull requests share one lane.
-The lane fast-forwards Preview only to a tested candidate, then fast-forwards
-Main when Main is an ancestor of that candidate. A moved Preview or Main
+The lane fast-forwards Preview only to a tested candidate. Main stays where
+it is until the existing acceptance action publishes it. A moved Preview or Main
 baseline rebuilds the candidate on the pull-request branch and waits for a new
 test. A non-fast-forward push is not retried with force. A conflict opens one
 preview-demand repair task.
@@ -13,8 +13,10 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -30,9 +32,232 @@ time.tzset()
 _RECEIPT = re.compile(r"\bhead=([0-9a-f]{40}) base=([0-9a-f]{40}) merge=([0-9a-f]{40})")
 _REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,160}\Z")
 _WIP = re.compile(r"(?i)^(?:wip\s*[:：]|draft\b)")
-_PRIORITY = {"publish_main": 0, "publish_preview": 1, "recover_merge": 2,
-             "retarget_preview": 3, "repair": 4}
-_ACT = {"publish_main", "publish_preview", "recover_merge", "retarget_preview", "repair"}
+_PRIORITY = {"record_version": 0, "reconcile_merged": 1, "publish_main": 2,
+             "publish_preview": 3, "recover_merge": 4, "retarget_preview": 5, "repair": 6}
+_ACT = {"record_version", "reconcile_merged", "publish_main", "publish_preview",
+        "recover_merge", "retarget_preview", "repair"}
+# Page modules the running checkout does not receive until an accepted main
+# upgrade. app/main.py stays in the checkout so the site title is unchanged.
+# app/operations.py stays too: generated apps rewrite its updater label.
+PAGE_MODULES = (
+    "app/application_root.py",
+    "app/pr_tracking.py",
+    "app/feedback_delivery.py",
+    "app/development_tasks.py",
+    "app/release_acceptance.py",
+    "scripts/sync_development_tasks.py",
+)
+_OVERLAY_MARKER = "# foundation-page-overlay"
+_SITECUSTOMIZE = """# foundation-page-overlay
+import os
+import sys
+
+_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "foundation-page-overlay"))
+_FILES = {
+    "app.application_root": "app/application_root.py",
+    "app.pr_tracking": "app/pr_tracking.py",
+    "app.feedback_delivery": "app/feedback_delivery.py",
+    "app.development_tasks": "app/development_tasks.py",
+    "app.release_acceptance": "app/release_acceptance.py",
+    "scripts.sync_development_tasks": "scripts/sync_development_tasks.py",
+}
+
+def _install():
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    if any("pytest" in arg for arg in sys.argv):
+        return
+    if not os.path.isdir(_ROOT):
+        return
+
+    class _Finder:
+        def find_spec(self, fullname, path, target=None):
+            rel = _FILES.get(fullname)
+            if rel is None:
+                return None
+            file = os.path.join(_ROOT, rel)
+            if not os.path.isfile(file):
+                return None
+            from importlib.machinery import SourceFileLoader
+            from importlib.util import spec_from_loader
+            return spec_from_loader(fullname, SourceFileLoader(fullname, file))
+
+    sys.meta_path.insert(0, _Finder())
+
+_install()
+"""
+# The interpreter's own sitecustomize is found first, so a site-packages
+# file of that name never runs. site.py executes this import while adding
+# the virtualenv.
+_PTH = "# foundation-page-overlay\nimport foundation_page_overlay\n"
+
+
+def load_page_sources(show):
+    """Collect allowlisted blobs. A missing, empty, or binary file rejects the set."""
+    sources = {}
+    for rel in PAGE_MODULES:
+        raw = show(rel)
+        if not isinstance(raw, (bytes, bytearray)):
+            return None
+        blob = bytes(raw)
+        if not blob or len(blob) > 1_000_000 or b"\x00" in blob:
+            return None
+        sources[rel] = blob
+    return sources
+
+
+def _inside(path, root):
+    path = Path(path)
+    root = Path(root)
+    if path.is_symlink() or root.is_symlink():
+        raise ValueError("page overlay")
+    resolved = path.resolve()
+    base = root.resolve()
+    if resolved != base and base not in resolved.parents:
+        raise ValueError("page overlay")
+    return resolved
+
+
+def _write_bytes(path, raw):
+    path = Path(path)
+    if path.is_symlink():
+        raise ValueError("page overlay")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    if temporary.is_symlink():
+        raise ValueError("page overlay")
+    with temporary.open("wb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+
+
+def write_page_overlay(checkout, sources, *, overlay_dir, sitecustomize):
+    """Install allowlisted modules beside the checkout, never inside the git tree.
+
+    An existing sitecustomize without the marker is left untouched.
+    """
+    if set(sources) != set(PAGE_MODULES):
+        raise ValueError("page overlay")
+    for rel, raw in sources.items():
+        if not isinstance(raw, (bytes, bytearray)) or not raw or len(raw) > 1_000_000 or b"\x00" in raw:
+            raise ValueError("page overlay")
+    checkout = Path(checkout)
+    venv_path = checkout / ".venv"
+    if checkout.is_symlink() or not checkout.is_dir() or not venv_path.is_dir():
+        raise ValueError("page overlay")
+    # Derived checkouts point .venv at a directory inside the same checkout.
+    venv = venv_path.resolve()
+    checkout_root = checkout.resolve()
+    if venv.is_symlink() or (checkout_root != venv and checkout_root not in venv.parents):
+        raise ValueError("page overlay")
+    overlay_dir = _inside(overlay_dir, venv)
+    sitecustomize = _inside(sitecustomize, venv)
+    hook = _inside(sitecustomize.with_name("foundation_page_overlay.py"), venv)
+    pth = _inside(sitecustomize.with_name("foundation-page-overlay.pth"), venv)
+    if hook.is_file() and _OVERLAY_MARKER not in hook.read_text(encoding="utf-8", errors="replace"):
+        return "foreign"
+    if pth.is_file() and _OVERLAY_MARKER not in pth.read_text(encoding="utf-8", errors="replace"):
+        return "foreign"
+    changed = False
+    overlay_dir.mkdir(parents=True, exist_ok=True)
+    for rel, raw in sources.items():
+        dest = _inside(overlay_dir / rel, overlay_dir)
+        if dest.is_file() and not dest.is_symlink() and dest.read_bytes() == bytes(raw):
+            continue
+        _write_bytes(dest, bytes(raw))
+        changed = True
+    # The overlay's __file__ is not the checkout. Page modules read this pointer.
+    pointer = _inside(overlay_dir / "checkout-root", overlay_dir)
+    pointer_text = (str(checkout_root) + "\n").encode("utf-8")
+    if b"\n" in pointer_text[:-1] or b"\x00" in pointer_text:
+        raise ValueError("page overlay")
+    if pointer.is_symlink() or not pointer.is_file() or pointer.read_bytes() != pointer_text:
+        _write_bytes(pointer, pointer_text)
+        changed = True
+    text = _SITECUSTOMIZE.encode("utf-8")
+    if not hook.is_file() or hook.read_bytes() != text:
+        _write_bytes(hook, text)
+        changed = True
+    pth_text = _PTH.encode("utf-8")
+    if not pth.is_file() or pth.read_bytes() != pth_text:
+        _write_bytes(pth, pth_text)
+        changed = True
+    if (sitecustomize.is_file() and not sitecustomize.is_symlink()
+            and _OVERLAY_MARKER in sitecustomize.read_text(encoding="utf-8", errors="replace")):
+        sitecustomize.unlink()
+        changed = True
+    return "updated" if changed else "unchanged"
+
+
+def web_process_matches(uid_text, command, checkout, uid):
+    """True only for this user's uvicorn serving this checkout."""
+    if str(uid_text) != str(uid):
+        return False
+    if not isinstance(command, str):
+        return False
+    root = str(Path(checkout))
+    if root + "/" not in command:
+        return False
+    return "uvicorn app.main:app" in command
+
+
+def _site_packages(checkout):
+    lib = Path(checkout) / ".venv" / "lib"
+    if not lib.is_dir() or lib.is_symlink():
+        return None
+    found = [path for path in lib.glob("python*/site-packages")
+             if path.is_dir() and not path.is_symlink()]
+    if len(found) != 1:
+        return None
+    return found[0]
+
+
+def _checkouts_for(repository):
+    root = Path("/Library/LaunchDaemons")
+    if not root.is_dir():
+        return []
+    found = []
+    for path in sorted(root.glob("com.appinit.*.web.plist")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            data = plistlib.loads(path.read_bytes())
+        except (OSError, ValueError, TypeError, plistlib.InvalidFileException):
+            continue
+        work = data.get("WorkingDirectory") if isinstance(data, dict) else None
+        if not isinstance(work, str) or not work.startswith("/"):
+            continue
+        checkout = Path(work)
+        if checkout.is_symlink() or not checkout.is_dir():
+            continue
+        try:
+            meta = json.loads((checkout / ".app-init.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if isinstance(meta, dict) and meta.get("repository") == repository:
+            found.append(checkout)
+    return found
+
+
+def _restart_verified_web(checkout):
+    """Signal only the pid whose live command is this checkout's uvicorn."""
+    pid_path = Path(checkout) / "logs" / "web.pid"
+    try:
+        pid_text = pid_path.read_text(encoding="ascii").strip()
+    except OSError:
+        return False
+    if not pid_text.isdigit() or int(pid_text) <= 1:
+        return False
+    completed = subprocess.run(["/bin/ps", "-p", str(int(pid_text)), "-o", "uid=,command="], text=True, capture_output=True, timeout=5, check=False)
+    if completed.returncode:
+        return False
+    parts = completed.stdout.strip().split(None, 1)
+    if len(parts) != 2 or not web_process_matches(parts[0], parts[1], checkout, os.getuid()):
+        return False
+    os.kill(int(pid_text), signal.SIGTERM)
+    return True
 
 
 def load_merge_module(path):
@@ -169,8 +394,17 @@ class Coordinator:
                 main_can_fast_forward = self._ancestor(folder, main, built)
             else:
                 preview_conflict = True
+        title = pr.get("title") if isinstance(pr.get("title"), str) else ""
+        # The installed app keeps its original merge helper. The note decision
+        # is on the lane that this refresh already copies.
+        try:
+            version_due = bool(self.lane.version_due(self._run(folder), head, title))
+        except (OSError, ValueError):
+            version_due = False
+        # This process cannot see the acceptance button. Main publication stays
+        # in the existing delivery action that runs only after that button.
         return self.lane.queue_action({
-            "policy": "auto_main",
+            "policy": "acceptance",
             "preview": preview, "main": main, "head": head,
             "base_ref": base_ref, "upgrade": upgrade,
             "ever_tested": bool(receipt),
@@ -185,6 +419,8 @@ class Coordinator:
             "recovery_conflict": False,
             "main_can_fast_forward": main_can_fast_forward,
             "acceptance_ready": False,
+            "version_due": version_due,
+            "pr_open": pr.get("state") != "closed" and pr.get("merged") is not True,
         })
 
     def _push(self, folder, commit, ref):
@@ -206,30 +442,6 @@ class Coordinator:
         kind = "non-fast-forward" if "non-fast-forward" in text or "fetch first" in text else "push rejected"
         print("deferred push " + " ".join(refs) + ": " + kind, flush=True)
         return False
-
-    def _resume_main(self, folder, preview, main):
-        """Publish Main when Preview already is the tested candidate and Main can move.
-
-        A restart, or a Preview push that closed the request before Main moved,
-        still finishes from the recorded receipt. A non-fast-forward does not push.
-        """
-        if preview == main or not self._ancestor(folder, main, preview):
-            return False
-        shown = self.git(["--git-dir", folder, "rev-parse", "refs/heads/preview",
-                          preview + "^1", preview + "^2"])
-        if shown.returncode:
-            return False
-        rows = (shown.stdout or "").split()
-        if rows != [preview, *rows[1:]] or len(rows) != 3 or not all(self.lane.sha(item) for item in rows):
-            return False
-        base, head = rows[1], rows[2]
-        receipt = self._receipt(head) or {}
-        if receipt.get("head") != head or receipt.get("base") != base or receipt.get("merge") != preview:
-            return False
-        if not self._push(folder, preview, "main"):
-            return False
-        print("published main " + preview, flush=True)
-        return True
 
     def _label_id(self):
         rows = self.api("GET", "/labels?limit=50") or []
@@ -288,10 +500,80 @@ class Coordinator:
             return
         print("repair " + str(number) + ": issue " + str(created["number"]), flush=True)
 
+    def _strategy_rejected(self, error):
+        if not isinstance(error, urllib.error.HTTPError) or error.code not in (400, 405):
+            return False
+        try:
+            raw = error.read()
+        except OSError:
+            return False
+        text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else ""
+        return "strategy: manually-merged" in text and "not allowed" in text
+
+    def _enable_recorded_merge(self):
+        """Turn on recorded merges for a repository that still rejects the style.
+
+        Gitea 1.25 ignores allow_manual_merge unless has_pull_requests is in
+        the same body. Autodetect is left unchanged: enabling it can close a
+        pull request that has no exact-candidate receipt.
+        """
+        try:
+            updated = self.api("PATCH", "", {
+                "allow_manual_merge": True,
+                "has_pull_requests": True,
+            })
+        except urllib.error.HTTPError:
+            return False
+        return (isinstance(updated, dict) and updated.get("allow_manual_merge") is True
+                and updated.get("has_pull_requests") is True
+                and updated.get("autodetect_manual_merge") is not True)
+
+    def _record_existing_merge(self, number, preview, head):
+        payload = {
+            "do": "manually-merged",
+            "merge_commit_id": preview,
+            "head_commit_id": head,
+            "delete_branch_after_merge": False,
+        }
+        path = "/pulls/" + str(number) + "/merge"
+        try:
+            return self.api("POST", path, payload)
+        except urllib.error.HTTPError as error:
+            if not self._strategy_rejected(error):
+                raise
+            if not self._enable_recorded_merge():
+                print("deferred " + str(number) + ": manual merge disabled", flush=True)
+                return None
+            return self.api("POST", path, payload)
+
     def _execute(self, action, pr, preview, main, folder):
         number = pr.get("number")
         head = pr["head"]["sha"]
         ref = pr["head"]["ref"]
+        if action == "record_version":
+            title = pr.get("title") if isinstance(pr.get("title"), str) else ""
+            new = self.lane.record_release(self._run(folder), head, title)
+            if not self.lane.sha(new) or new == head:
+                print("deferred " + str(number) + ": version unchanged", flush=True)
+                return
+            if self._push(folder, new, ref):
+                print("recorded version " + str(number) + " " + new, flush=True)
+            return
+        if action == "reconcile_merged":
+            current = self._branch("preview")
+            title = pr.get("title") if isinstance(pr.get("title"), str) else ""
+            if current != preview or not self._ancestor(folder, head, preview):
+                print("deferred " + str(number) + ": baseline moved", flush=True)
+                return
+            receipt = self._receipt(head) or {}
+            if receipt.get("head") != head or self.lane.version_due(self._run(folder), head, title):
+                print("deferred " + str(number) + ": receipt moved", flush=True)
+                return
+            # Record the merge that already exists. Do not create another commit.
+            merged = self._record_existing_merge(number, preview, head)
+            closed = isinstance(merged, dict) and (merged.get("merged") is True or merged.get("state") == "closed")
+            print(("reconciled " if closed else "deferred ") + str(number), flush=True)
+            return
         if action == "retarget_preview":
             updated = self.api("PATCH", "/pulls/" + str(number), {"base": "preview"})
             base = ((updated or {}).get("base") or {}).get("ref")
@@ -332,27 +614,91 @@ class Coordinator:
             if not self._ancestor(folder, expected, built):
                 print("deferred " + str(number) + ": not a fast-forward", flush=True)
                 return
-            refs = [branch]
-            if branch == "preview" and main != built:
-                current_main = self._branch("main")
-                if current_main != main or not self._ancestor(folder, main, built):
-                    print("deferred " + str(number) + ": main moved", flush=True)
-                    return
-                refs.append("main")
-            if self._push_refs(folder, built, refs):
-                print("published " + " ".join(refs) + " " + str(number) + " " + built, flush=True)
+            if self._push_refs(folder, built, [branch]):
+                print("published " + branch + " " + str(number) + " " + built, flush=True)
 
     def _eligible(self, pr):
         if not isinstance(pr, dict) or type(pr.get("number")) is not int or pr.get("number") <= 0:
             return False
-        if pr.get("draft") is True:
+        if pr.get("draft") is True or pr.get("state") == "closed" or pr.get("merged") is True:
             return False
         title = pr.get("title") if isinstance(pr.get("title"), str) else ""
         if _WIP.match(title.strip()):
             return False
         return True
 
+    def _installed_foundation_sha(self):
+        path = os.environ.get("FOUNDATION_RUNTIME_SHA_FILE")
+        if not path:
+            path = str(Path.home() / ".local/share/macmini-foundation-upgrades/runtime-installed-sha")
+        try:
+            return Path(path).read_text(encoding="ascii").strip()
+        except OSError:
+            return None
+
+    def _foundation_remote(self):
+        remote = self.web + "/layho/web-app-init-base-env.git"
+        if remote.startswith("http://"):
+            return remote.replace("http://", "http://layho:" + self.token + "@", 1)
+        return remote
+
+    def _foundation_page_sources(self, installed):
+        folder = tempfile.mkdtemp(prefix="foundation-page-")
+        try:
+            if self.git(["init", "--bare", "--quiet", folder]).returncode:
+                return None
+            remote = self._foundation_remote()
+            fetched = self.git(["--git-dir", folder, "fetch", "-q", remote,
+                                "+refs/heads/preview:refs/heads/preview"])
+            if fetched.returncode:
+                return None
+            tip = self.git(["--git-dir", folder, "rev-parse", "refs/heads/preview"])
+            if tip.returncode or tip.stdout.strip() != installed:
+                return None
+
+            def show(rel):
+                shown = self.git(["--git-dir", folder, "show", installed + ":" + rel])
+                if shown.returncode or shown.stdout is None:
+                    return None
+                return shown.stdout.encode("utf-8")
+
+            return load_page_sources(show)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def publish_page_modules(self):
+        """Copy reviewed page modules from the installed foundation preview.
+
+        The delivery lock must not block this. A pytest run does not touch
+        installed checkouts. Git errors stay off stdout because the remote
+        carries the token.
+        """
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        try:
+            installed = self._installed_foundation_sha()
+            if not self.lane.sha(installed):
+                return
+            sources = None
+            for checkout in _checkouts_for(self.repo):
+                site = _site_packages(checkout)
+                if site is None:
+                    continue
+                if sources is None:
+                    sources = self._foundation_page_sources(installed)
+                if not sources:
+                    return
+                status = write_page_overlay(
+                    checkout, sources,
+                    overlay_dir=checkout / ".venv" / "foundation-page-overlay",
+                    sitecustomize=site / "sitecustomize.py")
+                if status == "updated":
+                    _restart_verified_web(checkout)
+        except (OSError, RuntimeError, ValueError):
+            print("page modules deferred", flush=True)
+
     def tick(self):
+        self.publish_page_modules()
         held = self.lane.try_lock(self.repo)
         if held is None:
             print("held " + self.repo, flush=True)
@@ -380,8 +726,6 @@ class Coordinator:
                 eligible.append(pr)
         folder, missing = self._fetch(heads)
         try:
-            if self._resume_main(folder, preview, main):
-                return
             eligible = [pr for pr in eligible if (pr.get("head") or {}).get("sha") not in missing]
             if not eligible:
                 return

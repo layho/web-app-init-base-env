@@ -893,6 +893,98 @@ class GiteaRecoveryTests(unittest.TestCase):
         self.assertEqual(check([own_success, noise], other), ("success", True))
         self.assertFalse(upgrade.exact_candidate_receipt("not-a-sha"))
 
+    def test_unmergeable_protected_draft_retires_without_a_merge(self):
+        failure = {"id": 1, "context": gitea.CONTEXT, "status": "failure",
+                   "description": "run=1 job=exact-candidate head=%s base=%s merge=%s tree=%s" % (
+                       HEAD, APP, "f" * 40, TREE)}
+        success = {"id": 2, "context": gitea.CONTEXT, "status": "success",
+                   "description": "head=%s base=%s merge=%s tree=%s" % (HEAD, APP, "f" * 40, TREE)}
+        protected = {"schema": 1, "blocked": False, "app_sha": APP,
+                     "target": {"sha": OLD, "repository": upgrade.FOUNDATION},
+                     "changes": [{"action": "replace", "path": ".app-init.json"}]}
+        mixed = {"schema": 1, "blocked": False, "app_sha": APP,
+                 "target": {"sha": OLD, "repository": upgrade.FOUNDATION},
+                 "changes": [{"action": "replace", "path": "app/main.py"}]}
+
+        def scenario(files, statuses, *, mergeable=False, draft=True, close=None):
+            self.calls.clear()
+            body = protected if files == [".app-init.json"] else mixed
+            current = pull(mergeable=mergeable, draft=draft)
+            current["body"] = "Foundation upgrade\n\n" + json.dumps(body)
+            ready = {"done": False}
+
+            def endpoint(repo, path, method="GET", payload=None):
+                self.calls.append((method, path, payload))
+                bare = path.split("?", 1)[0]
+                if ("/statuses" in bare or bare.endswith("/files")) and not path.endswith("page=1"):
+                    return []
+                if method == "PATCH":
+                    if payload.get("state") == "closed":
+                        return {"state": "closed"} if close is None else close
+                    ready["done"] = True
+                    return {"title": payload.get("title"), "draft": False}
+                if path.endswith("/issues/25/comments"):
+                    return {}
+                if path.endswith("/branches/main"):
+                    return {"commit": {"id": APP}}
+                if path.endswith("/git/commits/" + HEAD):
+                    return {"parents": [{"sha": APP}]}
+                if bare.endswith("/files"):
+                    return [{"filename": name, "status": "changed"} for name in files]
+                if bare.endswith("/statuses"):
+                    if statuses == "unreadable":
+                        return {"truncated": True}
+                    return statuses
+                if path.endswith("/pulls/25"):
+                    if ready["done"]:
+                        opened = pull(draft=False, title="chore: upgrade foundation", mergeable=False)
+                        opened["body"] = current["body"]
+                        return opened
+                    return current
+                raise AssertionError(path)
+
+            with patch.object(gitea.upgrade, "is_gitea", return_value=True), \
+                 patch.object(gitea, "official_foundation_target", return_value=True), \
+                 patch.object(gitea, "api", side_effect=endpoint):
+                return gitea.promote(REPO, {"number": 25}, APP, OLD)
+
+        self.assertEqual(scenario([".app-init.json"], [failure]), "retired")
+        self.assertEqual(gitea.last_reason, "protected_conflict_retired")
+        self.assertIn(("PATCH", "/pulls/25", {"state": "closed"}), self.calls)
+        self.assertTrue(any(call[0] == "POST" and call[1].endswith("/comments") for call in self.calls))
+        self.assertFalse(any(call[0] == "POST" and str(call[1]).endswith("/merge") for call in self.calls))
+
+        self.assertFalse(scenario([".app-init.json", "app/main.py"], [failure]))
+        self.assertEqual(gitea.last_reason, "exact_candidate_not_success")
+        self.assertFalse(any(call[0] == "PATCH" for call in self.calls))
+
+        self.assertFalse(scenario([".app-init.json"], "unreadable"))
+        self.assertEqual(gitea.last_reason, "status_response_invalid")
+        self.assertFalse(any(call[0] == "PATCH" for call in self.calls))
+
+        self.assertFalse(scenario([".app-init.json"], [success]))
+        self.assertEqual(gitea.last_reason, "merge_not_ready")
+        self.assertNotEqual(gitea.last_reason, "protected_conflict_retired")
+        self.assertFalse(any(call[2] == {"state": "closed"} for call in self.calls))
+
+        self.assertFalse(scenario([".app-init.json"], [failure], mergeable=None))
+        self.assertEqual(gitea.last_reason, "exact_candidate_not_success")
+        self.assertFalse(any(call[0] == "PATCH" for call in self.calls))
+
+        self.assertFalse(scenario([".app-init.json"], [failure], close={"state": "open"}))
+        self.assertEqual(gitea.last_reason, "close_not_confirmed")
+        self.assertFalse(any(call[0] == "POST" and call[1].endswith("/comments") for call in self.calls))
+
+        ambiguous = [
+            {"context": gitea.CONTEXT, "status": "failure",
+             "description": "head=%s base=%s merge=%s tree=%s" % (HEAD, APP, "f" * 40, TREE)},
+            {"context": gitea.CONTEXT, "status": "error",
+             "description": "head=%s base=%s merge=%s tree=%s" % (HEAD, APP, "f" * 40, TREE)},
+        ]
+        self.assertFalse(scenario([".app-init.json"], ambiguous))
+        self.assertEqual(gitea.last_reason, "status_response_invalid")
+        self.assertFalse(any(call[0] == "PATCH" for call in self.calls))
+
 
 if __name__ == "__main__":
     unittest.main()

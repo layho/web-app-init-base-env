@@ -22,8 +22,17 @@ EVENT_CODES = {
 }
 
 
-def recent_operations(path: Path, *, deployments_only: bool = False) -> list[dict]:
-    events = deque(maxlen=100)
+DEPLOYMENT_CODES = {"install_ok", "update_ok", "rollback", "install_failed"}
+
+
+def deployment_events(path: Path) -> list[dict]:
+    """Install and update results. Heartbeats cannot push a real deploy out."""
+    return recent_operations(path, deployment_events_only=True)
+
+
+def recent_operations(path: Path, *, deployments_only: bool = False,
+                      deployment_events_only: bool = False) -> list[dict]:
+    events = deque(maxlen=200 if deployment_events_only else 100)
     try:
         stream = path.open(encoding="utf-8", errors="replace")
     except FileNotFoundError:
@@ -37,6 +46,8 @@ def recent_operations(path: Path, *, deployments_only: bool = False) -> list[dic
             if code not in EVENT_CODES or not re.fullmatch(r"[0-9a-f]{40}", sha):
                 continue
             if deployments_only and code not in {"install_ok", "update_ok"}:
+                continue
+            if deployment_events_only and code not in DEPLOYMENT_CODES:
                 continue
             try:
                 instant = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))

@@ -109,6 +109,7 @@
     "subprocess.run([\"launchctl\", \"kickstart\", \"-k\", \"system/\" + label], check=True)"
   ],
   "deploy/app-init/app_coordinator.py": [
+    "completed = subprocess.run([\"/bin/ps\", \"-p\", str(int(pid_text)), \"-o\", \"uid=,command=\"], text=True, capture_output=True, timeout=5, check=False)",
     "os.execv(sys.executable, [sys.executable, *sys.argv])",
     "return subprocess.run([\"git\", *args], cwd=cwd, text=True, capture_output=True,"
   ],

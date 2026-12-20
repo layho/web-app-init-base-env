@@ -1153,6 +1153,27 @@ def test_gitea_compare_without_status_uses_only_ancestor_side_count(monkeypatch,
     assert acceptance.contains(other_ancestor, other_descendant) is False
 
 
+def test_gitea_compare_uses_the_derived_repository(monkeypatch, tmp_path):
+    import subprocess
+    monkeypatch.setattr(acceptance, "ANCESTRY_CACHE", tmp_path / "ancestry-cache.json")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setattr(acceptance.subprocess, "run", lambda args, **kwargs:
+        subprocess.CompletedProcess(args=args, returncode=128))
+    calls = []
+
+    def github(path, data=None, *, consumer="delivery"):
+        calls.append(path)
+        return {"total_commits": 0}
+
+    monkeypatch.setattr(acceptance, "github", github)
+    monkeypatch.setattr(acceptance, "api", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("foundation")))
+    import app.pr_tracking as tracking
+    monkeypatch.setattr(tracking, "target", lambda: ("layho/xz-ti-hunter", "main"))
+    assert acceptance.contains("a" * 40, "b" * 40) is True
+    assert calls == ["/repos/layho/xz-ti-hunter/compare/" + ("b" * 40) + "..." + ("a" * 40)]
+
+
 def _acceptance_body():
     return "[BASE_ACCEPTANCE] " + json.dumps({
         "schema": 1, "candidate_sha": RUNNING, "expected_main_sha": MAIN,

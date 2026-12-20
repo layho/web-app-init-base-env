@@ -1029,6 +1029,50 @@ class SchedulerTests(unittest.TestCase):
         self.assertNotIn("hidden", json.dumps(result))
         promote.assert_not_called()
 
+    def test_gitea_protected_conflict_stays_closed_for_that_target_only(self):
+        repo = "layho/xz-ti-hunter"
+        row = {"number": 37, "url": "http://127.0.0.1:3000/" + repo + "/pulls/37",
+               "headRefName": "base-upgrade/" + B}
+
+        def retired(*_args):
+            s.gitea_merge.deny("protected_conflict_retired")
+            return "retired"
+
+        with patch.object(s.upgrade, "is_gitea", return_value=True), \
+             patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[row]), \
+             patch.object(s.gitea_merge, "official_foundation_target", return_value=True), \
+             patch.object(s.gitea_merge, "promote", side_effect=retired), \
+             patch.object(s.upgrade, "coordinate") as create:
+            first = s.tick_app(repo, {"mode": "create"}, B)
+        self.assertEqual(first["state"], "blocked")
+        self.assertEqual(first["reason"], "protected_conflict_retired")
+        self.assertEqual(first["next_action"], "none")
+        self.assertEqual(first["pending_target_sha"], B)
+        self.assertEqual(first["pr_url"], row["url"])
+        create.assert_not_called()
+
+        with patch.object(s.upgrade, "is_gitea", return_value=True), \
+             patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate") as create:
+            second = s.tick_app(repo, {"mode": "create"}, B)
+        self.assertEqual(second["state"], "blocked")
+        self.assertEqual(second["reason"], "protected_conflict_retired")
+        self.assertEqual(second["next_action"], "none")
+        create.assert_not_called()
+
+        later = "e" * 40
+        with patch.object(s.upgrade, "is_gitea", return_value=True), \
+             patch.object(s.upgrade, "remote_ref", return_value=A), \
+             patch.object(s, "open_upgrades", return_value=[]), \
+             patch.object(s.upgrade, "coordinate", return_value={
+                 "state": "draft_created",
+                 "url": "http://127.0.0.1:3000/" + repo + "/pulls/38"}) as create:
+            third = s.tick_app(repo, {"mode": "create"}, later)
+        self.assertEqual(third["state"], "draft_created")
+        create.assert_called_once()
+
     def test_missing_repository_is_not_retried_and_keeps_no_stderr(self):
         def missing(*_args, **_kwargs):
             raise subprocess.CalledProcessError(

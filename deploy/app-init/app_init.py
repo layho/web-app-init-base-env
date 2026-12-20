@@ -275,7 +275,7 @@ def copy_foundation(source, target, repository, title, domain, port, label):
     foundation = foundation_provenance(source)
     paths = [
         ".gitignore", "requirements.txt", "app/__init__.py", "app/auth.py", "app/db.py",
-        "app/development_tasks.py", "app/issue_poll.py", "app/foundation_version.py", "app/upgrade_status.py", "app/feedback_progress.py",
+        "app/development_tasks.py", "app/application_root.py", "app/issue_poll.py", "app/foundation_version.py", "app/upgrade_status.py", "app/feedback_progress.py",
         "app/admin_credentials.py", "app/admin_settings.py", "app/forge_provider.py", "app/feedback_delivery.py", "app/feedback_queue.py", "app/manual_pr_actions.py",
         "app/preview_macci_target.py",
         "app/pr_conflict_controls.py", "app/pr_draft_controls.py", "app/hostops.py", "app/host_resources.py", "app/agent_pool.py", "app/api_performance.py", "app/api_query_snapshot.py", "app/agent_service_client.py", "app/host_service_console.py", "app/hostops_tasks.py", "app/integration_diagnostics.py", "app/integration_queue.py", "app/module_sdk.py", "app_modules/__init__.py", "app_modules/registry.py",

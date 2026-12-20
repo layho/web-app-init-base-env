@@ -40,7 +40,8 @@ tests/test_platform_registry.py 强制：新增未登记的 subprocess/os 调用
 | dig +short @1.1.1.1 | `deploy/app-init/app_init.py` | 新建域名首次验收时绕过本机负缓存；仅解析 hostname，curl 仍固定 argv 且使用 HTTPS，不关闭证书校验 |
 | launchctl bootstrap/bootout/kickstart | `deploy/app-init/app_automation_install.py` | 每应用轮询器、project 桥、精确候选协调器的固定 LaunchDaemon 安装；root-only，输入不是浏览器参数 |
 | chmod +a / `chmod -R +a` | `deploy/app-init/app_automation_install.py` | 仅对应用工作区授予 `_basepreview` 与 `_basecodex` 最小 ACL；路径来自固定 project id |
-| git fetch / push / merge-base | `deploy/app-init/app_coordinator.py` | 只推进已在 exact-candidate 回执中绑定 head/base/merge 的候选；固定仓库与 token 文件，不使用浏览器输入。源码变更后 `os.execv` 以同一解释器和原 argv 重新进入协调器，不引入新的命令参数 |
+| git fetch / push / merge-base | `deploy/app-init/app_coordinator.py` | 只推进已在 exact-candidate 回执中绑定 head/base/merge 的候选；固定仓库与 token 文件，不使用浏览器输入。源码变更后 `os.execv` 以同一解释器和原 argv 重新进入协调器，不引入新的命令参数。页面模块另用同一 `git` 入口读取已安装的基座 preview，不新增 git 参数 |
+| ps -p | `deploy/app-init/app_coordinator.py` | 只核对 `logs/web.pid` 中的一个 pid：`/bin/ps -p PID -o uid=,command=`，超时 5 秒。uid、检出路径和 `uvicorn app.main:app` 三者都匹配才发送 SIGTERM。过期 pid 不发信号，不扫描全部进程 |
 | ps -axww | `deploy/app-init/upgrade_scheduler.py` | 协调器文件字节更新后，只向 argv 精确等于该 `coordinator.py` 且 uid 为当前用户的进程发送 SIGTERM；固定 `/bin/ps` argv，超时 5 秒，不读取其他进程环境 |
 | git fetch / push 进程组 | deploy/macci/merge_preview.py、runner.py、publish_main.py、merge_application.py | 只有网络 git 单独成会话。协调器、主分支发布器和派生应用发布器在 SIGTERM 时回收已记录的会话；装不下的 fetch/push 不启动。本地 git 与 Docker 构建/测试留在调用方进程组，超时只结束直接子进程 |
 

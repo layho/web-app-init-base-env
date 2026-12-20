@@ -70,7 +70,7 @@ def test_collect_normal_app_prs_exact_main_without_cross_repo():
     calls = []
     def github(method, path, data=None):
         calls.append(path)
-        if path.endswith("/branches/main"):
+        if path.endswith("/branches/main") or path.endswith("/branches/preview"):
             return {"commit": {"sha": B}}
         if "/pulls?" in path:
             return [
@@ -78,9 +78,13 @@ def test_collect_normal_app_prs_exact_main_without_cross_repo():
                  "base": {"ref": "main", "sha": B},
                  "head": {"sha": H, "repo": {"full_name": repo}},
                  "draft": False, "merged_at": None, "merge_commit_sha": None},
-                {"number": 10, "title": "Other branch", "state": "open",
+                {"number": 10, "title": "Preview delivery", "state": "open",
                  "base": {"ref": "preview", "sha": B},
                  "head": {"sha": H, "repo": {"full_name": repo}},
+                 "draft": False, "merged_at": None, "merge_commit_sha": None},
+                {"number": 11, "title": "Other repository", "state": "open",
+                 "base": {"ref": "preview", "sha": B},
+                 "head": {"sha": H, "repo": {"full_name": "other/repo"}},
                  "draft": False, "merged_at": None, "merge_commit_sha": None},
             ]
         if path.endswith("/pulls/9"):
@@ -90,9 +94,14 @@ def test_collect_normal_app_prs_exact_main_without_cross_repo():
                     "draft": False, "merged_at": None, "merge_commit_sha": None,
                     "mergeable": True, "mergeable_state": "clean"}
         if path.endswith("/pulls/10"):
-            return {"number": 10, "title": "Other branch", "state": "open",
+            return {"number": 10, "title": "Preview delivery", "state": "open",
                     "base": {"ref": "preview", "sha": B},
                     "head": {"sha": H, "repo": {"full_name": repo}},
+                    "draft": False, "merged_at": None, "merge_commit_sha": None}
+        if path.endswith("/pulls/11"):
+            return {"number": 11, "title": "Other repository", "state": "open",
+                    "base": {"ref": "preview", "sha": B},
+                    "head": {"sha": H, "repo": {"full_name": "other/repo"}},
                     "draft": False, "merged_at": None, "merge_commit_sha": None}
         if "/compare/" in path:
             return {"total_commits": 1}
@@ -100,8 +109,11 @@ def test_collect_normal_app_prs_exact_main_without_cross_repo():
             return [status("success", "2026-11-22T03:15:20Z")]
         raise AssertionError(path)
     rows = p.collect(github, repo, "main")
-    assert len(rows) == 1
-    assert rows[0]["url"] == "https://github.com/" + repo + "/pull/9"
+    by_number = {row["number"]: row for row in rows}
+    assert set(by_number) == {9, 10}
+    assert by_number[9]["url"] == "https://github.com/" + repo + "/pull/9"
+    assert by_number[10]["base_branch"] == "preview"
+    assert all("other/repo" not in path for path in calls)
     assert rows[0]["test"]["state"] == "success"  # historical signal stays compatible
     assert rows[0]["test"]["receipt_diagnostic"]["reason"] == "test_receipt_creator_missing"
     assert not rows[0]["test"]["receipt_diagnostic"]["matches"]
@@ -706,3 +718,152 @@ def test_gitea_collect_does_not_promote_a_macci_only_status(monkeypatch):
          "created_at": "2026-12-10T00:00:00+00:00"}, rows)
     tests = next(step for step in view["steps"] if step["key"] == "tests")
     assert tests["state"] != "complete"
+
+
+def _closed_merge(repo, statuses):
+    def github(method, path, data=None):
+        if path.endswith("/branches/preview") or path.endswith("/branches/main"):
+            return {"commit": {"sha": B}}
+        if "/pulls?" in path:
+            return [{"number": 35, "title": "测试", "state": "closed",
+                     "base": {"ref": "preview", "sha": B, "repo": {"full_name": repo}},
+                     "head": {"sha": H, "ref": "agent/test", "repo": {"full_name": repo}},
+                     "draft": False, "merged_at": "2026-12-20T02:00:00+08:00",
+                     "merge_commit_sha": M, "updated_at": "2026-12-20T02:00:00+08:00",
+                     "user": {"login": "layho"}, "body": ""}]
+        if path.endswith("/git/commits/" + M):
+            return {"sha": M, "parents": [{"sha": B}, {"sha": H}]}
+        if path.endswith("/statuses?per_page=100"):
+            return statuses
+        raise AssertionError(path)
+    return github
+
+
+def test_merged_head_owns_its_exact_candidate(monkeypatch):
+    from app import feedback_delivery
+    repo = "layho/web-app-init-base-env"
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    own = _actions("success", "2026-12-20T01:00:00Z", ident=7)
+    rows = p.collect(_closed_merge(repo, [own]), repo, "preview")
+    assert rows[0]["merge_state"] == "merged"
+    assert rows[0]["test"]["state"] == "success"
+    assert rows[0]["test"]["delivery_evidence"] is True
+    assert "receipt_diagnostic" not in rows[0]["test"]
+    feedback = {"github_issue_number": 34, "developer_pr": 35, "delivered_sha": "9" * 40,
+                "created_at": "2026-12-20T00:00:00+00:00"}
+    mismatched = feedback_delivery.timeline(feedback, rows)
+    assert mismatched["submission_diagnostic"] == "head_mismatch"
+    rows[0]["contains_receipt_heads"] = ["9" * 40]
+    linked = feedback_delivery.timeline(feedback, rows)
+    assert linked["submission_diagnostic"] == "verified"
+    assert linked["evidence"]["head_sha"] == H
+
+
+def test_merged_pr_does_not_adopt_another_heads_success(monkeypatch):
+    repo = "layho/web-app-init-base-env"
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    other = _actions("success", "2026-12-20T03:00:00Z", head="f" * 40, ident=9)
+    own = _actions("success", "2026-12-20T01:00:00Z", ident=4)
+    rows = p.collect(_closed_merge(repo, [other, own]), repo, "preview")
+    assert rows[0]["test"]["state"] == "success"
+    assert rows[0]["test"].get("delivery_evidence") is not True
+
+
+def test_merged_pr_does_not_revive_an_older_success(monkeypatch):
+    repo = "layho/web-app-init-base-env"
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    newer_failure = _actions("failure", "2026-12-20T03:00:00Z", base="c" * 40, ident=9)
+    older_success = _actions("success", "2026-12-20T01:00:00Z", ident=4)
+    rows = p.collect(_closed_merge(repo, [newer_failure, older_success]), repo, "preview")
+    assert rows[0]["test"]["state"] != "success"
+    assert rows[0]["test"].get("delivery_evidence") is not True
+    other = _actions("success", "2026-12-20T04:00:00Z", head="f" * 40, base="c" * 40, ident=11)
+    borrowed = p.collect(_closed_merge(repo, [other, older_success]), repo, "preview")
+    assert borrowed[0]["test"]["state"] != "success"
+    assert borrowed[0]["test"].get("delivery_evidence") is not True
+
+
+def test_merged_success_cache_refetches_until_the_stamp(monkeypatch):
+    repo = "layho/web-app-init-base-env"
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    calls = {"statuses": 0}
+    upstream = _closed_merge(repo, [_actions("success", "2026-12-20T01:00:00Z", ident=7)])
+
+    def github(method, path, data=None):
+        if path.endswith("/statuses?per_page=100"):
+            calls["statuses"] += 1
+        return upstream(method, path, data)
+
+    first = p.collect(github, repo, "preview")
+    assert first[0]["test"]["delivery_evidence"] is True
+    stale = {35: {**first[0], "test": {"state": "success", "phase": "passed"}}}
+    calls["statuses"] = 0
+    again = p.collect(github, repo, "preview", cached=stale)
+    assert calls["statuses"] == 1
+    assert again[0]["test"]["delivery_evidence"] is True
+    calls["statuses"] = 0
+    held = p.collect(github, repo, "preview", cached={35: again[0]})
+    assert calls["statuses"] == 0
+    assert held[0]["test"]["delivery_evidence"] is True
+
+
+def test_project_snapshot_marks_a_merged_preview_tip(tmp_path, monkeypatch):
+    import json
+    meta = tmp_path / ".app-init.json"
+    meta.write_text(json.dumps({"repository": "layho/xz-ti-hunter", "domain": "hunter.layho.com"}))
+    monkeypatch.setattr(p, "METADATA", meta)
+    monkeypatch.delenv("APP_BASE_PREVIEW", raising=False)
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://hunter.layho.com")
+    monkeypatch.setattr(p.operations, "deployment_events", lambda _path: [])
+    data = {"synced_at": "2026-12-20T02:00:00+00:00", "repository": "layho/xz-ti-hunter",
+            "branch": "main", "preview_sha": M, "published_main_sha": None,
+            "prs": [{"number": 35, "merge_state": "merged", "merge_sha": M, "head": H,
+                     "delivered_preview": False, "published_in_main": False,
+                     "test": {"state": "success", "delivery_evidence": True}}]}
+    out = p.project_snapshot(data, running_sha=B)
+    assert out["prs"][0]["delivered_preview"] is True
+    data["prs"][0]["delivered_preview"] = False
+    data["prs"][0]["merge_sha"] = "d" * 40
+    data["preview_sha"] = "e" * 40
+    monkeypatch.setattr("app.release_acceptance.contains", lambda ancestor, descendant: ancestor == descendant)
+    out = p.project_snapshot(data, running_sha=B)
+    assert out["prs"][0]["delivered_preview"] is not True
+
+
+def test_legacy_deployment_reader_keeps_an_update_behind_heartbeats(tmp_path):
+    log = tmp_path / "operations.tsv"
+    sha = "a" * 40
+    lines = ["2026-12-19T04:23:36+00:00\tupdate_ok\t" + sha]
+    lines.extend("2026-12-20T00:00:00+00:00\tupdate_no_change\t" + sha for _ in range(120))
+    log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    rows = p._legacy_deployment_events(log)
+    assert rows[0]["code"] == "update_ok"
+    assert rows[0]["sha"] == sha
+    assert all(row["code"] != "update_no_change" for row in rows)
+
+
+def test_preview_note_attaches_without_enabling_acceptance():
+    import base64
+    import json
+    note = json.dumps([{"version": "0.1.1", "title": "测试"}]).encode()
+    payload = {"encoding": "base64", "content": base64.b64encode(note).decode(), "size": len(note),
+               "download_url": "http://127.0.0.1/secret"}
+    assert p.release_note_from_contents([payload]) is None
+    parsed = p.release_note_from_contents(payload)
+    assert parsed == {"version": "0.1.1", "title": "测试"}
+    projection = {"acceptance": {"enabled": False, "state": "unavailable", "ready": False},
+                  "versions_by_sha": {}, "candidate_updates": {}, "releases": [{"version": "0.1.0"}]}
+    p.attach_preview_release(projection, M, lambda _sha: parsed)
+    assert projection["acceptance"]["enabled"] is False
+    assert projection["acceptance"]["ready"] is False
+    assert projection["acceptance"]["preview_sha"] == M
+    assert projection["versions_by_sha"][M] == "0.1.1"
+    assert projection["candidate_updates"][M]["title"] == "测试"
+    assert projection["releases"] == [{"version": "0.1.0"}]
+    enabled = {"acceptance": {"enabled": True, "preview_sha": None}}
+    p.attach_preview_release(enabled, M, lambda _sha: parsed)
+    assert enabled["acceptance"].get("preview_sha") is None

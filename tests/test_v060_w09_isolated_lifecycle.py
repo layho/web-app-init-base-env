@@ -73,14 +73,16 @@ RESERVED_SHA256 = {
     # 2026-12-13: recover lifecycle registrations, retry failed revocations, rotate IDs,
     # honor confirmed tombstones, and serialize restore with init/uninstall per app.
     # #513: observe uninstall actions and validate the fetched app base on upgrade retries.
-    "deploy/app-init/app_init.py": "2dd71c43c3e7da7408ba6c72cdc02b455f350cc3fe490f15868e48176d2fbfa2",
+    # 2026-12-21: generated apps copy application_root.py with the page modules.
+    # #515: prepared service deployment uses the scoped HostOps bridge.
+    "deploy/app-init/app_init.py": "8d07fab1cdc00049147164994e34cba8f105b1d4221f37163682593fdb83ff4b",
     # 2026-12-13: persist generation-scoped lifecycle operation sets and restore history.
     "deploy/app-init/application_resources.py": "616d24fb759c2c579af554bb0352394cba46170a47f16e4a1be9cf49b5c06b28",
     # 2026-12-14: adopt manage.sh when the app only kept its own label, port, and origin.
     "deploy/app-init/upgrade_plan.py": "c162ffa9e286d45f4c710741642af0afe1300a0ea0d08f759d032404d1a15b65",
     # #513 generation-bound scheduler lifecycle and auto-merge revocation.
     "deploy/app-init/upgrade_pr.py": "ccdd120659a538c9981fee9a7381f819c029281fe624055e7d5f4bedc5111fcf",
-    "deploy/app-init/upgrade_scheduler.py": "25ee66847a1d2eb4e41a43c9fc8a72374bdcf80c18b895fd36f7cd19dd3e3327",
+    "deploy/app-init/upgrade_scheduler.py": "b75f01e2f3d038d67897ac93dc5b892332dea5f79320dc4060ad94e4a05a33d8",
     "deploy/app-init/scheduler_lifecycle.py": "b3735fdd9ebfb3f42cef549773e08e5fd84324668ab9b444a01bdfb40a2836be",
     "deploy/app-init/upgrade_auto_merge.py": "01b08f0bcbb49e8a167bc18ba1789213e2d34a3a08a075c7d61db7ebf6e259bc",
     "deploy/app-init/upgrade_runtime_auto.py": "8d0a4685bcd2416dc93c719d8af6169d5f063de486069f82bf81f29158238911",
@@ -94,7 +96,7 @@ RESERVED_SHA256 = {
     "app/auth.py": "1e5052bbf634d00d1ba22bcde0ae07ef2336775a2d40fa33082c6b8409d57df0",
     # #236 adds an allowlisted TypeScript diagnostic event; W09 isolation assertions still apply.
     # #512 instruments the existing remote version check for API timing.
-    "app/operations.py": "60fe72e031410b0c9ec6d764ce3c41aa36db7395cd0e2bbad70579c290f3879a",
+    "app/operations.py": "e12617852fc7f83bbe24c22869986dc5fc3ab5dab18726999b162fafa8072999",
 }
 INIT_NAMES = [
     "README.md",
