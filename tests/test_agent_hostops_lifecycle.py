@@ -154,13 +154,14 @@ def test_route_checks_business_and_dispatches_outside_the_agent_transaction(monk
 def test_scoped_registration_reuses_business_transaction_and_rolls_back_wrong_generation(tmp_path, monkeypatch):
     from contextlib import nullcontext
     import time
+    from deploy.agent_service import execution
     from deploy.agent_service.store import Store
 
     url = "http://127.0.0.1:3000/api/v1"
     monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
     monkeypatch.setenv("APP_FORGE_BASE_URL", url)
     store = Store(tmp_path / "agent.sqlite3")
-    store.initialize("fixture-host", "c" * 43)
+    store.initialize("fixture-host", "c" * 43, extensions=execution.SCHEMA)
     token = "d" * 43
     request_id = str(uuid.uuid4())
     grant = {"fingerprint": hashlib.sha256(token.encode()).hexdigest(), "repository": "owner/scoped",
@@ -171,7 +172,9 @@ def test_scoped_registration_reuses_business_transaction_and_rolls_back_wrong_ge
                "operation": "agent.register", "resource_id": "registration"}
 
     def register(body=payload):
-        scoped = {**body, "target": {key: grant[key] for key in ("repository", "environment", "generation")}}
+        target = {key: grant[key] for key in ("repository", "environment", "generation")}
+        target.update(provider="gitea", forge_instance=url)
+        scoped = {**body, "target": target}
         return hostops_lifecycle.register_application(
             store, token, scoped, load_grants=lambda: [grant], fence=nullcontext,
             transport=lambda _request: {"accepted": not revoked})
@@ -187,6 +190,9 @@ def test_scoped_registration_reuses_business_transaction_and_rolls_back_wrong_ge
     with store.transaction() as db:
         assert db.execute("select count(*) from application_lifecycle").fetchone()[0] == 0
     grant["generation"] = 1
+    assert register({**payload, "plan": True})["accepted"]
+    with store.transaction() as db:
+        assert db.execute("select count(*) from application_lifecycle").fetchone()[0] == 0
     assert register()["registration"]["registration_generation"] == 1
     assert register()["registration"]["registration_generation"] == 1
     credential_id = str(uuid.uuid4())
@@ -203,6 +209,14 @@ def test_scoped_registration_reuses_business_transaction_and_rolls_back_wrong_ge
     source = {**payload, "operation": "agent.source", "request_id": source_id}
     assert register(source)["registration"]["source"] == "preview-demand"
     assert register(source)["registration"]["source"] == "preview-demand"
+    for verb, state in (("quiesce", "quiescing"), ("restore", "active")):
+        operation_id = str(uuid.uuid4())
+        operation = "agent." + verb
+        grant["registration"][verb + "_id"] = operation_id
+        grant["permissions"][operation] = ["registration"]
+        request = {**payload, "operation": operation, "request_id": operation_id}
+        assert register(request)["registration"]["state"] == state
+        assert register(request)["registration"]["state"] == state
     for verb, state in (("quiesce", "quiescing"), ("drain", "drained"), ("unregister", "removed")):
         operation_id = str(uuid.uuid4())
         operation = "agent." + verb

@@ -2276,18 +2276,21 @@ def uninstall_application(repo, *, apply=False, purge_data=False, confirmation=N
     return {"repository": repo, "state": result["state"], "mode": plan["mode"]}
 
 
-def restore_application_lifecycle(repo, *, confirmation=None):
+def restore_application_lifecycle(repo, *, confirmation=None, delegation_file=None, operation_id=None):
     """Restore an app's fenced public automation after an explicitly confirmed uninstall abort."""
     if not re.fullmatch(REPO_PATTERN, repo) or repo.lower() == "layho/web-app-init-base-env":
         raise RuntimeError("不允许恢复无效仓库或公共基座")
     if confirmation != repo:
         raise RuntimeError("恢复自动化必须用 --confirm-repository 精确确认 owner/repo")
+    if (delegation_file is None) != (operation_id is None):
+        raise RuntimeError("HostOps 恢复需要独立委托和已批准的操作标识")
     root = application_directory(Path.home(), repo)
     with initialization_lock(application_lock_path(root.parent, repo)):
-        return _restore_application_lifecycle_locked(repo, root)
+        return _restore_application_lifecycle_locked(repo, root, delegation_file=delegation_file,
+                                                     operation_id=operation_id)
 
 
-def _restore_application_lifecycle_locked(repo, root):
+def _restore_application_lifecycle_locked(repo, root, *, delegation_file=None, operation_id=None):
     import application_resources
     manifest = application_resources.load_manifest(root, expected_repository=repo)
     if manifest.get("state") not in {"uninstalling", "uninstall_failed"}:
@@ -2306,11 +2309,15 @@ def _restore_application_lifecycle_locked(repo, root):
     # operation fails, the durable journal makes retry idempotent and keeps
     # the remaining fenced state visible.
     if "agent/preview" in active_services:
-        controller_path = Path("/private/var/db/base-agent/config/controller-token")
-        read = run_sudo(["cat", str(controller_path)], capture=True, timeout=15)
-        if read.returncode != 0 or not re.fullmatch(r"[A-Za-z0-9_-]{43}\s*", read.stdout or ""):
-            raise RuntimeError("无法取得 Agent Service 控制凭据；自动化未恢复")
-        _agent_lifecycle_request(manifest, "restore", read.stdout.strip())
+        if delegation_file is not None:
+            _agent_lifecycle_request(manifest, "restore", None, delegation_file=delegation_file,
+                                     operation_id=operation_id)
+        else:
+            controller_path = Path("/private/var/db/base-agent/config/controller-token")
+            read = run_sudo(["cat", str(controller_path)], capture=True, timeout=15)
+            if read.returncode != 0 or not re.fullmatch(r"[A-Za-z0-9_-]{43}\s*", read.stdout or ""):
+                raise RuntimeError("无法取得 Agent Service 控制凭据；自动化未恢复")
+            _agent_lifecycle_request(manifest, "restore", read.stdout.strip())
     if "scheduler/main" in active_services:
         _scheduler_lifecycle_request(manifest, "restore")
     current = application_resources.load_manifest(root, expected_repository=repo)
@@ -2592,7 +2599,7 @@ def _scheduler_lifecycle_request(manifest, action):
         raise RuntimeError(f"公共调度生命周期请求无法确认（{type(error).__name__}）") from None
 
 
-def _agent_lifecycle_request(manifest, action, controller):
+def _agent_lifecycle_request(manifest, action, controller, *, delegation_file=None, operation_id=None):
     import application_resources
     from deploy.agent_service.client import request
     entry = manifest.get("lifecycle", {}).get("agent/preview")
@@ -2609,12 +2616,31 @@ def _agent_lifecycle_request(manifest, action, controller):
     if action == "restore" and entry.get("state") not in {
             "quiescing", "draining", "drained", "unregister_failed", "unregistering"}:
         raise RuntimeError("公共 Agent 注册当前不可恢复")
+    if delegation_file is not None:
+        target = {field: identity[field] for field in ("repository", "environment", "provider", "forge_instance")}
+        target["generation"] = generation
+        if operation_id is None:
+            operation_id = entry.get("operation_ids", {}).get(action)
+        if operation_id is None:
+            raise RuntimeError("HostOps Agent 生命周期缺少已批准的操作标识")
+        def scoped_request(*, plan=False):
+            receipt = hostops_application_request(f"agent.{action}", "registration", delegation_file,
+                                                 operation_id, operation_id, target=target, plan=plan)
+            if not receipt.get("accepted"):
+                code = receipt.get("code")
+                code = code if isinstance(code, str) and re.fullmatch(r"[A-Z_]{1,64}", code) else "UNKNOWN"
+                raise RuntimeError(f"HostOps Agent 生命周期操作 {action} 未确认（{code}）")
+            return receipt.get("registration")
+        scoped_request(plan=True)
     journal = application_resources.record_lifecycle(
-        manifest["root"], "agent/preview", state=phase_state, operation=action)
-    response = request(_agent_service_socket_path(),
-                       f"/v1/application/lifecycle/{action}", token=controller,
-                       data={"identity": identity, "registration_generation": generation,
-                             "operation_id": journal["operation_ids"][action]})
+        manifest["root"], "agent/preview", state=phase_state, operation=action, operation_id=operation_id)
+    if delegation_file is not None:
+        response = scoped_request()
+    else:
+        response = request(_agent_service_socket_path(),
+                           f"/v1/application/lifecycle/{action}", token=controller,
+                           data={"identity": identity, "registration_generation": generation,
+                                 "operation_id": journal["operation_ids"][action]})
     allowed_states = ({"active"} if action == "restore" else
                       {"quiescing", "draining", "drained", "unregister_failed", "removed"})
     _validate_lifecycle_response(response, identity, generation=generation,
@@ -2941,12 +2967,12 @@ def hostops_service_status(resource, delegation_file):
 
 
 def hostops_application_request(operation, resource, delegation_file, request_id, correlation_id, *,
-                                target=None, application_token=None):
+                                target=None, application_token=None, plan=False):
     """Use the scoped local interface and preserve journaled identifiers on retry."""
     from deploy.agent_service.client import RequestError, ServiceUnavailable, request
 
-    read_only = operation in {"service.status", "request.status"}
-    if not read_only and target is None:
+    read_only = plan or operation in {"service.status", "request.status"}
+    if operation not in {"service.status", "request.status"} and target is None:
         return {"accepted": False, "code": "HOSTOPS_TARGET_REQUIRED"}
     try:
         fd = os.open(delegation_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -2966,6 +2992,8 @@ def hostops_application_request(operation, resource, delegation_file, request_id
         body["target"] = target
     if application_token is not None:
         body["application_token"] = application_token
+    if plan:
+        body["plan"] = True
     try:
         response = request(_agent_service_socket_path(), "/v1/hostops/application-lifecycle",
                            token=token, data=body)
@@ -2996,6 +3024,7 @@ def main():
     parser.add_argument("--hostops-service-status", choices=["web", "db", "updater", "feedback"],
                         help="用独立委托只读查询已登记的应用服务")
     parser.add_argument("--hostops-delegation-file", type=Path, help="专属委托的私有文件")
+    parser.add_argument("--hostops-operation-id", help="恢复 Agent 自动化时预先批准的操作标识")
     parser.add_argument("--host-preflight", action="store_true", help="只读检查当前宿主的平台、依赖及可用磁盘")
     parser.add_argument("--control-adapter", choices=["status", "plan", "record"], help="只运行隔离生命周期适配器")
     parser.add_argument("--plan", action="store_true", help="只读生成初始化计划与冲突检测，不写入")
@@ -3011,7 +3040,7 @@ def main():
     parser.add_argument("--confirm-purge", help="彻底卸载时输入 DELETE owner/repo")
     parser.add_argument("--confirm-plan", help="执行卸载时确认 dry-run 输出的计划 SHA256")
     args = parser.parse_args()
-    if args.hostops_service_status or args.hostops_delegation_file:
+    if args.hostops_service_status or (args.hostops_delegation_file and not args.restore_lifecycle):
         if not (args.hostops_service_status and args.hostops_delegation_file):
             parser.error("--hostops-service-status and --hostops-delegation-file must be paired")
         if any(value for key, value in vars(args).items()
@@ -3031,13 +3060,19 @@ def main():
                 or args.plan or args.domain or args.title or args.seed_only or args.install_deps \
                 or args.github_https or args.host_preflight or args.control_adapter:
             parser.error("--restore-lifecycle cannot be combined with initialization or uninstall options")
+        if (args.hostops_delegation_file is None) != (args.hostops_operation_id is None):
+            parser.error("scoped recovery requires --hostops-delegation-file and --hostops-operation-id")
         try:
-            result = restore_application_lifecycle(args.repo, confirmation=args.confirm_repository)
+            result = restore_application_lifecycle(args.repo, confirmation=args.confirm_repository,
+                                                   delegation_file=args.hostops_delegation_file,
+                                                   operation_id=args.hostops_operation_id)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             print(f"自动化恢复未完成：{type(error).__name__}: {error}", file=sys.stderr)
             return 1
+    if args.hostops_operation_id is not None:
+        parser.error("--hostops-operation-id requires --restore-lifecycle")
     if args.uninstall:
         if not args.repo:
             parser.error("--uninstall requires --repo OWNER/REPO")

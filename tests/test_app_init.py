@@ -367,7 +367,8 @@ def test_scheduler_restore_replay_is_durable_and_next_quiesce_gets_fresh_id(tmp_
     assert next_entry["operation_sets"][-1]["operation_ids"]["quiesce"] != first["operation_ids"]["quiesce"]
 
 
-def test_agent_restore_confirms_unfenced_state_and_rotates_next_quiesce_id(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_agent_restore_confirms_unfenced_state_and_rotates_next_quiesce_id(tmp_path, monkeypatch, scoped):
     import application_resources
     from deploy.agent_service import client as agent_client
     root = tmp_path / "owner--sample"
@@ -388,6 +389,25 @@ def test_agent_restore_confirms_unfenced_state_and_rotates_next_quiesce_id(tmp_p
     actions = []
 
     def request(_socket, route, *, token, data):
+        if route == "/v1/hostops/application-lifecycle":
+            assert scoped and token == "d" * 43
+            assert data["operation"] == "agent.restore"
+            assert data["target"] == {"repository": "owner/sample", "environment": "preview",
+                                      "generation": 2, "provider": "gitea",
+                                      "forge_instance": "http://127.0.0.1:3000/api/v1"}
+            if data.get("plan"):
+                assert "restore" not in application_resources.load_manifest(root)["lifecycle"]["agent/preview"][
+                    "operation_ids"]
+                return {"schema": 2, "accepted": True, "request_id": data["request_id"],
+                        "correlation_id": data["correlation_id"]}
+            assert application_resources.load_manifest(root)["lifecycle"]["agent/preview"]["operation_ids"][
+                "restore"] == data["request_id"]
+            actions.append((route, data["request_id"]))
+            return {"schema": 2, "accepted": True, "request_id": data["request_id"],
+                    "correlation_id": data["correlation_id"],
+                    "registration": {"schema": 1, "identity": identity, "registration_generation": 2,
+                                     "state": "active", "code": "ok",
+                                     "fence": {"source_ingestion": False, "executor_claims": False}}}
         actions.append((route, data["operation_id"]))
         if route.endswith("/restore"):
             return {"schema": 1, "identity": identity, "registration_generation": 2,
@@ -399,13 +419,23 @@ def test_agent_restore_confirms_unfenced_state_and_rotates_next_quiesce_id(tmp_p
 
     monkeypatch.setattr(agent_client, "request", request)
     manifest = application_resources.load_manifest(root)
-    assert app_init._agent_lifecycle_request(manifest, "restore", "controller-token")["state"] == "active"
+    if scoped:
+        delegation = tmp_path / "delegation"
+        delegation.write_text("d" * 43)
+        delegation.chmod(0o600)
+        operation_id = str(app_init.uuid.uuid4())
+        result = app_init._agent_lifecycle_request(
+            manifest, "restore", None, delegation_file=delegation, operation_id=operation_id)
+        assert actions[0] == ("/v1/hostops/application-lifecycle", operation_id)
+    else:
+        result = app_init._agent_lifecycle_request(manifest, "restore", "controller-token")
+        assert actions[0][0] == "/v1/application/lifecycle/restore"
+    assert result["state"] == "active"
     restored = application_resources.load_manifest(root)["lifecycle"]["agent/preview"]
     assert restored["operation_sets"][-1]["state"] == "restored"
     assert app_init._agent_lifecycle_request(application_resources.load_manifest(root),
                                              "quiesce", "controller-token")["state"] == "quiescing"
     current = application_resources.load_manifest(root)["lifecycle"]["agent/preview"]
-    assert actions[0][0] == "/v1/application/lifecycle/restore"
     assert actions[1][0] == "/v1/application/lifecycle/quiesce"
     assert actions[0][1] != actions[1][1]
     assert current["operation_sets"][-2]["state"] == "restored"

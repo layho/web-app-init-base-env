@@ -536,7 +536,7 @@ LIFECYCLE_CONTROLS = frozenset({"service.start", "service.stop", "service.restar
 LIFECYCLE_REGISTRATION_OPERATIONS = {
     "agent.register": "request_id", "agent.credential": "credential_request_id",
     "agent.source": "source_operation_id", "agent.quiesce": "quiesce_id",
-    "agent.drain": "drain_id", "agent.unregister": "unregister_id",
+    "agent.drain": "drain_id", "agent.unregister": "unregister_id", "agent.restore": "restore_id",
 }
 LIFECYCLE_LAUNCHD = Path("/Library/LaunchDaemons")
 LIFECYCLE_COORDINATOR_ROOT = Path("/private/var/db/base-agent-app-automation")
@@ -654,9 +654,8 @@ def _validate_lifecycle_registry(data):
                 binding = env["registration"]
                 if (env["state"] != "active" or type(binding) is not dict
                         or not {"request_id", "provider", "forge_instance"} <= set(binding)
-                        or not set(binding) <= {"request_id", "provider", "forge_instance",
-                                                   "credential_request_id", "source_operation_id",
-                                                   "quiesce_id", "drain_id", "unregister_id"}
+                        or not set(binding) <= ({"provider", "forge_instance"}
+                                                | set(LIFECYCLE_REGISTRATION_OPERATIONS.values()))
                         or any(not isinstance(binding[key], str) or not UUID.fullmatch(binding[key])
                                for key in set(binding) - {"provider", "forge_instance"})
                         or (name != "preview" and "source_operation_id" in binding)

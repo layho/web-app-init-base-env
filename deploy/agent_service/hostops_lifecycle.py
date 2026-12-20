@@ -38,7 +38,7 @@ GRANT_FIELDS = {"fingerprint", "repository", "environment", "generation", "revis
 REGISTRATION_OPERATIONS = {
     "agent.register": "request_id", "agent.credential": "credential_request_id",
     "agent.source": "source_operation_id", "agent.quiesce": "quiesce_id",
-    "agent.drain": "drain_id", "agent.unregister": "unregister_id",
+    "agent.drain": "drain_id", "agent.unregister": "unregister_id", "agent.restore": "restore_id",
 }
 OPERATIONS = {"service.status", "service.start", "service.stop", "service.restart",
               "service.install", "service.uninstall", "request.status", "resource.cleanup"} | REGISTRATION_OPERATIONS.keys()
@@ -127,6 +127,11 @@ def _bound_request(token, payload, *, load_grants=_read_grants, now=None):
         raise ServiceError(403, "hostops_action_out_of_scope")
     target = payload.get("target")
     expected = {field: grant[field] for field in ("repository", "environment", "generation")}
+    if operation in REGISTRATION_OPERATIONS:
+        binding = grant.get("registration")
+        if type(binding) is not dict:
+            raise ServiceError(403, "hostops_registration_not_approved")
+        expected.update({field: binding.get(field) for field in ("provider", "forge_instance")})
     if ("target" in payload and (type(target) is not dict or type(target.get("generation")) is not int
                                  or target != expected)):
         raise ServiceError(403, "hostops_target_mismatch")
@@ -269,11 +274,12 @@ def register_application(store, token, body, *, load_grants=_read_grants,
 def _register_application(store, token, body, load_grants, transport):
     body = dict(body)
     application_token = body.pop("application_token", None)
+    plan = body.pop("plan", False)
     wire, grant = _bound_request(token, body, load_grants=load_grants)
     registration = grant.get("registration")
     operation = wire["operation"]
     field = REGISTRATION_OPERATIONS.get(operation)
-    if (not field or wire["resource_id"] != "registration" or type(registration) is not dict
+    if (type(plan) is not bool or not field or wire["resource_id"] != "registration" or type(registration) is not dict
             or wire["request_id"] != registration.get(field)
             or registration.get("provider") not in ("github", "gitea")
             or (operation == "agent.credential" and (
@@ -295,6 +301,9 @@ def _register_application(store, token, body, load_grants, transport):
         if authorization.get("code") in {"UNAVAILABLE", "BUSY", "OPERATION_UNAVAILABLE"}:
             raise ServiceError(503, "hostops_registration_unavailable")
         raise ServiceError(403, "hostops_registration_not_approved")
+    if plan:
+        return {"schema": 2, "accepted": True, "code": "OK", "request_id": wire["request_id"],
+                "correlation_id": wire["correlation_id"]}
     with store.transaction() as db:
         if grant["expires_at"] <= int(time.time()):
             raise ServiceError(403, "hostops_delegation_expired")
@@ -311,7 +320,7 @@ def _register_application(store, token, body, load_grants, transport):
                 "preview-demand", provider, repository, "preview-demand")
         else:
             perform = {"agent.quiesce": store.lifecycle_quiesce, "agent.drain": store.lifecycle_drain,
-                       "agent.unregister": store.lifecycle_unregister}[operation]
+                       "agent.unregister": store.lifecycle_unregister, "agent.restore": store.lifecycle_restore}[operation]
             result = perform(db, identity, grant["generation"], wire["request_id"])
         if result.get("registration_generation") != grant["generation"]:
             raise ServiceError(409, "hostops_business_generation_unverified")
