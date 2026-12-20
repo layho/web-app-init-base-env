@@ -13,14 +13,20 @@ def test_scope_comes_from_separate_host_delegation():
              "environment": "preview", "generation": 9, "revision": 8, "expires_at": 12,
              "permissions": {"service.install": ["web"]}}
     payload = {"request_id": str(uuid.uuid4()), "correlation_id": str(uuid.uuid4()),
-               "operation": "service.install", "resource_id": "web"}
+               "operation": "service.install", "resource_id": "web",
+               "target": {"repository": "owner/sample", "environment": "preview", "generation": 9}}
     request = hostops_lifecycle.build_request(token, payload, load_grants=lambda: [grant], now=11)
-    assert request == {**payload, "schema": 2, "app_id": hashlib.sha256(b"owner/sample").hexdigest(),
+    assert request == {**{key: value for key, value in payload.items() if key != "target"},
+                       "schema": 2, "app_id": hashlib.sha256(b"owner/sample").hexdigest(),
                        "environment": "preview", "generation": 9, "policy_revision": 8}
     for credential, body, time, code in (
         ("z" * 43, payload, 11, "hostops_delegation_required"),
         (token, {**payload, "app_id": "f" * 64}, 11, "hostops_request_invalid"),
         (token, {**payload, "resource_id": "db"}, 11, "hostops_action_out_of_scope"),
+        (token, {**payload, "target": {**payload["target"], "environment": "main"}}, 11, "hostops_target_mismatch"),
+        (token, {**payload, "target": {**payload["target"], "repository": "owner/other"}}, 11, "hostops_target_mismatch"),
+        (token, {**payload, "target": {**payload["target"], "generation": 8}}, 11, "hostops_target_mismatch"),
+        (token, {key: value for key, value in payload.items() if key != "target"}, 11, "hostops_target_required"),
         (token, payload, 12, "hostops_delegation_expired"),
     ):
         with pytest.raises(ServiceError, match=code):
@@ -124,8 +130,9 @@ def test_scoped_registration_reuses_business_transaction_and_rolls_back_wrong_ge
                "operation": "agent.register", "resource_id": "registration"}
 
     def register(body=payload):
+        scoped = {**body, "target": {key: grant[key] for key in ("repository", "environment", "generation")}}
         return hostops_lifecycle.register_application(
-            store, token, body, load_grants=lambda: [grant], fence=nullcontext,
+            store, token, scoped, load_grants=lambda: [grant], fence=nullcontext,
             transport=lambda _request: {"accepted": not revoked})
 
     revoked = True

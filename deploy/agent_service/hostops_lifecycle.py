@@ -32,6 +32,7 @@ TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 REQUEST_FIELDS = {"request_id", "correlation_id", "operation", "resource_id"}
+READ_OPERATIONS = {"service.status", "request.status"}
 GRANT_FIELDS = {"fingerprint", "repository", "environment", "generation", "revision",
                 "expires_at", "permissions"}
 REGISTRATION_OPERATIONS = {
@@ -110,7 +111,7 @@ def _verified_grant(grants, token, now):
 
 def _bound_request(token, payload, *, load_grants=_read_grants, now=None):
     """Derive the target and authorization revision from host-owned delegation."""
-    if type(payload) is not dict or set(payload) != REQUEST_FIELDS:
+    if type(payload) is not dict or set(payload) not in (REQUEST_FIELDS, REQUEST_FIELDS | {"target"}):
         raise ServiceError(400, "hostops_request_invalid")
     for key in ("request_id", "correlation_id"):
         if not isinstance(payload[key], str) or not UUID.fullmatch(payload[key]):
@@ -124,7 +125,15 @@ def _bound_request(token, payload, *, load_grants=_read_grants, now=None):
     grant = _verified_grant(load_grants(), token, int(time.time()) if now is None else now)
     if resource not in grant["permissions"].get(operation, ()):
         raise ServiceError(403, "hostops_action_out_of_scope")
-    request = {**payload, "schema": 2, "app_id": hashlib.sha256(grant["repository"].encode("ascii")).hexdigest(),
+    target = payload.get("target")
+    expected = {field: grant[field] for field in ("repository", "environment", "generation")}
+    if ("target" in payload and (type(target) is not dict or type(target.get("generation")) is not int
+                                 or target != expected)):
+        raise ServiceError(403, "hostops_target_mismatch")
+    if target is None and operation not in READ_OPERATIONS:
+        raise ServiceError(400, "hostops_target_required")
+    request = {**{field: payload[field] for field in REQUEST_FIELDS},
+               "schema": 2, "app_id": hashlib.sha256(grant["repository"].encode("ascii")).hexdigest(),
                "environment": grant["environment"], "generation": grant["generation"],
                "policy_revision": grant["revision"]}
     return request, grant

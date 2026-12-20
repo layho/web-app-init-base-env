@@ -2936,9 +2936,18 @@ def integration_preflight(*, gitea):
 
 def hostops_service_status(resource, delegation_file):
     """Read an existing app service through a separately scoped delegation."""
-    import uuid
+    return hostops_application_request("service.status", resource, delegation_file,
+                                       str(uuid.uuid4()), str(uuid.uuid4()))
+
+
+def hostops_application_request(operation, resource, delegation_file, request_id, correlation_id, *,
+                                target=None, application_token=None):
+    """Use the scoped local interface and preserve journaled identifiers on retry."""
     from deploy.agent_service.client import RequestError, ServiceUnavailable, request
 
+    read_only = operation in {"service.status", "request.status"}
+    if not read_only and target is None:
+        return {"accepted": False, "code": "HOSTOPS_TARGET_REQUIRED"}
     try:
         fd = os.open(delegation_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
@@ -2951,19 +2960,30 @@ def hostops_service_status(resource, delegation_file):
         return {"accepted": False, "code": "HOSTOPS_DELEGATION_UNAVAILABLE"}
     if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
         return {"accepted": False, "code": "HOSTOPS_DELEGATION_UNAVAILABLE"}
-    body = {"operation": "service.status", "resource_id": resource,
-            "request_id": str(uuid.uuid4()), "correlation_id": str(uuid.uuid4())}
+    body = {"operation": operation, "resource_id": resource,
+            "request_id": request_id, "correlation_id": correlation_id}
+    if target is not None:
+        body["target"] = target
+    if application_token is not None:
+        body["application_token"] = application_token
     try:
         response = request(_agent_service_socket_path(), "/v1/hostops/application-lifecycle",
                            token=token, data=body)
     except RequestError as error:
         code = {403: "HOSTOPS_AUTH_DENIED", 404: "HOSTOPS_PROTOCOL_UNSUPPORTED",
                 409: "HOSTOPS_GENERATION_UNVERIFIED"}.get(error.status, "HOSTOPS_UNAVAILABLE")
+        if not read_only and error.status >= 500 and str(error) not in {
+                "hostops_busy", "hostops_delegation_unavailable", "hostops_policy_fence_unavailable",
+                "hostops_registration_unavailable", "hostops_unavailable"}:
+            code = "HOSTOPS_UNKNOWN_OUTCOME"
         return {"accepted": False, "code": code}
     except ServiceUnavailable:
-        return {"accepted": False, "code": "HOSTOPS_UNAVAILABLE"}
-    if response.get("schema") != 2:
-        return {"accepted": False, "code": "HOSTOPS_PROTOCOL_UNSUPPORTED"}
+        return {"accepted": False, "code": "HOSTOPS_UNAVAILABLE" if read_only else "HOSTOPS_UNKNOWN_OUTCOME"}
+    if response.get("schema") != 2 or type(response.get("accepted")) is not bool:
+        return {"accepted": False, "code": "HOSTOPS_PROTOCOL_UNSUPPORTED" if read_only else "HOSTOPS_UNKNOWN_OUTCOME"}
+    if response["accepted"] and (response.get("request_id") != request_id
+                                 or response.get("correlation_id") != correlation_id):
+        return {"accepted": False, "code": "HOSTOPS_RECEIPT_MISMATCH" if read_only else "HOSTOPS_UNKNOWN_OUTCOME"}
     return response
 
 

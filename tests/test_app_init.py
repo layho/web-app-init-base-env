@@ -2289,7 +2289,8 @@ def test_hostops_status_only_passes_fixed_operation_and_separate_delegation(tmp_
     calls = []
     def request(socket, route, *, token, data):
         calls.append((route, token, data))
-        return {"schema": 2, "accepted": True, "observation": {"state": "loaded"}}
+        return {"schema": 2, "accepted": True, "observation": {"state": "loaded"},
+                "request_id": data["request_id"], "correlation_id": data["correlation_id"]}
     monkeypatch.setattr(client, "request", request)
     assert app_init.hostops_service_status("web", path)["accepted"] is True
     [call] = calls
@@ -2300,3 +2301,31 @@ def test_hostops_status_only_passes_fixed_operation_and_separate_delegation(tmp_
     path.chmod(0o644)
     assert app_init.hostops_service_status("web", path)["code"] == "HOSTOPS_DELEGATION_UNSAFE"
     assert len(calls) == 1
+
+
+def test_hostops_write_receipt_cannot_turn_a_lost_or_mismatched_response_into_success(tmp_path, monkeypatch):
+    from deploy.agent_service import client
+
+    path = tmp_path / "delegation"
+    path.write_text("d" * 43)
+    path.chmod(0o600)
+    target = {"repository": "owner/sample", "environment": "main", "generation": 2}
+    operation_id, correlation_id = (str(app_init.uuid.uuid4()) for _ in range(2))
+    observed = []
+
+    def request(socket, route, *, token, data):
+        observed.append(data)
+        if len(observed) == 1:
+            raise client.ServiceUnavailable("connection interrupted after request")
+        return {"schema": 2, "accepted": True, "request_id": str(app_init.uuid.uuid4()),
+                "correlation_id": correlation_id}
+
+    monkeypatch.setattr(client, "request", request)
+    assert app_init.hostops_application_request(
+        "service.install", "web", path, operation_id, correlation_id)["code"] == "HOSTOPS_TARGET_REQUIRED"
+    for _ in range(2):
+        assert app_init.hostops_application_request(
+            "service.install", "web", path, operation_id, correlation_id, target=target
+        ) == {"accepted": False, "code": "HOSTOPS_UNKNOWN_OUTCOME"}
+    assert observed == [{"operation": "service.install", "resource_id": "web", "target": target,
+                         "request_id": operation_id, "correlation_id": correlation_id}] * 2
