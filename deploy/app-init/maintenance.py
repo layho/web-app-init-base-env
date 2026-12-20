@@ -514,6 +514,7 @@ def validate_request(request, peer_uid, policy, now=None):
 # access to this protocol.
 LIFECYCLE_SCHEMA = 2
 LIFECYCLE_REGISTRY = "application-lifecycle.json"
+LIFECYCLE_SOCKET = Path("/private/var/db/base-maintenance-ipc/lifecycle.sock")
 LIFECYCLE_ROLES = frozenset({"web", "db", "updater", "feedback"})
 LIFECYCLE_FIELDS = frozenset({
     "schema", "request_id", "correlation_id", "operation", "app_id",
@@ -550,7 +551,7 @@ def _validate_lifecycle_status_request(request):
             or not _positive_revision(request["generation"])
             or not _positive_revision(request["policy_revision"])):
         raise LifecycleRequestError("INVALID_REQUEST")
-    if request["operation"] != "service.status":
+    if request["operation"] not in ("service.status", "request.status"):
         raise LifecycleRequestError("OPERATION_UNAVAILABLE")
 
 
@@ -615,17 +616,118 @@ def _authorized_lifecycle_label(request, peer_uid, registry):
     return label + "." + request["resource_id"]
 
 
+LIFECYCLE_RECEIPT_LIMIT = 10_000
+
+
+def _open_lifecycle_ledger(root):
+    # SQLite creates rollback journals beside the file. Both the directory
+    # and existing database must be protected before opening it.
+    for path, expected_type in ((Path(root), stat.S_ISDIR), (ledger_path(root), stat.S_ISREG)):
+        info = path.lstat()
+        if (not expected_type(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077
+                or (path == ledger_path(root) and info.st_nlink != 1)):
+            raise LifecycleRequestError("UNAVAILABLE")
+    return open_ledger(root)
+
+
+def _record_lifecycle_observation(db, request, peer, observer):
+    db.execute("""CREATE TABLE IF NOT EXISTS lifecycle_receipts (
+        request_id TEXT PRIMARY KEY, digest TEXT NOT NULL, peer INTEGER NOT NULL,
+        app TEXT NOT NULL, environment TEXT NOT NULL, generation INTEGER NOT NULL,
+        resource TEXT NOT NULL, policy_revision INTEGER NOT NULL, created INTEGER NOT NULL, response TEXT)""")
+    scope = (peer, request["app_id"], request["environment"], request["generation"],
+             request["resource_id"], request["policy_revision"])
+    request_id = request["request_id"]
+    audit_metadata = {key: request[key] for key in ("request_id", "correlation_id")}
+    envelope = {"schema": LIFECYCLE_SCHEMA, **audit_metadata}
+    digest = hashlib.sha256(json.dumps(
+        request, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("""SELECT digest, peer, app, environment, generation, resource, policy_revision, response
+                            FROM lifecycle_receipts WHERE request_id = ?""", (request_id,)).fetchone()
+        if row:
+            if tuple(row[1:7]) != scope:
+                raise LifecycleRequestError("AUTH_DENIED")
+            if request["operation"] == "service.status" and row[0] != digest:
+                raise LifecycleRequestError("REQUEST_CONFLICT")
+            if row[7] is None:
+                raise LifecycleRequestError("UNKNOWN_OUTCOME")
+            result = json.loads(row[7])
+            # Return the original operation correlation inside the receipt; the
+            # outer response identifies this lookup.
+            if request["operation"] == "request.status":
+                result = {**envelope, "accepted": True, "code": "OK", "receipt": result}
+            return result
+        if request["operation"] == "request.status":
+            raise LifecycleRequestError("REQUEST_NOT_FOUND")
+        if db.execute("SELECT count(*) FROM lifecycle_receipts").fetchone()[0] >= LIFECYCLE_RECEIPT_LIMIT:
+            raise LifecycleRequestError("RECEIPT_LIMIT")
+        db.execute("INSERT INTO lifecycle_receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                   (request_id, digest, *scope, int(time.time())))
+    # The pending receipt is durable before observing launchd. No write lock
+    # is held during the bounded service observation.
+    try:
+        observed = observer()
+    except (OSError, subprocess.SubprocessError):
+        raise LifecycleRequestError("UNKNOWN_OUTCOME") from None
+    known = observed["state"] != "unknown"
+    result = {**envelope, "accepted": known, "code": "OK" if known else "UNKNOWN_OUTCOME",
+              "observation": observed}
+    try:
+        with db:
+            db.execute("UPDATE lifecycle_receipts SET response = ? WHERE request_id = ?",
+                       (json.dumps(result, sort_keys=True), request_id))
+    except sqlite3.Error:
+        raise LifecycleRequestError("UNKNOWN_OUTCOME") from None
+    return result
+
+
 def _serve_lifecycle_status(request, peer_uid, root):
     try:
         _validate_lifecycle_status_request(request)
         label = _authorized_lifecycle_label(request, peer_uid, _read_lifecycle_registry(root))
+        db = _open_lifecycle_ledger(root)
+        try:
+            return _record_lifecycle_observation(
+                db, request, peer_uid, lambda: _bounded_launchctl_print(label, strict=True))
+        finally:
+            db.close()
     except LifecycleRequestError as error:
         return {"schema": LIFECYCLE_SCHEMA, "accepted": False, "code": str(error)}
-    observed = _bounded_launchctl_print(label, strict=True)
-    return {"schema": LIFECYCLE_SCHEMA, "accepted": observed["state"] != "unknown",
-            "code": "UNKNOWN_OUTCOME" if observed["state"] == "unknown" else "OK",
-            "request_id": request["request_id"], "correlation_id": request["correlation_id"],
-            "observation": observed}
+    except (OSError, sqlite3.Error, ValueError, RecursionError):
+        return {"schema": LIFECYCLE_SCHEMA, "accepted": False, "code": "UNAVAILABLE"}
+
+
+def query_lifecycle_status(request):
+    """Local client for the two read-only application lifecycle operations."""
+    _validate_lifecycle_status_request(request)
+    payload = json.dumps(request, sort_keys=True, separators=(",", ":")).encode("ascii")
+    try:
+        parent = LIFECYCLE_SOCKET.parent.lstat()
+        endpoint = LIFECYCLE_SOCKET.lstat()
+        if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022
+                or not stat.S_ISSOCK(endpoint.st_mode) or endpoint.st_uid != 0):
+            raise LifecycleRequestError("UNAVAILABLE")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(12)
+            client.connect(str(LIFECYCLE_SOCKET))
+            if peer_uid(client) != 0:
+                raise LifecycleRequestError("UNAVAILABLE")
+            client.sendall(payload + b"\n")
+            with client.makefile("rb") as stream:
+                frame = stream.readline(MAX_RESPONSE_BYTES + 2)
+        if not frame.endswith(b"\n") or len(frame) > MAX_RESPONSE_BYTES + 1:
+            raise LifecycleRequestError("UNKNOWN_OUTCOME")
+        response = json.loads(frame, object_pairs_hook=_strict_object)
+    except (OSError, MaintenanceError, RecursionError, json.JSONDecodeError):
+        raise LifecycleRequestError("UNAVAILABLE") from None
+    if type(response) is not dict or response.get("schema") != LIFECYCLE_SCHEMA:
+        raise LifecycleRequestError("PROTOCOL_UNSUPPORTED")
+    if (response.get("accepted") is True
+            and any(response.get(key) != request[key] for key in ("request_id", "correlation_id"))):
+        raise LifecycleRequestError("UNKNOWN_OUTCOME")
+    return response
 
 
 def serve_request(request, peer_uid, *, root=STATE_ROOT):
@@ -675,6 +777,101 @@ def audit_denial(peer_uid, detail, *, root=STATE_ROOT):
         pass
 
 
+def _handle_connection(connection, root, *, lifecycle=False):
+    uid = None
+    with connection:
+        try:
+            uid = peer_uid(connection)
+            deadline = time.monotonic() + 4
+            frame = bytearray()
+            while b"\n" not in frame and len(frame) <= MAX_REQUEST_BYTES:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise LifecycleRequestError("INVALID_REQUEST")
+                connection.settimeout(remaining)
+                part = connection.recv(min(4096, MAX_REQUEST_BYTES + 2 - len(frame)))
+                if not part:
+                    break
+                frame.extend(part)
+            if not frame.endswith(b"\n") or len(frame) > MAX_REQUEST_BYTES + 1:
+                raise LifecycleRequestError("INVALID_REQUEST")
+            request = json.loads(frame, object_pairs_hook=_strict_object)
+            request_v2 = type(request) is dict and request.get("schema") == LIFECYCLE_SCHEMA
+            if lifecycle != request_v2:
+                raise LifecycleRequestError("PROTOCOL_UNSUPPORTED")
+            response = serve_request(request, uid, root=root)
+        except (MaintenanceError, ValueError, OSError, RecursionError, sqlite3.Error) as error:
+            if lifecycle:
+                code = str(error) if isinstance(error, LifecycleRequestError) else "INVALID_REQUEST"
+                response = {"schema": LIFECYCLE_SCHEMA, "accepted": False, "code": code}
+            else:
+                audit_denial(uid if uid is not None else -1, str(error), root=root)
+                response = {"accepted": False, "status": "refused", "detail": str(error)[:200]}
+        try:
+            encoded = json.dumps(response, sort_keys=True).encode("utf-8")
+            connection.sendall(encoded[:MAX_RESPONSE_BYTES] + b"\n")
+        except OSError:
+            pass
+
+
+def _start_lifecycle_listener(root):
+    """Optional private listener in the existing daemon; no legacy authorization."""
+    import grp
+    import pwd
+    import threading
+
+    listener = None
+    bound = False
+    try:
+        registry = _read_lifecycle_registry(root)
+        account = pwd.getpwuid(registry["controller_uid"])
+        group = grp.getgrgid(account.pw_gid)
+        if (account.pw_shell not in ("/usr/bin/false", "/sbin/nologin", "/bin/false")
+                or any(member != account.pw_name for member in group.gr_mem)
+                or any(u.pw_uid != account.pw_uid and u.pw_gid == group.gr_gid for u in pwd.getpwall())):
+            raise LifecycleRequestError("UNAVAILABLE")
+        parent = LIFECYCLE_SOCKET.parent
+        ancestor = parent.parent.lstat()
+        if not stat.S_ISDIR(ancestor.st_mode) or ancestor.st_uid != 0 or ancestor.st_mode & 0o022:
+            raise LifecycleRequestError("UNAVAILABLE")
+        parent.mkdir(mode=0o700, exist_ok=True)
+        info = parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise LifecycleRequestError("UNAVAILABLE")
+        os.chown(parent, 0, group.gr_gid)
+        os.chmod(parent, 0o750)
+        try:
+            info = LIFECYCLE_SOCKET.lstat()
+            if not stat.S_ISSOCK(info.st_mode) or info.st_uid != 0:
+                raise LifecycleRequestError("UNAVAILABLE")
+            LIFECYCLE_SOCKET.unlink()
+        except FileNotFoundError:
+            pass
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(LIFECYCLE_SOCKET))
+        bound = True
+        os.chown(LIFECYCLE_SOCKET, 0, group.gr_gid)
+        os.chmod(LIFECYCLE_SOCKET, 0o660)
+        listener.listen(8)
+    except (LifecycleRequestError, KeyError, OSError):
+        if listener is not None:
+            listener.close()
+        if bound:
+            LIFECYCLE_SOCKET.unlink(missing_ok=True)
+        return None
+
+    def serve_application():
+        while True:
+            try:
+                connection, _ = listener.accept()
+            except OSError:
+                break
+            _handle_connection(connection, root, lifecycle=True)
+
+    threading.Thread(target=serve_application, daemon=True, name="application-lifecycle").start()
+    return listener
+
+
 def serve(root=STATE_ROOT, socket_path=SOCKET_PATH):
     """Root-only socket loop; the socket is transport only, every request is
     re-validated by peer identity, policy and the replay ledger. A lifetime
@@ -702,39 +899,16 @@ def serve(root=STATE_ROOT, socket_path=SOCKET_PATH):
     server.bind(str(socket_path))
     os.chmod(socket_path, 0o666)
     server.listen(8)
+    lifecycle = _start_lifecycle_listener(root) if os.geteuid() == 0 and root == STATE_ROOT else None
     try:
         while True:
             connection, _ = server.accept()
-            uid = None
-            try:
-                connection.settimeout(10)
-                chunks = []
-                total = 0
-                while total <= MAX_REQUEST_BYTES:
-                    chunk = connection.recv(min(4096, MAX_REQUEST_BYTES + 1 - total))
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-                    total += len(chunk)
-                    if b"\n" in chunk:
-                        break
-                if total > MAX_REQUEST_BYTES:
-                    raise MaintenanceError("request too large")
-                request = json.loads(b"".join(chunks).decode("utf-8"), object_pairs_hook=_strict_object)
-                uid = peer_uid(connection)
-                response = serve_request(request, uid, root=root)
-            except (MaintenanceError, ValueError, OSError, RecursionError, sqlite3.Error) as error:
-                audit_denial(uid if uid is not None else -1, str(error), root=root)
-                response = {"accepted": False, "status": "refused", "detail": str(error)[:200]}
-            try:
-                encoded = json.dumps(response, sort_keys=True).encode("utf-8")
-                connection.sendall(encoded[:MAX_RESPONSE_BYTES] + b"\n")
-            except OSError:
-                pass
-            finally:
-                connection.close()
+            _handle_connection(connection, root)
     finally:
         server.close()
+        if lifecycle:
+            lifecycle.close()
+            LIFECYCLE_SOCKET.unlink(missing_ok=True)
         os.close(lock_fd)
         try:
             socket_path.unlink()

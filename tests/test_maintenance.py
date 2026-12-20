@@ -535,6 +535,7 @@ def test_lifecycle_status_is_scoped_to_controller_app_generation_and_service(tmp
         }}}}
     observed = []
     monkeypatch.setattr(m, "_read_lifecycle_registry", lambda root: registry)
+    monkeypatch.setattr(m, "_open_lifecycle_ledger", lambda root: sqlite3.connect(tmp_path / "receipts.db"))
     def observe(label, *, strict):
         observed.append((label, strict))
         return {"label": label, "state": "loaded", "pid": 123}
@@ -557,7 +558,19 @@ def test_lifecycle_status_is_scoped_to_controller_app_generation_and_service(tmp
     result = m.serve_request(request, 789, root=tmp_path)
     assert result["accepted"] and result["code"] == "OK"
     assert result["observation"]["pid"] == 123
+    assert m.serve_request(request, 789, root=tmp_path) == result
+    lookup = {**request, "operation": "request.status", "correlation_id": str(uuid.uuid4())}
+    assert m.serve_request(lookup, 789, root=tmp_path)["receipt"] == result
+    assert m.serve_request({**request, "correlation_id": str(uuid.uuid4())}, 789, root=tmp_path)["code"] == "REQUEST_CONFLICT"
     assert observed == [(f"com.appinit.{app_id[:12]}.preview.web", True)]
+    pending = {**request, "request_id": str(uuid.uuid4())}
+    def interrupt(*_args, **_kwargs):
+        raise OSError("simulated interruption")
+    monkeypatch.setattr(m, "_bounded_launchctl_print", interrupt)
+    assert m.serve_request(pending, 789, root=tmp_path)["code"] == "UNKNOWN_OUTCOME"
+    assert m.serve_request({**pending, "operation": "request.status"},
+                           789, root=tmp_path)["code"] == "UNKNOWN_OUTCOME"
+    assert m.serve_request(pending, 789, root=tmp_path)["code"] == "UNKNOWN_OUTCOME"
 
 
 def test_lifecycle_registry_absent_and_symlink_fail_closed(tmp_path):
@@ -570,3 +583,20 @@ def test_lifecycle_registry_absent_and_symlink_fail_closed(tmp_path):
     with pytest.raises(m.LifecycleRequestError, match="INVALID_REQUEST"):
         json.loads('{"operation":"service.status","operation":"service.install"}',
                    object_pairs_hook=m._strict_object)
+
+
+def test_application_transport_rejects_legacy_requests_and_inverse(tmp_path, monkeypatch):
+    import socket
+
+    calls = []
+    monkeypatch.setattr(m, "serve_request", lambda *args, **kw: calls.append(args))
+    monkeypatch.setattr(m, "audit_denial", lambda *args, **kw: None)
+    for lifecycle, document in ((True, make_request()), (False, {"schema": 2})):
+        server, client = socket.socketpair()
+        with client:
+            client.sendall(json.dumps(document).encode() + b"\n")
+            m._handle_connection(server, tmp_path, lifecycle=lifecycle)
+            response = json.loads(client.recv(4096))
+        assert response["accepted"] is False
+        assert response.get("code", response.get("detail")) == "PROTOCOL_UNSUPPORTED"
+    assert calls == []
