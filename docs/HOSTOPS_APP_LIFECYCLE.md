@@ -35,11 +35,13 @@
 
 应用 Web/DB 的 `service.start`、`service.stop`、`service.restart` 分别需要登记可信 plist 的 SHA-256。执行前验证 root 保护的 plist、固定标签、非 root 运行账户和已加载服务的账户。在策略锁内重查授权后执行固定 launchd 操作，启动核实运行 PID、停止核实卸载、重启核实同账户的新 PID。此回执不替代应用健康检查。
 
-新服务使用由登记生成的固定 Web、DB、Updater、Feedback 模板。调用只携带资源 ID。模板的运行账户、Preview 端口来自宿主策略，工作目录由仓库身份及账户主目录确定，日志写入 root 保护区域。既有定义只有内容一致才能幂等复用；未知定义需单独迁移。服务首次安装会在既有 root 账本绑定应用、环境、代次和定义摘要。旧代次即使定义字节相同，也不能由新代次接管或注销。注销在确认卸载并移除定义后释放绑定。常规重装先清理旧代次的服务再取得下一代授权。
+新服务使用由登记生成的固定 Web、DB、Updater、Feedback 模板。调用只携带资源 ID。模板的运行账户、Preview 端口来自宿主策略，工作目录由仓库身份及账户主目录确定，固定启动参数在非 root 服务进程内打开应用日志，保留已有日志诊断路径。既有定义只有内容一致才能幂等复用；未知定义需单独迁移。服务首次安装会在既有 root 账本绑定应用、环境、代次和定义摘要。旧代次即使定义字节相同，也不能由新代次接管或注销。注销在确认卸载并移除定义后释放绑定。常规重装先清理旧代次的服务再取得下一代授权。
 
 首次安装或接管前，可运行 `app-init --hostops-service-plan main --repo OWNER/REPO --hostops-generation N --hostops-delegation-file FILE`。对 Preview 使用其独立委托及代次。四类服务逐一核对宿主模板、服务账户、策略登记端口、当前 launchd 定义和加载状态。已存在的未知定义、运行账户不符及注册端口冲突会拦截预检。该命令只读，执行安装时会重新核对资源。
 
 可用 `--hostops-service-action install|uninstall` 管理获准的固定模板。安装前需核对准备好的应用资源，卸载需核对 Agent 业务代次及排空状态。已登记的 Web、DB 可以用 `--hostops-service-action start|stop|restart` 操作，参数包括仓库、环境、角色、代次、委托文件和稳定操作标识。后续用 `--hostops-service-action receipt` 配合原操作标识读取回执。权限与操作各自核对，回执只确认 launchd 结果，应用健康检查仍走原有探测。
+
+已准备好源码、资源清单及应用访问凭据后，可用 `app-init --hostops-deploy-prepared PROFILE --repo OWNER/REPO --confirm-repository OWNER/REPO --gitea` 恢复现有部署阶段。私有 JSON 配置包含 `schema=1`、`repository`、`environments.main` 和 `environments.preview`。各环境只配置已批准的 `generation` 和不同的绝对 `delegation_file`。两套环境先核对资源计划，防止端口、运行账户或 Cloudflare 登记错配。DB、Web、Updater 和 Feedback 走固定 HostOps 模板并复用稳定请求标识。数据库和公网运行 SHA 的原有验证继续执行。此命令只交付应用部署阶段，自动化运行时仍须另行接入。
 
 协调器遗留目录可以通过 `resource.cleanup` 清理。需要 Preview 撤权代次和宿主独立核准的一次性请求 ID，绑定目标目录的设备号、inode 和属主。执行器仅从固定父目录按文件描述符删除该应用的空目录。遇到内容、挂载边界或资源身份变化停止处理，业务数据仍由 app-init 原有契约管理。
 

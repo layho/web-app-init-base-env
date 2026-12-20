@@ -952,6 +952,7 @@ def _service_template(registry, request, label, *, allow_missing_checkout=False)
             raise LifecycleRequestError("RESOURCE_MISMATCH")
     role = request["resource_id"]
     context = {"HOME": account.pw_dir, "PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+               "GIT_SSH_COMMAND": "/usr/bin/ssh -o BatchMode=yes",
                "APP_INIT_SYSTEM_SERVICE": "1"}
     if environment == "preview":
         context.update(TRACK_BRANCH="preview", APP_INIT_PORT=str(template["port"]))
@@ -964,13 +965,14 @@ def _service_template(registry, request, label, *, allow_missing_checkout=False)
         context["LC_ALL"] = "C"
     else:
         args = ["/bin/bash", manager, {"web": "serve", "updater": "update", "feedback": "feedback"}[role]]
-    # Use the protected launchd log partition; never open user-writable paths
-    # as root while loading a job.
-    logs = STATE_ROOT / "application-service-logs"
+    # The non-root job opens its own logs. launchd never opens an
+    # application-controlled log path with the bootstrap caller's privileges.
+    logs = checkout / "logs"
+    args = ["/bin/bash", "-c",
+            'umask 077; /bin/mkdir -p logs || exit 1; out=$1; err=$2; shift 2; exec "$@" >>"$out" 2>>"$err"',
+            "app-init-service", str(logs / (label + ".out")), str(logs / (label + ".err")), *args]
     payload = {"Label": label, "UserName": account.pw_name, "WorkingDirectory": str(checkout),
-               "ProgramArguments": args, "EnvironmentVariables": context, "RunAtLoad": True,
-               "StandardOutPath": str(logs / (label + ".out")),
-               "StandardErrorPath": str(logs / (label + ".err"))}
+               "ProgramArguments": args, "EnvironmentVariables": context, "RunAtLoad": True}
     if role in {"web", "db"}:
         payload.update(KeepAlive=True, ThrottleInterval=10)
     elif role == "updater":
@@ -1017,11 +1019,6 @@ def _install_registered_definition(label, desired):
         return
     if _bounded_launchctl_print(label, strict=True)["state"] != "not_loaded":
         raise LifecycleRequestError("RESOURCE_MISMATCH")
-    logs = STATE_ROOT / "application-service-logs"
-    logs.mkdir(mode=0o700, exist_ok=True)
-    attrs = logs.lstat()
-    if not stat.S_ISDIR(attrs.st_mode) or attrs.st_uid != 0 or attrs.st_mode & 0o077:
-        raise LifecycleRequestError("UNAVAILABLE")
     with tempfile.NamedTemporaryFile(mode="wb", dir=directory, prefix=".appinit.", delete=False) as out:
         staged = Path(out.name)
         try:

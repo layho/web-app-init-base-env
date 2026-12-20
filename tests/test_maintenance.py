@@ -712,7 +712,9 @@ def test_service_template_uses_registered_nonroot_account_and_fixed_preview_comm
     assert spec["ProgramArguments"][-3:] == ["/private/tmp/" + label.removesuffix(".db"),
                                             "/opt/homebrew/bin/postgres",
                                             spec["WorkingDirectory"] + "/.postgres"]
-    assert spec["StandardOutPath"].startswith(str(m.STATE_ROOT / "application-service-logs"))
+    assert "StandardOutPath" not in spec and "StandardErrorPath" not in spec
+    assert spec["ProgramArguments"][4:6] == [spec["WorkingDirectory"] + "/logs/" + label + suffix
+                                             for suffix in (".out", ".err")]
     env["template"]["uid"] = 0
     with pytest.raises(m.LifecycleRequestError, match="UNAVAILABLE"):
         m._validate_lifecycle_registry(registry)

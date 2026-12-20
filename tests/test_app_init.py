@@ -2445,3 +2445,62 @@ def test_scoped_agent_status_matches_a_registration_with_a_lost_reply(tmp_path, 
     status = app_init.hostops_agent_status("owner/sample", 2, delegation)
     assert status["registration"]["state"] == "active"
     assert application_resources.load_manifest(root)["lifecycle"]["agent/preview"]["registration_generation"] is None
+
+
+def test_hostops_install_checks_the_original_receipt_after_transport_failure(tmp_path, monkeypatch):
+    scope = {"generation": 2, "delegation_file": tmp_path / "preview"}
+    meta = {"repository": "owner/sample", "label": "com.appinit.0123456789ab.preview"}
+    calls = []
+
+    def request(operation, resource, credential, request_id, correlation_id, *, target):
+        assert resource == "web" and credential == scope["delegation_file"]
+        assert target == {"repository": "owner/sample", "environment": "preview", "generation": 2}
+        assert request_id == correlation_id
+        calls.append((operation, request_id))
+        if operation == "service.install":
+            return {"accepted": False, "code": "HOSTOPS_UNKNOWN_OUTCOME"}
+        return {"accepted": True, "receipt": {"accepted": True, "code": "OK", "request_id": request_id,
+                                               "observation": {"label": meta["label"] + ".web", "state": "loaded"}}}
+
+    monkeypatch.setattr(app_init, "hostops_application_request", request)
+    app_init._install_hostops_service(meta, "preview", scope, "web")
+    app_init._install_hostops_service(meta, "preview", scope, "web")
+    assert [operation for operation, _ in calls] == ["service.install", "request.status"] * 2
+    assert len({request_id for _, request_id in calls}) == 1
+
+
+def test_prepared_deployment_rejects_an_hostops_port_mismatch_before_installing(tmp_path, monkeypatch):
+    meta = {"repository": "owner/sample", "label": "com.appinit.0123456789ab", "port": 18123,
+            "domain": "sample.example.test"}
+    answers = iter(("main", ""))
+    monkeypatch.setattr(app_init, "git", lambda *args, **kwargs: next(answers))
+    monkeypatch.setattr(app_init, "hostops_service_plan", lambda *args: {
+        "services": {"db": {"accepted": True, "observation": {
+            "label": meta["label"] + ".db", "port": 18124, "uid": os.getuid()}}}})
+    monkeypatch.setattr(app_init, "install_job", lambda *args, **kwargs: pytest.fail("unexpected sudo path"))
+    scope = {"generation": 2, "delegation_file": tmp_path / "main"}
+    with pytest.raises(RuntimeError, match="HostOps 未批准"):
+        app_init.deploy(tmp_path, meta, "", "", "", {}, hostops=scope)
+
+
+def test_hostops_deployment_profile_requires_separate_private_files_and_full_scope(tmp_path):
+    profile = tmp_path / "profile.json"
+    data = {"schema": 1, "repository": "owner/sample", "environments": {
+        "main": {"generation": 1, "delegation_file": str(tmp_path / "main")},
+        "preview": {"generation": 2, "delegation_file": str(tmp_path / "preview")},
+    }}
+    profile.write_text(json.dumps(data))
+    profile.chmod(0o600)
+    assert app_init._read_hostops_deployment_profile(profile, "owner/sample") == {
+        "main": {"generation": 1, "delegation_file": tmp_path / "main"},
+        "preview": {"generation": 2, "delegation_file": tmp_path / "preview"},
+    }
+    with pytest.raises(RuntimeError, match="与目标仓库不匹配"):
+        app_init._read_hostops_deployment_profile(profile, "owner/other")
+    data["environments"]["preview"]["delegation_file"] = data["environments"]["main"]["delegation_file"]
+    profile.write_text(json.dumps(data))
+    with pytest.raises(RuntimeError, match="必须使用独立委托"):
+        app_init._read_hostops_deployment_profile(profile, "owner/sample")
+    profile.chmod(0o644)
+    with pytest.raises(RuntimeError, match="权限或类型不安全"):
+        app_init._read_hostops_deployment_profile(profile, "owner/sample")

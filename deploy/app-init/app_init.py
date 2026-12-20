@@ -978,11 +978,22 @@ def verify_feedback(root, origin, headers, repository, token):
     return forge_issue_url(repository, synced)
 
 
-def deploy(root, meta, password, username, token, config, *, track="main"):
+def deploy(root, meta, password, username, token, config, *, track="main", hostops=None):
     port, label, domain = meta["port"], meta["label"], meta["domain"]
     need(track in ("main", "preview"), "不支持的部署分支")
     need(git(root, "branch", "--show-current") == track, f"本地应用必须位于 {track} 分支")
     need(not git(root, "status", "--porcelain", "--untracked-files=no"), "本地应用含未提交的修改")
+    if hostops is not None:
+        _verify_hostops_deployment_plan(meta, track, hostops)
+
+    def register_service(role, args, **options):
+        service_label = f"{label}.{role}"
+        if hostops is None:
+            install_job(root, service_label, args, track=track, **options)
+        else:
+            _install_hostops_service(meta, track, hostops, role)
+        record_app_resource(root, meta, "launchd", {"label": service_label, "environment": track})
+
     sys.path.insert(0, str(APP_INIT_DIR))
     try:
         import port_reservation
@@ -1044,9 +1055,9 @@ def deploy(root, meta, password, username, token, config, *, track="main"):
         'umask 077; mkdir -p "$1" && exec "$2" -D "$3" -h "" -k "$1"',
         "app-init-postgres", socket_dir, postgres / "postgres", cluster,
     ]
-    print("正在注册数据库系统服务。如出现 sudo 的 Password:，请输入当前 Mac 管理员的登录密码。", flush=True)
-    install_job(root, f"{label}.db", start_db, keepalive=True, track=track)
-    record_app_resource(root, meta, "launchd", {"label": f"{label}.db", "environment": track})
+    if hostops is None:
+        print("正在注册数据库系统服务。如出现 sudo 的 Password:，请输入当前 Mac 管理员的登录密码。", flush=True)
+    register_service("db", start_db, keepalive=True)
     wait_for("数据库启动", lambda: subprocess.run(
         [postgres / "pg_isready", "-h", socket_dir, "-U", "app_owner", "-d", "postgres"], capture_output=True,
     ).returncode == 0, error_log=logs / f"{label}.db.err")
@@ -1085,20 +1096,17 @@ def deploy(root, meta, password, username, token, config, *, track="main"):
         if not os.access(venv / "bin/python", os.X_OK):
             subprocess.run([sys.executable, "-m", "venv", venv], check=True)
         subprocess.run(["bash", manager, "prepare"], env=env, check=True)
-    install_job(root, f"{label}.web", ["/bin/bash", manager, "serve"], keepalive=True,
-                track=track, port=port if track == "preview" else None)
-    record_app_resource(root, meta, "launchd", {"label": f"{label}.web", "environment": track})
+    register_service("web", ["/bin/bash", manager, "serve"], keepalive=True,
+                     port=port if track == "preview" else None)
     sha = git(root, "rev-parse", "HEAD")
     wait_for("本机服务", lambda: version_matches(f"http://127.0.0.1:{port}", sha))
     subprocess.run(["bash", manager, "verify"], env=env, check=True)
     signal = logs / "update-request"
     signal.touch(exist_ok=True)
-    install_job(root, f"{label}.updater", ["/bin/bash", manager, "update"], interval=300, watch=signal,
-                track=track, port=port if track == "preview" else None)
-    record_app_resource(root, meta, "launchd", {"label": f"{label}.updater", "environment": track})
-    install_job(root, f"{label}.feedback", ["/bin/bash", manager, "feedback"], interval=60,
-                track=track, port=port if track == "preview" else None)
-    record_app_resource(root, meta, "launchd", {"label": f"{label}.feedback", "environment": track})
+    register_service("updater", ["/bin/bash", manager, "update"], interval=300, watch=signal,
+                     port=port if track == "preview" else None)
+    register_service("feedback", ["/bin/bash", manager, "feedback"], interval=60,
+                     port=port if track == "preview" else None)
     mapping = map_domain(config, domain, port, apply=True)
     if mapping.get("dns_created"):
         record_app_resource(root, meta, "cloudflare_dns", dns_identity)
@@ -1394,14 +1402,15 @@ def completed_main_checkpoint(root, meta):
 
 
 def deploy_application_environments(root, meta, password, username, token, config, remote,
-                                    *, github_login=False):
+                                    *, github_login=False, hostops=None):
     """Reconcile both isolated app environments through the existing deploy path."""
     main_sha = completed_main_checkpoint(root, meta)
     if main_sha:
         print(f"复用已验证的 Main 检查点 {main_sha}", flush=True)
     else:
         record_init_progress(root, "main_deployment", "running")
-        deploy(root, meta, password, username, token, config, track="main")
+        scope = {} if hostops is None else {"hostops": hostops["main"]}
+        deploy(root, meta, password, username, token, config, track="main", **scope)
         record_init_progress(root, "main_deployment", "complete", git(root, "rev-parse", "HEAD"))
     preview_root = prepare_preview_checkout(root, remote, github_login=github_login, token=token)
     preview_meta = preview_metadata(meta)
@@ -1411,7 +1420,8 @@ def deploy_application_environments(root, meta, password, username, token, confi
     elif remote == f"https://github.com/{meta['repository']}.git":
         configure_service_git(preview_root, meta["repository"], token, github_proxy_url())
     record_init_progress(root, "preview_deployment", "running")
-    deploy(preview_root, preview_meta, password, username, token, config, track="preview")
+    scope = {} if hostops is None else {"hostops": hostops["preview"]}
+    deploy(preview_root, preview_meta, password, username, token, config, track="preview", **scope)
     record_init_progress(root, "preview_deployment", "complete",
                          git(preview_root, "rev-parse", "HEAD"))
     return preview_root, preview_meta
@@ -2985,6 +2995,109 @@ def hostops_service_plan(repository, environment, generation, delegation_file):
             "services": services}
 
 
+def _verify_hostops_deployment_plan(meta, environment, scope):
+    plan = hostops_service_plan(meta["repository"], environment, scope["generation"], scope["delegation_file"])
+    for role, receipt in plan["services"].items():
+        observation = receipt.get("observation")
+        need(receipt.get("accepted") is True and isinstance(observation, dict)
+             and observation.get("label") == f"{meta['label']}.{role}"
+             and observation.get("port") == meta["port"] and observation.get("uid") == os.getuid(),
+             f"HostOps 未批准实际应用的 {environment}/{role} 安装范围")
+
+
+def _install_hostops_service(meta, environment, scope, role):
+    target = _hostops_service_target(meta["repository"], environment, scope["generation"])
+    key = f"https://app-init/hostops/{meta['repository']}/{environment}/{scope['generation']}/install/{role}"
+    operation_id = str(uuid.uuid5(uuid.NAMESPACE_URL, key))
+    receipt = hostops_application_request("service.install", role, scope["delegation_file"],
+                                         operation_id, operation_id, target=target)
+    if receipt.get("code") in {"UNKNOWN_OUTCOME", "HOSTOPS_UNKNOWN_OUTCOME"}:
+        lookup = hostops_application_request("request.status", role, scope["delegation_file"],
+                                            operation_id, operation_id, target=target)
+        prior = lookup.get("receipt")
+        if lookup.get("accepted") is True and isinstance(prior, dict) and prior.get("request_id") == operation_id:
+            receipt = prior
+    observation = receipt.get("observation")
+    code = receipt.get("code")
+    code = code if isinstance(code, str) and re.fullmatch(r"[A-Z_]{1,64}", code) else "UNKNOWN"
+    need(receipt.get("accepted") is True and isinstance(observation, dict)
+         and observation.get("label") == f"{meta['label']}.{role}" and observation.get("state") == "loaded",
+         f"HostOps {environment}/{role} 服务安装未确认（{code}，操作 {operation_id}）")
+
+
+def _read_hostops_deployment_profile(path, repository):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+             and not info.st_mode & 0o077 and info.st_size <= 4096, "HostOps 部署配置权限或类型不安全")
+        raw = stream.read(4097)
+    need(len(raw) <= 4096, "HostOps 部署配置超出大小限制")
+    data = json.loads(raw)
+    need(type(data) is dict and set(data) == {"schema", "repository", "environments"}
+         and type(data["schema"]) is int and data["schema"] == 1 and data["repository"] == repository
+         and type(data["environments"]) is dict and set(data["environments"]) == {"main", "preview"},
+         "HostOps 部署配置与目标仓库不匹配")
+    scopes = {}
+    for environment, scope in data["environments"].items():
+        need(type(scope) is dict and set(scope) == {"generation", "delegation_file"}
+             and type(scope["delegation_file"]) is str and Path(scope["delegation_file"]).is_absolute(),
+             f"HostOps {environment} 委托配置无效")
+        _hostops_service_target(repository, environment, scope["generation"])
+        scopes[environment] = {**scope, "delegation_file": Path(scope["delegation_file"])}
+    need(scopes["main"]["delegation_file"] != scopes["preview"]["delegation_file"],
+         "HostOps Main 和 Preview 必须使用独立委托")
+    return scopes
+
+
+def hostops_deploy_prepared(repository, profile):
+    """Resume the existing deployment phase using pre-authorized system jobs."""
+    import application_resources
+
+    need(re.fullmatch(REPO_PATTERN, repository or "") and repository == repository.lower()
+         and repository != "layho/web-app-init-base-env", "HostOps 部署需要专属应用仓库")
+    need(sys.platform == "darwin" and os.getuid() != 0, "HostOps 部署需要 macOS 非 root 应用账户")
+    scopes = _read_hostops_deployment_profile(profile, repository)
+    root = application_directory(Path.home(), repository)
+    with initialization_lock(application_lock_path(root.parent, repository)):
+        manifest = application_resources.load_manifest(root, expected_repository=repository)
+        need(manifest["state"] in {"provisioning", "ready"} and manifest["provider"] == _forge_provider(),
+             "应用清单的状态或平台与本次部署不一致")
+        identity = manifest["app_identity"]
+        path = root / ".app-init.json"
+        need(not path.is_symlink(), "应用 metadata 文件类型不安全")
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        need(type(meta) is dict and {"repository", "label", "port", "domain"} <= set(meta),
+             "应用 metadata 缺少部署身份")
+        pre = preview_metadata(meta)
+        need(meta.get("repository") == repository and meta.get("label") == identity["label"]
+             and all(isinstance(identity.get(environment), dict)
+                     and all(values.get(key) == identity[environment].get(key) for key in ("port", "domain"))
+                     for environment, values in (("main", meta), ("preview", pre))),
+             "应用 metadata 与资源清单不一致")
+        remote = git(root, "remote", "get-url", "origin")
+        allowed_remote = {forge_remote(repository)}
+        if manifest["provider"] == "github":
+            allowed_remote.add(f"git@github.com:{repository}.git")
+        need(remote in allowed_remote, "应用 Git remote 与已登记仓库不一致")
+        for environment, values in (("main", meta), ("preview", pre)):
+            _verify_hostops_deployment_plan(values, environment, scopes[environment])
+        config_path = Path.home() / ".config" / "app-init" / "cloudflare.json"
+        need(config_path.is_file(), "缺少应用初始化时使用的 Cloudflare 配置")
+        config = load_cloudflare_config(config_path)
+        need(all(config.get(key) == value for key, value in identity["cloudflare"].items()),
+             "Cloudflare 配置与应用资源清单不一致")
+        token = configured_gitea_token() if manifest["provider"] == "gitea" else os.getenv("APP_INIT_TOKEN", "")
+        need(re.fullmatch(r"[A-Za-z0-9_-]{20,300}", token), "缺少已配置的应用代码平台凭据")
+        username, password = existing_admin_credentials()
+        preview_root, _ = deploy_application_environments(
+            root, meta, password, username, token, config, remote,
+            github_login=manifest["provider"] == "github" and remote.startswith("https://"), hostops=scopes)
+        return {"repository": repository, "state": "deployed",
+                "main_sha": git(root, "rev-parse", "HEAD"),
+                "preview_sha": git(preview_root, "rev-parse", "HEAD")}
+
+
 def hostops_agent_status(repository, generation, delegation_file):
     """Resolve a registration from the durable app-init request without a controller token."""
     import application_resources
@@ -3067,6 +3180,8 @@ def main():
     parser.add_argument("--hostops-service-status", choices=["web", "db", "updater", "feedback"],
                         help="用独立委托只读查询已登记的应用服务")
     parser.add_argument("--hostops-agent-status", action="store_true", help="核对应用清单中的 Agent 注册请求")
+    parser.add_argument("--hostops-deploy-prepared", type=Path, metavar="PROFILE",
+                        help="使用专属授权恢复已准备应用的 Main/Preview 部署阶段")
     parser.add_argument("--hostops-service-plan", choices=["main", "preview"],
                         help="预检指定环境的固定服务模板")
     parser.add_argument("--hostops-service-action",
@@ -3154,6 +3269,19 @@ def main():
     if args.gitea:
         os.environ.setdefault("APP_FORGE_PROVIDER", "gitea")
         os.environ.setdefault("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    if args.hostops_deploy_prepared:
+        allowed = {"hostops_deploy_prepared", "repo", "confirm_repository", "gitea"}
+        if any(value for key, value in vars(args).items() if key not in allowed):
+            parser.error("--hostops-deploy-prepared must run alone")
+        if not args.repo or args.confirm_repository != args.repo:
+            parser.error("--hostops-deploy-prepared requires --repo and matching --confirm-repository")
+        try:
+            result = hostops_deploy_prepared(args.repo, args.hostops_deploy_prepared)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+        except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            print(f"HostOps 部署未完成：{type(error).__name__}: {error}", file=sys.stderr)
+            return 1
     if args.restore_lifecycle:
         if not args.repo or args.confirm_repository != args.repo:
             parser.error("--restore-lifecycle requires --repo OWNER/REPO --confirm-repository OWNER/REPO")
