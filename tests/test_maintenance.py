@@ -932,3 +932,117 @@ def test_legacy_automation_jobs_are_preview_only_and_require_an_exact_removal_gr
     env["uninstall"]["agent-poll"] = "b" * 64
     app["environments"]["main"] = env
     assert m.serve_request(request, 499, root=tmp_path)["code"] == "UNAVAILABLE"
+
+
+def test_credential_purge_uses_only_the_approved_file_and_nonroot_execution(tmp_path, monkeypatch):
+    import pwd
+    import subprocess
+    from types import SimpleNamespace
+
+    root = tmp_path.resolve()
+    directory = root / "apps"
+    directory.mkdir(mode=0o700)
+    target = directory / "sample-forge.token"
+    other = directory / "other-forge.token"
+    for file in (target, other):
+        file.touch(mode=0o600)
+    repo = "owner/sample"
+    app_id = m.hashlib.sha256(repo.encode()).hexdigest()
+    request_id = "d" * 8 + "-dddd-dddd-dddd-" + "d" * 12
+    previous = target.stat()
+    permit = {"request_id": request_id, "device": previous.st_dev, "inode": previous.st_ino, "uid": previous.st_uid}
+    registry = {"revision": 2, "controller_uid": 499, "applications": {
+        app_id: {"repository": repo, "environments": {
+            "preview": {"generation": 4, "state": "revoked", "services": [],
+                        "purge_resources": {"agent-forge-token": permit}},
+        }},
+    }}
+    request = {"schema": 2, "request_id": request_id, "correlation_id": request_id,
+               "operation": "resource.cleanup", "app_id": app_id, "environment": "preview",
+               "generation": 4, "resource_id": "agent-forge-token", "policy_revision": 2}
+    (root / ".lifecycle-policy.lock").touch()
+    monkeypatch.setattr(m, "LIFECYCLE_AGENT_FILES", directory)
+    monkeypatch.setattr(m, "_read_lifecycle_registry", lambda root: m._validate_lifecycle_registry(registry))
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid()))
+    run = subprocess.run
+    calls = []
+    def under_same_test_user(args, *, user, group, extra_groups, **kwargs):
+        assert user == previous.st_uid and user != 0 and group == os.getgid() and extra_groups == []
+        assert args[:4] == ["/usr/bin/python3", "-I", "-B", "-c"]
+        calls.append(args[-5])
+        return run([sys.executable, *args[1:]], **kwargs)
+    monkeypatch.setattr(m.subprocess, "run", under_same_test_user)
+    with pytest.raises(m.LifecycleRequestError, match="AUTH_DENIED"):
+        m._purge_agent_resource({**request, "resource_id": "agent-app-token"}, 499, root)
+    moved = directory / "old-token"
+    target.rename(moved)
+    target.symlink_to(other)
+    with pytest.raises(m.LifecycleRequestError, match="RESOURCE_MISMATCH"):
+        m._purge_agent_resource(request, 499, root)
+    target.unlink()
+    moved.rename(target)
+    assert m._purge_agent_resource(request, 499, root)["state"] == "removed"
+    assert m._purge_agent_resource(request, 499, root)["state"] == "removed"
+    assert calls == ["sample-forge.token"]
+    assert other.is_file() and not target.exists()
+
+
+def test_workspace_purge_preflights_the_whole_tree_and_never_follows_symlinks(tmp_path):
+    import subprocess
+
+    workspace = tmp_path / "application"
+    other = tmp_path / "other"
+    workspace.mkdir()
+    other.mkdir()
+    (other / "keep").write_text("owned by another app")
+    nested = workspace / "nested"
+    nested.mkdir()
+    data = nested / "data"
+    data.write_text("application workspace")
+    (workspace / "other-link").symlink_to(other)
+    pipe = workspace / "blocked-pipe"
+    os.mkfifo(pipe)
+    info = workspace.stat()
+    fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY)
+    body = [str(fd), str(info.st_dev), str(info.st_ino), str(os.getuid()), str(os.getuid()), "1"]
+    command = [sys.executable, "-I", "-B", "-c", m._CLEAR_SCOPED_WORKSPACE, *body]
+    try:
+        assert subprocess.run(command, pass_fds=(fd,), check=False).returncode == 3
+        assert data.is_file() and (workspace / "other-link").is_symlink()
+        pipe.unlink()
+        assert subprocess.run(command, pass_fds=(fd,), check=False).returncode == 0
+    finally:
+        os.close(fd)
+    assert list(workspace.iterdir()) == []
+    assert (other / "keep").read_text() == "owned by another app"
+
+
+def test_purge_receipt_recovers_the_same_approved_operation_after_worker_interruption(tmp_path):
+    import subprocess
+
+    request_id = "d" * 8 + "-dddd-dddd-dddd-" + "d" * 12
+    request = {"schema": 2, "request_id": request_id, "correlation_id": request_id,
+               "operation": "resource.cleanup", "app_id": "a" * 64, "environment": "preview",
+               "generation": 4, "resource_id": "agent-workspace", "policy_revision": 2}
+    path = tmp_path / "receipt.db"
+    first = sqlite3.connect(path)
+    try:
+        def interrupted():
+            raise subprocess.TimeoutExpired("scoped-workspace", 20)
+
+        with pytest.raises(m.LifecycleRequestError, match="UNKNOWN_OUTCOME"):
+            m._record_lifecycle_observation(first, request, 499, interrupted)
+    finally:
+        first.close()
+    restarted = sqlite3.connect(path)
+    try:
+        with pytest.raises(m.LifecycleRequestError, match="UNKNOWN_OUTCOME"):
+            m._record_lifecycle_observation(restarted, {**request, "operation": "request.status"}, 499, interrupted)
+        with pytest.raises(m.LifecycleRequestError, match="AUTH_DENIED"):
+            m._record_lifecycle_observation(restarted, {**request, "generation": 5}, 499, interrupted)
+        result = m._record_lifecycle_observation(
+            restarted, request, 499, lambda: {"resource": "agent-workspace", "state": "removed"})
+        assert result["accepted"] is True
+        assert m._record_lifecycle_observation(restarted, request, 499, interrupted) == result
+    finally:
+        restarted.close()

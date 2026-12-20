@@ -43,7 +43,7 @@
 
 已准备好源码、资源清单及应用访问凭据后，可用 `app-init --hostops-deploy-prepared PROFILE --repo OWNER/REPO --confirm-repository OWNER/REPO --gitea` 恢复现有部署阶段。私有 JSON 配置包含 `schema=1`、`repository`、`environments.main` 和 `environments.preview`。各环境只配置已批准的 `generation` 和不同的绝对 `delegation_file`。两套环境先核对资源计划，防止端口、运行账户或 Cloudflare 登记错配。DB、Web、Updater 和 Feedback 走固定 HostOps 模板并复用稳定请求标识。数据库和公网运行 SHA 的原有验证继续执行。此命令只交付应用部署阶段，自动化运行时仍须另行接入。
 
-普通卸载使用 `--uninstall --repo OWNER/REPO --hostops-profile PROFILE` 生成 dry-run。使用同一配置加 `--apply-uninstall --confirm-repository OWNER/REPO --confirm-plan PLAN_SHA256` 执行。计划摘要包含 Main/Preview 代次。若 Agent 仍登记在 Preview，配置的 Preview 项增加 `removal_ids`，包含宿主已批准的 `quiesce`、`drain`、`unregister` 请求 UUID。执行前检查所有 launchd 目标和授权，再隔离、排空和注销 Agent 与公共调度。应用自动化的三个旧 LaunchDaemon 仅允许按独立批准的现有定义 SHA 在 Preview 注销。普通卸载保留源码、数据库、应用凭据和远程仓库。通过此配置申请彻底卸载会在执行前返回不可用，保留待接入的受控删除能力。
+普通卸载使用 `--uninstall --repo OWNER/REPO --hostops-profile PROFILE` 生成 dry-run。使用同一配置加 `--apply-uninstall --confirm-repository OWNER/REPO --confirm-plan PLAN_SHA256` 执行。计划摘要包含 Main/Preview 代次。若 Agent 仍登记在 Preview，配置的 Preview 项增加 `removal_ids`，包含宿主已批准的 `quiesce`、`drain`、`unregister` 请求 UUID。执行前检查所有 launchd 目标和授权，再隔离、排空和注销 Agent 与公共调度。应用自动化的三个旧 LaunchDaemon 仅允许按独立批准的现有定义 SHA 在 Preview 注销。普通卸载保留源码、数据库、应用凭据和远程仓库。彻底卸载要求普通卸载及公共调度注销已经确认。执行 `--purge-data` 时使用带有 Preview `purge_ids` 的独立批准配置和 `--confirm-purge 'DELETE OWNER/REPO'`。受保护凭据、日志和工作区先按宿主登记的资源 ID、UID、设备及 inode 预检。已确认不存在的资源只接受缺失状态。固定清理程序以对应非 root 账户运行，拒绝跨挂载、符号链接跟随及未登记资源。保持只删除本地获准资源，远程仓库保留。
 
 协调器遗留目录可以通过 `resource.cleanup` 清理。需要 Preview 撤权代次和宿主独立核准的一次性请求 ID，绑定目标目录的设备号、inode 和属主。执行器仅从固定父目录按文件描述符删除该应用的空目录。遇到内容、挂载边界或资源身份变化停止处理，业务数据仍由 app-init 原有契约管理。
 

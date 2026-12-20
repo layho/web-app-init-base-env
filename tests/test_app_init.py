@@ -2551,3 +2551,54 @@ def test_hostops_cli_does_not_remove_a_job_after_rejected_preflight(tmp_path, mo
     assert app_init.main() == 1
     assert calls == ["service.uninstall.plan"]
     assert json.loads(capsys.readouterr().out)["code"] == "RESOURCE_MISMATCH"
+
+
+def test_hostops_purge_stops_before_mutation_until_ordinary_uninstall_is_complete(tmp_path, monkeypatch):
+    import application_resources
+    from maintenance import LIFECYCLE_AGENT_PURGE_ROLES
+
+    repository = "owner/purge-fixture"
+    root = tmp_path / "owner--purge-fixture"
+    root.mkdir()
+    label = "com.appinit." + hashlib.sha256(repository.encode()).hexdigest()[:12]
+    meta = {"repository": repository, "label": label, "port": 18321, "domain": "sample.example.test"}
+    pre = {**meta, "label": label + ".preview", "domain": "pre-sample.example.test", "port": 19321,
+           "environment": "preview"}
+    manifest = application_resources.create_manifest(root, meta, provider="gitea", preview_meta=pre)
+    purge_ids = {role: str(app_init.uuid.uuid4()) for role in LIFECYCLE_AGENT_PURGE_ROLES}
+    profile = tmp_path / "hostops.json"
+    profile.write_text(json.dumps({"schema": 1, "repository": repository, "environments": {
+        "main": {"generation": 3, "delegation_file": str(tmp_path / "main")},
+        "preview": {"generation": 2, "delegation_file": str(tmp_path / "preview"), "purge_ids": purge_ids},
+    }}))
+    profile.chmod(0o600)
+    monkeypatch.setattr(app_init, "application_directory", lambda *_: root)
+    monkeypatch.setattr(app_init, "run_sudo", lambda *args, **kw: pytest.fail("unexpected sudo"))
+    monkeypatch.setattr(app_init, "_decorate_uninstall_plan", lambda *_: None)
+    monkeypatch.setattr(app_init, "configured_gitea_token", lambda: "")
+    calls = []
+    def request(operation, resource, delegation, request_id, correlation_id, *, target):
+        assert target == {"repository": repository, "environment": "preview", "generation": 2}
+        assert request_id == correlation_id == purge_ids[resource]
+        calls.append((operation, resource))
+        return {"accepted": True, "observation": {"resource": resource,
+                "state": "removed" if operation == "resource.cleanup" else "present"}}
+    monkeypatch.setattr(app_init, "hostops_application_request", request)
+    monkeypatch.setattr(app_init, "_remove_app_path", lambda *args, **kwargs: "removed")
+    monkeypatch.setattr(app_init, "_remove_app_credential", lambda *args, **kwargs: "removed")
+    options = {"purge_data": True, "confirmation": "DELETE " + repository, "hostops_profile": profile}
+    with pytest.raises(RuntimeError, match="需完成普通卸载"):
+        app_init.uninstall_application(repository, **options)
+    assert not calls
+    for row in manifest["resources"]:
+        if row["kind"] not in {"path", "credential"} and row["disposition"] == "remove":
+            application_resources.record(root, resource=row["identity"], kind=row["kind"], resource_state="removed")
+    application_resources.record(root, state="uninstalled")
+    plan = app_init.uninstall_application(repository, **options)
+    assert not calls and plan["mode"] == "purge"
+    result = app_init.uninstall_application(repository, apply=True, expected_plan_sha256=plan["plan_sha256"], **options)
+    assert result["state"] == "uninstalled"
+    assert {role for op, role in calls if op == "resource.cleanup.plan"} == LIFECYCLE_AGENT_PURGE_ROLES
+    assert {role for op, role in calls if op == "resource.cleanup"} == LIFECYCLE_AGENT_PURGE_ROLES
+    first_write = next(i for i, (op, _) in enumerate(calls) if op == "resource.cleanup")
+    assert all(op == "resource.cleanup.plan" for op, _ in calls[:first_write])

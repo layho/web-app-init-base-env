@@ -15,6 +15,7 @@ arbitrary paths, never user-writable scripts, never stored passwords.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import errno
 import hashlib
 import json
@@ -546,6 +547,22 @@ LIFECYCLE_REGISTRATION_OPERATIONS = {
 LIFECYCLE_LAUNCHD = Path("/Library/LaunchDaemons")
 LIFECYCLE_COORDINATOR_ROOT = Path("/private/var/db/base-agent-app-automation")
 LIFECYCLE_CLEANUP_ROLE = "coordinator-runtime"
+LIFECYCLE_AGENT_FILE_SUFFIXES = {
+    "agent-app-token": ".token", "agent-forge-token": "-forge.token",
+    "agent-git-helper": "-git-credential",
+}
+LIFECYCLE_AGENT_LOG_SUFFIXES = {
+    "agent-poll-out": ".out.log", "agent-poll-err": ".err.log",
+    "agent-project-out": "-project.out.log", "agent-project-err": "-project.err.log",
+}
+LIFECYCLE_WORKSPACE_ROLE = "agent-workspace"
+LIFECYCLE_COORDINATOR_DATA = "coordinator-data"
+LIFECYCLE_AGENT_PURGE_ROLES = ({LIFECYCLE_WORKSPACE_ROLE, LIFECYCLE_COORDINATOR_DATA}
+                               | LIFECYCLE_AGENT_FILE_SUFFIXES.keys() | LIFECYCLE_AGENT_LOG_SUFFIXES.keys())
+LIFECYCLE_CLEANUP_ROLES = {LIFECYCLE_CLEANUP_ROLE} | LIFECYCLE_AGENT_PURGE_ROLES
+LIFECYCLE_WORKSPACES = Path("/private/var/db/base-agent-workspaces")
+LIFECYCLE_AGENT_LOGS = Path("/Users/_basepreview/.local/share/base-agent")
+LIFECYCLE_AGENT_FILES = Path("/Users/_basepreview/.config/basepreview/apps")
 LIFECYCLE_FIELDS = frozenset({
     "schema", "request_id", "correlation_id", "operation", "app_id",
     "environment", "generation", "resource_id", "policy_revision",
@@ -569,6 +586,16 @@ def _positive_revision(value):
     return type(value) is int and 0 < value < 2**31
 
 
+def _valid_purge_permit(permit, controller_uid):
+    if type(permit) is not dict or not isinstance(permit.get("request_id"), str) or not UUID.fullmatch(permit["request_id"]):
+        return False
+    if set(permit) == {"request_id", "absent"}:
+        return permit["absent"] is True
+    return (set(permit) == {"request_id", "device", "inode", "uid"}
+            and all(type(permit[key]) is int and 0 < permit[key] < 2**63 for key in ("device", "inode", "uid"))
+            and permit["uid"] != controller_uid)
+
+
 def _validate_lifecycle_status_request(request):
     if (type(request) is not dict or set(request) != LIFECYCLE_FIELDS
             or type(request["schema"]) is not int or request["schema"] != LIFECYCLE_SCHEMA):
@@ -579,21 +606,24 @@ def _validate_lifecycle_status_request(request):
     if (request["environment"] not in ("main", "preview")
             or not isinstance(request["resource_id"], str)
             or request["resource_id"] not in LIFECYCLE_ROLES | LIFECYCLE_AUTOMATION.keys()
-            | {LIFECYCLE_CLEANUP_ROLE, "registration"}
+            | LIFECYCLE_CLEANUP_ROLES | {"registration"}
             or not _positive_revision(request["generation"])
             or not _positive_revision(request["policy_revision"])):
         raise LifecycleRequestError("INVALID_REQUEST")
     if (not isinstance(request["operation"], str)
             or request["operation"] not in LIFECYCLE_CONTROLS | LIFECYCLE_REGISTRATION_OPERATIONS.keys()
-            | {"service.status", "service.plan", "service.uninstall.plan", "request.status", "resource.cleanup"}):
+            | {"service.status", "service.plan", "service.uninstall.plan", "request.status",
+               "resource.cleanup", "resource.cleanup.plan"}):
         raise LifecycleRequestError("OPERATION_UNAVAILABLE")
     if (request["resource_id"] == "registration") != (request["operation"] in LIFECYCLE_REGISTRATION_OPERATIONS):
         raise LifecycleRequestError("INVALID_REQUEST")
     if request["resource_id"] in LIFECYCLE_AUTOMATION and request["operation"] not in {
             "service.status", "request.status", "service.uninstall.plan", "service.uninstall"}:
         raise LifecycleRequestError("OPERATION_UNAVAILABLE")
-    if (request["resource_id"] == LIFECYCLE_CLEANUP_ROLE and request["operation"] not in ("resource.cleanup", "request.status")
-            or request["resource_id"] != LIFECYCLE_CLEANUP_ROLE and request["operation"] == "resource.cleanup"):
+    cleanup_operations = {"resource.cleanup", "resource.cleanup.plan"}
+    if (request["resource_id"] in LIFECYCLE_CLEANUP_ROLES and request["operation"] not in cleanup_operations | {"request.status"}
+            or request["resource_id"] not in LIFECYCLE_CLEANUP_ROLES and request["operation"] in cleanup_operations
+            or request["resource_id"] == LIFECYCLE_CLEANUP_ROLE and request["operation"] == "resource.cleanup.plan"):
         raise LifecycleRequestError("INVALID_REQUEST")
 
 
@@ -653,7 +683,7 @@ def _validate_lifecycle_registry(data):
         for name, env in item["environments"].items():
             if (type(env) is not dict or not {"generation", "state", "services"} <= set(env)
                     or not set(env) <= {"generation", "state", "services", "start", "stop",
-                                        "restart", "install", "uninstall", "template", "cleanup", "registration"}
+                                        "restart", "install", "uninstall", "template", "cleanup", "purge_resources", "registration"}
                     or not _positive_revision(env["generation"])
                     or env["state"] not in ("active", "revoked") or type(env["services"]) is not list
                     or any(not isinstance(role, str) or role not in LIFECYCLE_ROLES | LIFECYCLE_AUTOMATION.keys()
@@ -695,6 +725,15 @@ def _validate_lifecycle_registry(data):
                         or any(type(cleanup[key]) is not int or not 0 < cleanup[key] < 2**63
                                for key in ("device", "inode", "uid"))
                         or cleanup["uid"] == data["controller_uid"]):
+                    raise LifecycleRequestError("UNAVAILABLE")
+                cleanup_owners.add(project)
+            if "purge_resources" in env:
+                permits = env["purge_resources"]
+                if (name != "preview" or env["state"] != "revoked" or project in {"app", "base", "panel"}
+                        or type(permits) is not dict
+                        or not permits or not set(permits) <= LIFECYCLE_AGENT_PURGE_ROLES
+                        or any(not _valid_purge_permit(permit, data["controller_uid"]) for permit in permits.values())
+                        or len({permit["request_id"] for permit in permits.values()}) != len(permits)):
                     raise LifecycleRequestError("UNAVAILABLE")
                 cleanup_owners.add(project)
             template = env.get("template")
@@ -748,11 +787,12 @@ def _authorized_lifecycle_label(request, peer_uid, registry):
         if env["state"] != "active" or env.get("registration", {}).get(field) != request["request_id"]:
             raise LifecycleRequestError("AUTH_DENIED")
         return "registration"
-    if request["resource_id"] == LIFECYCLE_CLEANUP_ROLE:
-        permit = env.get("cleanup")
+    if request["resource_id"] in LIFECYCLE_CLEANUP_ROLES:
+        resource = request["resource_id"]
+        permit = env.get("cleanup") if resource == LIFECYCLE_CLEANUP_ROLE else env.get("purge_resources", {}).get(resource)
         if (env["state"] != "revoked" or not permit or permit["request_id"] != request["request_id"]):
             raise LifecycleRequestError("AUTH_DENIED")
-        return LIFECYCLE_CLEANUP_ROLE
+        return resource
     if env["state"] != "active" or request["resource_id"] not in env["services"]:
         raise LifecycleRequestError("RESOURCE_MISMATCH")
     if request["resource_id"] in LIFECYCLE_AUTOMATION:
@@ -841,6 +881,7 @@ def _record_lifecycle_observation(db, request, peer, observer):
     envelope = {"schema": LIFECYCLE_SCHEMA, **audit_metadata}
     digest = hashlib.sha256(json.dumps(
         request, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+    resumable_purge = request["operation"] == "resource.cleanup" and request["resource_id"] in LIFECYCLE_AGENT_PURGE_ROLES
     with db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("""SELECT digest, peer, app, environment, generation, resource, policy_revision, response
@@ -851,19 +892,21 @@ def _record_lifecycle_observation(db, request, peer, observer):
             if request["operation"] != "request.status" and row[0] != digest:
                 raise LifecycleRequestError("REQUEST_CONFLICT")
             if row[7] is None:
-                raise LifecycleRequestError("UNKNOWN_OUTCOME")
-            result = json.loads(row[7])
-            # Return the original operation correlation inside the receipt; the
-            # outer response identifies this lookup.
+                if not resumable_purge:
+                    raise LifecycleRequestError("UNKNOWN_OUTCOME")
+            else:
+                result = json.loads(row[7])
+                if request["operation"] == "request.status":
+                    return {**envelope, "accepted": True, "code": "OK", "receipt": result}
+                if not resumable_purge or result.get("code") not in {"UNKNOWN_OUTCOME", "BUSY", "CONTROLLER_DISCONNECTED"}:
+                    return result
+        else:
             if request["operation"] == "request.status":
-                result = {**envelope, "accepted": True, "code": "OK", "receipt": result}
-            return result
-        if request["operation"] == "request.status":
-            raise LifecycleRequestError("REQUEST_NOT_FOUND")
-        if db.execute("SELECT count(*) FROM lifecycle_receipts").fetchone()[0] >= LIFECYCLE_RECEIPT_LIMIT:
-            raise LifecycleRequestError("RECEIPT_LIMIT")
-        db.execute("INSERT INTO lifecycle_receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
-                   (request_id, digest, *scope, int(time.time())))
+                raise LifecycleRequestError("REQUEST_NOT_FOUND")
+            if db.execute("SELECT count(*) FROM lifecycle_receipts").fetchone()[0] >= LIFECYCLE_RECEIPT_LIMIT:
+                raise LifecycleRequestError("RECEIPT_LIMIT")
+            db.execute("INSERT INTO lifecycle_receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                       (request_id, digest, *scope, int(time.time())))
     # The pending receipt is durable before observing launchd. No write lock
     # is held during the bounded service observation.
     try:
@@ -1180,6 +1223,201 @@ def _cleanup_coordinator(request, peer_uid, root, connection=None):
     return {"resource": LIFECYCLE_CLEANUP_ROLE, "state": "removed"}
 
 
+_UNLINK_SCOPED_AGENT_FILE = """import os, stat, sys
+fd, name, device, inode, owner, denied_modes = sys.argv[1:]
+fd = int(fd)
+expected = (int(device), int(inode), int(owner))
+if os.geteuid() == 0 or os.geteuid() != expected[2]:
+    sys.exit(2)
+try:
+    current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+except FileNotFoundError:
+    sys.exit(0)
+if (not stat.S_ISREG(current.st_mode) or current.st_nlink != 1 or current.st_mode & int(denied_modes)
+        or (current.st_dev, current.st_ino, current.st_uid) != expected):
+    sys.exit(3)
+os.unlink(name, dir_fd=fd)
+"""
+
+
+_CLEAR_SCOPED_WORKSPACE = """import os, stat, sys
+fd, device, inode, owner, executor, apply = map(int, sys.argv[1:])
+expected = (device, inode, owner)
+owners = {owner, executor}
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+def identity(info):
+    return info.st_dev, info.st_ino, info.st_uid
+
+def check(info):
+    if info.st_dev != device or info.st_uid not in owners:
+        sys.exit(3)
+    if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+        sys.exit(3)
+
+def visit(directory, depth, budget, apply):
+    if depth > 64:
+        sys.exit(3)
+    entries = []
+    scan = os.open(".", flags, dir_fd=directory)
+    try:
+        with os.scandir(scan) as rows:
+            for row in rows:
+                budget[0] -= 1
+                if budget[0] < 0:
+                    sys.exit(3)
+                entries.append((row.name, row.stat(follow_symlinks=False)))
+    finally:
+        os.close(scan)
+    for name, info in entries:
+        check(info)
+        if stat.S_ISDIR(info.st_mode):
+            child = os.open(name, flags, dir_fd=directory)
+            try:
+                if identity(os.fstat(child)) != identity(info):
+                    sys.exit(3)
+                visit(child, depth + 1, budget, apply)
+            finally:
+                os.close(child)
+        if not apply:
+            continue
+        current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if identity(current) != identity(info) or stat.S_IFMT(current.st_mode) != stat.S_IFMT(info.st_mode):
+            sys.exit(3)
+        if stat.S_ISDIR(info.st_mode):
+            os.rmdir(name, dir_fd=directory)
+        else:
+            os.unlink(name, dir_fd=directory)
+
+if os.geteuid() == 0 or os.geteuid() != owner or identity(os.fstat(fd)) != expected:
+    sys.exit(3)
+visit(fd, 0, [25000], False)
+if apply:
+    visit(fd, 0, [25000], True)
+"""
+
+
+def _purge_agent_resource(request, peer_uid, root, connection=None, *, apply=True):
+    import fcntl
+    import pwd
+
+    fd = os.open(_lifecycle_policy_lock(root), os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as lock, ExitStack() as stack:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise LifecycleRequestError("BUSY") from None
+        _require_lifecycle_connection(connection)
+        registry = _read_lifecycle_registry(root)
+        role = _authorized_lifecycle_label(request, peer_uid, registry)
+        app = registry["applications"][request["app_id"]]
+        permit = app["environments"]["preview"]["purge_resources"][role]
+        inherited_locks = ()
+        if apply:
+            invocation_fd = os.open(Path(root) / (".purge-" + permit["request_id"] + ".lock"),
+                                    os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            invocation = stack.enter_context(os.fdopen(invocation_fd, "rb"))
+            attrs = os.fstat(invocation.fileno())
+            if (not stat.S_ISREG(attrs.st_mode) or attrs.st_uid != os.geteuid()
+                    or attrs.st_mode & 0o077 or attrs.st_nlink != 1):
+                raise LifecycleRequestError("UNAVAILABLE")
+            try:
+                fcntl.flock(invocation.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise LifecycleRequestError("BUSY") from None
+            # The worker holds both locks if the daemon exits before it does.
+            inherited_locks = (lock.fileno(), invocation.fileno())
+        coordinator = role == LIFECYCLE_COORDINATOR_DATA
+        account = pwd.getpwnam("layho" if coordinator else "_basepreview")
+        if account.pw_uid in (0, registry["controller_uid"]) or account.pw_uid != permit.get("uid", account.pw_uid):
+            raise LifecycleRequestError("RESOURCE_MISMATCH")
+        tree = role in {LIFECYCLE_WORKSPACE_ROLE, LIFECYCLE_COORDINATOR_DATA}
+        log = role in LIFECYCLE_AGENT_LOG_SUFFIXES
+        prefix = _coordinator_project(app["repository"])
+        if tree:
+            parent_path = LIFECYCLE_COORDINATOR_ROOT if coordinator else LIFECYCLE_WORKSPACES
+            parent_owner = 0
+            name = prefix
+        else:
+            parent_path = LIFECYCLE_AGENT_FILES
+            if log:
+                parent_path = LIFECYCLE_AGENT_LOGS
+                if role.startswith("agent-poll-"):
+                    parent_path /= "poll-logs"
+            parent_owner = account.pw_uid
+            suffixes = LIFECYCLE_AGENT_LOG_SUFFIXES if log else LIFECYCLE_AGENT_FILE_SUFFIXES
+            name = prefix + suffixes[role]
+        parent_modes = 0o022 if coordinator or log else 0o077
+        file_modes = 0o022 if log else 0o077
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        directory = os.open("/", flags)
+        try:
+            for component in parent_path.parts[1:]:
+                try:
+                    child = os.open(component, flags, dir_fd=directory)
+                except FileNotFoundError:
+                    return {"resource": role, "state": "removed"}
+                os.close(directory)
+                directory = child
+            parent = os.fstat(directory)
+            if parent.st_uid != parent_owner or parent.st_mode & parent_modes:
+                raise LifecycleRequestError("RESOURCE_MISMATCH")
+            try:
+                item = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                return {"resource": role, "state": "removed"}
+            if permit.get("absent"):
+                raise LifecycleRequestError("RESOURCE_MISMATCH")
+            initial = (permit["device"], permit["inode"], permit["uid"])
+            if (item.st_dev != parent.st_dev or (item.st_dev, item.st_ino, item.st_uid) != initial
+                    or (tree and not stat.S_ISDIR(item.st_mode))
+                    or (not tree and (not stat.S_ISREG(item.st_mode) or item.st_mode & file_modes or item.st_nlink != 1))):
+                raise LifecycleRequestError("RESOURCE_MISMATCH")
+            if not tree and not apply:
+                return {"resource": role, "state": "present"}
+            invoke = ["/usr/bin/python3", "-I", "-B", "-c"]
+            descriptor = directory
+            if tree:
+                executor_uid = account.pw_uid
+                if not coordinator:
+                    executor = pwd.getpwnam("_basecodex")
+                    if executor.pw_uid in (0, registry["controller_uid"]) or executor.pw_dir != "/Users/_basecodex":
+                        raise LifecycleRequestError("RESOURCE_MISMATCH")
+                    executor_uid = executor.pw_uid
+                descriptor = os.open(name, flags, dir_fd=directory)
+                invoke.extend([_CLEAR_SCOPED_WORKSPACE, str(descriptor), *(str(part) for part in initial),
+                               str(executor_uid), str(int(apply))])
+            else:
+                invoke.extend([_UNLINK_SCOPED_AGENT_FILE, str(directory), name, *(str(part) for part in initial),
+                               str(file_modes)])
+            try:
+                result = subprocess.run(
+                    invoke, cwd="/", user=account.pw_uid, group=account.pw_gid, extra_groups=[],
+                    pass_fds=(descriptor, *inherited_locks), env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    check=False, timeout=20 if tree else 8,
+                )
+            finally:
+                if tree:
+                    os.close(descriptor)
+            if result.returncode:
+                raise LifecycleRequestError("UNKNOWN_OUTCOME")
+            if not apply:
+                return {"resource": role, "state": "present"}
+            if tree:
+                current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if (current.st_dev, current.st_ino, current.st_uid) != initial:
+                    raise LifecycleRequestError("RESOURCE_MISMATCH")
+                os.rmdir(name, dir_fd=directory)
+            try:
+                os.stat(name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                return {"resource": role, "state": "removed"}
+            raise LifecycleRequestError("UNKNOWN_OUTCOME")
+        finally:
+            os.close(directory)
+
+
 def _serve_lifecycle_status(request, peer_uid, root, connection=None):
     try:
         _validate_lifecycle_status_request(request)
@@ -1193,6 +1431,11 @@ def _serve_lifecycle_status(request, peer_uid, root, connection=None):
             return {"schema": LIFECYCLE_SCHEMA, "accepted": True, "code": "OK",
                     "request_id": request["request_id"], "correlation_id": request["correlation_id"],
                     "observation": observation}
+        if request["operation"] == "resource.cleanup.plan":
+            observation = _purge_agent_resource(request, peer_uid, root, connection, apply=False)
+            return {"schema": LIFECYCLE_SCHEMA, "accepted": True, "code": "OK",
+                    "request_id": request["request_id"], "correlation_id": request["correlation_id"],
+                    "observation": observation}
         observer = lambda: _bounded_launchctl_print(label, strict=True)
         if request["operation"] in LIFECYCLE_CONTROLS:
             env = registry["applications"][request["app_id"]]["environments"][request["environment"]]
@@ -1201,7 +1444,10 @@ def _serve_lifecycle_status(request, peer_uid, root, connection=None):
                 raise LifecycleRequestError("AUTH_DENIED")
             observer = lambda: _execute_registered_control(request, peer_uid, root, connection)
         if request["operation"] == "resource.cleanup":
-            observer = lambda: _cleanup_coordinator(request, peer_uid, root, connection)
+            if request["resource_id"] == LIFECYCLE_CLEANUP_ROLE:
+                observer = lambda: _cleanup_coordinator(request, peer_uid, root, connection)
+            else:
+                observer = lambda: _purge_agent_resource(request, peer_uid, root, connection)
         db = _open_lifecycle_ledger(root)
         try:
             return _record_lifecycle_observation(db, request, peer_uid, observer)
@@ -1470,12 +1716,16 @@ def _validated_controller_delegations(data, registry, now):
             if operation in LIFECYCLE_REGISTRATION_OPERATIONS:
                 field = LIFECYCLE_REGISTRATION_OPERATIONS[operation]
                 eligible = {"registration"} if field in entry.get("registration", {}) else set()
-            elif operation == "resource.cleanup":
-                eligible = {LIFECYCLE_CLEANUP_ROLE} if env["state"] == "revoked" and env.get("cleanup") else set()
+            elif operation in {"resource.cleanup", "resource.cleanup.plan"}:
+                eligible = set(env.get("purge_resources", {})) if env["state"] == "revoked" else set()
+                if operation == "resource.cleanup" and env["state"] == "revoked" and env.get("cleanup"):
+                    eligible.add(LIFECYCLE_CLEANUP_ROLE)
             elif operation in ("service.status", "request.status"):
                 eligible = set(env["services"]) if env["state"] == "active" else set()
                 if operation == "request.status" and env["state"] == "revoked" and env.get("cleanup"):
                     eligible.add(LIFECYCLE_CLEANUP_ROLE)
+                if operation == "request.status" and env["state"] == "revoked":
+                    eligible.update(env.get("purge_resources", {}))
             elif operation in {"service.plan", "service.uninstall.plan"} and env["state"] == "active":
                 action = "uninstall" if operation == "service.uninstall.plan" else "install"
                 eligible = set(env.get(action, {}))

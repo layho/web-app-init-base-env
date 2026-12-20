@@ -124,6 +124,13 @@ launchd domain and a registered, derived app service label. It rechecks the
 policy, verified plist, and loaded non-root service identity before invoking
 launchctl and verifies the resulting service state afterward.
 
+HostOps purges approved app resources with a fixed isolated system Python
+program running as the registered non-root resource owner. The executable
+and program are fixed. It receives a checked directory descriptor and a
+resource identity derived from the host policy. Workspace traversal is
+bounded and rejects filesystem boundary changes. Root removes only an
+empty verified top-level directory from the application partition.
+
 The host-owner maintenance entry upgrade invokes only the fixed existing
 maintenance LaunchDaemon. The candidate bytes must match an independently
 approved digest. It checks the running entry identity and restores the

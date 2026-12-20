@@ -2222,8 +2222,6 @@ def uninstall_application(repo, *, apply=False, purge_data=False, confirmation=N
         raise RuntimeError("彻底卸载必须显式输入 --confirm-purge 'DELETE owner/repo'")
     if apply and not purge_data and confirmation != repo:
         raise RuntimeError("执行普通卸载必须用 --confirm-repository 精确确认 owner/repo")
-    if hostops_profile is not None and purge_data:
-        raise RuntimeError("HostOps 彻底清理尚不可用；未执行卸载")
     scopes = _read_hostops_deployment_profile(hostops_profile, repo) if hostops_profile is not None else None
     root = application_directory(Path.home(), repo)
     sys.path.insert(0, str(APP_INIT_DIR))
@@ -2260,6 +2258,8 @@ def uninstall_application(repo, *, apply=False, purge_data=False, confirmation=N
             need(not legacy_inventory, "HostOps 卸载需要现有资源清单")
             plan["privileged_transport"] = "hostops"
             plan["hostops_generations"] = {environment: scope["generation"] for environment, scope in scopes.items()}
+            if purge_data:
+                _require_hostops_purge_ready(manifest)
         plan["resources"] = manifest["resources"]
         _decorate_uninstall_plan(plan)
     finally:
@@ -2290,8 +2290,10 @@ def uninstall_application(repo, *, apply=False, purge_data=False, confirmation=N
         "agent_source": lambda row, phase: _uninstall_agent(row, manifest),
         "forge_label": lambda row, phase: _uninstall_forge_label(row, manifest, token),
         "scheduler_registration": lambda row, phase: _unregister_scheduler(row, manifest),
-        "path": lambda row, phase: _remove_app_path(row, root, purge_data),
-        "credential": lambda row, phase: _remove_app_credential(row, root, purge_data),
+        "path": lambda row, phase: (_remove_app_path(row, root, purge_data) if scopes is None or not purge_data
+                                    else _purge_hostops_item(row, manifest, scopes["preview"])),
+        "credential": lambda row, phase: (_remove_app_credential(row, root, purge_data) if scopes is None or not purge_data
+                                          else _purge_hostops_item(row, manifest, scopes["preview"])),
     }
     sys.path.insert(0, str(APP_INIT_DIR))
     try:
@@ -2305,6 +2307,8 @@ def uninstall_application(repo, *, apply=False, purge_data=False, confirmation=N
             if scopes is not None:
                 current_plan["privileged_transport"] = "hostops"
                 current_plan["hostops_generations"] = plan["hostops_generations"]
+                if purge_data:
+                    _require_hostops_purge_ready(current)
             current_plan["resources"] = current["resources"]
             _decorate_uninstall_plan(current_plan)
             current_digest = hashlib.sha256(json.dumps(
@@ -2315,7 +2319,8 @@ def uninstall_application(repo, *, apply=False, purge_data=False, confirmation=N
                 _preflight_uninstall_resources(current_plan, current, config, token, purge_data)
             else:
                 _preflight_uninstall_resources(current_plan, current, config, token, purge_data, hostops=scopes)
-                _preflight_hostops_agent_removal(current, scopes["preview"])
+                if not purge_data:
+                    _preflight_hostops_agent_removal(current, scopes["preview"])
             _preflight_lifecycle_uninstall(current)
             if not registry_path.is_file():
                 # Persist legacy ownership only after confirmation and while
@@ -2414,9 +2419,15 @@ def _preflight_uninstall_resources(plan, manifest, config, token, purge_data, *,
             elif kind in {"cloudflare_dns", "cloudflare_ingress"}:
                 check_cloudflare.append(row)
             elif kind == "path":
-                _remove_app_path(row, manifest["root"], purge_data, apply=False)
+                if hostops is not None and purge_data:
+                    _purge_hostops_item(row, manifest, hostops["preview"], apply=False)
+                else:
+                    _remove_app_path(row, manifest["root"], purge_data, apply=False)
             elif kind == "credential":
-                _remove_app_credential(row, manifest["root"], purge_data, apply=False)
+                if hostops is not None and purge_data:
+                    _purge_hostops_item(row, manifest, hostops["preview"], apply=False)
+                else:
+                    _remove_app_credential(row, manifest["root"], purge_data, apply=False)
     if check_cloudflare:
         registered = manifest["app_identity"]["cloudflare"]
         with shared_resource_lock(app_init_resource_root(Path.home()) / "cloudflare-tunnel.lock"):
@@ -2958,7 +2969,7 @@ def _remove_app_path(resource, root, purge_data, *, apply=True):
     return "removed"
 
 
-def _remove_app_credential(resource, root, purge_data, *, apply=True):
+def _remove_app_credential(resource, root, purge_data, *, apply=True, allow_sudo=True):
     if not purge_data:
         return "preserved"
     identity = resource["identity"]
@@ -2989,6 +3000,8 @@ def _remove_app_credential(resource, root, purge_data, *, apply=True):
         pass
     if st.st_uid not in allowed_uids or st.st_mode & 0o077:
         raise RuntimeError("凭据所有者或权限异常，拒绝彻底卸载")
+    if st.st_uid != os.getuid() and not allow_sudo:
+        raise RuntimeError("凭据不属于当前应用账户，未执行 HostOps 彻底卸载")
     if not apply:
         return "removed"
     if st.st_uid == os.getuid():
@@ -2996,6 +3009,53 @@ def _remove_app_credential(resource, root, purge_data, *, apply=True):
     else:
         removed = run_sudo(["rm", "-f", str(path)], capture=True)
         need(removed.returncode == 0 and not path.exists(), "无法移除应用专属凭据")
+    return "removed"
+
+
+def _require_hostops_purge_ready(manifest):
+    pending = [row["kind"] for row in manifest["resources"] if row["kind"] not in {"path", "credential"}
+               and row["disposition"] == "remove" and row["state"] != "removed"]
+    counts = manifest.get("lifecycle", {})
+    active = any(row["state"] not in {"removed", "planned"} for row in counts.values())
+    need(manifest["state"] in {"uninstalled", "uninstall_failed"} and not pending and not active,
+         "HostOps 彻底卸载前需完成普通卸载并确认公共调度和 Agent 已注销")
+
+
+def _purge_hostops_item(resource, manifest, scope, *, apply=True):
+    from maintenance import (LIFECYCLE_AGENT_FILES, LIFECYCLE_AGENT_FILE_SUFFIXES,
+                             LIFECYCLE_AGENT_LOGS, LIFECYCLE_AGENT_LOG_SUFFIXES,
+                             LIFECYCLE_COORDINATOR_ROOT, LIFECYCLE_WORKSPACES)
+
+    repository = manifest["repository"]
+    project = _agent_project(repository)
+    resource_path = Path(resource["identity"]["path"])
+    roles = {LIFECYCLE_AGENT_FILES / (project + suffix): role
+             for role, suffix in LIFECYCLE_AGENT_FILE_SUFFIXES.items()}
+    for role, suffix in LIFECYCLE_AGENT_LOG_SUFFIXES.items():
+        parent = LIFECYCLE_AGENT_LOGS / "poll-logs" if role.startswith("agent-poll-") else LIFECYCLE_AGENT_LOGS
+        roles[parent / (project + suffix)] = role
+    coordinator = LIFECYCLE_COORDINATOR_ROOT / project
+    roles.update({LIFECYCLE_WORKSPACES / project: "agent-workspace",
+                  coordinator: "coordinator-data", coordinator / "gitea.token": "coordinator-data"})
+    role = roles.get(resource_path)
+    if role is None:
+        if resource["kind"] == "credential":
+            return _remove_app_credential(resource, manifest["root"], True, apply=apply, allow_sudo=False)
+        return _remove_app_path(resource, manifest["root"], True, apply=apply)
+    target = _hostops_service_target(repository, "preview", scope["generation"])
+    operation_id = scope.get("purge_ids", {}).get(role)
+    need(operation_id is not None, f"缺少 HostOps 已批准的彻底清理资源 {role}")
+    if apply:
+        receipt = _hostops_job_receipt("resource.cleanup", role, scope["delegation_file"], operation_id, target)
+    else:
+        receipt = hostops_application_request("resource.cleanup.plan", role, scope["delegation_file"],
+                                             operation_id, operation_id, target=target)
+    observation = receipt.get("observation")
+    allowed = {"removed"} if apply else {"removed", "present"}
+    code = _hostops_receipt_code(receipt)
+    need(receipt.get("accepted") is True and isinstance(observation, dict)
+         and observation.get("resource") == role and observation.get("state") in allowed,
+         f"HostOps 彻底清理 {role} 未确认（{code}，操作 {operation_id}）")
     return "removed"
 
 
@@ -3137,6 +3197,8 @@ def _hostops_receipt_code(receipt):
 
 
 def _read_hostops_deployment_profile(path, repository):
+    from maintenance import LIFECYCLE_AGENT_PURGE_ROLES
+
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
@@ -3152,7 +3214,7 @@ def _read_hostops_deployment_profile(path, repository):
     scopes = {}
     for environment, scope in data["environments"].items():
         required = {"generation", "delegation_file"}
-        allowed = required | {"removal_ids"} if environment == "preview" else required
+        allowed = required | {"removal_ids", "purge_ids"} if environment == "preview" else required
         need(type(scope) is dict and required <= set(scope) <= allowed
              and type(scope["delegation_file"]) is str and Path(scope["delegation_file"]).is_absolute(),
              f"HostOps {environment} 委托配置无效")
@@ -3162,6 +3224,11 @@ def _read_hostops_deployment_profile(path, repository):
             need(type(ids) is dict and set(ids) == {"quiesce", "drain", "unregister"}
                  and all(isinstance(value, str) and str(uuid.UUID(value)) == value for value in ids.values())
                  and len(set(ids.values())) == len(ids), "HostOps Preview 注销操作标识无效")
+        if "purge_ids" in scope:
+            ids = scope["purge_ids"]
+            need(type(ids) is dict and ids and set(ids) <= LIFECYCLE_AGENT_PURGE_ROLES
+                 and all(isinstance(value, str) and str(uuid.UUID(value)) == value for value in ids.values())
+                 and len(set(ids.values())) == len(ids), "HostOps Preview 彻底清理操作标识无效")
         scopes[environment] = {**scope, "delegation_file": Path(scope["delegation_file"])}
     need(scopes["main"]["delegation_file"] != scopes["preview"]["delegation_file"],
          "HostOps Main 和 Preview 必须使用独立委托")
@@ -3244,7 +3311,8 @@ def hostops_application_request(operation, resource, delegation_file, request_id
     from deploy.agent_service.client import RequestError, ServiceUnavailable, request
 
     read_only = plan or operation in {
-        "service.status", "service.plan", "service.uninstall.plan", "request.status", "agent.status"}
+        "service.status", "service.plan", "service.uninstall.plan", "request.status", "agent.status",
+        "resource.cleanup.plan"}
     if operation not in {"service.status", "request.status"} and target is None:
         return {"accepted": False, "code": "HOSTOPS_TARGET_REQUIRED"}
     try:
@@ -3267,9 +3335,10 @@ def hostops_application_request(operation, resource, delegation_file, request_id
         body["application_token"] = application_token
     if plan:
         body["plan"] = True
+    options = {"timeout": 32} if operation in {"resource.cleanup", "resource.cleanup.plan"} else {}
     try:
         response = request(_agent_service_socket_path(), "/v1/hostops/application-lifecycle",
-                           token=token, data=body)
+                           token=token, data=body, **options)
     except RequestError as error:
         code = {403: "HOSTOPS_AUTH_DENIED", 404: "HOSTOPS_PROTOCOL_UNSUPPORTED",
                 409: "HOSTOPS_GENERATION_UNVERIFIED"}.get(error.status, "HOSTOPS_UNAVAILABLE")

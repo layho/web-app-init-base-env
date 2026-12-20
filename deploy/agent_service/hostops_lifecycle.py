@@ -33,7 +33,7 @@ SHA = re.compile(r"[0-9a-f]{64}\Z")
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 REQUEST_FIELDS = {"request_id", "correlation_id", "operation", "resource_id"}
 UNSCOPED_READ_OPERATIONS = {"service.status", "request.status"}
-READ_OPERATIONS = UNSCOPED_READ_OPERATIONS | {"service.plan", "service.uninstall.plan"}
+READ_OPERATIONS = UNSCOPED_READ_OPERATIONS | {"service.plan", "service.uninstall.plan", "resource.cleanup.plan"}
 GRANT_FIELDS = {"fingerprint", "repository", "environment", "generation", "revision",
                 "expires_at", "permissions"}
 REGISTRATION_OPERATIONS = {
@@ -44,7 +44,9 @@ REGISTRATION_OPERATIONS = {
 OPERATIONS = {"service.status", "service.start", "service.stop", "service.restart",
               "service.install", "service.uninstall", "resource.cleanup"} | READ_OPERATIONS | REGISTRATION_OPERATIONS.keys()
 RESOURCE_IDS = {"web", "db", "updater", "feedback", "agent-poll", "agent-project",
-                "agent-coordinator", "coordinator-runtime", "registration"}
+                "agent-coordinator", "coordinator-runtime", "registration",
+                "agent-app-token", "agent-forge-token", "agent-git-helper", "agent-workspace", "coordinator-data",
+                "agent-poll-out", "agent-poll-err", "agent-project-out", "agent-project-err"}
 
 
 def _strict_object(fields):
@@ -225,18 +227,21 @@ def match_registered_application(db, repository, request):
         (repository, request["environment"]),
     ).fetchone()
     preparing = request["operation"] in {
-        "service.plan", "service.install", "service.uninstall.plan", "service.uninstall", "request.status"}
+        "service.plan", "service.install", "service.uninstall.plan", "service.uninstall", "request.status",
+        "resource.cleanup", "resource.cleanup.plan"}
     if latest is None:
         # Main's automation registration belongs to the scheduler. app-init
         # checks that lifecycle before uninstall; this bridge can only send
         # fixed job operations that the independent host registry authorizes.
         if request["environment"] == "main" and request.get("resource_id") in {"web", "db", "updater", "feedback"}:
-            return request["operation"] in OPERATIONS - REGISTRATION_OPERATIONS.keys() - {"resource.cleanup"}
+            return request["operation"] in OPERATIONS - REGISTRATION_OPERATIONS.keys() - {
+                "resource.cleanup", "resource.cleanup.plan"}
         return preparing and request["generation"] == 1
     if preparing and latest["state"] == "removed" and latest["registration_generation"] + 1 == request["generation"]:
         return True
     conditions = {
-        "resource.cleanup": {"removed"}, "service.uninstall": {"drained", "removed"},
+        "resource.cleanup": {"removed"}, "resource.cleanup.plan": {"removed"},
+        "service.uninstall": {"drained", "removed"},
         "service.uninstall.plan": {"active", "quiescing", "draining", "drained",
                                    "unregistering", "unregister_failed", "removed"},
         "service.stop": {"active", "drained"}, "request.status": {"active", "drained", "removed"},
