@@ -70,7 +70,7 @@ def test_collect_normal_app_prs_exact_main_without_cross_repo():
     calls = []
     def github(method, path, data=None):
         calls.append(path)
-        if path.endswith("/branches/main"):
+        if path.endswith("/branches/main") or path.endswith("/branches/preview"):
             return {"commit": {"sha": B}}
         if "/pulls?" in path:
             return [
@@ -78,9 +78,13 @@ def test_collect_normal_app_prs_exact_main_without_cross_repo():
                  "base": {"ref": "main", "sha": B},
                  "head": {"sha": H, "repo": {"full_name": repo}},
                  "draft": False, "merged_at": None, "merge_commit_sha": None},
-                {"number": 10, "title": "Other branch", "state": "open",
+                {"number": 10, "title": "Preview delivery", "state": "open",
                  "base": {"ref": "preview", "sha": B},
                  "head": {"sha": H, "repo": {"full_name": repo}},
+                 "draft": False, "merged_at": None, "merge_commit_sha": None},
+                {"number": 11, "title": "Other repository", "state": "open",
+                 "base": {"ref": "preview", "sha": B},
+                 "head": {"sha": H, "repo": {"full_name": "other/repo"}},
                  "draft": False, "merged_at": None, "merge_commit_sha": None},
             ]
         if path.endswith("/pulls/9"):
@@ -90,9 +94,14 @@ def test_collect_normal_app_prs_exact_main_without_cross_repo():
                     "draft": False, "merged_at": None, "merge_commit_sha": None,
                     "mergeable": True, "mergeable_state": "clean"}
         if path.endswith("/pulls/10"):
-            return {"number": 10, "title": "Other branch", "state": "open",
+            return {"number": 10, "title": "Preview delivery", "state": "open",
                     "base": {"ref": "preview", "sha": B},
                     "head": {"sha": H, "repo": {"full_name": repo}},
+                    "draft": False, "merged_at": None, "merge_commit_sha": None}
+        if path.endswith("/pulls/11"):
+            return {"number": 11, "title": "Other repository", "state": "open",
+                    "base": {"ref": "preview", "sha": B},
+                    "head": {"sha": H, "repo": {"full_name": "other/repo"}},
                     "draft": False, "merged_at": None, "merge_commit_sha": None}
         if "/compare/" in path:
             return {"total_commits": 1}
@@ -100,8 +109,11 @@ def test_collect_normal_app_prs_exact_main_without_cross_repo():
             return [status("success", "2026-11-22T03:15:20Z")]
         raise AssertionError(path)
     rows = p.collect(github, repo, "main")
-    assert len(rows) == 1
-    assert rows[0]["url"] == "https://github.com/" + repo + "/pull/9"
+    by_number = {row["number"]: row for row in rows}
+    assert set(by_number) == {9, 10}
+    assert by_number[9]["url"] == "https://github.com/" + repo + "/pull/9"
+    assert by_number[10]["base_branch"] == "preview"
+    assert all("other/repo" not in path for path in calls)
     assert rows[0]["test"]["state"] == "success"  # historical signal stays compatible
     assert rows[0]["test"]["receipt_diagnostic"]["reason"] == "test_receipt_creator_missing"
     assert not rows[0]["test"]["receipt_diagnostic"]["matches"]

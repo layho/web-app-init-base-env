@@ -275,11 +275,35 @@ def test_direct_delivery_pr_completes_timeline_without_execution_receipt():
     assert row["evidence"]["pr"] == 104
     assert row["submission_diagnostic"] == "verified"
     states = {step["key"]: step["state"] for step in row["steps"]}
-    assert states["pr"] == states["tests"] == states["merged"] == states["deployed"] == "complete"
-    assert states["accepted"] == "complete"
+    assert states["pr"] == states["merged"] == states["accepted"] == "complete"
+    assert states["tests"] == states["deployed"] == "unrecorded"
     assert row["current_stage"] == "complete"
     assert [step["label"] for step in row["steps"]] [1] == "同步 Gitea"
     assert delivery.chain_surface(row)["phase_text"] == "已验收并正式发布"
+
+
+def test_rebuilt_head_links_only_its_own_success_and_receipt_ancestry():
+    new = "f" * 40
+    pr = {"number": 19, "head": new, "merge_state": "open",
+          "delivered_preview": True, "published_in_main": True,
+          "test": {"state": "success", "delivery_evidence": True,
+                   "finished_at": "2026-11-24T00:00:00+00:00"},
+          "deployment": {"state": "running", "at": "2026-11-24T01:00:00+00:00"}}
+    mismatched = delivery.timeline(BASE, [pr])
+    assert mismatched["submission_diagnostic"] == "head_mismatch"
+    assert mismatched["evidence"]["pr"] is None
+    assert mismatched["steps"][5]["state"] == "pending"
+    pr["contains_receipt_heads"] = [SHA]
+    linked = delivery.timeline(BASE, [pr])
+    assert linked["submission_diagnostic"] == "verified"
+    assert linked["evidence"]["head_sha"] == new
+    states = {step["key"]: step["state"] for step in linked["steps"]}
+    assert states["tests"] == states["merged"] == states["deployed"] == "complete"
+    assert states["accepted"] == "pending"
+    pr["test"] = {"state": "unknown"}
+    unknown = delivery.timeline(BASE, [pr])
+    assert unknown["submission_diagnostic"] == "head_mismatch"
+    assert unknown["steps"][5]["state"] == "pending"
 
 
 def test_chain_surface_keeps_failure_and_rejection_visible():

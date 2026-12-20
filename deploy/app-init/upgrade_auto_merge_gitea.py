@@ -316,6 +316,64 @@ def safe_replace(repo, row, app_sha, target_sha, reason):
     return True
 
 
+def _exact_success(repo, head):
+    """True, False, or None when the exact-candidate list cannot be read.
+
+    Several rows that do not identify a newest one are unreadable. An older
+    success still counts: this function must not retire that candidate.
+    """
+    statuses = _all_statuses(repo, head)
+    if statuses is None:
+        return None
+    rows = _context_rows(statuses)
+    if rows is None or upgrade.latest_status(rows) is False:
+        return None
+    return any(_state_of(row) == "success" for row in rows)
+
+
+def _protected_files_only(files):
+    if not isinstance(files, list) or not files or len(files) > 100:
+        return False
+    protected = upgrade.planner.PROTECTED
+    for item in files:
+        if not isinstance(item, dict) or item.get("status") not in FILE_STATUSES:
+            return False
+        name = item.get("filename")
+        if not isinstance(name, str) or not name or name.startswith("/") or ".." in name:
+            return False
+        if name not in protected:
+            return False
+    return True
+
+
+def _retire_protected_conflict(repo, pr, number, head):
+    """Close an unmergeable draft that only touches protected files.
+
+    A successful exact-candidate is never discarded here. An unreadable status
+    list is not treated as a failure. The caller does not open a replacement
+    for the same application and target.
+    """
+    if pr.get("mergeable") is not False or not _auto_draft(pr):
+        return False
+    success = _exact_success(repo, head)
+    if success is not False:
+        return False
+    files = _pull_files(repo, number)
+    if not _protected_files_only(files):
+        return False
+    closed = api(repo, "/pulls/" + str(number), method="PATCH", payload={"state": "closed"})
+    if not isinstance(closed, dict) or closed.get("state") != "closed":
+        return deny("close_not_confirmed")
+    comment = ("自动升级对账：该草稿只修改受保护文件，无法合并，且没有成功的精确候选。"
+               "由升级调度器关闭此候选。不复用测试结果，也不为同一基线和目标重复创建。")
+    try:
+        api(repo, "/issues/" + str(number) + "/comments", method="POST", payload={"body": comment})
+    except ValueError:
+        pass
+    deny("protected_conflict_retired")
+    return True
+
+
 def promote(repo, row, app_sha, target_sha):
     deny("not_checked")
     if repo not in approved_repos() or not upgrade.is_gitea():
@@ -362,6 +420,8 @@ def promote(repo, row, app_sha, target_sha):
     if paths is None or problem:
         return False
     if not _receipt(repo, head, app_sha):
+        if _retire_protected_conflict(repo, pr, number, head):
+            return "retired"
         return False
     # Gitea reports a scheduler draft as not mergeable before it looks for
     # conflicts. Mark that draft ready, then read the flag again. A PR that is

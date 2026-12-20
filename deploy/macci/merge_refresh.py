@@ -169,3 +169,87 @@ def cached_merge(repo, base, head, build):
 
 def clear_cache():
     _CACHE.clear()
+
+
+def _notes_versions(folder, head):
+    try:
+        raw = subprocess.check_output(
+            ["git", "-C", str(folder), "show", f"{head}:app/release_notes.json"],
+            stderr=subprocess.DEVNULL, timeout=15)
+        notes = json.loads(raw)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        return None
+    if not isinstance(notes, list) or not notes or not isinstance(notes[0], dict):
+        return None
+    return _version_tuple(notes[0].get("version"))
+
+
+def version_due(folder, head, title):
+    """True when the title names the next patch and this head still has the older note.
+
+    A repository without release notes is not due. The queue must not invent a
+    version file, and it must not start a second commit after the note exists.
+    """
+    if not _valid(head):
+        return False
+    try:
+        metadata = release_metadata(title)
+    except ValueError:
+        return False
+    if metadata is None:
+        return False
+    current = _notes_versions(folder, head)
+    target = _version_tuple(metadata.get("version"))
+    if current is None or target is None or target == current:
+        return False
+    return target == (current[0], current[1], current[2] + 1)
+
+
+def record_release(folder, head, title):
+    """One deterministic commit that inserts the title's next patch note.
+
+    The same head and title always produce the same commit. A missing note,
+    a version jump, or a note that already records the version returns None,
+    so a rejected push does not stack another commit on the next tick.
+    """
+    if not version_due(folder, head, title):
+        return None
+    try:
+        metadata = release_metadata(title)
+    except ValueError:
+        return None
+    if metadata is None:
+        return None
+    try:
+        tree = subprocess.check_output(
+            ["git", "-C", str(folder), "rev-parse", f"{head}^{{tree}}"],
+            text=True, stderr=subprocess.DEVNULL, timeout=30).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not _valid(tree):
+        return None
+    new_tree = _candidate_release_tree(folder, tree, metadata)
+    if not _valid(new_tree) or new_tree == tree:
+        return None
+    try:
+        when = subprocess.check_output(
+            ["git", "-C", str(folder), "log", "-1", "--format=%ct", head],
+            text=True, stderr=subprocess.DEVNULL, timeout=30).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not when.isdigit():
+        return None
+    stamp = when + " +0000"
+    env = dict(os.environ)
+    env.update(GIT_AUTHOR_NAME=NAME, GIT_AUTHOR_EMAIL=EMAIL, GIT_AUTHOR_DATE=stamp,
+               GIT_COMMITTER_NAME=NAME, GIT_COMMITTER_EMAIL=EMAIL, GIT_COMMITTER_DATE=stamp)
+    try:
+        sha = subprocess.check_output(
+            ["git", "-C", str(folder), "commit-tree", new_tree, "-p", head,
+             "-m", "Record release " + metadata["version"]],
+            text=True, env=env, stderr=subprocess.DEVNULL, timeout=30).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not _valid(sha) or sha == head:
+        return None
+    return sha

@@ -1,8 +1,8 @@
 """Per-application delivery queue.
 
 Business pull requests and foundation-upgrade pull requests share one lane.
-The lane fast-forwards Preview only to a tested candidate, then fast-forwards
-Main when Main is an ancestor of that candidate. A moved Preview or Main
+The lane fast-forwards Preview only to a tested candidate. Main stays where
+it is until the existing acceptance action publishes it. A moved Preview or Main
 baseline rebuilds the candidate on the pull-request branch and waits for a new
 test. A non-fast-forward push is not retried with force. A conflict opens one
 preview-demand repair task.
@@ -30,9 +30,10 @@ time.tzset()
 _RECEIPT = re.compile(r"\bhead=([0-9a-f]{40}) base=([0-9a-f]{40}) merge=([0-9a-f]{40})")
 _REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,160}\Z")
 _WIP = re.compile(r"(?i)^(?:wip\s*[:：]|draft\b)")
-_PRIORITY = {"publish_main": 0, "publish_preview": 1, "recover_merge": 2,
-             "retarget_preview": 3, "repair": 4}
-_ACT = {"publish_main", "publish_preview", "recover_merge", "retarget_preview", "repair"}
+_PRIORITY = {"record_version": 0, "reconcile_merged": 1, "publish_main": 2,
+             "publish_preview": 3, "recover_merge": 4, "retarget_preview": 5, "repair": 6}
+_ACT = {"record_version", "reconcile_merged", "publish_main", "publish_preview",
+        "recover_merge", "retarget_preview", "repair"}
 
 
 def load_merge_module(path):
@@ -169,8 +170,15 @@ class Coordinator:
                 main_can_fast_forward = self._ancestor(folder, main, built)
             else:
                 preview_conflict = True
+        title = pr.get("title") if isinstance(pr.get("title"), str) else ""
+        try:
+            version_due = bool(self.merge.version_due(folder, head, title))
+        except (OSError, ValueError):
+            version_due = False
+        # This process cannot see the acceptance button. Main publication stays
+        # in the existing delivery action that runs only after that button.
         return self.lane.queue_action({
-            "policy": "auto_main",
+            "policy": "acceptance",
             "preview": preview, "main": main, "head": head,
             "base_ref": base_ref, "upgrade": upgrade,
             "ever_tested": bool(receipt),
@@ -185,6 +193,8 @@ class Coordinator:
             "recovery_conflict": False,
             "main_can_fast_forward": main_can_fast_forward,
             "acceptance_ready": False,
+            "version_due": version_due,
+            "pr_open": pr.get("state") != "closed" and pr.get("merged") is not True,
         })
 
     def _push(self, folder, commit, ref):
@@ -206,30 +216,6 @@ class Coordinator:
         kind = "non-fast-forward" if "non-fast-forward" in text or "fetch first" in text else "push rejected"
         print("deferred push " + " ".join(refs) + ": " + kind, flush=True)
         return False
-
-    def _resume_main(self, folder, preview, main):
-        """Publish Main when Preview already is the tested candidate and Main can move.
-
-        A restart, or a Preview push that closed the request before Main moved,
-        still finishes from the recorded receipt. A non-fast-forward does not push.
-        """
-        if preview == main or not self._ancestor(folder, main, preview):
-            return False
-        shown = self.git(["--git-dir", folder, "rev-parse", "refs/heads/preview",
-                          preview + "^1", preview + "^2"])
-        if shown.returncode:
-            return False
-        rows = (shown.stdout or "").split()
-        if rows != [preview, *rows[1:]] or len(rows) != 3 or not all(self.lane.sha(item) for item in rows):
-            return False
-        base, head = rows[1], rows[2]
-        receipt = self._receipt(head) or {}
-        if receipt.get("head") != head or receipt.get("base") != base or receipt.get("merge") != preview:
-            return False
-        if not self._push(folder, preview, "main"):
-            return False
-        print("published main " + preview, flush=True)
-        return True
 
     def _label_id(self):
         rows = self.api("GET", "/labels?limit=50") or []
@@ -292,6 +278,35 @@ class Coordinator:
         number = pr.get("number")
         head = pr["head"]["sha"]
         ref = pr["head"]["ref"]
+        if action == "record_version":
+            title = pr.get("title") if isinstance(pr.get("title"), str) else ""
+            new = self.merge.record_release(folder, head, title)
+            if not self.lane.sha(new) or new == head:
+                print("deferred " + str(number) + ": version unchanged", flush=True)
+                return
+            if self._push(folder, new, ref):
+                print("recorded version " + str(number) + " " + new, flush=True)
+            return
+        if action == "reconcile_merged":
+            current = self._branch("preview")
+            title = pr.get("title") if isinstance(pr.get("title"), str) else ""
+            if current != preview or not self._ancestor(folder, head, preview):
+                print("deferred " + str(number) + ": baseline moved", flush=True)
+                return
+            receipt = self._receipt(head) or {}
+            if receipt.get("head") != head or self.merge.version_due(folder, head, title):
+                print("deferred " + str(number) + ": receipt moved", flush=True)
+                return
+            # Record the merge that already exists. Do not create another commit.
+            merged = self.api("POST", "/pulls/" + str(number) + "/merge", {
+                "do": "manually-merged",
+                "merge_commit_id": preview,
+                "head_commit_id": head,
+                "delete_branch_after_merge": False,
+            })
+            closed = isinstance(merged, dict) and (merged.get("merged") is True or merged.get("state") == "closed")
+            print(("reconciled " if closed else "deferred ") + str(number), flush=True)
+            return
         if action == "retarget_preview":
             updated = self.api("PATCH", "/pulls/" + str(number), {"base": "preview"})
             base = ((updated or {}).get("base") or {}).get("ref")
@@ -332,20 +347,13 @@ class Coordinator:
             if not self._ancestor(folder, expected, built):
                 print("deferred " + str(number) + ": not a fast-forward", flush=True)
                 return
-            refs = [branch]
-            if branch == "preview" and main != built:
-                current_main = self._branch("main")
-                if current_main != main or not self._ancestor(folder, main, built):
-                    print("deferred " + str(number) + ": main moved", flush=True)
-                    return
-                refs.append("main")
-            if self._push_refs(folder, built, refs):
-                print("published " + " ".join(refs) + " " + str(number) + " " + built, flush=True)
+            if self._push_refs(folder, built, [branch]):
+                print("published " + branch + " " + str(number) + " " + built, flush=True)
 
     def _eligible(self, pr):
         if not isinstance(pr, dict) or type(pr.get("number")) is not int or pr.get("number") <= 0:
             return False
-        if pr.get("draft") is True:
+        if pr.get("draft") is True or pr.get("state") == "closed" or pr.get("merged") is True:
             return False
         title = pr.get("title") if isinstance(pr.get("title"), str) else ""
         if _WIP.match(title.strip()):
@@ -380,8 +388,6 @@ class Coordinator:
                 eligible.append(pr)
         folder, missing = self._fetch(heads)
         try:
-            if self._resume_main(folder, preview, main):
-                return
             eligible = [pr for pr in eligible if (pr.get("head") or {}).get("sha") not in missing]
             if not eligible:
                 return

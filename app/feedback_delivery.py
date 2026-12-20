@@ -56,24 +56,42 @@ def timeline(feedback, prs=None):
     related = sorted({row["number"]: row for row in related
                       if type(row.get("number")) is int and row["number"] > 0}.values(),
                      key=lambda row: row["number"])
+    def owns_exact_success(row):
+        test = row.get("test") or {}
+        if test.get("state") != "success":
+            return False
+        if test.get("delivery_evidence") is True:
+            return True
+        diagnostic = test.get("receipt_diagnostic")
+        return isinstance(diagnostic, dict) and diagnostic.get("matches") is True
+
+    def contains_receipt(row):
+        # Ancestry is recorded when the snapshot is synced. A deployed SHA is
+        # not itself proof that this head still contains the submitted receipt.
+        heads = row.get("contains_receipt_heads")
+        return isinstance(heads, list) and feedback.get("delivered_sha") in heads
+
+    def head_matches(row):
+        return (valid_sha(feedback.get("delivered_sha"))
+                and row.get("head") == feedback["delivered_sha"]
+                and (not feedback.get("managed_merge")
+                     or row.get("merge_state") == "merged"
+                     or row.get("merge_sha") == feedback["managed_merge"]
+                     # A direct Preview delivery leaves the forge PR open;
+                     # the checked merge is already in Preview/Main.
+                     or row.get("delivered_preview") is True
+                     or row.get("published_in_main") is True))
+
     linked = next((row for row in related if primary_number == row.get("number")
-                   and valid_sha(feedback.get("delivered_sha"))
-                   and row.get("head") == feedback["delivered_sha"]
-                   and (not feedback.get("managed_merge")
-                        or row.get("merge_state") == "merged"
-                        or row.get("merge_sha") == feedback["managed_merge"]
-                        # A direct Preview delivery leaves the forge PR open;
-                        # the checked merge is already in Preview/Main.
-                        or row.get("delivered_preview") is True
-                        or row.get("published_in_main") is True)), None)
+                   and (head_matches(row) or (contains_receipt(row) and owns_exact_success(row)))), None)
     direct_delivery = False
     if linked is None:
         # Preview is advanced by an exact tested direct push, not by a forge
-        # merge. A delivered/published PR is therefore the delivery evidence
-        # even when the execution receipt has no forge PR number.
+        # merge. Use that PR only when this feedback has no receipt head to
+        # compare. A newer head must bring its own exact-candidate success.
         delivered = next((row for row in related
                           if row.get("delivered_preview") or row.get("published_in_main")), None)
-        if delivered is not None:
+        if delivered is not None and not (type(primary_number) is int and valid_sha(feedback.get("delivered_sha"))):
             linked = delivered
             primary_number = delivered["number"]
             direct_delivery = True
@@ -114,16 +132,14 @@ def timeline(feedback, prs=None):
     if linked is not None and (linked.get("delivered_preview") or linked.get("published_in_main")):
         delivery_at = (linked.get("observed_at") or linked.get("created_at")
                        or feedback.get("development_submitted_at") or feedback.get("progress_synced_at"))
-        passed = tested.get("state") not in {"failure", "error"}
         if not events["pr"]:
             events["pr"] = linked.get("created_at") or delivery_at
-        if not events["tests"] and passed:
+        # An unknown or borrowed test stays pending. Delivery does not pass it.
+        if not events["tests"] and tested.get("state") == "success":
             events["tests"] = tested.get("finished_at") or delivery_at
         if not events["merged"]:
             events["merged"] = linked.get("merged_at") or delivery_at
-        if not events["deployed"] and (linked.get("delivered_preview")
-                                        or deployment.get("state") not in {"failed", "not_merged"}
-                                        or linked.get("published_in_main")):
+        if not events["deployed"] and deployment.get("state") in {"running", "deployed"}:
             events["deployed"] = deployment.get("at") or delivery_at
     steps = []
     stages = (*STAGES, "published") if linked and linked.get("release_acceptance_enabled") else STAGES

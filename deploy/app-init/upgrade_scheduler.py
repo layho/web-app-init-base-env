@@ -578,6 +578,10 @@ def _tick_app_locked(repo, entry, target, force=False, *, lifecycle_context=None
                                       pr_url=url, pending_target_sha=pending_target,
                                       reason="queued_for_delivery",
                                       next_action="wait_for_delivery")
+                    if promoted == "retired":
+                        return record(repo, mode, target, app_sha, "blocked",
+                                      pr_url=url, pending_target_sha=pending_target,
+                                      reason="protected_conflict_retired", next_action="none")
                     if promoted:
                         return record(repo, mode, target, app_sha, "upgrade_review_required",
                                       pr_url=url, pending_target_sha=pending_target,
@@ -730,6 +734,17 @@ def _tick_app_locked(repo, entry, target, force=False, *, lifecycle_context=None
                 return record(repo, mode, target, app_sha, "upgrade_waiting_verification",
                               pr_url=url, pending_target_sha=pending_target, reason=auto_merge.last_reason)
         previous = read_json(status_path(repo), {})
+        if (not force and previous.get("state") == "blocked"
+                and previous.get("reason") == "protected_conflict_retired"
+                and previous.get("app_sha") == app_sha
+                and previous.get("pending_target_sha") == target
+                and previous.get("mode") == mode):
+            # This exact baseline and target already produced an unmergeable
+            # protected-file draft. A later official target still plans normally.
+            return record(repo, mode, target, app_sha, "blocked",
+                          pr_url=previous.get("pr_url"),
+                          pending_target_sha=previous.get("pending_target_sha"),
+                          reason="protected_conflict_retired", next_action="none")
         if (not force and previous.get("state") in TERMINAL and previous.get("app_sha") == app_sha
                 and previous.get("target_sha") == target and previous.get("mode") == mode
                 and previous.get("legacy_base") == entry.get("legacy_base")):
