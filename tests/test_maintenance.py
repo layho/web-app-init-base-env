@@ -857,6 +857,7 @@ def test_plan_existing_service_refuses_unmanaged_definition(tmp_path, monkeypatc
     monkeypatch.setattr(m, "_service_template", lambda *args, **kw: (b"approved", "application"))
     monkeypatch.setattr(m, "_bounded_launchctl_print", lambda *args, **kw: {"state": "not_loaded"})
     monkeypatch.setattr(m, "_open_lifecycle_ledger", lambda root: pytest.fail("plan wrote a receipt"))
+    monkeypatch.setattr(m, "_check_service_binding", lambda *args, **kwargs: None)
     request_id = "d" * 8 + "-dddd-dddd-dddd-" + "d" * 12
     request = {"schema": 2, "request_id": request_id, "correlation_id": request_id,
                "operation": "service.plan", "app_id": app_id, "environment": "main",
@@ -871,3 +872,28 @@ def test_plan_existing_service_refuses_unmanaged_definition(tmp_path, monkeypatc
     environments = policy["applications"][app_id]["environments"]
     environments["preview"] = environments["main"]
     assert m.serve_request(request, 499, root=tmp_path)["code"] == "UNAVAILABLE"
+
+
+def test_service_definition_binding_prevents_next_generation_from_adopting_or_removing_old_job(tmp_path, monkeypatch):
+    ledger = tmp_path / "bindings.db"
+
+    def open_ledger(root):
+        db = sqlite3.connect(ledger)
+        db.row_factory = sqlite3.Row
+        return db
+
+    monkeypatch.setattr(m, "_open_lifecycle_ledger", open_ledger)
+    current = {"app_id": "a" * 64, "environment": "preview", "generation": 4}
+    successor = {**current, "generation": 5}
+    label = "com.appinit.aaaaaaaaaaaa.preview.db"
+    digest = "b" * 64
+    with pytest.raises(m.LifecycleRequestError, match="RESOURCE_MISMATCH"):
+        m._bind_template_service(tmp_path, current, label, digest, definition_exists=True, install=True)
+    m._bind_template_service(tmp_path, current, label, digest, definition_exists=False, install=True)
+    m._bind_template_service(tmp_path, current, label, digest, definition_exists=True, install=True)
+    with pytest.raises(m.LifecycleRequestError, match="RESOURCE_MISMATCH"):
+        m._bind_template_service(tmp_path, successor, label, digest, definition_exists=True, install=True)
+    with pytest.raises(m.LifecycleRequestError, match="RESOURCE_MISMATCH"):
+        m._bind_template_service(tmp_path, successor, label, digest, definition_exists=False, release=True)
+    m._bind_template_service(tmp_path, current, label, digest, definition_exists=False, release=True)
+    m._bind_template_service(tmp_path, successor, label, digest, definition_exists=False, install=True)

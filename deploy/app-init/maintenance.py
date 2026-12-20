@@ -757,6 +757,58 @@ def _open_lifecycle_ledger(root):
     return open_ledger(root)
 
 
+_SERVICE_BINDING_SCHEMA = """CREATE TABLE IF NOT EXISTS lifecycle_service_bindings (
+    label TEXT PRIMARY KEY, app TEXT NOT NULL, environment TEXT NOT NULL,
+    generation INTEGER NOT NULL, digest TEXT NOT NULL)"""
+
+
+def _service_binding(request, digest):
+    return (request["app_id"], request["environment"], request["generation"], digest)
+
+
+def _existing_service_binding(db, label):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lifecycle_service_bindings'").fetchone():
+        row = db.execute("SELECT app, environment, generation, digest FROM lifecycle_service_bindings WHERE label=?",
+                         (label,)).fetchone()
+        if row is not None:
+            return tuple(row)
+    return None
+
+
+def _check_service_binding(root, request, label, digest, *, require_binding):
+    ledger = ledger_path(root)
+    info = ledger.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077 or info.st_nlink != 1:
+        raise LifecycleRequestError("UNAVAILABLE")
+    db = sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True, timeout=1)
+    try:
+        current = _existing_service_binding(db, label)
+        if current != _service_binding(request, digest) and (require_binding or current is not None):
+            raise LifecycleRequestError("RESOURCE_MISMATCH")
+    finally:
+        db.close()
+
+
+def _bind_template_service(root, request, label, digest, *, definition_exists, install=False, release=False):
+    db = _open_lifecycle_ledger(root)
+    try:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(_SERVICE_BINDING_SCHEMA)
+            current = _existing_service_binding(db, label)
+            desired = _service_binding(request, digest)
+            if current != desired and (current is not None or definition_exists):
+                raise LifecycleRequestError("RESOURCE_MISMATCH")
+            if release:
+                db.execute("DELETE FROM lifecycle_service_bindings WHERE label=?", (label,))
+            elif install and current is None:
+                db.execute("INSERT INTO lifecycle_service_bindings VALUES (?, ?, ?, ?, ?)", (label, *desired))
+            elif not install and current is None:
+                raise LifecycleRequestError("RESOURCE_MISMATCH")
+    finally:
+        db.close()
+
+
 def _record_lifecycle_observation(db, request, peer, observer):
     db.execute("""CREATE TABLE IF NOT EXISTS lifecycle_receipts (
         request_id TEXT PRIMARY KEY, digest TEXT NOT NULL, peer INTEGER NOT NULL,
@@ -928,21 +980,25 @@ def _service_template(registry, request, label, *, allow_missing_checkout=False)
     return plistlib.dumps(payload), account.pw_name
 
 
-def _plan_service_install(request, label, registry):
+def _plan_service_install(request, label, registry, root):
     env = registry["applications"][request["app_id"]]["environments"][request["environment"]]
     if env.get("install", {}).get(request["resource_id"]) != "template":
         raise LifecycleRequestError("AUTH_DENIED")
     desired, account = _service_template(registry, request, label, allow_missing_checkout=True)
     state = _bounded_launchctl_print(label, strict=True, identity=True)
     definition = LIFECYCLE_LAUNCHD / (label + ".plist")
-    if os.path.lexists(definition):
-        _registered_service_user(label, hashlib.sha256(desired).hexdigest(), registry["controller_uid"])
+    digest = hashlib.sha256(desired).hexdigest()
+    exists = os.path.lexists(definition)
+    if exists:
+        _registered_service_user(label, digest, registry["controller_uid"])
+        _check_service_binding(root, request, label, digest)
     elif state["state"] != "not_loaded":
         raise LifecycleRequestError("RESOURCE_MISMATCH")
     if state["state"] == "loaded" and state.get("username") != account:
         raise LifecycleRequestError("RESOURCE_MISMATCH")
     if state["state"] not in {"loaded", "not_loaded"}:
         raise LifecycleRequestError("UNAVAILABLE")
+    _check_service_binding(root, request, label, digest, require_binding=exists)
     return {"label": label, "state": state["state"], "uid": env["template"]["uid"],
             "port": env["template"]["port"], "action": "install"}
 
@@ -1013,18 +1069,31 @@ def _execute_registered_control(request, peer_uid, root, connection=None):
         digest = scope.get(action, {}).get(request["resource_id"])
         if not digest:
             raise LifecycleRequestError("AUTH_DENIED")
+        definition = LIFECYCLE_LAUNCHD / (label + ".plist")
         try:
-            if action == "uninstall" and not os.path.lexists(LIFECYCLE_LAUNCHD / (label + ".plist")):
+            template = digest == "template"
+            if template:
+                desired, _ = _service_template(registry, request, label, allow_missing_checkout=action == "uninstall")
+                digest = hashlib.sha256(desired).hexdigest()
+            exists = os.path.lexists(definition)
+            if action == "uninstall" and not exists:
                 if _bounded_launchctl_print(label, strict=True)["state"] != "not_loaded":
                     raise LifecycleRequestError("RESOURCE_MISMATCH")
+                if template:
+                    _bind_template_service(root, request, label, digest, definition_exists=False, release=True)
                 return {"label": label, "state": "not_loaded", "exit_code": 0}
-            if digest == "template":
-                desired, _ = _service_template(registry, request, label)
-                digest = hashlib.sha256(desired).hexdigest()
+            if template:
+                if action == "install" and not exists and _bounded_launchctl_print(label, strict=True)["state"] != "not_loaded":
+                    raise LifecycleRequestError("RESOURCE_MISMATCH")
+                _bind_template_service(root, request, label, digest, definition_exists=exists, install=action == "install")
                 if action == "install":
                     _install_registered_definition(label, desired)
                     action = "start"
+            else:
+                _check_service_binding(root, request, label, digest, require_binding=False)
             account = _registered_service_user(label, digest, registry["controller_uid"])
+        except LifecycleRequestError:
+            raise
         except (OSError, ValueError, KeyError, plistlib.InvalidFileException):
             raise LifecycleRequestError("RESOURCE_MISMATCH") from None
         if action != "uninstall":
@@ -1032,7 +1101,9 @@ def _execute_registered_control(request, peer_uid, root, connection=None):
         result = _control_lifecycle_service("stop", label, account)
         if result["state"] == "not_loaded":
             _registered_service_user(label, digest, registry["controller_uid"])
-            (LIFECYCLE_LAUNCHD / (label + ".plist")).unlink()
+            definition.unlink()
+            if template:
+                _bind_template_service(root, request, label, digest, definition_exists=False, release=True)
         return result
 
 
@@ -1088,7 +1159,7 @@ def _serve_lifecycle_status(request, peer_uid, root, connection=None):
             return {"schema": LIFECYCLE_SCHEMA, "accepted": True, "code": "OK",
                     "request_id": request["request_id"], "correlation_id": request["correlation_id"]}
         if request["operation"] == "service.plan":
-            observation = _plan_service_install(request, label, registry)
+            observation = _plan_service_install(request, label, registry, root)
             return {"schema": LIFECYCLE_SCHEMA, "accepted": True, "code": "OK",
                     "request_id": request["request_id"], "correlation_id": request["correlation_id"],
                     "observation": observation}

@@ -3069,10 +3069,12 @@ def main():
     parser.add_argument("--hostops-agent-status", action="store_true", help="核对应用清单中的 Agent 注册请求")
     parser.add_argument("--hostops-service-plan", choices=["main", "preview"],
                         help="预检指定环境的固定服务模板")
-    parser.add_argument("--hostops-service-action", choices=["start", "stop", "restart", "receipt"],
-                        help="控制已登记的 Web 或数据库服务，或查询原操作回执")
+    parser.add_argument("--hostops-service-action",
+                        choices=["install", "uninstall", "start", "stop", "restart", "receipt"],
+                        help="操作已登记的应用服务，或查询原操作回执")
     parser.add_argument("--hostops-environment", choices=["main", "preview"], help="HostOps 服务控制的已批准环境")
-    parser.add_argument("--hostops-resource", choices=["web", "db"], help="HostOps 服务控制的资源")
+    parser.add_argument("--hostops-resource", choices=["web", "db", "updater", "feedback"],
+                        help="HostOps 服务控制的资源")
     parser.add_argument("--hostops-generation", type=int, help="HostOps 服务操作的已批准注册代次")
     parser.add_argument("--hostops-delegation-file", type=Path, help="专属委托的私有文件")
     parser.add_argument("--hostops-operation-id", help="HostOps 服务操作或恢复 Agent 自动化的稳定操作标识")
@@ -3123,6 +3125,8 @@ def main():
             parser.error("--hostops-service-action must run alone")
         if not args.hostops_delegation_file or not args.hostops_resource or not args.hostops_operation_id:
             parser.error("--hostops-service-action requires --hostops-resource, --hostops-operation-id and --hostops-delegation-file")
+        if args.hostops_service_action in {"start", "stop", "restart"} and args.hostops_resource not in {"web", "db"}:
+            parser.error("start, stop and restart require a web or db resource")
         try:
             target = _hostops_service_target(args.repo, args.hostops_environment, args.hostops_generation)
             operation_id = str(uuid.UUID(args.hostops_operation_id))

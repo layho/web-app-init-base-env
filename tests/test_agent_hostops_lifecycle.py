@@ -107,6 +107,10 @@ def test_bridge_business_check_requires_latest_generation_and_disambiguates_forg
                        repository, project, registration_request_id, state, updated_at)
                       VALUES (?, 'preview', ?, ?, ?, 'owner/sample', 'sample', ?, ?, 'now')""",
                    (app_id, generation, provider, instance, str(uuid.uuid4()), state))
+    assert hostops_lifecycle.match_registered_application(
+        db, "owner/sample", {"environment": "preview", "generation": 1, "operation": "service.install"})
+    assert not hostops_lifecycle.match_registered_application(
+        db, "owner/sample", {"environment": "preview", "generation": 2, "operation": "service.install"})
     row("a", 2, "gitea", "http://gitea", "active")
     request = {"environment": "preview", "generation": 2, "operation": "service.status"}
     assert hostops_lifecycle.match_registered_application(db, "owner/sample", request)
@@ -115,6 +119,10 @@ def test_bridge_business_check_requires_latest_generation_and_disambiguates_forg
     assert not hostops_lifecycle.match_registered_application(db, "owner/sample", request)
     assert hostops_lifecycle.match_registered_application(
         db, "owner/sample", {**request, "operation": "resource.cleanup"})
+    assert hostops_lifecycle.match_registered_application(
+        db, "owner/sample", {**request, "operation": "service.install", "generation": 3})
+    assert not hostops_lifecycle.match_registered_application(
+        db, "owner/sample", {**request, "operation": "service.install", "generation": 4})
     row("b", 3, "github", "https://github", "active")
     assert not hostops_lifecycle.match_registered_application(db, "owner/sample", {**request, "generation": 3})
 

@@ -209,13 +209,13 @@ def forward(token, body, *, check_business, load_grants=_read_grants, transport=
 
 
 def match_registered_application(db, repository, request):
-    """Require one current Agent Service lifecycle row for the delegated repository."""
+    """Require the current Agent registration or the generation being prepared."""
     instances = db.execute(
         """SELECT DISTINCT provider, forge_instance FROM application_lifecycle
            WHERE repository=? AND environment=? LIMIT 2""",
         (repository, request["environment"]),
     ).fetchall()
-    if len(instances) != 1:
+    if len(instances) > 1:
         return False
     latest = db.execute(
         """SELECT registration_generation, state FROM application_lifecycle
@@ -223,10 +223,11 @@ def match_registered_application(db, repository, request):
            ORDER BY registration_generation DESC LIMIT 1""",
         (repository, request["environment"]),
     ).fetchone()
+    preparing = request["operation"] in {"service.plan", "service.install", "service.uninstall", "request.status"}
     if latest is None:
-        return request["operation"] == "service.plan" and request["generation"] == 1
-    if request["operation"] == "service.plan" and latest["state"] == "removed":
-        return latest["registration_generation"] + 1 == request["generation"]
+        return preparing and request["generation"] == 1
+    if preparing and latest["state"] == "removed" and latest["registration_generation"] + 1 == request["generation"]:
+        return True
     conditions = {
         "resource.cleanup": {"removed"}, "service.uninstall": {"drained", "removed"},
         "service.stop": {"active", "drained"}, "request.status": {"active", "drained", "removed"},
