@@ -33,7 +33,7 @@
 
 查询回执使用既有 SQLite 账本内的独立表。状态观察前记录请求和授权范围，以 `request.status` 查询原回执。同一请求 ID 改参拒绝；中断的观察返回 `UNKNOWN_OUTCOME`，明确需要新请求才能取得新观察。回执达到上限后拒绝新增，旧回执仍可查询。
 
-对于已加载的应用 Web/DB，`service.restart` 另需按资源登记可信 plist 的 SHA-256。执行前验证 root 保护的 plist、固定标签、非 root 运行账户和已加载服务的账户。在策略锁内重查授权后执行固定 launchd 操作，只有观测到同账户的新 PID 才回报成功。此回执不替代应用健康检查。
+应用 Web/DB 的 `service.start`、`service.stop`、`service.restart` 分别需要登记可信 plist 的 SHA-256。执行前验证 root 保护的 plist、固定标签、非 root 运行账户和已加载服务的账户。在策略锁内重查授权后执行固定 launchd 操作，启动核实运行 PID、停止核实卸载、重启核实同账户的新 PID。此回执不替代应用健康检查。
 
 应用操作授权文件位于既有维护状态目录 `application-lifecycle.json`。没有已安装的独立可信控制器和 root 登记时不可用。应用业务清单、Web 管理员会话、仓库权限、HostOps 诊断凭据及旧维护策略均不赋予此域权限。既有维护 daemon 在独立授权登记可用时加载应用专用 Unix socket，父目录由 root 持有，socket 限专属控制器组且继续核验 peer UID。旧 socket 拒绝应用协议。可信运行时提供仅 root 本机可执行的 `authorize-app-lifecycle` 登记替换入口。它仅接受结构化数据、要求策略修订递增，并保留撤权代次以阻止复用。此阶段未在宿主布设授权文件或建立控制器账户，应用写操作和可信安装仍待交付。生产控制器须使用专属账户；普通 Agent 与它共享 UID 的配置无法成立。
 

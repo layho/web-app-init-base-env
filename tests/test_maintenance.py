@@ -643,7 +643,7 @@ def test_lifecycle_restart_receipt_does_not_repeat_the_service_operation(tmp_pat
     def restart(*args):
         calls.append(args)
         return {"label": f"com.appinit.{app_id[:12]}.preview.web", "state": "loaded", "pid": 456}
-    monkeypatch.setattr(m, "_execute_registered_restart", restart)
+    monkeypatch.setattr(m, "_execute_registered_control", restart)
     assert m.serve_request(request, 789, root=tmp_path)["code"] == "AUTH_DENIED"
     assert not calls
     env["restart"] = {"web": "a" * 64}
@@ -660,3 +660,28 @@ def test_lifecycle_discovery_distinguishes_absent_from_unsafe(tmp_path, monkeypa
     assert m.lifecycle_transport_status()["transport"] == "not_installed"
     endpoint.touch()
     assert m.lifecycle_transport_status()["transport"] == "unsafe"
+
+
+@pytest.mark.parametrize(("operation", "initial", "final", "command", "state"), [
+    ("start", {"state": "not_loaded"}, {"state": "loaded", "username": "app", "pid": 2},
+     ["bootstrap", "system", "/Library/LaunchDaemons/com.appinit.0123456789ab.web.plist"], "loaded"),
+    ("stop", {"state": "loaded", "username": "app", "pid": 1}, {"state": "not_loaded"},
+     ["bootout", "system/com.appinit.0123456789ab.web"], "not_loaded"),
+    ("restart", {"state": "loaded", "username": "other", "pid": 1}, {}, None, "failed"),
+    ("restart", {"state": "loaded", "username": "app", "pid": 1},
+     {"state": "loaded", "username": "app", "pid": 1},
+     ["kickstart", "-k", "system/com.appinit.0123456789ab.web"], "unknown"),
+])
+def test_control_uses_fixed_launchd_targets_and_checks_postconditions(
+        monkeypatch, operation, initial, final, command, state):
+    from types import SimpleNamespace
+
+    readings = iter((initial, final))
+    commands = []
+    monkeypatch.setattr(m, "_bounded_launchctl_print", lambda *_args, **_kwargs: next(readings))
+    def launch(args, **_kwargs):
+        commands.append(args)
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(m.subprocess, "run", launch)
+    assert m._control_lifecycle_service(operation, "com.appinit.0123456789ab.web", "app")["state"] == state
+    assert commands == ([] if command is None else [["/bin/launchctl", *command]])

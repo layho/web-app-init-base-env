@@ -524,6 +524,7 @@ LIFECYCLE_SCHEMA = 2
 LIFECYCLE_REGISTRY = "application-lifecycle.json"
 LIFECYCLE_SOCKET = Path("/private/var/db/base-maintenance-ipc/lifecycle.sock")
 LIFECYCLE_ROLES = frozenset({"web", "db", "updater", "feedback"})
+LIFECYCLE_CONTROLS = frozenset({"service.start", "service.stop", "service.restart"})
 LIFECYCLE_FIELDS = frozenset({
     "schema", "request_id", "correlation_id", "operation", "app_id",
     "environment", "generation", "resource_id", "policy_revision",
@@ -559,7 +560,8 @@ def _validate_lifecycle_status_request(request):
             or not _positive_revision(request["generation"])
             or not _positive_revision(request["policy_revision"])):
         raise LifecycleRequestError("INVALID_REQUEST")
-    if request["operation"] not in ("service.status", "request.status", "service.restart"):
+    if (not isinstance(request["operation"], str)
+            or request["operation"] not in LIFECYCLE_CONTROLS | {"service.status", "request.status"}):
         raise LifecycleRequestError("OPERATION_UNAVAILABLE")
 
 
@@ -608,17 +610,20 @@ def _validate_lifecycle_registry(data):
                 or not set(item["environments"]) <= {"main", "preview"}):
             raise LifecycleRequestError("UNAVAILABLE")
         for env in item["environments"].values():
-            if (type(env) is not dict or set(env) not in ({"generation", "state", "services"}, {"generation", "state", "services", "restart"})
+            if (type(env) is not dict or not {"generation", "state", "services"} <= set(env)
+                    or not set(env) <= {"generation", "state", "services", "start", "stop", "restart"}
                     or not _positive_revision(env["generation"])
                     or env["state"] not in ("active", "revoked") or type(env["services"]) is not list
                     or any(not isinstance(role, str) or role not in LIFECYCLE_ROLES for role in env["services"])
                     or len(set(env["services"])) != len(env["services"])):
                 raise LifecycleRequestError("UNAVAILABLE")
-            restart = env.get("restart", {})
-            if (type(restart) is not dict or not set(restart) <= {"web", "db"}
-                    or not set(restart) <= set(env["services"])
-                    or any(not isinstance(digest, str) or not SHA.fullmatch(digest) for digest in restart.values())):
-                raise LifecycleRequestError("UNAVAILABLE")
+            for action in ("start", "stop", "restart"):
+                grants = env.get(action, {})
+                if (type(grants) is not dict or not set(grants) <= {"web", "db"}
+                        or not set(grants) <= set(env["services"])
+                        or any(not isinstance(digest, str) or not SHA.fullmatch(digest)
+                               for digest in grants.values())):
+                    raise LifecycleRequestError("UNAVAILABLE")
     return data
 
 
@@ -637,7 +642,8 @@ def _authorized_lifecycle_label(request, peer_uid, registry):
             or hashlib.sha256(repository.encode("ascii")).hexdigest() != request["app_id"]):
         raise LifecycleRequestError("RESOURCE_MISMATCH")
     env = app["environments"].get(request["environment"])
-    if (type(env) is not dict or set(env) not in ({"generation", "state", "services"}, {"generation", "state", "services", "restart"})
+    if (type(env) is not dict or not {"generation", "state", "services"} <= set(env)
+                    or not set(env) <= {"generation", "state", "services", "start", "stop", "restart"}
             or env["state"] != "active" or type(env["services"]) is not list
             or request["resource_id"] not in env["services"]):
         raise LifecycleRequestError("RESOURCE_MISMATCH")
@@ -742,24 +748,45 @@ def _registered_service_user(label, digest, controller_uid):
     return account.pw_name
 
 
-def _restart_lifecycle_service(label, account):
+def _control_lifecycle_service(action, label, account):
     before = _bounded_launchctl_print(label, strict=True, identity=True)
-    if before["state"] != "loaded" or before.get("username") != account or not before.get("pid"):
+    target = f"system/{label}"
+    if before["state"] == "not_loaded":
+        if action == "stop":
+            return {"label": label, "state": "not_loaded", "exit_code": 0}
+        if action == "restart":
+            return {"label": label, "state": "failed", "reason": "service_not_loaded"}
+        command = ["bootstrap", "system", f"/Library/LaunchDaemons/{label}.plist"]
+    elif before["state"] != "loaded" or before.get("username") != account:
         return {"label": label, "state": "failed", "reason": "live_service_identity_unverified"}
+    elif action == "stop":
+        command = ["bootout", target]
+    elif action == "start" and before.get("pid"):
+        return {"label": label, "state": "loaded", "pid": before["pid"], "exit_code": 0}
+    elif action == "start":
+        command = ["kickstart", target]
+    elif before.get("pid"):
+        command = ["kickstart", "-k", target]
+    else:
+        return {"label": label, "state": "failed", "reason": "service_not_running"}
     try:
-        changed = subprocess.run(["/bin/launchctl", "kickstart", "-k", f"system/{label}"],
+        changed = subprocess.run(["/bin/launchctl", *command],
                                  capture_output=True, stdin=subprocess.DEVNULL, check=False, timeout=8,
                                  env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
     except (OSError, subprocess.SubprocessError):
         return {"label": label, "state": "unknown"}
     after = _bounded_launchctl_print(label, strict=True, identity=True)
-    if (changed.returncode != 0 or after["state"] != "loaded" or after.get("username") != account
-            or not after.get("pid") or after["pid"] == before["pid"]):
+    if changed.returncode != 0:
         return {"label": label, "state": "unknown", "exit_code": changed.returncode}
-    return {"label": label, "state": "loaded", "pid": after["pid"], "exit_code": changed.returncode}
+    if action == "stop" and after["state"] == "not_loaded":
+        return {"label": label, "state": "not_loaded", "exit_code": 0}
+    if (action != "stop" and after["state"] == "loaded" and after.get("username") == account
+            and after.get("pid") and (action != "restart" or after["pid"] != before["pid"])):
+        return {"label": label, "state": "loaded", "pid": after["pid"], "exit_code": 0}
+    return {"label": label, "state": "unknown", "exit_code": changed.returncode}
 
 
-def _execute_registered_restart(request, peer_uid, root):
+def _execute_registered_control(request, peer_uid, root):
     import fcntl
 
     # The same policy lock guards approval changes and bounded dispatch. A
@@ -773,14 +800,15 @@ def _execute_registered_restart(request, peer_uid, root):
         registry = _read_lifecycle_registry(root)
         label = _authorized_lifecycle_label(request, peer_uid, registry)
         scope = registry["applications"][request["app_id"]]["environments"][request["environment"]]
-        digest = scope.get("restart", {}).get(request["resource_id"])
+        action = request["operation"].split(".", 1)[1]
+        digest = scope.get(action, {}).get(request["resource_id"])
         if not digest:
             raise LifecycleRequestError("AUTH_DENIED")
         try:
             account = _registered_service_user(label, digest, registry["controller_uid"])
         except (OSError, ValueError, KeyError, plistlib.InvalidFileException):
             raise LifecycleRequestError("RESOURCE_MISMATCH") from None
-        return _restart_lifecycle_service(label, account)
+        return _control_lifecycle_service(action, label, account)
 
 
 def _serve_lifecycle_status(request, peer_uid, root):
@@ -789,11 +817,12 @@ def _serve_lifecycle_status(request, peer_uid, root):
         registry = _read_lifecycle_registry(root)
         label = _authorized_lifecycle_label(request, peer_uid, registry)
         observer = lambda: _bounded_launchctl_print(label, strict=True)
-        if request["operation"] == "service.restart":
+        if request["operation"] in LIFECYCLE_CONTROLS:
             env = registry["applications"][request["app_id"]]["environments"][request["environment"]]
-            if request["resource_id"] not in env.get("restart", {}):
+            action = request["operation"].split(".", 1)[1]
+            if request["resource_id"] not in env.get(action, {}):
                 raise LifecycleRequestError("AUTH_DENIED")
-            observer = lambda: _execute_registered_restart(request, peer_uid, root)
+            observer = lambda: _execute_registered_control(request, peer_uid, root)
         db = _open_lifecycle_ledger(root)
         try:
             return _record_lifecycle_observation(db, request, peer_uid, observer)
@@ -826,7 +855,7 @@ def lifecycle_transport_status():
 def query_lifecycle_status(request):
     """Local client for the two read-only application lifecycle operations."""
     _validate_lifecycle_status_request(request)
-    if request["operation"] == "service.restart":
+    if request["operation"] in LIFECYCLE_CONTROLS:
         raise LifecycleRequestError("OPERATION_UNAVAILABLE")
     payload = json.dumps(request, sort_keys=True, separators=(",", ":")).encode("ascii")
     try:
