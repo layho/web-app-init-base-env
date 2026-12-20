@@ -87,3 +87,9 @@ def test_pending_upgrade_can_be_reverted_without_using_candidate_code(installed)
         installer.change_entry(candidate, approved, 4, runtime=runtime, state=state, activate=interrupt)
     installer.change_entry(runtime=runtime, state=state, activate=lambda *_a, **_kw: None)
     assert (entry.read_bytes(), policy.read_bytes()) == before
+
+
+def test_trusted_release_acl_rejects_write_grants():
+    assert installer._readonly_acl("mode details\n 0: user:_basepreview allow list,search,readattr,readextattr")
+    assert not installer._readonly_acl("mode details\n 0: user:_basepreview allow add_file,delete_child")
+    assert not installer._readonly_acl("mode details\nunexpected ACL line")

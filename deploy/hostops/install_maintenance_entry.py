@@ -39,11 +39,32 @@ def _hash(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def _readonly_acl(output):
+    # An extended ACL can grant modification independently of BSD mode.
+    # Unknown allow permissions are rejected rather than interpreted as safe.
+    read_permissions = {"list", "search", "read", "readattr", "readextattr", "readsecurity",
+                        "file_inherit", "directory_inherit", "limit_inherit", "only_inherit", "inherited"}
+    for entry in output.splitlines()[1:]:
+        match = re.fullmatch(r"\s*\d+: (.+) (allow|deny) ([a-z_,]+)", entry)
+        if not match or (match[2] == "allow" and not set(match[3].split(",")) <= read_permissions):
+            return False
+    return True
+
+
+def _check_acl(path):
+    command = ["/bin/ls", "-lde", str(path)]
+    report = subprocess.run(command, capture_output=True, text=True, timeout=3,
+                            stdin=subprocess.DEVNULL, check=False, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+    if not report.stdout or report.returncode != 0 or not _readonly_acl(report.stdout):
+        raise ReleaseError("installation permissions include an unsafe or unknown ACL")
+
+
 def _protected_directory(path):
     for current in (*reversed(path.parents), path):
         info = current.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             raise ReleaseError("untrusted installation directory")
+        _check_acl(current)
 
 
 def _read(path, limit, *, protected=False):
@@ -53,6 +74,8 @@ def _read(path, limit, *, protected=False):
         if (not stat.S_ISREG(info.st_mode) or info.st_size > limit
                 or (protected and (info.st_uid != 0 or info.st_nlink != 1 or info.st_mode & 0o022))):
             raise ReleaseError("unsafe release file")
+        if protected:
+            _check_acl(path)
         data = stream.read(limit + 1)
     if not data or len(data) > limit:
         raise ReleaseError("invalid release file length")

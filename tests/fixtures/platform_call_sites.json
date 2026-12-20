@@ -176,6 +176,7 @@
     "return subprocess.run([*spec[\"ProgramArguments\"],\"--once\"],env=env,"
   ],
   "deploy/hostops/install_maintenance_entry.py": [
+    "report = subprocess.run(command, capture_output=True, text=True, timeout=3,",
     "result = subprocess.run(command, capture_output=True, stdin=subprocess.DEVNULL,"
   ],
   "deploy/hostops/preview_observer.py": [
