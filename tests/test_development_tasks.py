@@ -1136,6 +1136,187 @@ def test_pr_delta_stops_at_overlap_cutoff():
     assert len(calls)==1 and "sort=updated" in calls[0]
 
 
+def test_named_closed_pull_missing_from_delta_is_collected_once():
+    """A completed execution can name a closed PR the watermark no longer lists."""
+    calls = []
+    collected = []
+
+    def request(method, path):
+        calls.append(path)
+        if path == "/repos/owner/repo/pulls/35":
+            return {"number": 35, "state": "closed", "title": "测试"}
+        raise AssertionError(path)
+
+    def collect(request, repo, branch, *, cached=None, listings=None, ref_shas=None):
+        collected.append([row["number"] for row in listings])
+        return [{"number": 35, "merge_state": "merged", "head": "d" * 40,
+                 "observed_at": datetime.now(timezone.utc).isoformat()}]
+
+    present = [{"number": 36, "merge_state": "merged"}]
+    tasks = [{"number": 34, "title": "另有 #99 但没有关联", "linked_prs": []}]
+    executions = {
+        "34": {"external_id": "34", "state": "completed", "pr": 35, "head": "b" * 40},
+        "40": {"external_id": "40", "state": "completed", "pr": "41"},
+    }
+    original_collect = sync_development_tasks.pr_tracking.collect
+    sync_development_tasks.pr_tracking.collect = collect
+    try:
+        recovered = sync_development_tasks.recover_named_pulls(
+            request, "owner/repo", "main", present, tasks, executions)
+    finally:
+        sync_development_tasks.pr_tracking.collect = original_collect
+    assert calls == ["/repos/owner/repo/pulls/35"]
+    assert collected == [[35]]
+    assert {row["number"] for row in recovered} == {35, 36}
+    calls.clear()
+    again = sync_development_tasks.recover_named_pulls(
+        request, "owner/repo", "main", recovered, tasks, executions)
+    assert calls == []
+    assert {row["number"] for row in again} == {35, 36}
+
+
+def test_issue_link_recovers_a_pull_and_unreferenced_numbers_stay_unread():
+    calls = []
+
+    def request(method, path):
+        calls.append(path)
+        number = int(path.rsplit("/", 1)[-1])
+        if number == 35:
+            raise sync_development_tasks.release_acceptance.AcceptanceError("GH-REST-404：gone")
+        return {"number": number, "state": "closed"}
+
+    def collect(request, repo, branch, *, cached=None, listings=None, ref_shas=None):
+        assert [row["number"] for row in listings] == [12]
+        return [{"number": 12, "merge_state": "merged"}]
+
+    tasks = [{"number": 7, "linked_prs": [12, 35, 0, "8"]}]
+    original_collect = sync_development_tasks.pr_tracking.collect
+    sync_development_tasks.pr_tracking.collect = collect
+    attempted = set()
+    try:
+        recovered = sync_development_tasks.recover_named_pulls(
+            request, "owner/repo", "main", [], tasks, {}, attempted=attempted)
+        sync_development_tasks.recover_named_pulls(
+            request, "owner/repo", "main", recovered, tasks, {}, attempted=attempted)
+    finally:
+        sync_development_tasks.pr_tracking.collect = original_collect
+    assert calls == ["/repos/owner/repo/pulls/12", "/repos/owner/repo/pulls/35"]
+    assert [row["number"] for row in recovered] == [12]
+
+
+def test_refresh_joins_an_execution_pull_the_listing_omitted(tmp_path, monkeypatch):
+    from app import feedback_queue, foundation_version, pr_tracking, release_acceptance
+    monkeypatch.setattr(development_tasks, "CACHE_PATH", tmp_path / "tasks.json")
+    monkeypatch.setattr(pr_tracking, "CACHE", tmp_path / "prs.json")
+    monkeypatch.setattr(pr_tracking, "target", lambda: ("owner/repo", "main"))
+    monkeypatch.setattr(development_tasks, "snapshot", lambda: {
+        "synced_at": datetime.now(timezone.utc).isoformat(), "stale": False,
+        "repository": "owner/repo", "tasks": []})
+    sync_development_tasks.write_status({"state": "failed", "reason": "previous"})
+    monkeypatch.setattr(sync_development_tasks, "sync", lambda **kwargs: {"tasks": [
+        {"number": 34, "title": "测试", "status": "未记录开发状态", "linked_prs": []}]})
+    monkeypatch.setattr(sync_development_tasks, "cooldown", lambda *_args: None)
+    seen = []
+
+    def collect(request, repo, branch, *, cached=None, listings=None, ref_shas=None):
+        if listings is None:
+            ref_shas["preview"] = "a" * 40
+            ref_shas["main"] = "b" * 40
+            seen.append("listing")
+            return [{"number": 36, "merge_state": "merged", "title": "已收录"}]
+        seen.append(tuple(row["number"] for row in listings))
+        return [{"number": row["number"], "merge_state": "merged", "title": row.get("title", "")}
+                for row in listings]
+
+    def github(path, data=None, *, consumer="delivery"):
+        seen.append(path)
+        if path == "/repos/owner/repo/pulls/35":
+            return {"number": 35, "state": "closed", "title": "测试"}
+        if path.startswith("/repos/owner/repo/contents/"):
+            raise release_acceptance.AcceptanceError("GH-REST-404：missing note")
+        raise AssertionError(path)
+
+    monkeypatch.setattr(pr_tracking, "collect", collect)
+    monkeypatch.setattr(release_acceptance, "github", github)
+    monkeypatch.setattr(feedback_queue, "execution_evidence", lambda: {
+        "34": {"external_id": "34", "state": "completed", "pr": 35}})
+    _stub_api_projection(monkeypatch)
+    monkeypatch.setattr(foundation_version, "registered_version", lambda: None)
+    assert sync_development_tasks.run_refresh() == 0
+    assert seen[0] == "listing"
+    assert seen.index("/repos/owner/repo/pulls/35") < seen.index((35,))
+    saved = json.loads((tmp_path / "api-query-snapshot.json").read_text())
+    task = next(row for row in saved["tasks"] if row["number"] == 34)
+    assert task["pr_numbers"] == [35]
+    assert task["delivery_status"] != "Agent 已完成开发 · 等待提交 PR"
+    assert 35 in {row["number"] for row in saved["pr_tracking"]["prs"]}
+    assert 99 not in seen
+
+
+def test_named_pull_recovery_is_capped_and_continues_on_the_next_scan():
+    assert sync_development_tasks.missing_named_pulls(
+        [{"linked_prs": list(range(1, 40))}], {}, [], limit=30) == list(range(1, 31))
+    assert sync_development_tasks.missing_named_pulls(
+        [{"linked_prs": list(range(1, 40))}], {},
+        [{"number": n} for n in range(1, 31)]) == list(range(31, 40))
+    # A recorded miss is removed before the cap, so it cannot block a later number.
+    assert sync_development_tasks.missing_named_pulls(
+        [{"linked_prs": list(range(1, 40))}], {}, [],
+        skipped=set(range(1, 31)), limit=30) == list(range(31, 40))
+    assert sync_development_tasks.missing_named_pulls(
+        [{"title": "PR #35", "linked_prs": []}], {"1": {"pr": None}}, []) == []
+    assert sync_development_tasks.missing_named_pulls(
+        [{"linked_prs": [True, False]}], {"1": {"pr": True}}, []) == []
+    now = datetime.now(timezone.utc)
+    fresh = {"missing_named_pulls": [
+        {"pull_number": number, "reason": "missing", "checked_at": now.isoformat()}
+        for number in range(1, 31)]}
+    kept = sync_development_tasks.recent_missing_named_pulls(fresh, now)
+    assert sync_development_tasks.missing_named_pulls(
+        [{"linked_prs": list(range(1, 40))}], {}, [], skipped=set(kept)) == list(range(31, 40))
+    expired = {"missing_named_pulls": [
+        {"pull_number": 1, "reason": "rejected",
+         "checked_at": (now - timedelta(minutes=16)).isoformat()}]}
+    assert sync_development_tasks.recent_missing_named_pulls(expired, now) == {}
+
+
+def test_one_rejected_named_pull_does_not_drop_the_rest_or_stop_the_scan():
+    def request(method, path):
+        number = int(path.rsplit("/", 1)[-1])
+        return {"number": number, "state": "closed"}
+
+    def collect(request, repo, branch, *, cached=None, listings=None, ref_shas=None):
+        numbers = [row["number"] for row in listings]
+        if 35 in numbers:
+            raise ValueError("merge commit unavailable")
+        return [{"number": number, "merge_state": "merged"} for number in numbers]
+
+    misses = []
+    original = sync_development_tasks.pr_tracking.collect
+    sync_development_tasks.pr_tracking.collect = collect
+    try:
+        recovered = sync_development_tasks.recover_named_pulls(
+            request, "owner/repo", "main", [],
+            [{"number": 7, "linked_prs": [12, 35]}], {}, misses=misses)
+    finally:
+        sync_development_tasks.pr_tracking.collect = original
+    assert [row["number"] for row in recovered] == [12]
+    assert [(row["pull_number"], row["reason"]) for row in misses] == [(35, "rejected")]
+
+    def forbidden(request, repo, branch, *, cached=None, listings=None, ref_shas=None):
+        raise sync_development_tasks.release_acceptance.AcceptanceError("GH-REST-403：请求被禁止")
+
+    denied = []
+    sync_development_tasks.pr_tracking.collect = forbidden
+    try:
+        with pytest.raises(sync_development_tasks.release_acceptance.AcceptanceError):
+            sync_development_tasks.recover_named_pulls(
+                request, "owner/repo", "main", [], [{"linked_prs": [9]}], {}, misses=denied)
+    finally:
+        sync_development_tasks.pr_tracking.collect = original
+    assert denied == []
+
+
 def test_stale_open_pr_does_not_claim_waiting_for_test():
     pr = {"number": 327, "merge_state": "open", "test": {"state": "unknown"}}
     row = development_tasks.unified_tasks([], {"prs": [pr], "stale": True})[0]

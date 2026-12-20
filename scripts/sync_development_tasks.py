@@ -49,6 +49,173 @@ def annotate_receipt_heads(prs, executions):
             pr["contains_receipt_heads"] = contained
 
 
+# A delta listing stops at the previous watermark. A closed pull that an older
+# base filter dropped is never updated again, so it stays out of later scans.
+# Recover only numbers an issue link or an execution receipt already names.
+NAMED_PULL_LIMIT = 30
+NAMED_PULL_MISS_TTL = timedelta(minutes=15)
+
+
+def _pull_number(value):
+    """A forge PR number. Booleans are ints and are not pull numbers."""
+    return type(value) is int and not isinstance(value, bool) and 0 < value <= 1_000_000
+
+
+def _scan_level_read(exc):
+    """Authentication and rate limits belong to the whole scan, not one pull."""
+    if isinstance(exc, LocalCooldown):
+        return True
+    text = str(exc)
+    return text.startswith(("GH-REST-401", "GH-REST-403", "GH-REST-429"))
+
+
+def missing_named_pulls(tasks, executions, present, *, limit=NAMED_PULL_LIMIT, skipped=None):
+    """Explicit PR numbers absent from this scan, oldest first, capped.
+
+    ``skipped`` is removed before the cap, so a miss does not keep the next
+    explicit number out of this window.
+    """
+    have = set()
+    for row in present or []:
+        if isinstance(row, dict) and _pull_number(row.get("number")):
+            have.add(row["number"])
+    named = set()
+    for task in tasks or []:
+        if not isinstance(task, dict):
+            continue
+        for number in task.get("linked_prs") or []:
+            if _pull_number(number):
+                named.add(number)
+    if isinstance(executions, dict):
+        for row in executions.values():
+            if isinstance(row, dict) and _pull_number(row.get("pr")):
+                named.add(row["pr"])
+    blocked = {number for number in (skipped or ()) if _pull_number(number)}
+    if type(limit) is not int or limit <= 0:
+        return []
+    return sorted(named - have - blocked)[:limit]
+
+
+def recent_missing_named_pulls(snapshot, now):
+    """Misses still inside the retry interval. They must not fill the next window."""
+    rows = snapshot.get("missing_named_pulls") if isinstance(snapshot, dict) else None
+    if not isinstance(rows, list):
+        return {}
+    kept = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        number = row.get("pull_number")
+        reason = row.get("reason")
+        checked = pr_tracking.instant(row.get("checked_at"))
+        if (not _pull_number(number) or reason not in {"missing", "rejected"}
+                or checked is None or checked > now
+                or now - checked >= NAMED_PULL_MISS_TTL):
+            continue
+        kept[number] = {"pull_number": number, "reason": reason,
+                        "checked_at": checked.isoformat()}
+    return kept
+
+
+def stored_named_pull_misses(kept, new_misses, present):
+    """Keep fresh misses plus misses from this scan, except pulls now collected."""
+    rows = dict(kept) if isinstance(kept, dict) else {}
+    for row in new_misses or []:
+        if not isinstance(row, dict) or not _pull_number(row.get("pull_number")):
+            continue
+        reason = row.get("reason")
+        checked = row.get("checked_at")
+        if reason not in {"missing", "rejected"} or not isinstance(checked, str):
+            continue
+        rows[row["pull_number"]] = {"pull_number": row["pull_number"], "reason": reason,
+                                    "checked_at": checked}
+    have = {row.get("number") for row in present or []
+            if isinstance(row, dict) and _pull_number(row.get("number"))}
+    return [rows[number] for number in sorted(rows) if number not in have]
+
+
+def _record_pull_miss(misses, number, reason):
+    if not isinstance(misses, list) or not _pull_number(number):
+        return
+    misses.append({"pull_number": number, "reason": reason,
+                   "checked_at": datetime.now(timezone.utc).isoformat()})
+
+
+def _collect_named(request, repo, branch, fetched, *, cached, ref_shas, misses):
+    """Collect named pulls. One bad pull is recorded and does not drop the others."""
+    try:
+        extra = pr_tracking.collect(
+            request, repo, branch, cached=cached, listings=fetched, ref_shas=ref_shas)
+    except release_acceptance.AcceptanceError as exc:
+        if _scan_level_read(exc):
+            raise
+        if len(fetched) > 1:
+            kept = []
+            for row in fetched:
+                kept.extend(_collect_named(
+                    request, repo, branch, [row], cached=cached, ref_shas=ref_shas, misses=misses))
+            return kept
+        _record_pull_miss(misses, fetched[0].get("number"),
+                          "missing" if str(exc).startswith("GH-REST-404") else "rejected")
+        return []
+    except (OSError, ValueError, KeyError, TypeError):
+        if len(fetched) > 1:
+            kept = []
+            for row in fetched:
+                kept.extend(_collect_named(
+                    request, repo, branch, [row], cached=cached, ref_shas=ref_shas, misses=misses))
+            return kept
+        _record_pull_miss(misses, fetched[0].get("number"), "rejected")
+        return []
+    if not isinstance(extra, list):
+        for row in fetched:
+            _record_pull_miss(misses, row.get("number"), "rejected")
+        return []
+    got = {row.get("number") for row in extra if isinstance(row, dict)}
+    for row in fetched:
+        if row.get("number") not in got:
+            _record_pull_miss(misses, row.get("number"), "rejected")
+    return [row for row in extra if isinstance(row, dict)]
+
+
+def recover_named_pulls(request, repo, branch, prs, tasks, executions, *, cached=None, ref_shas=None, attempted=None, misses=None):
+    """Read named pulls missing from a scan and keep only those collect() accepts.
+
+    ``collect`` still requires a main or preview base in this repository.
+    A missing or rejected pull is recorded and left out of this window.
+    Authentication and rate-limit failures still stop the scan.
+    """
+    blocked = set(attempted) if isinstance(attempted, set) else None
+    missing = missing_named_pulls(tasks, executions, prs, skipped=blocked)
+    if not missing or not isinstance(prs, list):
+        return prs
+    prefix = "/repos/" + repo
+    fetched = []
+    for number in missing:
+        if isinstance(attempted, set):
+            attempted.add(number)
+        try:
+            row = request("GET", prefix + "/pulls/" + str(number))
+        except release_acceptance.AcceptanceError as exc:
+            if str(exc).startswith("GH-REST-404"):
+                _record_pull_miss(misses, number, "missing")
+                continue
+            raise
+        if isinstance(row, dict) and row.get("number") == number:
+            fetched.append(row)
+        else:
+            _record_pull_miss(misses, number, "missing")
+    if not fetched:
+        return prs
+    extra = _collect_named(
+        request, repo, branch, fetched, cached=cached, ref_shas=ref_shas, misses=misses)
+    if not extra:
+        return prs
+    return pr_tracking.merge_observations(
+        {"prs": prs},
+        {"prs": extra, "scan_started_at": datetime.now(timezone.utc).isoformat()})
+
+
 def feedback_issue_state_projection(main, prior):
     """Refresh non-legacy feedback Issue states in the existing sync worker."""
     from app import feedback_progress
@@ -629,14 +796,22 @@ def _run_refresh(force=False, immediate=False):
             # The active file remains independently merged on every read.
             observed = pr_tracking.merge_active_snapshot({**tracking, "repository":target[0], "branch":target[1]})
             prs = pr_tracking.merge_observations({"prs":prs,"scan_started_at":scan_started}, observed)
+            from app import api_query_snapshot, feedback_queue
+            query_identity = api_query_snapshot.identity(target[0])
+            previous_api = api_query_snapshot.read(folder, expected=query_identity)
+            execution_rows = feedback_queue.execution_evidence()
+            kept_pull_misses = recent_missing_named_pulls(previous_api, datetime.now(timezone.utc))
+            attempted_pulls = set(kept_pull_misses)
+            new_pull_misses = []
+            prs = recover_named_pulls(
+                request, target[0], target[1], prs, issues["tasks"], execution_rows,
+                cached=cached, ref_shas=ref_shas, attempted=attempted_pulls,
+                misses=new_pull_misses)
             stamp = datetime.now(timezone.utc).isoformat()
             state["token_health"] = {**state["token_health"], "pulls": {"state": "ok", "checked_at": stamp}}
             state["token_health_checked_at"] = stamp
             state["phase"] = "reconcile"
             write_status(state)
-            from app import api_query_snapshot
-            query_identity = api_query_snapshot.identity(target[0])
-            previous_api = api_query_snapshot.read(folder, expected=query_identity)
             known = {t["number"] for t in issues["tasks"]}
             missing = {n for p in prs for n in development_tasks.pr_linked_issues(p)} - known
             missing_linked_refs = recent_missing_linked_issues(
@@ -659,6 +834,13 @@ def _run_refresh(force=False, immediate=False):
                 task = fetch_task(issue, target[0], request)
                 if task:
                     issues["tasks"].append(task)
+            # A pull recovered above can name an issue, and that issue can name
+            # another pull. Re-run only for numbers still absent.
+            prs = recover_named_pulls(
+                request, target[0], target[1], prs, issues["tasks"], execution_rows,
+                cached=cached, ref_shas=ref_shas, attempted=attempted_pulls,
+                misses=new_pull_misses)
+            named_pull_misses = stored_named_pull_misses(kept_pull_misses, new_pull_misses, prs)
             stamp = datetime.now(timezone.utc).isoformat()
             issues["synced_at"] = stamp
             evidence = {}
@@ -695,10 +877,9 @@ def _run_refresh(force=False, immediate=False):
             # Expensive publication/deployment/release evidence is derived only
             # in this worker. The API snapshot is the single generation read by
             # ordinary task and release-note GETs.
-            from app import feedback_queue, foundation_version, main, operations
+            from app import foundation_version, main, operations
             with api_performance.measure("aggregation_ms"):
                 projected_tracking = pr_tracking.project_snapshot(pr_data, running_sha=running_sha)
-                execution_rows = feedback_queue.execution_evidence()
                 annotate_receipt_heads(projected_tracking.get("prs") or [], execution_rows)
                 tasks = development_tasks.unified_tasks(
                     issues["tasks"], projected_tracking, execution_rows)
@@ -812,6 +993,7 @@ def _run_refresh(force=False, immediate=False):
                 "task_summary": development_tasks.task_summary(tasks),
                 "missing_linked_issue_refs": sorted(missing_linked_refs.values(),
                                                      key=lambda row: row["issue_number"]),
+                "missing_named_pulls": named_pull_misses,
                 "runtime_version": {"version": main.app.version,
                                     "running_sha": running_sha,
                                     "manual_update_available": operations.updater_target() is not None},
