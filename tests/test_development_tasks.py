@@ -1255,6 +1255,36 @@ def test_unified_tasks_show_agent_execution_before_pr_exists():
     assert started["delivery_status"] == "Agent 正在执行"
 
 
+def test_merged_preview_delivery_is_not_waiting_for_deploy():
+    pr = {"number": 35, "title": "测试", "merge_state": "merged",
+          "delivered_preview": True, "deployment": {"state": "unverified"},
+          "test": {"state": "success", "delivery_evidence": True}}
+    assert development_tasks.pr_stage(pr) == ("已交付 · 预览已包含", "待验收")
+    issue = {"number": 34, "title": "测试", "status": "开发中", "linked_prs": [35]}
+    row = development_tasks.unified_tasks([issue], {"prs": [pr]})[0]
+    assert row["pr_numbers"] == [35]
+    assert row["delivery_status"] == "已交付 · 预览已包含"
+
+
+def test_open_running_preview_is_not_still_in_development():
+    pr = {"number": 93, "title": "Delivered", "merge_state": "open",
+          "delivered_preview": True, "deployment": {"state": "running"},
+          "test": {"state": "success"}}
+    issue = {"number": 34, "title": "测试", "status": "开发中", "linked_prs": [93]}
+    row = development_tasks.unified_tasks([issue], {"prs": [pr]})[0]
+    assert row["delivery_status"] == "已交付 · 预览已包含"
+
+
+def test_merged_and_deployed_preview_stays_ready_for_acceptance():
+    pr = {"number": 35, "title": "测试", "merge_state": "merged",
+          "delivered_preview": True, "deployment": {"state": "deployed"},
+          "test": {"state": "success"}}
+    assert development_tasks.pr_stage(pr)[0] == "已有部署记录 · 待验收确认"
+    issue = {"number": 34, "title": "测试", "status": "开发中", "linked_prs": [35]}
+    row = development_tasks.unified_tasks([issue], {"prs": [pr]})[0]
+    assert row["delivery_status"] == "代码已部署 · 待验收确认"
+
+
 @pytest.mark.parametrize("state", ["queued", "blocked", "published", "unknown"])
 def test_release_status_is_independent_of_unknown_historical_ancestry(tmp_path, monkeypatch, state):
     from app import main, pr_tracking

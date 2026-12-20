@@ -200,6 +200,8 @@ def pr_stage(pr: dict) -> tuple[str, str]:
             return "已有部署记录 · 待验收确认", "待验收"
         if deploy == "failed":
             return "部署失败", "受阻"
+        if pr.get("delivered_preview"):
+            return "已交付 · 预览已包含", "待验收"
         return "已合并 · 部署待核验", "待验收"
     if test.get("state") in {"failure", "error"}:
         return failure_delivery_label(pr), "受阻"
@@ -386,7 +388,10 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | No
             stage = ("已完成 · 已正式发布"
                      if all((p.get("acceptance") or {}).get("decision") == "accepted" for p in active)
                      else "关联代码已正式发布 · 需求待结项")
-        elif active and all(p.get("delivered_preview") for p in active):
+        elif (active and all(p.get("delivered_preview") for p in active)
+              and not (all(p.get("merge_state") == "merged" for p in active)
+                       and all((p.get("deployment") or {}).get("state") in {"running", "deployed"}
+                               for p in active))):
             stage = "已交付 · 预览已包含"
         elif any((p.get("conflict") or {}).get("blocked") for p in active):
             stage = "关联代码存在冲突"

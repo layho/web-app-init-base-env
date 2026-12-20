@@ -556,6 +556,26 @@ def _ancestry_cache_write(key, value):
                     os.unlink(temp.name)
 
 
+def _compare_request(path):
+    """Compare on this installation's repository.
+
+    The foundation client always calls the foundation repository. A derived
+    app must ask its own forge repository, or a commit that exists only there
+    stays an unknown ancestor.
+    """
+    repo = None
+    try:
+        import app.pr_tracking as pr_tracking
+        current = pr_tracking.target()
+        if isinstance(current, tuple) and current and pr_tracking.valid_repository(current[0]):
+            repo = current[0]
+    except (OSError, ValueError, TypeError, KeyError):
+        repo = None
+    if isinstance(repo, str) and repo != REPO:
+        return github(f"/repos/{repo}{path}")
+    return api(path)
+
+
 def _gitea_compare_contains(ancestor, descendant):
     """Resolve Gitea's directional compare response, which omits status.
 
@@ -565,7 +585,7 @@ def _gitea_compare_contains(ancestor, descendant):
     direction can enumerate the entire release history for a closed PR.
     Malformed or unavailable responses remain unknown.
     """
-    reverse = api(f"/compare/{descendant}...{ancestor}")
+    reverse = _compare_request(f"/compare/{descendant}...{ancestor}")
     reverse_status = reverse.get("status") if isinstance(reverse, dict) else None
     if reverse_status in {"ahead", "diverged"}:
         return False

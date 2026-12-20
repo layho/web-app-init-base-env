@@ -785,3 +785,112 @@ def test_untested_request_does_not_enable_manual_merge(tmp_path, monkeypatch):
     assert forge.allow_manual_merge is False
     assert not any(call[0] == "PATCH" and call[1] == "" for call in forge.calls)
     assert not any(call[0] == "POST" and str(call[1]).endswith("/merge") for call in forge.calls)
+
+
+def _overlay_tree(tmp_path):
+    checkout = tmp_path / "app"
+    site = checkout / ".venv" / "lib" / "python3.14" / "site-packages"
+    site.mkdir(parents=True)
+    sources = {rel: (b"# " + rel.encode() + b"\n") for rel in app_coordinator.PAGE_MODULES}
+    return checkout, site, sources
+
+
+def test_page_overlay_leaves_a_foreign_sitecustomize(tmp_path):
+    checkout, site, sources = _overlay_tree(tmp_path)
+    foreign = site / "sitecustomize.py"
+    foreign.write_text("print('kept')\n", encoding="utf-8")
+    status = app_coordinator.write_page_overlay(
+        checkout, sources,
+        overlay_dir=checkout / ".venv" / "foundation-page-overlay",
+        sitecustomize=foreign)
+    assert status == "foreign"
+    assert foreign.read_text(encoding="utf-8") == "print('kept')\n"
+    assert "app.main" not in app_coordinator.PAGE_MODULES
+    assert "app/operations.py" not in app_coordinator.PAGE_MODULES
+
+
+def test_page_overlay_is_idempotent_and_inert_under_pytest(tmp_path):
+    import runpy
+    import sys
+    checkout, site, sources = _overlay_tree(tmp_path)
+    overlay = checkout / ".venv" / "foundation-page-overlay"
+    custom = site / "sitecustomize.py"
+    assert app_coordinator.write_page_overlay(
+        checkout, sources, overlay_dir=overlay, sitecustomize=custom) == "updated"
+    assert app_coordinator.write_page_overlay(
+        checkout, sources, overlay_dir=overlay, sitecustomize=custom) == "unchanged"
+    assert (overlay / "app" / "pr_tracking.py").read_bytes() == sources["app/pr_tracking.py"]
+    before = list(sys.meta_path)
+    previous = os.environ.get("PYTEST_CURRENT_TEST")
+    argv = sys.argv
+    try:
+        os.environ["PYTEST_CURRENT_TEST"] = "overlay"
+        sys.modules.pop("sitecustomize", None)
+        runpy.run_path(str(custom), run_name="sitecustomize")
+        assert sys.meta_path == before
+        os.environ.pop("PYTEST_CURRENT_TEST", None)
+        sys.argv = ["uvicorn"]
+        assert "PYTEST_CURRENT_TEST" not in os.environ
+        assert all("pytest" not in arg for arg in sys.argv)
+        scope = {"__file__": str(custom), "__name__": "overlay"}
+        exec(compile(custom.read_text(encoding="utf-8"), str(custom), "exec"), scope)
+        assert os.path.isdir(scope["_ROOT"]), scope["_ROOT"]
+        finder = next(item for item in sys.meta_path if type(item).__name__ == "_Finder")
+        assert finder.find_spec("app.main", None) is None
+        spec = finder.find_spec("app.pr_tracking", None)
+        assert spec is not None and spec.origin.endswith("app/pr_tracking.py")
+        assert finder.find_spec("app.operations", None) is None
+    finally:
+        sys.argv = argv
+        sys.meta_path[:] = before
+        if previous is None:
+            os.environ.pop("PYTEST_CURRENT_TEST", None)
+        else:
+            os.environ["PYTEST_CURRENT_TEST"] = previous
+        sys.modules.pop("sitecustomize", None)
+        sys.modules.pop("sitecustomize_overlay", None)
+
+
+def test_web_process_match_requires_uid_checkout_and_uvicorn():
+    checkout = "/Users/layho/Projects/app-init/layho--xz-ti-hunter"
+    command = checkout + "/.venv/bin/uvicorn app.main:app --host 127.0.0.1"
+    assert app_coordinator.web_process_matches("501", command, checkout, 501) is True
+    assert app_coordinator.web_process_matches("0", command, checkout, 501) is False
+    assert app_coordinator.web_process_matches("501", "uvicorn app.main:app", checkout, 501) is False
+    assert app_coordinator.web_process_matches("501", checkout + "/.venv/bin/python other.py", checkout, 501) is False
+
+
+def test_publish_page_modules_does_not_run_during_pytest(tmp_path, monkeypatch):
+    checkout, _site, sources = _overlay_tree(tmp_path)
+    token = tmp_path / "token"
+    token.write_text("secret\n", encoding="ascii")
+    merge = tmp_path / "merge.py"
+    merge.write_text("def deterministic_merge(*_args): return None\n", encoding="utf-8")
+    coord = app_coordinator.Coordinator(
+        "layho/xz-ti-hunter", "http://127.0.0.1:3000", token,
+        app_coordinator.load_merge_module(merge))
+    calls = {"sources": 0, "restart": 0}
+    monkeypatch.setattr(app_coordinator, "_checkouts_for", lambda _repo: [checkout])
+    monkeypatch.setattr(coord, "_installed_foundation_sha", lambda: "a" * 40)
+
+    def sources_stub(_installed):
+        calls["sources"] += 1
+        return sources
+
+    monkeypatch.setattr(coord, "_foundation_page_sources", sources_stub)
+    monkeypatch.setattr(
+        app_coordinator, "_restart_verified_web",
+        lambda _checkout: calls.__setitem__("restart", calls["restart"] + 1))
+    previous = os.environ.get("PYTEST_CURRENT_TEST")
+    os.environ["PYTEST_CURRENT_TEST"] = "guard"
+    try:
+        assert coord.publish_page_modules() is None
+        assert calls == {"sources": 0, "restart": 0}
+        os.environ.pop("PYTEST_CURRENT_TEST", None)
+        assert coord.publish_page_modules() is None
+        assert calls == {"sources": 1, "restart": 1}
+    finally:
+        if previous is None:
+            os.environ.pop("PYTEST_CURRENT_TEST", None)
+        else:
+            os.environ["PYTEST_CURRENT_TEST"] = previous

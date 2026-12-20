@@ -13,8 +13,10 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -34,6 +36,199 @@ _PRIORITY = {"record_version": 0, "reconcile_merged": 1, "publish_main": 2,
              "publish_preview": 3, "recover_merge": 4, "retarget_preview": 5, "repair": 6}
 _ACT = {"record_version", "reconcile_merged", "publish_main", "publish_preview",
         "recover_merge", "retarget_preview", "repair"}
+# Page modules the running checkout does not receive until an accepted main
+# upgrade. app/main.py stays in the checkout so the site title is unchanged.
+# app/operations.py stays too: generated apps rewrite its updater label.
+PAGE_MODULES = (
+    "app/pr_tracking.py",
+    "app/feedback_delivery.py",
+    "app/development_tasks.py",
+    "app/release_acceptance.py",
+    "scripts/sync_development_tasks.py",
+)
+_OVERLAY_MARKER = "# foundation-page-overlay"
+_SITECUSTOMIZE = """# foundation-page-overlay
+import os
+import sys
+
+_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "foundation-page-overlay"))
+_FILES = {
+    "app.pr_tracking": "app/pr_tracking.py",
+    "app.feedback_delivery": "app/feedback_delivery.py",
+    "app.development_tasks": "app/development_tasks.py",
+    "app.release_acceptance": "app/release_acceptance.py",
+    "scripts.sync_development_tasks": "scripts/sync_development_tasks.py",
+}
+
+def _install():
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    if any("pytest" in arg for arg in sys.argv):
+        return
+    if not os.path.isdir(_ROOT):
+        return
+
+    class _Finder:
+        def find_spec(self, fullname, path, target=None):
+            rel = _FILES.get(fullname)
+            if rel is None:
+                return None
+            file = os.path.join(_ROOT, rel)
+            if not os.path.isfile(file):
+                return None
+            from importlib.machinery import SourceFileLoader
+            from importlib.util import spec_from_loader
+            return spec_from_loader(fullname, SourceFileLoader(fullname, file))
+
+    sys.meta_path.insert(0, _Finder())
+
+_install()
+"""
+
+
+def load_page_sources(show):
+    """Collect allowlisted blobs. A missing, empty, or binary file rejects the set."""
+    sources = {}
+    for rel in PAGE_MODULES:
+        raw = show(rel)
+        if not isinstance(raw, (bytes, bytearray)):
+            return None
+        blob = bytes(raw)
+        if not blob or len(blob) > 1_000_000 or b"\x00" in blob:
+            return None
+        sources[rel] = blob
+    return sources
+
+
+def _inside(path, root):
+    path = Path(path)
+    root = Path(root)
+    if path.is_symlink() or root.is_symlink():
+        raise ValueError("page overlay")
+    resolved = path.resolve()
+    base = root.resolve()
+    if resolved != base and base not in resolved.parents:
+        raise ValueError("page overlay")
+    return resolved
+
+
+def _write_bytes(path, raw):
+    path = Path(path)
+    if path.is_symlink():
+        raise ValueError("page overlay")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    if temporary.is_symlink():
+        raise ValueError("page overlay")
+    with temporary.open("wb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+
+
+def write_page_overlay(checkout, sources, *, overlay_dir, sitecustomize):
+    """Install allowlisted modules beside the checkout, never inside the git tree.
+
+    An existing sitecustomize without the marker is left untouched.
+    """
+    if set(sources) != set(PAGE_MODULES):
+        raise ValueError("page overlay")
+    for rel, raw in sources.items():
+        if not isinstance(raw, (bytes, bytearray)) or not raw or len(raw) > 1_000_000 or b"\x00" in raw:
+            raise ValueError("page overlay")
+    checkout = Path(checkout)
+    venv = checkout / ".venv"
+    if checkout.is_symlink() or not checkout.is_dir() or venv.is_symlink() or not venv.is_dir():
+        raise ValueError("page overlay")
+    overlay_dir = _inside(overlay_dir, venv)
+    sitecustomize = _inside(sitecustomize, venv)
+    if sitecustomize.is_file():
+        current = sitecustomize.read_text(encoding="utf-8", errors="replace")
+        if _OVERLAY_MARKER not in current:
+            return "foreign"
+    changed = False
+    overlay_dir.mkdir(parents=True, exist_ok=True)
+    for rel, raw in sources.items():
+        dest = _inside(overlay_dir / rel, overlay_dir)
+        if dest.is_file() and not dest.is_symlink() and dest.read_bytes() == bytes(raw):
+            continue
+        _write_bytes(dest, bytes(raw))
+        changed = True
+    text = _SITECUSTOMIZE.encode("utf-8")
+    if not sitecustomize.is_file() or sitecustomize.read_bytes() != text:
+        _write_bytes(sitecustomize, text)
+        changed = True
+    return "updated" if changed else "unchanged"
+
+
+def web_process_matches(uid_text, command, checkout, uid):
+    """True only for this user's uvicorn serving this checkout."""
+    if str(uid_text) != str(uid):
+        return False
+    if not isinstance(command, str):
+        return False
+    root = str(Path(checkout))
+    if root + "/" not in command:
+        return False
+    return "uvicorn app.main:app" in command
+
+
+def _site_packages(checkout):
+    lib = Path(checkout) / ".venv" / "lib"
+    if not lib.is_dir() or lib.is_symlink():
+        return None
+    found = [path for path in lib.glob("python*/site-packages")
+             if path.is_dir() and not path.is_symlink()]
+    if len(found) != 1:
+        return None
+    return found[0]
+
+
+def _checkouts_for(repository):
+    root = Path("/Library/LaunchDaemons")
+    if not root.is_dir():
+        return []
+    found = []
+    for path in sorted(root.glob("com.appinit.*.web.plist")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            data = plistlib.loads(path.read_bytes())
+        except (OSError, ValueError, TypeError, plistlib.InvalidFileException):
+            continue
+        work = data.get("WorkingDirectory") if isinstance(data, dict) else None
+        if not isinstance(work, str) or not work.startswith("/"):
+            continue
+        checkout = Path(work)
+        if checkout.is_symlink() or not checkout.is_dir():
+            continue
+        try:
+            meta = json.loads((checkout / ".app-init.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if isinstance(meta, dict) and meta.get("repository") == repository:
+            found.append(checkout)
+    return found
+
+
+def _restart_verified_web(checkout):
+    """Signal only the pid whose live command is this checkout's uvicorn."""
+    pid_path = Path(checkout) / "logs" / "web.pid"
+    try:
+        pid_text = pid_path.read_text(encoding="ascii").strip()
+    except OSError:
+        return False
+    if not pid_text.isdigit() or int(pid_text) <= 1:
+        return False
+    completed = subprocess.run(["/bin/ps", "-p", str(int(pid_text)), "-o", "uid=,command="], text=True, capture_output=True, timeout=5, check=False)
+    if completed.returncode:
+        return False
+    parts = completed.stdout.strip().split(None, 1)
+    if len(parts) != 2 or not web_process_matches(parts[0], parts[1], checkout, os.getuid()):
+        return False
+    os.kill(int(pid_text), signal.SIGTERM)
+    return True
 
 
 def load_merge_module(path):
@@ -403,7 +598,78 @@ class Coordinator:
             return False
         return True
 
+    def _installed_foundation_sha(self):
+        path = os.environ.get("FOUNDATION_RUNTIME_SHA_FILE")
+        if not path:
+            path = str(Path.home() / ".local/share/macmini-foundation-upgrades/runtime-installed-sha")
+        try:
+            return Path(path).read_text(encoding="ascii").strip()
+        except OSError:
+            return None
+
+    def _foundation_remote(self):
+        remote = self.web + "/layho/web-app-init-base-env.git"
+        if remote.startswith("http://"):
+            return remote.replace("http://", "http://layho:" + self.token + "@", 1)
+        return remote
+
+    def _foundation_page_sources(self, installed):
+        folder = tempfile.mkdtemp(prefix="foundation-page-")
+        try:
+            if self.git(["init", "--bare", "--quiet", folder]).returncode:
+                return None
+            remote = self._foundation_remote()
+            fetched = self.git(["--git-dir", folder, "fetch", "-q", remote,
+                                "+refs/heads/preview:refs/heads/preview"])
+            if fetched.returncode:
+                return None
+            tip = self.git(["--git-dir", folder, "rev-parse", "refs/heads/preview"])
+            if tip.returncode or tip.stdout.strip() != installed:
+                return None
+
+            def show(rel):
+                shown = self.git(["--git-dir", folder, "show", installed + ":" + rel])
+                if shown.returncode or shown.stdout is None:
+                    return None
+                return shown.stdout.encode("utf-8")
+
+            return load_page_sources(show)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def publish_page_modules(self):
+        """Copy reviewed page modules from the installed foundation preview.
+
+        The delivery lock must not block this. A pytest run does not touch
+        installed checkouts. Git errors stay off stdout because the remote
+        carries the token.
+        """
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        try:
+            installed = self._installed_foundation_sha()
+            if not self.lane.sha(installed):
+                return
+            sources = None
+            for checkout in _checkouts_for(self.repo):
+                site = _site_packages(checkout)
+                if site is None:
+                    continue
+                if sources is None:
+                    sources = self._foundation_page_sources(installed)
+                if not sources:
+                    return
+                status = write_page_overlay(
+                    checkout, sources,
+                    overlay_dir=checkout / ".venv" / "foundation-page-overlay",
+                    sitecustomize=site / "sitecustomize.py")
+                if status == "updated":
+                    _restart_verified_web(checkout)
+        except (OSError, RuntimeError, ValueError):
+            print("page modules deferred", flush=True)
+
     def tick(self):
+        self.publish_page_modules()
         held = self.lane.try_lock(self.repo)
         if held is None:
             print("held " + self.repo, flush=True)

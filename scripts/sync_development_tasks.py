@@ -686,7 +686,8 @@ def _run_refresh(force=False, immediate=False):
             if not release_acceptance.valid_sha(main_sha) and release_acceptance.valid_sha(ref_shas.get("main")):
                 main_sha = ref_shas.get("main")
             pr_data = {"synced_at": stamp, "repository": target[0], "branch": target[1], "prs": prs, "release_evidence": evidence,
-                       "published_main_sha":main_sha, "published_commits":published, "scan_started_at":scan_started,
+                       "published_main_sha":main_sha, "published_commits":published, "preview_sha": ref_shas.get("preview"),
+                       "scan_started_at":scan_started,
                         "last_full_at":last_full.isoformat() if delta else scan_started}
             if observed.get("active_synced_at"):
                 pr_data["active_synced_at"] = observed["active_synced_at"]
@@ -712,6 +713,20 @@ def _run_refresh(force=False, immediate=False):
             with api_performance.measure("aggregation_ms"):
                 release_projection = main.build_release_notes_projection(
                     running_sha, releases, deployments, projected_tracking)
+
+                def read_preview_note(sha):
+                    try:
+                        payload = request(
+                            "GET", "/repos/" + target[0] + "/contents/app/release_notes.json?ref=" + sha)
+                    except (release_acceptance.AcceptanceError, OSError, ValueError, TypeError):
+                        return None
+                    return pr_tracking.release_note_from_contents(payload)
+
+                try:
+                    pr_tracking.attach_preview_release(
+                        release_projection, ref_shas.get("preview"), read_preview_note)
+                except (OSError, ValueError, TypeError, KeyError, release_acceptance.AcceptanceError):
+                    pass
             state["phase"] = "feedback_states"
             write_status(state)
             feedback_states = feedback_issue_state_projection(main, previous_api)
