@@ -559,6 +559,8 @@ LIFECYCLE_WORKSPACE_ROLE = "agent-workspace"
 LIFECYCLE_COORDINATOR_DATA = "coordinator-data"
 LIFECYCLE_AGENT_PURGE_ROLES = ({LIFECYCLE_WORKSPACE_ROLE, LIFECYCLE_COORDINATOR_DATA}
                                | LIFECYCLE_AGENT_FILE_SUFFIXES.keys() | LIFECYCLE_AGENT_LOG_SUFFIXES.keys())
+LIFECYCLE_AUTOMATION_ADOPTION_ROLES = ({LIFECYCLE_WORKSPACE_ROLE, LIFECYCLE_COORDINATOR_DATA}
+                                      | LIFECYCLE_AGENT_FILE_SUFFIXES.keys())
 LIFECYCLE_CLEANUP_ROLES = {LIFECYCLE_CLEANUP_ROLE} | LIFECYCLE_AGENT_PURGE_ROLES
 LIFECYCLE_WORKSPACES = Path("/private/var/db/base-agent-workspaces")
 LIFECYCLE_AGENT_LOGS = Path("/Users/_basepreview/.local/share/base-agent")
@@ -747,8 +749,8 @@ def _validate_lifecycle_registry(data):
             if "automation" in env:
                 automation = env["automation"]
                 if (name != "preview" or type(automation) is not dict
-                        or set(automation) not in ({"material", "runtime", "forge_instance"},
-                                                   {"material", "runtime", "forge_instance", "prepare_id"})
+                        or not {"material", "runtime", "forge_instance"} <= set(automation)
+                        or not set(automation) <= {"material", "runtime", "forge_instance", "prepare_id", "adopt"}
                         or any(not isinstance(automation[key], str) or not SHA.fullmatch(automation[key])
                                for key in ("material", "runtime"))
                         or not isinstance(automation["forge_instance"], str)
@@ -756,6 +758,14 @@ def _validate_lifecycle_registry(data):
                                                            or not UUID.fullmatch(automation["prepare_id"])))):
                     raise LifecycleRequestError("UNAVAILABLE")
                 _automation_forge_base(automation["forge_instance"])
+                if "adopt" in automation:
+                    adoption = automation["adopt"]
+                    if ("prepare_id" not in automation or type(adoption) is not dict or not adoption
+                            or not set(adoption) <= LIFECYCLE_AUTOMATION_ADOPTION_ROLES
+                            or any(type(evidence) is not dict or set(evidence) != {"device", "inode", "uid"}
+                                   or any(type(value) is not int or not 0 < value < 2**63 for value in evidence.values())
+                                   for evidence in adoption.values())):
+                        raise LifecycleRequestError("UNAVAILABLE")
             if "registration" in env:
                 from urllib.parse import urlsplit
 
@@ -1309,7 +1319,7 @@ def _inventory_leaf(directory, name):
         return None
 
 
-def _claim_automation_inventory(root, request, project, *, any_existing):
+def _claim_automation_inventory(root, request, project, *, unapproved_existing):
     db = _open_lifecycle_ledger(root)
     try:
         with db:
@@ -1320,7 +1330,7 @@ def _claim_automation_inventory(root, request, project, *, any_existing):
                              (project,)).fetchone()
             desired = (request["app_id"], request["generation"], request["request_id"])
             if row is None:
-                if any_existing:
+                if unapproved_existing:
                     raise LifecycleRequestError("RESOURCE_MISMATCH")
                 db.execute("INSERT INTO lifecycle_automation_inventory VALUES (?, ?, ?, ?)", (project, *desired))
             elif tuple(row) != desired:
@@ -1330,6 +1340,20 @@ def _claim_automation_inventory(root, request, project, *, any_existing):
                            (request["generation"], request["request_id"], project))
     finally:
         db.close()
+
+
+def _unapproved_automation_inventory(config, observed):
+    evidence = config.get("adopt", {})
+    for role, attrs in observed.items():
+        expected = evidence.get(role)
+        if attrs is None:
+            if expected is not None:
+                return True
+            continue
+        if expected is None or (attrs.st_dev, attrs.st_ino, attrs.st_uid) != (
+                expected["device"], expected["inode"], expected["uid"]):
+            return True
+    return False
 
 
 def _inventory_directory(parent_path, parent, project, account, *, workspace=False):
@@ -1351,7 +1375,17 @@ def _inventory_directory(parent_path, parent, project, account, *, workspace=Fal
             os.chown(staging, account.pw_uid, account.pw_gid)
             os.rename(staging, project, dst_dir_fd=parent)
             os.fsync(parent)
-    return _open_inventory_parent(parent_path / project, account.pw_uid, 0o077)
+    directory = _open_inventory_parent(parent_path / project, account.pw_uid, 0o077)
+    if workspace:
+        try:
+            preview = _inventory_leaf(directory, "preview")
+            if (preview is None or not stat.S_ISDIR(preview.st_mode)
+                    or preview.st_uid != account.pw_uid or preview.st_mode & 0o077):
+                raise LifecycleRequestError("RESOURCE_MISMATCH")
+        except BaseException:
+            os.close(directory)
+            raise
+    return directory
 
 
 def _write_inventory_file(root, directory, name, account, data, mode, request_id, slot):
@@ -1416,9 +1450,22 @@ def _prepare_automation_inventory(request, peer_uid, root, connection=None):
         stack.callback(os.close, workspaces)
         coordinators = _open_inventory_parent(LIFECYCLE_COORDINATOR_ROOT, 0, 0o022)
         stack.callback(os.close, coordinators)
-        existing = any(_inventory_leaf(files, name) is not None for name in paths) or any(
-            _inventory_leaf(parent, project) is not None for parent in (workspaces, coordinators))
-        _claim_automation_inventory(root, request, project, any_existing=existing)
+        observed = {role: _inventory_leaf(files, project + suffix)
+                    for role, suffix in LIFECYCLE_AGENT_FILE_SUFFIXES.items()}
+        observed.update({LIFECYCLE_WORKSPACE_ROLE: _inventory_leaf(workspaces, project),
+                         LIFECYCLE_COORDINATOR_DATA: _inventory_leaf(coordinators, project)})
+        for role, attrs in observed.items():
+            if attrs is None:
+                continue
+            if role in {LIFECYCLE_WORKSPACE_ROLE, LIFECYCLE_COORDINATOR_DATA}:
+                owner = operator if role == LIFECYCLE_COORDINATOR_DATA else preview
+                if not stat.S_ISDIR(attrs.st_mode) or attrs.st_uid != owner.pw_uid or attrs.st_mode & 0o077:
+                    raise LifecycleRequestError("RESOURCE_MISMATCH")
+            elif (not stat.S_ISREG(attrs.st_mode) or attrs.st_uid != preview.pw_uid
+                  or attrs.st_nlink != 1 or attrs.st_mode & 0o077):
+                raise LifecycleRequestError("RESOURCE_MISMATCH")
+        _claim_automation_inventory(root, request, project,
+                                    unapproved_existing=_unapproved_automation_inventory(config, observed))
         workspace = _inventory_directory(LIFECYCLE_WORKSPACES, workspaces, project, preview, workspace=True)
         os.close(workspace)
         coordinator = _inventory_directory(LIFECYCLE_COORDINATOR_ROOT, coordinators, project, operator)

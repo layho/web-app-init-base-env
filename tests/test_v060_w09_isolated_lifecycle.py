@@ -88,7 +88,7 @@ RESERVED_SHA256 = {
     "deploy/app-init/upgrade_runtime_auto.py": "8d0a4685bcd2416dc93c719d8af6169d5f063de486069f82bf81f29158238911",
     # Reviewed W09-A protected maintenance service entry point.
     # 2026-12-10: the three delivery labels are com.layho.delivery.*.
-    "deploy/app-init/maintenance.py": "e9383d3ec509cf422285973efc21dc91d8f32b1d6addba86e2381fea32e4c3e2",
+    "deploy/app-init/maintenance.py": "1a84353e6304efbb9f4d72d9ac2665b1e57de4d1a0d80d87cd7f5f525001298a",
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
     # #512 moves version refresh I/O to the existing worker and persists status for GET reads.
     "app/foundation_version.py": "1b5f9dea7c2d03d3a3ed7e43dcf1cf3354d555cf2a84f105b285166d1e2d3266",

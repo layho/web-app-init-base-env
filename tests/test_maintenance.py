@@ -1091,14 +1091,26 @@ def test_automation_inventory_cannot_claim_unmanaged_or_different_project_data(t
     monkeypatch.setattr(m, "_open_lifecycle_ledger", lambda root: sqlite3.connect(tmp_path / "inventory.db"))
     request = {"app_id": "a" * 64, "generation": 1, "request_id": "id"}
     with pytest.raises(m.LifecycleRequestError, match="RESOURCE_MISMATCH"):
-        m._claim_automation_inventory(tmp_path, request, "sample", any_existing=True)
-    m._claim_automation_inventory(tmp_path, request, "sample", any_existing=False)
-    m._claim_automation_inventory(tmp_path, request, "sample", any_existing=True)
+        m._claim_automation_inventory(tmp_path, request, "sample", unapproved_existing=True)
+    m._claim_automation_inventory(tmp_path, request, "sample", unapproved_existing=False)
+    m._claim_automation_inventory(tmp_path, request, "sample", unapproved_existing=True)
     with pytest.raises(m.LifecycleRequestError, match="GENERATION_STALE"):
         m._claim_automation_inventory(tmp_path, {**request, "app_id": "b" * 64, "generation": 2},
-                                     "sample", any_existing=True)
+                                     "sample", unapproved_existing=True)
     m._claim_automation_inventory(tmp_path, {**request, "generation": 2, "request_id": "successor"},
-                                 "sample", any_existing=True)
+                                 "sample", unapproved_existing=True)
+
+
+def test_legacy_automation_inventory_requires_an_exact_independent_adoption_permit(tmp_path):
+    workspace = tmp_path / "legacy"
+    workspace.mkdir()
+    observed = {"agent-workspace": workspace.stat(), "agent-app-token": None}
+    info = observed["agent-workspace"]
+    permit = {"adopt": {"agent-workspace": {"device": info.st_dev, "inode": info.st_ino, "uid": info.st_uid}}}
+    assert m._unapproved_automation_inventory({}, observed)
+    assert not m._unapproved_automation_inventory(permit, observed)
+    assert m._unapproved_automation_inventory(permit, {**observed, "agent-app-token": info})
+    assert m._unapproved_automation_inventory(permit, {**observed, "agent-workspace": None})
 
 
 def test_automation_token_files_are_private_atomic_and_never_overwrite_a_symlink(tmp_path):
