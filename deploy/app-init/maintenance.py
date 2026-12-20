@@ -577,6 +577,10 @@ def _read_lifecycle_registry(root):
         data = json.loads(raw, object_pairs_hook=_strict_object)
     except (OSError, ValueError, RecursionError):
         raise LifecycleRequestError("UNAVAILABLE") from None
+    return _validate_lifecycle_registry(data)
+
+
+def _validate_lifecycle_registry(data):
     if (type(data) is not dict or set(data) != {"revision", "controller_uid", "applications"}
             or not _positive_revision(data["revision"]) or not _positive_revision(data["controller_uid"])
             or type(data["applications"]) is not dict or len(data["applications"]) > 100
@@ -586,6 +590,22 @@ def _read_lifecycle_registry(root):
     # cannot be registered against the same launchd namespace.
     if len({app_id[:12] for app_id in data["applications"]}) != len(data["applications"]):
         raise LifecycleRequestError("UNAVAILABLE")
+    for app_id, item in data["applications"].items():
+        if (type(item) is not dict or set(item) != {"repository", "environments"}
+                or not isinstance(item["repository"], str)
+                or not re.fullmatch(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*", item["repository"])
+                or item["repository"] == "layho/web-app-init-base-env"
+                or hashlib.sha256(item["repository"].encode("ascii")).hexdigest() != app_id
+                or type(item["environments"]) is not dict
+                or not set(item["environments"]) <= {"main", "preview"}):
+            raise LifecycleRequestError("UNAVAILABLE")
+        for env in item["environments"].values():
+            if (type(env) is not dict or set(env) != {"generation", "state", "services"}
+                    or not _positive_revision(env["generation"])
+                    or env["state"] not in ("active", "revoked") or type(env["services"]) is not list
+                    or any(not isinstance(role, str) or role not in LIFECYCLE_ROLES for role in env["services"])
+                    or len(set(env["services"])) != len(env["services"])):
+                raise LifecycleRequestError("UNAVAILABLE")
     return data
 
 
@@ -814,22 +834,89 @@ def _handle_connection(connection, root, *, lifecycle=False):
             pass
 
 
-def _start_lifecycle_listener(root):
-    """Optional private listener in the existing daemon; no legacy authorization."""
+def _dedicated_controller_group(uid):
     import grp
     import pwd
+
+    account = pwd.getpwuid(uid)
+    group = grp.getgrgid(account.pw_gid)
+    if (account.pw_shell not in ("/usr/bin/false", "/sbin/nologin", "/bin/false")
+            or any(member != account.pw_name for member in group.gr_mem)
+            or any(u.pw_uid != account.pw_uid and u.pw_gid == group.gr_gid for u in pwd.getpwall())):
+        raise LifecycleRequestError("CONTROLLER_NOT_DEDICATED")
+    return group.gr_gid
+
+
+def replace_lifecycle_registry(source, *, root=STATE_ROOT):
+    """Independent host-owner entry. The daemon never invokes this from IPC."""
+    import fcntl
+    import tempfile
+
+    if os.geteuid() != 0:
+        raise LifecycleRequestError("AUTH_DENIED")
+    root = Path(root)
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+        raise LifecycleRequestError("UNAVAILABLE")
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise LifecycleRequestError("INVALID_REQUEST")
+        raw = stream.read(65537)
+    if len(raw) > 65536:
+        raise LifecycleRequestError("INVALID_REQUEST")
+    proposed = _validate_lifecycle_registry(json.loads(raw, object_pairs_hook=_strict_object))
+    _dedicated_controller_group(proposed["controller_uid"])
+    target = root / LIFECYCLE_REGISTRY
+    lock_fd = os.open(root / ".lifecycle-policy.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(lock_fd, "rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if os.path.lexists(target):
+            previous = _read_lifecycle_registry(root)
+            if proposed == previous:
+                return proposed["revision"]
+            if proposed["revision"] <= previous["revision"]:
+                raise LifecycleRequestError("POLICY_STALE")
+            _check_lifecycle_registry_transition(previous, proposed)
+        with tempfile.NamedTemporaryFile(mode="wb", dir=root, prefix=".lifecycle.", delete=False) as out:
+            staged = Path(out.name)
+            try:
+                out.write(raw)
+                out.flush()
+                os.fsync(out.fileno())
+                os.replace(staged, target)
+                directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            finally:
+                staged.unlink(missing_ok=True)
+    return proposed["revision"]
+
+
+def _check_lifecycle_registry_transition(previous, proposed):
+    # Keep revocation tombstones so an older grant cannot be rebuilt at a
+    # reused generation, even with a newly authorized policy revision.
+    for app_id, app in previous["applications"].items():
+        successor = proposed["applications"].get(app_id, {}).get("environments", {})
+        for name, env in app["environments"].items():
+            current = successor.get(name)
+            if (current is None or current["generation"] < env["generation"]
+                    or (env["state"] == "revoked" and current["state"] == "active"
+                        and current["generation"] == env["generation"])):
+                raise LifecycleRequestError("GENERATION_STALE")
+
+
+def _start_lifecycle_listener(root):
+    """Optional private listener in the existing daemon; no legacy authorization."""
     import threading
 
     listener = None
     bound = False
     try:
         registry = _read_lifecycle_registry(root)
-        account = pwd.getpwuid(registry["controller_uid"])
-        group = grp.getgrgid(account.pw_gid)
-        if (account.pw_shell not in ("/usr/bin/false", "/sbin/nologin", "/bin/false")
-                or any(member != account.pw_name for member in group.gr_mem)
-                or any(u.pw_uid != account.pw_uid and u.pw_gid == group.gr_gid for u in pwd.getpwall())):
-            raise LifecycleRequestError("UNAVAILABLE")
+        group = _dedicated_controller_group(registry["controller_uid"])
         parent = LIFECYCLE_SOCKET.parent
         ancestor = parent.parent.lstat()
         if not stat.S_ISDIR(ancestor.st_mode) or ancestor.st_uid != 0 or ancestor.st_mode & 0o022:
@@ -838,7 +925,7 @@ def _start_lifecycle_listener(root):
         info = parent.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             raise LifecycleRequestError("UNAVAILABLE")
-        os.chown(parent, 0, group.gr_gid)
+        os.chown(parent, 0, group)
         os.chmod(parent, 0o750)
         try:
             info = LIFECYCLE_SOCKET.lstat()
@@ -850,7 +937,7 @@ def _start_lifecycle_listener(root):
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(str(LIFECYCLE_SOCKET))
         bound = True
-        os.chown(LIFECYCLE_SOCKET, 0, group.gr_gid)
+        os.chown(LIFECYCLE_SOCKET, 0, group)
         os.chmod(LIFECYCLE_SOCKET, 0o660)
         listener.listen(8)
     except (LifecycleRequestError, KeyError, OSError):
@@ -1081,6 +1168,8 @@ def main():
     a.add_argument("--admin-uid", type=int, required=True)
     sub.add_parser("status")
     sub.add_parser("reconcile")
+    policy_command = sub.add_parser("authorize-app-lifecycle")
+    policy_command.add_argument("--registry", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "serve":
         serve()
@@ -1091,6 +1180,15 @@ def main():
     if args.command == "status":
         print(json.dumps({"policy_version": read_policy()["version"],
                           "state_root": str(STATE_ROOT), "socket": str(SOCKET_PATH)}, sort_keys=True))
+        return 0
+    if args.command == "authorize-app-lifecycle":
+        try:
+            revision = replace_lifecycle_registry(args.registry)
+        except (LifecycleRequestError, OSError, KeyError, ValueError) as error:
+            code = str(error) if isinstance(error, LifecycleRequestError) else "UNAVAILABLE"
+            print(json.dumps({"accepted": False, "code": code}))
+            return 1
+        print(json.dumps({"accepted": True, "policy_revision": revision}))
         return 0
     if args.command == "reconcile":
         print(json.dumps(reconcile(), sort_keys=True))

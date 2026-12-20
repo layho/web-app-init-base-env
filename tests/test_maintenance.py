@@ -600,3 +600,28 @@ def test_application_transport_rejects_legacy_requests_and_inverse(tmp_path, mon
         assert response["accepted"] is False
         assert response.get("code", response.get("detail")) == "PROTOCOL_UNSUPPORTED"
     assert calls == []
+
+
+def test_lifecycle_policy_cannot_drop_or_reuse_a_revoked_generation():
+    repo = "owner/sample"
+    app_id = m.hashlib.sha256(repo.encode()).hexdigest()
+    retired = {"generation": 3, "state": "revoked", "services": ["web"]}
+    def registry(env):
+        return {"revision": 5, "controller_uid": 789,
+                "applications": {app_id: {"repository": repo, "environments": env}}}
+
+    old = m._validate_lifecycle_registry(registry({"preview": retired}))
+    for changed in ({}, {"preview": {**retired, "state": "active"}},
+                    {"preview": {**retired, "generation": 2}}):
+        with pytest.raises(m.LifecycleRequestError, match="GENERATION_STALE"):
+            m._check_lifecycle_registry_transition(old, registry(changed))
+    m._check_lifecycle_registry_transition(
+        old, registry({"preview": {**retired, "generation": 4, "state": "active"}}))
+    with pytest.raises(m.LifecycleRequestError, match="UNAVAILABLE"):
+        m._validate_lifecycle_registry(registry({"preview": {**retired, "services": ["hostops"]}}))
+
+
+def test_lifecycle_policy_writer_rejects_nonroot_before_opening_a_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(m.os, "geteuid", lambda: 501)
+    with pytest.raises(m.LifecycleRequestError, match="AUTH_DENIED"):
+        m.replace_lifecycle_registry(tmp_path / "missing", root=tmp_path)
