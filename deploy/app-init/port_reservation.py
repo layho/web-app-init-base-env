@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import stat
 from pathlib import Path
@@ -76,6 +77,18 @@ def reservation(root, port):
     return data if isinstance(data, dict) else None
 
 
+def reservation_matches(entry, app_label, environment):
+    if not isinstance(entry, dict) or entry.get("environment") != environment:
+        return False
+    owner = entry.get("app")
+    if owner == app_label:
+        return True
+    # Older Preview resume used the launchd label as the owner. Accept only
+    # this exact alias of the generated application label on a Preview port.
+    return (environment == "preview" and bool(re.fullmatch(r"com\.appinit\.[0-9a-f]{12}", app_label))
+            and owner == app_label + ".preview")
+
+
 def reserve(root, port, app_label, environment, *, now=None):
     """Atomically reserve one port for one application environment."""
     port = int(port)
@@ -89,7 +102,7 @@ def reserve(root, port, app_label, environment, *, now=None):
     directory = _private_directory(registry(root))
     existing = reservation(root, port)
     if existing is not None:
-        if (existing.get("app") == app_label and existing.get("environment") == environment):
+        if reservation_matches(existing, app_label, environment):
             return existing
         raise PortError(f"port {port} is reserved by {existing.get('app')}/{existing.get('environment')}")
     if occupied(port):
@@ -109,11 +122,13 @@ def reserve(root, port, app_label, environment, *, now=None):
     return payload
 
 
-def release(root, port, app_label):
+def release(root, port, app_label, *, environment=None):
     existing = reservation(root, port)
     if existing is None:
         return False
-    if existing.get("app") != app_label:
+    owned = (existing.get("app") == app_label if environment is None
+             else reservation_matches(existing, app_label, environment))
+    if not owned:
         raise PortError("refusing to release another application's reservation")
     _entry(root, port).unlink(missing_ok=True)
     return True

@@ -2210,3 +2210,49 @@ def test_cloudflare_uninstall_preflights_all_legacy_rows_and_resumes(tmp_path, m
     assert mutations.count(env["domain"]) == mutations.count(preview["domain"]) == 1
     assert ingress == [{"hostname": "another.example.com", "service": "http://127.0.0.1:10101"},
                        {"service": "http_status:404"}]
+
+
+@pytest.mark.parametrize("legacy_owner", [False, True])
+def test_preview_reinstall_journals_application_port_owner(tmp_path, monkeypatch, legacy_owner):
+    monkeypatch.syspath_prepend(str(app_init.APP_INIT_DIR))
+    import application_resources as resources
+    import port_reservation
+
+    repository = "owner/sample"
+    label = "com.appinit." + hashlib.sha256(repository.encode()).hexdigest()[:12]
+    root = tmp_path / "owner--sample"
+    root.mkdir()
+    preview_root = root.with_name(root.name + "-preview")
+    preview_root.mkdir()
+    meta = {"repository": repository, "domain": "sample.example.com", "port": 18123, "label": label}
+    preview = app_init.preview_metadata(meta)
+    resources.create_manifest(root, meta, provider="gitea", preview_meta=preview)
+    resources.record(root, state="uninstalled")
+    resources.create_manifest(root, meta, provider="gitea", preview_meta=preview)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(port_reservation, "occupied", lambda _: False)
+    host = app_init.app_init_resource_root(tmp_path)
+    if legacy_owner:
+        port_reservation.reserve(host, preview["port"], preview["label"], "preview")
+
+    def git(_root, *args):
+        return "preview" if args[0] == "branch" else ""
+
+    monkeypatch.setattr(app_init, "git", git)
+    def before_database():
+        raise RuntimeError("database checkpoint")
+    monkeypatch.setattr(app_init, "pg_bin", before_database)
+    with pytest.raises(RuntimeError, match="database checkpoint"):
+        app_init.deploy(preview_root, preview, "", "", "", {}, track="preview")
+    [row] = [row for row in resources.load_manifest(root)["resources"]
+             if row["kind"] == "port" and row["identity"]["environment"] == "preview"]
+    assert row["identity"]["label"] == label
+    assert row["state"] == "present"
+    entry = port_reservation.reservation(host, preview["port"])
+    assert entry["app"] == (preview["label"] if legacy_owner else label)
+    assert not port_reservation.reservation_matches(entry, label, "main")
+    assert not port_reservation.reservation_matches(entry, "com.appinit.000000000000", "preview")
+    app_init._release_app_port(row, apply=False)
+    assert port_reservation.reservation(host, preview["port"]) == entry
+    assert app_init._release_app_port(row) == "removed"
+    assert port_reservation.reservation(host, preview["port"]) is None
