@@ -35,6 +35,8 @@
 
 应用 Web/DB 的 `service.start`、`service.stop`、`service.restart` 分别需要登记可信 plist 的 SHA-256。执行前验证 root 保护的 plist、固定标签、非 root 运行账户和已加载服务的账户。在策略锁内重查授权后执行固定 launchd 操作，启动核实运行 PID、停止核实卸载、重启核实同账户的新 PID。此回执不替代应用健康检查。
 
+新服务使用由登记生成的固定 Web、DB、Updater、Feedback 模板。调用只携带资源 ID。模板的运行账户、Preview 端口来自宿主策略，工作目录由仓库身份及账户主目录确定，日志写入 root 保护区域。既有定义只有内容一致才能幂等复用；未知定义需单独迁移。服务注销只移除登记的定义。
+
 应用操作授权文件位于既有维护状态目录 `application-lifecycle.json`。没有已安装的独立可信控制器和 root 登记时不可用。应用业务清单、Web 管理员会话、仓库权限、HostOps 诊断凭据及旧维护策略均不赋予此域权限。既有维护 daemon 在独立授权登记可用时加载应用专用 Unix socket，父目录由 root 持有，socket 限专属控制器组且继续核验 peer UID。旧 socket 拒绝应用协议。可信运行时提供仅 root 本机可执行的 `authorize-app-lifecycle` 登记替换入口。它仅接受结构化数据、要求策略修订递增，并保留撤权代次以阻止复用。此阶段未在宿主布设授权文件或建立控制器账户，应用写操作和可信安装仍待交付。生产控制器须使用专属账户；普通 Agent 与它共享 UID 的配置无法成立。
 
 ## 可信维护入口的升级与回滚

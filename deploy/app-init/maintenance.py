@@ -530,7 +530,9 @@ LIFECYCLE_SCHEMA = 2
 LIFECYCLE_REGISTRY = "application-lifecycle.json"
 LIFECYCLE_SOCKET = Path("/private/var/db/base-maintenance-ipc/lifecycle.sock")
 LIFECYCLE_ROLES = frozenset({"web", "db", "updater", "feedback"})
-LIFECYCLE_CONTROLS = frozenset({"service.start", "service.stop", "service.restart"})
+LIFECYCLE_CONTROLS = frozenset({"service.start", "service.stop", "service.restart",
+                                "service.install", "service.uninstall"})
+LIFECYCLE_LAUNCHD = Path("/Library/LaunchDaemons")
 LIFECYCLE_FIELDS = frozenset({
     "schema", "request_id", "correlation_id", "operation", "app_id",
     "environment", "generation", "resource_id", "policy_revision",
@@ -617,18 +619,27 @@ def _validate_lifecycle_registry(data):
             raise LifecycleRequestError("UNAVAILABLE")
         for env in item["environments"].values():
             if (type(env) is not dict or not {"generation", "state", "services"} <= set(env)
-                    or not set(env) <= {"generation", "state", "services", "start", "stop", "restart"}
+                    or not set(env) <= {"generation", "state", "services", "start", "stop",
+                                        "restart", "install", "uninstall", "template"}
                     or not _positive_revision(env["generation"])
                     or env["state"] not in ("active", "revoked") or type(env["services"]) is not list
                     or any(not isinstance(role, str) or role not in LIFECYCLE_ROLES for role in env["services"])
                     or len(set(env["services"])) != len(env["services"])):
                 raise LifecycleRequestError("UNAVAILABLE")
-            for action in ("start", "stop", "restart"):
+            template = env.get("template")
+            if template is not None and (type(template) is not dict or set(template) != {"uid", "port"}
+                    or not _positive_revision(template["uid"]) or template["uid"] == data["controller_uid"]
+                    or type(template["port"]) is not int or not 18000 <= template["port"] < 29000):
+                raise LifecycleRequestError("UNAVAILABLE")
+            for action in ("start", "stop", "restart", "install", "uninstall"):
                 grants = env.get(action, {})
-                if (type(grants) is not dict or not set(grants) <= {"web", "db"}
+                roles = LIFECYCLE_ROLES if action in ("install", "uninstall") else {"web", "db"}
+                if (type(grants) is not dict or not set(grants) <= roles
                         or not set(grants) <= set(env["services"])
-                        or any(not isinstance(digest, str) or not SHA.fullmatch(digest)
-                               for digest in grants.values())):
+                        or any(not isinstance(digest, str) or not (
+                            (digest == "template" and template is not None)
+                            or (action not in {"install", "uninstall"} and SHA.fullmatch(digest)))
+                            for digest in grants.values())):
                     raise LifecycleRequestError("UNAVAILABLE")
     return data
 
@@ -649,7 +660,8 @@ def _authorized_lifecycle_label(request, peer_uid, registry):
         raise LifecycleRequestError("RESOURCE_MISMATCH")
     env = app["environments"].get(request["environment"])
     if (type(env) is not dict or not {"generation", "state", "services"} <= set(env)
-                    or not set(env) <= {"generation", "state", "services", "start", "stop", "restart"}
+                    or not set(env) <= {"generation", "state", "services", "start", "stop",
+                                        "restart", "install", "uninstall", "template"}
             or env["state"] != "active" or type(env["services"]) is not list
             or request["resource_id"] not in env["services"]):
         raise LifecycleRequestError("RESOURCE_MISMATCH")
@@ -732,7 +744,7 @@ def _record_lifecycle_observation(db, request, peer, observer):
 def _registered_service_user(label, digest, controller_uid):
     import pwd
 
-    parent = Path("/Library/LaunchDaemons")
+    parent = LIFECYCLE_LAUNCHD
     info = parent.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
         raise LifecycleRequestError("RESOURCE_MISMATCH")
@@ -786,10 +798,89 @@ def _control_lifecycle_service(action, label, account):
         return {"label": label, "state": "unknown", "exit_code": changed.returncode}
     if action == "stop" and after["state"] == "not_loaded":
         return {"label": label, "state": "not_loaded", "exit_code": 0}
+    periodic = action == "start" and label.endswith((".updater", ".feedback"))
     if (action != "stop" and after["state"] == "loaded" and after.get("username") == account
-            and after.get("pid") and (action != "restart" or after["pid"] != before["pid"])):
-        return {"label": label, "state": "loaded", "pid": after["pid"], "exit_code": 0}
+            and (periodic or after.get("pid")) and (action != "restart" or after["pid"] != before["pid"])):
+        return {"label": label, "state": "loaded", "pid": after.get("pid"), "exit_code": 0}
     return {"label": label, "state": "unknown", "exit_code": changed.returncode}
+
+
+def _service_template(registry, request, label):
+    """Render a fixed app-owned launchd job from host-authorized data."""
+    import pwd
+
+    app = registry["applications"][request["app_id"]]
+    environment = request["environment"]
+    template = app["environments"][environment]["template"]
+    account = pwd.getpwuid(template["uid"])
+    if account.pw_uid in (0, registry["controller_uid"]) or Path(account.pw_dir) != Path("/Users") / account.pw_name:
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+    checkout = Path(account.pw_dir) / "Projects/app-init" / app["repository"].replace("/", "--")
+    if environment == "preview":
+        checkout = checkout.with_name(checkout.name + "-preview")
+    for directory in (Path(account.pw_dir), *reversed(tuple(checkout.parents)[:2]), checkout):
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != account.pw_uid or info.st_mode & 0o022:
+            raise LifecycleRequestError("RESOURCE_MISMATCH")
+    role = request["resource_id"]
+    context = {"HOME": account.pw_dir, "PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+               "APP_INIT_SYSTEM_SERVICE": "1"}
+    if environment == "preview":
+        context.update(TRACK_BRANCH="preview", APP_INIT_PORT=str(template["port"]))
+    manager = str(checkout / "deploy/macmini/manage.sh")
+    if role == "db":
+        socket_dir = "/private/tmp/" + label.removesuffix(".db")
+        # This fixed script executes under the explicit non-root job account.
+        args = ["/bin/bash", "-c", 'umask 077; /bin/mkdir -p "$1" && exec "$2" -D "$3" -h "" -k "$1"',
+                "app-init-postgres", socket_dir, "/opt/homebrew/bin/postgres", str(checkout / ".postgres")]
+        context["LC_ALL"] = "C"
+    else:
+        args = ["/bin/bash", manager, {"web": "serve", "updater": "update", "feedback": "feedback"}[role]]
+    # Use the protected launchd log partition; never open user-writable paths
+    # as root while loading a job.
+    logs = STATE_ROOT / "application-service-logs"
+    payload = {"Label": label, "UserName": account.pw_name, "WorkingDirectory": str(checkout),
+               "ProgramArguments": args, "EnvironmentVariables": context, "RunAtLoad": True,
+               "StandardOutPath": str(logs / (label + ".out")),
+               "StandardErrorPath": str(logs / (label + ".err"))}
+    if role in {"web", "db"}:
+        payload.update(KeepAlive=True, ThrottleInterval=10)
+    elif role == "updater":
+        payload.update(StartInterval=300, WatchPaths=[str(checkout / "logs/update-request")])
+    else:
+        payload["StartInterval"] = 60
+    return plistlib.dumps(payload), account.pw_name
+
+
+def _install_registered_definition(label, desired):
+    import tempfile
+
+    directory = LIFECYCLE_LAUNCHD
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+    target = directory / (label + ".plist")
+    if os.path.lexists(target):
+        # Existing definitions need explicit migration rather than replacement.
+        _registered_service_user(label, hashlib.sha256(desired).hexdigest(), 0)
+        return
+    if _bounded_launchctl_print(label, strict=True)["state"] != "not_loaded":
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+    logs = STATE_ROOT / "application-service-logs"
+    logs.mkdir(mode=0o700, exist_ok=True)
+    attrs = logs.lstat()
+    if not stat.S_ISDIR(attrs.st_mode) or attrs.st_uid != 0 or attrs.st_mode & 0o077:
+        raise LifecycleRequestError("UNAVAILABLE")
+    with tempfile.NamedTemporaryFile(mode="wb", dir=directory, prefix=".appinit.", delete=False) as out:
+        staged = Path(out.name)
+        try:
+            out.write(desired)
+            out.flush()
+            os.fchmod(out.fileno(), 0o644)
+            os.fsync(out.fileno())
+            os.link(staged, target)
+        finally:
+            staged.unlink(missing_ok=True)
 
 
 def _execute_registered_control(request, peer_uid, root):
@@ -811,10 +902,26 @@ def _execute_registered_control(request, peer_uid, root):
         if not digest:
             raise LifecycleRequestError("AUTH_DENIED")
         try:
+            if action == "uninstall" and not os.path.lexists(LIFECYCLE_LAUNCHD / (label + ".plist")):
+                if _bounded_launchctl_print(label, strict=True)["state"] != "not_loaded":
+                    raise LifecycleRequestError("RESOURCE_MISMATCH")
+                return {"label": label, "state": "not_loaded", "exit_code": 0}
+            if digest == "template":
+                desired, _ = _service_template(registry, request, label)
+                digest = hashlib.sha256(desired).hexdigest()
+                if action == "install":
+                    _install_registered_definition(label, desired)
+                    action = "start"
             account = _registered_service_user(label, digest, registry["controller_uid"])
         except (OSError, ValueError, KeyError, plistlib.InvalidFileException):
             raise LifecycleRequestError("RESOURCE_MISMATCH") from None
-        return _control_lifecycle_service(action, label, account)
+        if action != "uninstall":
+            return _control_lifecycle_service(action, label, account)
+        result = _control_lifecycle_service("stop", label, account)
+        if result["state"] == "not_loaded":
+            _registered_service_user(label, digest, registry["controller_uid"])
+            (LIFECYCLE_LAUNCHD / (label + ".plist")).unlink()
+        return result
 
 
 def _serve_lifecycle_status(request, peer_uid, root):

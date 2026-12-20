@@ -546,7 +546,8 @@ def test_lifecycle_status_is_scoped_to_controller_app_generation_and_service(tmp
         ({"generation": 3}, 789, "GENERATION_STALE"),
         ({"resource_id": "db"}, 789, "RESOURCE_MISMATCH"),
         ({"policy_revision": 1}, 789, "POLICY_STALE"),
-        ({"operation": "service.install"}, 789, "OPERATION_UNAVAILABLE"),
+        ({"operation": "service.install"}, 789, "AUTH_DENIED"),
+        ({"operation": "shell.execute"}, 789, "OPERATION_UNAVAILABLE"),
         ({"path": "/not/client/controlled"}, 789, "INVALID_REQUEST"),
         ({"uid": 789}, 789, "INVALID_REQUEST"),
         ({}, 501, "AUTH_DENIED"),
@@ -685,3 +686,33 @@ def test_control_uses_fixed_launchd_targets_and_checks_postconditions(
     monkeypatch.setattr(m.subprocess, "run", launch)
     assert m._control_lifecycle_service(operation, "com.appinit.0123456789ab.web", "app")["state"] == state
     assert commands == ([] if command is None else [["/bin/launchctl", *command]])
+
+
+def test_service_template_uses_registered_nonroot_account_and_fixed_preview_command(monkeypatch):
+    import plistlib
+    import pwd
+    import stat
+    from types import SimpleNamespace
+
+    app_id = m.hashlib.sha256(b"owner/sample").hexdigest()
+    label = f"com.appinit.{app_id[:12]}.preview.db"
+    request = {"app_id": app_id, "environment": "preview", "resource_id": "db"}
+    env = {"generation": 1, "state": "active", "services": ["db"],
+           "template": {"uid": 501, "port": 22311}, "install": {"db": "template"}}
+    registry = {"controller_uid": 789, "revision": 1, "applications": {
+        app_id: {"repository": "owner/sample", "environments": {"preview": env}}}}
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(
+        pw_uid=uid, pw_name="app-owner", pw_dir="/Users/app-owner"))
+    monkeypatch.setattr(Path, "lstat", lambda path: SimpleNamespace(st_uid=501, st_mode=stat.S_IFDIR | 0o750))
+    raw, account = m._service_template(m._validate_lifecycle_registry(registry), request, label)
+    spec = plistlib.loads(raw)
+    assert account == spec["UserName"] == "app-owner"
+    assert spec["WorkingDirectory"] == "/Users/app-owner/Projects/app-init/owner--sample-preview"
+    assert spec["EnvironmentVariables"]["APP_INIT_PORT"] == "22311"
+    assert spec["ProgramArguments"][-3:] == ["/private/tmp/" + label.removesuffix(".db"),
+                                            "/opt/homebrew/bin/postgres",
+                                            spec["WorkingDirectory"] + "/.postgres"]
+    assert spec["StandardOutPath"].startswith(str(m.STATE_ROOT / "application-service-logs"))
+    env["template"]["uid"] = 0
+    with pytest.raises(m.LifecycleRequestError, match="UNAVAILABLE"):
+        m._validate_lifecycle_registry(registry)
