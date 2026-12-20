@@ -1,5 +1,16 @@
 [
   {
+    "version": "0.8.10",
+    "title": "UI优化",
+    "summary": "UI优化",
+    "changes": [
+      "UI优化"
+    ],
+    "acceptance_required": true,
+    "acceptance_status": "pending",
+    "validation_steps": []
+  },
+  {
     "version": "0.8.9",
     "title": "#512 Global API performance and acceptance/version consistency",
     "summary": "#512 Global API performance and acceptance/version consistency",

@@ -168,6 +168,8 @@ def build_manifest(root, meta, *, provider, preview_meta=None, cloudflare=None, 
                             "purpose": "agent-runtime"}, disposition="preserve")
         add("credential", {"path": f"/Users/_basepreview/.config/basepreview/apps/{project}-forge.token",
                             "purpose": "forge-runtime"}, disposition="preserve")
+        add("credential", {"path": f"/Users/_basepreview/.config/basepreview/apps/{project}-git-credential",
+                            "purpose": "forge-runtime-helper"}, disposition="preserve")
         add("credential", {"path": f"/private/var/db/base-agent-app-automation/{project}/gitea.token",
                             "purpose": "coordinator-forge"}, disposition="preserve")
         add("path", {"path": f"/private/var/db/base-agent-workspaces/{project}",
@@ -393,8 +395,12 @@ def load_manifest(root, *, expected_repository=None):
         if key not in expected_keys or key in seen:
             raise ResourceError("application resource identity is outside the app allowlist")
         seen.add(key)
-    if seen != expected_keys:
+    missing = [row for row in expected_rows
+               if (row["kind"], json.dumps(row["identity"], sort_keys=True)) not in seen]
+    # Older app-init versions installed this same deterministic helper without journaling it.
+    if any(row["identity"].get("purpose") != "forge-runtime-helper" for row in missing):
         raise ResourceError("application resource manifest is incomplete")
+    data["resources"].extend(missing)
     return data
 
 
@@ -622,7 +628,6 @@ def uninstall_plan_from_manifest(data, *, purge_data=False):
     actions["drain"].sort(key=lambda row: {"scheduler_registration": 0, "agent_application": 1,
                                             "agent_source": 2}.get(row["kind"], 3))
     actions["preserve"].extend([
-        {"kind": "application_source", "identity": {"path": data["root"]}},
         {"kind": "remote_repository", "identity": {"repository": data["repository"]}},
         {"kind": "shared_host_services", "identity": {"scope": "host-wide"}},
     ])

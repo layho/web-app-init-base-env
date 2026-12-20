@@ -594,6 +594,36 @@ def test_purge_refuses_application_path_reached_through_symlink_parent(tmp_path)
     assert marker.read_text() == "keep"
 
 
+def test_uninstall_observes_each_registered_resource_once_across_plan_phases(monkeypatch):
+    row = {"kind": "launchd", "identity": {"label": "com.appinit.sample.preview"}, "state": "planned"}
+    descriptive = {"kind": "remote_repository", "identity": {"repository": "owner/sample"}}
+    plan = {phase: [] for phase in ("quiesce", "drain", "stop", "unregister", "delete", "preserve", "unknown")}
+    for phase in ("stop", "delete", "unknown"):
+        plan[phase].append(dict(row))
+    plan["preserve"].append(descriptive)
+    calls = []
+
+    def observe(resource, _plan):
+        calls.append(resource["identity"])
+        return "loaded-and-plist-present"
+
+    monkeypatch.setattr(app_init, "_observe_resource", observe)
+    app_init._decorate_uninstall_plan(plan)
+    assert calls == [row["identity"]]
+    assert all(plan[phase][0]["observed"] == "loaded-and-plist-present"
+               for phase in ("stop", "delete", "unknown"))
+    assert "observed" not in descriptive
+
+
+def test_uninstall_observes_dangling_plist_and_credential_links(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_init, "LAUNCH_DAEMONS", tmp_path)
+    path = tmp_path / "sample.plist"
+    path.symlink_to(tmp_path / "missing")
+    for row in ({"kind": "launchd", "identity": {"label": "sample"}},
+                {"kind": "credential", "identity": {"path": str(path)}}):
+        assert app_init._observe_resource(row, {}) == "unsafe-symlink"
+
+
 def test_agent_uninstall_requires_exact_registered_repository_identity():
     manifest = {"repository": "owner/sample"}
     identity = {"project": "sample", "environment": "preview"}
@@ -611,6 +641,77 @@ def test_agent_uninstall_requires_exact_registered_repository_identity():
         with pytest.raises(RuntimeError, match="拒绝注销"):
             app_init._verify_agent_application_identity(
                 lambda *_a, **_k: wrong, Path("/unused"), manifest, identity, "app-scoped-token")
+
+
+def test_purge_dispatches_only_exact_registered_private_agent_paths(monkeypatch):
+    root = Path("/Users/layho/Projects/app-init/owner--sample")
+    calls = []
+
+    def remove(path, account, kind, *, apply=True):
+        calls.append((str(path), account, kind))
+        return "removed"
+
+    monkeypatch.setattr(app_init, "_remove_protected_agent_resource", remove)
+    workspace = {"identity": {"path": "/private/var/db/base-agent-workspaces/sample",
+                              "role": "agent-workspace"}}
+    helper = {"identity": {"path": "/Users/_basepreview/.config/basepreview/apps/sample-git-credential"}}
+    assert app_init._remove_app_path(workspace, root, False) == "preserved"
+    assert app_init._remove_app_credential(helper, root, False) == "preserved"
+    assert calls == []
+    assert app_init._remove_app_path(workspace, root, True) == "removed"
+    assert app_init._remove_app_credential(helper, root, True) == "removed"
+    assert [call[1:] for call in calls] == [("_basepreview", "directory"), ("_basepreview", "credential")]
+    workspace["identity"]["path"] += "-other"
+    helper["identity"]["path"] += "-other"
+    with pytest.raises(RuntimeError, match="白名单"):
+        app_init._remove_app_path(workspace, root, True)
+    with pytest.raises(RuntimeError, match="白名单"):
+        app_init._remove_app_credential(helper, root, True)
+
+
+def test_purge_uses_privileged_cleanup_for_coordinator_directory_entry(monkeypatch):
+    root = Path("/Users/layho/Projects/app-init/owner--sample")
+    runtime = Path("/private/var/db/base-agent-app-automation/sample")
+    resource = {"identity": {"path": str(runtime), "role": "agent-runtime"}}
+    calls = []
+
+    def remove(path, account, kind, *, apply=True):
+        calls.append((path, account, kind, apply))
+        return "removed"
+
+    monkeypatch.setattr(app_init, "_remove_protected_agent_resource", remove)
+    assert app_init._remove_app_path(resource, root, False) == "preserved"
+    assert app_init._remove_app_path(resource, root, True, apply=False) == "removed"
+    assert app_init._remove_app_path(resource, root, True) == "removed"
+    for invalid in (runtime.parent, runtime.with_name("other")):
+        resource["identity"]["path"] = str(invalid)
+        with pytest.raises(RuntimeError, match="白名单"):
+            app_init._remove_app_path(resource, root, True)
+    assert calls == [(runtime, "layho", "directory", False),
+                     (runtime, "layho", "directory", True)]
+
+
+def test_private_cleanup_refuses_symlink_ancestors_and_is_idempotent(tmp_path):
+    import pwd
+    import subprocess
+
+    root = tmp_path.resolve()
+    owned = root / "owned"
+    owned.mkdir()
+    item = owned / "secret"
+    item.write_text("keep")
+    item.chmod(0o600)
+    alias = root / "alias"
+    alias.symlink_to(owned)
+    user = pwd.getpwuid(os.getuid()).pw_name
+    command = [sys.executable, "-I", "-c", app_init._REMOVE_AGENT_RESOURCE]
+    assert subprocess.run([*command, str(alias / "secret"), user, "credential"],
+                          capture_output=True).returncode != 0
+    assert item.read_text() == "keep"
+    for _ in range(2):
+        assert subprocess.run([*command, str(item), user, "credential"],
+                              capture_output=True).returncode == 0
+    assert not item.exists()
 
 
 def test_purge_refuses_credential_reached_through_symlink_parent(tmp_path):
@@ -857,6 +958,10 @@ def test_seeds_an_empty_git_repo_and_reuses_existing_main(tmp_path, monkeypatch)
     for branch, source, owner, base_sha, allowed in (
         ("preview", "agent/task", repo_name, base, True),
         ("main", "base-upgrade/" + head, repo_name, base, True),
+        ("main", f"base-upgrade/{head}-{base}", repo_name, base, True),
+        ("main", f"base-upgrade/{head}-{head}", repo_name, base, False),
+        ("main", f"base-upgrade/{head}-{base}", "other/fork", base, False),
+        ("main", f"base-upgrade/{head}-{base}-{base}", repo_name, base, False),
         ("main", "agent/task", repo_name, base, False),
         ("main", "base-upgrade/" + head, "other/fork", base, False),
         ("main", "base-upgrade/" + head, repo_name, head, False),
@@ -2027,3 +2132,149 @@ def test_interactive_privileged_read_honors_capture_and_timeout(monkeypatch):
     app_init.run_sudo(["cat", "/fixture"], capture=True, timeout=15)
     assert calls == [(["sudo", "cat", "/fixture"],
                       {"text": True, "check": False, "capture_output": True, "timeout": 15})]
+
+
+@pytest.mark.parametrize("changed_field", ["account_id", "zone_id", "tunnel_id"])
+def test_cloudflare_requires_full_application_identity(changed_field):
+    stored = {"account_id": "account", "zone_id": "zone", "tunnel_id": "tunnel"}
+    config = {**stored, changed_field: "different"}
+    for kind, resource_fields in (("cloudflare_dns", ("zone_id", "tunnel_id")),
+                                  ("cloudflare_ingress", ("account_id", "tunnel_id"))):
+        row = {"kind": kind, "identity": {key: stored[key] for key in resource_fields}}
+        app_init._validate_cloudflare_uninstall_identity(row, stored, stored)
+        with pytest.raises(RuntimeError, match=changed_field):
+            app_init._validate_cloudflare_uninstall_identity(row, config, stored)
+
+
+def test_cloudflare_uninstall_preflights_all_legacy_rows_and_resumes(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(app_init.APP_INIT_DIR))
+    import application_resources as resources
+
+    repository = "owner/sample"
+    label = "com.appinit." + hashlib.sha256(repository.encode()).hexdigest()[:12]
+    root = tmp_path / "owner--sample"
+    root.mkdir()
+    env = {"repository": repository, "domain": "sample.example.com", "port": 18123, "label": label}
+    preview = {**env, "domain": "pre-sample.example.com", "port": 19123,
+               "label": label + ".preview", "environment": "preview"}
+    config = {"account_id": "account", "zone_id": "zone", "tunnel_id": "tunnel"}
+    cf_path = tmp_path / ".config/app-init/cloudflare.json"
+    cf_path.parent.mkdir(parents=True)
+    cf_path.touch()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(app_init, "application_directory", lambda *_: root)
+    monkeypatch.setattr(app_init, "load_cloudflare_config", lambda _: config)
+    monkeypatch.setattr(app_init, "configured_gitea_token", lambda: "")
+    monkeypatch.setattr(app_init, "_decorate_uninstall_plan", lambda _: None)
+    monkeypatch.setattr(app_init, "_preflight_lifecycle_uninstall", lambda _: None)
+    monkeypatch.setattr(app_init, "_uninstall_agent", lambda *_: "removed")
+    monkeypatch.setattr(app_init, "_unregister_scheduler", lambda *_: "removed")
+    monkeypatch.setattr(app_init, "_uninstall_forge_label", lambda *_, **kw: "removed")
+
+    mutations = []
+    monkeypatch.setattr(app_init, "_uninstall_lifecycle_gate", lambda _: mutations.append("fence"))
+    monkeypatch.setattr(app_init, "_uninstall_launchd", lambda *_, apply=True:
+                        (mutations.append("stop") if apply else None) or "removed")
+    monkeypatch.setattr(app_init, "_release_app_port", lambda *_, apply=True:
+                        (mutations.append("port") if apply else None) or "removed")
+
+    # Register resources with the legacy schema, then upgrade the checkout metadata.
+    old = {**env, "foundation": {"version": "0.8.9"}}
+    resources.create_manifest(root, old, provider="gitea", preview_meta=preview, cloudflare=config)
+    (root / ".app-init.json").write_text(json.dumps({**env, "foundation": {"version": "0.8.10"}}))
+    ingress = [{"hostname": env["domain"], "service": "http://127.0.0.1:18123"},
+               {"hostname": preview["domain"], "service": "http://127.0.0.1:9999"},
+               {"hostname": "another.example.com", "service": "http://127.0.0.1:10101"},
+               {"service": "http_status:404"}]
+    dns = {e["domain"]: {"id": e["domain"], "type": "CNAME", "proxied": True,
+                         "content": "tunnel.cfargotunnel.com"} for e in (env, preview)}
+    fail_ingress_write = True
+
+    def cloudflare(_config, method, path, data=None):
+        nonlocal fail_ingress_write
+        if method == "GET":
+            if "/dns_records?" in path:
+                record = dns.get(path.split("name=", 1)[1])
+                return [record] if record else []
+            return {"config": {"ingress": ingress}}
+        if method == "DELETE":
+            mutations.append(path.split("/")[-1])
+            del dns[path.split("/")[-1]]
+        elif method == "PUT":
+            if fail_ingress_write:
+                fail_ingress_write = False
+                raise RuntimeError("temporary Cloudflare failure")
+            ingress[:] = data["config"]["ingress"]
+
+    monkeypatch.setattr(app_init, "cloudflare", cloudflare)
+
+    def uninstall():
+        plan = app_init.uninstall_application(repository)
+        return app_init.uninstall_application(repository, apply=True, confirmation=repository,
+                                              expected_plan_sha256=plan["plan_sha256"])
+
+    journal = resources.manifest_path(root).read_bytes()
+    with pytest.raises(RuntimeError, match="Tunnel 回源已改变"):
+        uninstall()
+    assert not mutations
+    assert resources.manifest_path(root).read_bytes() == journal
+
+    ingress[1]["service"] = "http://127.0.0.1:19123"
+    with pytest.raises(RuntimeError, match="temporary Cloudflare failure"):
+        uninstall()
+    assert resources.load_manifest(root)["state"] == "uninstall_failed"
+    stop_count = mutations.count("stop")
+    assert stop_count > 0
+
+    assert uninstall()["state"] == "uninstalled"
+    assert uninstall()["state"] == "uninstalled"
+    assert mutations.count("stop") == stop_count
+    assert mutations.count(env["domain"]) == mutations.count(preview["domain"]) == 1
+    assert ingress == [{"hostname": "another.example.com", "service": "http://127.0.0.1:10101"},
+                       {"service": "http_status:404"}]
+
+
+@pytest.mark.parametrize("legacy_owner", [False, True])
+def test_preview_reinstall_journals_application_port_owner(tmp_path, monkeypatch, legacy_owner):
+    monkeypatch.syspath_prepend(str(app_init.APP_INIT_DIR))
+    import application_resources as resources
+    import port_reservation
+
+    repository = "owner/sample"
+    label = "com.appinit." + hashlib.sha256(repository.encode()).hexdigest()[:12]
+    root = tmp_path / "owner--sample"
+    root.mkdir()
+    preview_root = root.with_name(root.name + "-preview")
+    preview_root.mkdir()
+    meta = {"repository": repository, "domain": "sample.example.com", "port": 18123, "label": label}
+    preview = app_init.preview_metadata(meta)
+    resources.create_manifest(root, meta, provider="gitea", preview_meta=preview)
+    resources.record(root, state="uninstalled")
+    resources.create_manifest(root, meta, provider="gitea", preview_meta=preview)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(port_reservation, "occupied", lambda _: False)
+    host = app_init.app_init_resource_root(tmp_path)
+    if legacy_owner:
+        port_reservation.reserve(host, preview["port"], preview["label"], "preview")
+
+    def git(_root, *args):
+        return "preview" if args[0] == "branch" else ""
+
+    monkeypatch.setattr(app_init, "git", git)
+    def before_database():
+        raise RuntimeError("database checkpoint")
+    monkeypatch.setattr(app_init, "pg_bin", before_database)
+    with pytest.raises(RuntimeError, match="database checkpoint"):
+        app_init.deploy(preview_root, preview, "", "", "", {}, track="preview")
+    [row] = [row for row in resources.load_manifest(root)["resources"]
+             if row["kind"] == "port" and row["identity"]["environment"] == "preview"]
+    assert row["identity"]["label"] == label
+    assert row["state"] == "present"
+    entry = port_reservation.reservation(host, preview["port"])
+    assert entry["app"] == (preview["label"] if legacy_owner else label)
+    assert not port_reservation.reservation_matches(entry, label, "main")
+    assert not port_reservation.reservation_matches(entry, "com.appinit.000000000000", "preview")
+    app_init._release_app_port(row, apply=False)
+    assert port_reservation.reservation(host, preview["port"]) == entry
+    assert app_init._release_app_port(row) == "removed"
+    assert port_reservation.reservation(host, preview["port"]) is None

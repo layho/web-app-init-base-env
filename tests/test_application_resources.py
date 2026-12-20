@@ -45,6 +45,16 @@ class ApplicationResourceManifestTests(unittest.TestCase):
                             for row in purge["delete"]))
         self.assertFalse(any(row["kind"] == "remote_repository" for row in purge["delete"]))
 
+    def test_legacy_manifest_includes_previously_untracked_forge_helper(self):
+        data = resources.create_manifest(
+            self.root, self.meta, provider="gitea", preview_meta=self.preview)
+        helper = next(row for row in data["resources"]
+                      if row["identity"].get("purpose") == "forge-runtime-helper")
+        data["resources"].remove(helper)
+        resources._atomic_json(resources.manifest_path(self.root), data)
+        self.assertIn(helper, resources.uninstall_plan(self.root)["preserve"])
+        self.assertIn(helper, resources.uninstall_plan(self.root, purge_data=True)["delete"])
+
     def test_resource_transition_is_durable_and_idempotent(self):
         data = resources.create_manifest(self.root, self.meta, provider="gitea")
         identity = next(row["identity"] for row in data["resources"] if row["kind"] == "port")
