@@ -1,0 +1,72 @@
+import hashlib
+import uuid
+
+import pytest
+
+from deploy.agent_service import hostops_lifecycle
+from deploy.agent_service.store import ServiceError
+
+
+def test_scope_comes_from_separate_host_delegation():
+    token = "d" * 43
+    grant = {"fingerprint": hashlib.sha256(token.encode()).hexdigest(), "repository": "owner/sample",
+             "environment": "preview", "generation": 9, "revision": 8, "expires_at": 12,
+             "permissions": {"service.install": ["web"]}}
+    payload = {"request_id": str(uuid.uuid4()), "correlation_id": str(uuid.uuid4()),
+               "operation": "service.install", "resource_id": "web"}
+    request = hostops_lifecycle.build_request(token, payload, load_grants=lambda: [grant], now=11)
+    assert request == {**payload, "schema": 2, "app_id": hashlib.sha256(b"owner/sample").hexdigest(),
+                       "environment": "preview", "generation": 9, "policy_revision": 8}
+    for credential, body, time, code in (
+        ("z" * 43, payload, 11, "hostops_delegation_required"),
+        (token, {**payload, "app_id": "f" * 64}, 11, "hostops_request_invalid"),
+        (token, {**payload, "resource_id": "db"}, 11, "hostops_action_out_of_scope"),
+        (token, payload, 12, "hostops_delegation_expired"),
+    ):
+        with pytest.raises(ServiceError, match=code):
+            hostops_lifecycle.build_request(credential, body, load_grants=lambda: [grant], now=time)
+
+
+def test_forward_requires_business_registry_and_never_sends_delegation():
+    import time
+
+    token = "a" * 43
+    grant = {"fingerprint": hashlib.sha256(token.encode()).hexdigest(), "repository": "owner/sample",
+             "environment": "main", "generation": 2, "revision": 3, "expires_at": int(time.time()) + 60,
+             "permissions": {"service.status": ["web"]}}
+    payload = {"request_id": str(uuid.uuid4()), "correlation_id": str(uuid.uuid4()),
+               "operation": "service.status", "resource_id": "web"}
+    calls = []
+    kwargs = {"load_grants": lambda: [grant], "transport": lambda request: calls.append(request)}
+    with pytest.raises(ServiceError, match="hostops_business_generation_unverified"):
+        hostops_lifecycle.forward(token, payload, check_business=lambda _repository, _request: False, **kwargs)
+    assert not calls
+    hostops_lifecycle.forward(token, payload, check_business=lambda repo, request: repo == "owner/sample" and request["generation"] == 2, **kwargs)
+    assert len(calls) == 1 and token not in str(calls[0])
+    assert calls[0]["environment"] == "main"
+
+
+
+def test_bridge_business_check_requires_latest_generation_and_disambiguates_forge():
+    import sqlite3
+    from deploy.agent_service import application_lifecycle
+
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.executescript(application_lifecycle.SCHEMA)
+    def row(app_id, generation, provider, instance, state):
+        db.execute("""INSERT INTO application_lifecycle
+                      (app_id, environment, registration_generation, provider, forge_instance,
+                       repository, project, registration_request_id, state, updated_at)
+                      VALUES (?, 'preview', ?, ?, ?, 'owner/sample', 'sample', ?, ?, 'now')""",
+                   (app_id, generation, provider, instance, str(uuid.uuid4()), state))
+    row("a", 2, "gitea", "http://gitea", "active")
+    request = {"environment": "preview", "generation": 2, "operation": "service.status"}
+    assert hostops_lifecycle.match_registered_application(db, "owner/sample", request)
+    assert not hostops_lifecycle.match_registered_application(db, "other/sample", request)
+    db.execute("UPDATE application_lifecycle SET state='removed'")
+    assert not hostops_lifecycle.match_registered_application(db, "owner/sample", request)
+    assert hostops_lifecycle.match_registered_application(
+        db, "owner/sample", {**request, "operation": "resource.cleanup"})
+    row("b", 3, "github", "https://github", "active")
+    assert not hostops_lifecycle.match_registered_application(db, "owner/sample", {**request, "generation": 3})
