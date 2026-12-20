@@ -40,6 +40,7 @@ _ACT = {"record_version", "reconcile_merged", "publish_main", "publish_preview",
 # upgrade. app/main.py stays in the checkout so the site title is unchanged.
 # app/operations.py stays too: generated apps rewrite its updater label.
 PAGE_MODULES = (
+    "app/application_root.py",
     "app/pr_tracking.py",
     "app/feedback_delivery.py",
     "app/development_tasks.py",
@@ -53,6 +54,7 @@ import sys
 
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "foundation-page-overlay"))
 _FILES = {
+    "app.application_root": "app/application_root.py",
     "app.pr_tracking": "app/pr_tracking.py",
     "app.feedback_delivery": "app/feedback_delivery.py",
     "app.development_tasks": "app/development_tasks.py",
@@ -165,6 +167,14 @@ def write_page_overlay(checkout, sources, *, overlay_dir, sitecustomize):
         if dest.is_file() and not dest.is_symlink() and dest.read_bytes() == bytes(raw):
             continue
         _write_bytes(dest, bytes(raw))
+        changed = True
+    # The overlay's __file__ is not the checkout. Page modules read this pointer.
+    pointer = _inside(overlay_dir / "checkout-root", overlay_dir)
+    pointer_text = (str(checkout_root) + "\n").encode("utf-8")
+    if b"\n" in pointer_text[:-1] or b"\x00" in pointer_text:
+        raise ValueError("page overlay")
+    if pointer.is_symlink() or not pointer.is_file() or pointer.read_bytes() != pointer_text:
+        _write_bytes(pointer, pointer_text)
         changed = True
     text = _SITECUSTOMIZE.encode("utf-8")
     if not hook.is_file() or hook.read_bytes() != text:

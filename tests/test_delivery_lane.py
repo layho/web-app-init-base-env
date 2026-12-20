@@ -809,6 +809,7 @@ def test_page_overlay_accepts_an_in_checkout_venv_symlink(tmp_path):
         sitecustomize=checkout / ".venv" / "lib" / "python3.14" / "site-packages" / "sitecustomize.py")
     assert status == "updated"
     assert (target / "foundation-page-overlay" / "app" / "pr_tracking.py").read_bytes() == sources["app/pr_tracking.py"]
+    assert (target / "foundation-page-overlay" / "checkout-root").read_text(encoding="utf-8") == str(checkout.resolve()) + "\n"
     assert (site / "foundation-page-overlay.pth").read_text(encoding="utf-8") == app_coordinator._PTH
     assert "# foundation-page-overlay" in (site / "foundation_page_overlay.py").read_text(encoding="utf-8")
     assert not (site / "sitecustomize.py").exists()
@@ -894,6 +895,8 @@ def test_page_overlay_is_idempotent_and_inert_under_pytest(tmp_path):
         assert finder.find_spec("app.main", None) is None
         spec = finder.find_spec("app.pr_tracking", None)
         assert spec is not None and spec.origin.endswith("app/pr_tracking.py")
+        root_spec = finder.find_spec("app.application_root", None)
+        assert root_spec is not None and root_spec.origin.endswith("app/application_root.py")
         assert finder.find_spec("app.operations", None) is None
     finally:
         sys.argv = argv
@@ -927,6 +930,8 @@ def test_pth_hook_installs_the_finder(tmp_path):
         finder = next(item for item in sys.meta_path if type(item).__name__ == "_Finder")
         spec = finder.find_spec("app.pr_tracking", None)
         assert spec is not None and spec.origin.endswith("app/pr_tracking.py")
+        root_spec = finder.find_spec("app.application_root", None)
+        assert root_spec is not None and root_spec.origin.endswith("app/application_root.py")
         assert finder.find_spec("app.operations", None) is None
         assert finder.find_spec("app.main", None) is None
     finally:
@@ -939,6 +944,71 @@ def test_pth_hook_installs_the_finder(tmp_path):
             os.environ.pop("PYTEST_CURRENT_TEST", None)
         else:
             os.environ["PYTEST_CURRENT_TEST"] = previous
+
+
+def test_application_root_stays_inside_the_checkout(tmp_path):
+    from app.application_root import root
+    checkout = tmp_path / "checkout"
+    module = checkout / "app" / "development_tasks.py"
+    module.parent.mkdir(parents=True)
+    module.write_text("# resident\n", encoding="utf-8")
+    assert root(str(module)) == checkout.resolve()
+    overlay = checkout / ".venvs" / "py" / "foundation-page-overlay"
+    copied = overlay / "app" / "development_tasks.py"
+    copied.parent.mkdir(parents=True)
+    copied.write_text("# overlay\n", encoding="utf-8")
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / ".app-init.json").write_text("{}\n", encoding="utf-8")
+    (overlay / "checkout-root").write_text(str(other.resolve()) + "\n", encoding="utf-8")
+    assert root(str(copied)) == overlay.resolve()
+    (overlay / "checkout-root").write_text(str(checkout.resolve()) + "\n", encoding="utf-8")
+    assert root(str(copied)) == overlay.resolve()
+    (checkout / ".app-init.json").write_text("{}\n", encoding="utf-8")
+    assert root(str(copied)) == checkout.resolve()
+    assert root(str(overlay / "scripts" / "sync_development_tasks.py")) == checkout.resolve()
+    os.symlink(overlay / "checkout-root", overlay / "linked-root")
+    (overlay / "checkout-root").unlink()
+    os.symlink(overlay / "linked-root", overlay / "checkout-root")
+    assert root(str(copied)) == overlay.resolve()
+    (overlay / "checkout-root").unlink()
+    (overlay / "checkout-root").write_bytes(b"\xff\xfe\n")
+    assert root(str(copied)) == overlay.resolve()
+
+
+def test_overlaid_page_modules_use_the_checkout_logs(tmp_path):
+    import importlib.util
+    checkout = tmp_path / "app"
+    site = checkout / ".venv" / "lib" / "python3.14" / "site-packages"
+    site.mkdir(parents=True)
+    (checkout / ".app-init.json").write_text('{"repository":"layho/example"}\n', encoding="utf-8")
+    repo = Path(__file__).resolve().parents[1]
+    sources = {rel: (repo / rel).read_bytes() for rel in app_coordinator.PAGE_MODULES}
+    overlay = checkout / ".venv" / "foundation-page-overlay"
+    assert app_coordinator.write_page_overlay(
+        checkout, sources, overlay_dir=overlay,
+        sitecustomize=site / "sitecustomize.py") == "updated"
+    assert (overlay / "checkout-root").read_text(encoding="utf-8") == str(checkout.resolve()) + "\n"
+    root_spec = importlib.util.spec_from_file_location(
+        "overlay_application_root_probe", overlay / "app" / "application_root.py")
+    root_mod = importlib.util.module_from_spec(root_spec)
+    root_spec.loader.exec_module(root_mod)
+    assert root_mod.root(str(overlay / "app" / "pr_tracking.py")) == checkout.resolve()
+    assert root_mod.root(str(overlay / "app" / "release_acceptance.py")) == checkout.resolve()
+    spec = importlib.util.spec_from_file_location(
+        "overlay_development_tasks_probe", overlay / "app" / "development_tasks.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(spec.name, None)
+    assert module.CACHE_PATH == checkout.resolve() / "logs" / "development-tasks.json"
+    assert module.CACHE_PATH.parent.parent == checkout.resolve()
+    acceptance = (overlay / "app" / "release_acceptance.py").read_text(encoding="utf-8")
+    assert "Path(__file__).resolve().parents[1]" not in acceptance
+    assert '["git", "-C", str(APP_ROOT), "merge-base", "--is-ancestor",' in acceptance
+    assert root_mod.root(str(repo / "app" / "development_tasks.py")) == repo.resolve()
 
 
 def test_web_process_match_requires_uid_checkout_and_uvicorn():

@@ -19,6 +19,7 @@ from urllib.request import HTTPSHandler, Request, build_opener, HTTPRedirectHand
 
 from .github_budget import BudgetDeferred, TrustStoreUnavailable, describe_transport_failure, json_read, trusted_https_context
 from . import api_performance
+from .application_root import root as application_root
 
 REPO = "layho/web-app-init-base-env"
 OWNER = REPO.split("/", 1)[0]
@@ -31,8 +32,9 @@ ACTIONS_DESCRIPTION = re.compile(
     r"run=[0-9]{1,20} job=exact-candidate "
     r"head=([0-9a-f]{40}) base=([0-9a-f]{40}) "
     r"merge=([0-9a-f]{40}) tree=([0-9a-f]{40})\Z")
-RECEIPTS = Path(__file__).resolve().parents[1] / "logs" / "release-acceptance"
-ANCESTRY_CACHE = Path(__file__).resolve().parents[1] / "logs" / "release-acceptance" / "ancestry-cache.json"
+APP_ROOT = application_root(__file__)
+RECEIPTS = APP_ROOT / "logs" / "release-acceptance"
+ANCESTRY_CACHE = APP_ROOT / "logs" / "release-acceptance" / "ancestry-cache.json"
 ANCESTRY_CACHE_LIMIT = 4096
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 
@@ -612,7 +614,7 @@ def contains(ancestor, descendant):
         api_performance.increment("git_subprocesses")
         try:
             result = subprocess.run(
-                ["git", "-C", str(Path(__file__).resolve().parents[1]), "merge-base", "--is-ancestor",
+                ["git", "-C", str(APP_ROOT), "merge-base", "--is-ancestor",
                  ancestor, descendant], capture_output=True, timeout=15)
         except (OSError, subprocess.SubprocessError):
             result = None
