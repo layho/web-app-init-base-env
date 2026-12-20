@@ -544,8 +544,9 @@ def test_record_release_is_stable_and_skips_a_missing_note(tmp_path):
     )
     head = commit(work, "app/release_notes.json", notes, "notes")
     first = merge.record_release(work, head, "[V0.1.1] 测试")
+    lane_first = delivery_lane.record_release(run_for(work / ".git"), head, "[V0.1.1] 测试")
     second = merge.record_release(work, head, "[V0.1.1] 测试")
-    assert first and first == second
+    assert first and first == second == lane_first
     assert '"version": "0.1.1"' in git(work, "show", first + ":app/release_notes.json").stdout
     assert merge.version_due(work, first, "[V0.1.1] 测试") is False
     assert merge.record_release(work, first, "[V0.1.1] 测试") is None
@@ -588,6 +589,47 @@ def test_version_note_lands_on_the_request_before_preview_moves(tmp_path, monkey
     assert git(origin, "rev-parse", "refs/heads/agent/business").stdout.strip() == recorded
     assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == preview
     assert not any(call[0] == "POST" and str(call[1]).endswith("/merge") for call in forge.calls)
+
+
+def test_historical_merge_helper_still_records_the_version_note(tmp_path, monkeypatch):
+    """An app installed earlier has a merge helper with no version functions."""
+    monkeypatch.setattr(delivery_lane, "LOCK_ROOT", tmp_path / "locks")
+    work, origin = repository(tmp_path, "historical")
+    notes = (
+        '[\n  {"version": "0.1.0", "title": "应用初始化", "summary": "应用初始化",\n'
+        '   "changes": ["应用初始化"], "acceptance_required": true,\n'
+        '   "acceptance_status": "pending", "validation_steps": []}\n]\n'
+    )
+    git(work, "checkout", "-q", "main")
+    commit(work, "app/release_notes.json", notes, "notes")
+    git(work, "push", "-q", "origin", "main")
+    git(work, "checkout", "-q", "preview")
+    git(work, "merge", "--ff-only", "-q", "main")
+    git(work, "push", "-q", "origin", "preview")
+    git(work, "checkout", "-q", "-b", "agent/business", "preview")
+    business = commit(work, "business.txt", "biz-kept\n", "business")
+    git(work, "push", "-q", "origin", "agent/business")
+    preview = git(origin, "rev-parse", "refs/heads/preview").stdout.strip()
+    forge = Forge(origin)
+    forge.prs.append({
+        "number": 35, "draft": False, "state": "open", "title": "[V0.1.1] 测试",
+        "head": {"sha": business, "ref": "agent/business"},
+        "base": {"ref": "preview", "sha": preview},
+    })
+
+    class Historical:
+        def deterministic_merge(self, folder, base, head):
+            raise AssertionError("stale helper")
+
+    coord = coordinator(tmp_path, origin, forge)
+    coord.merge = Historical()
+    coord.tick()
+    recorded = git(origin, "rev-parse", "refs/heads/agent/business").stdout.strip()
+    assert recorded != business
+    assert '"version": "0.1.1"' in git(origin, "show", recorded + ":app/release_notes.json").stdout
+    assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == preview
+    coord.tick()
+    assert git(origin, "rev-parse", "refs/heads/agent/business").stdout.strip() == recorded
 
 
 def test_refresh_copies_bytes_and_signals_only_that_coordinator(tmp_path, monkeypatch):

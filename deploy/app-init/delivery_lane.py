@@ -7,10 +7,12 @@ existing authorization says so. Nothing here force-pushes.
 """
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import stat
+import tempfile
 import time
 
 LOCK_ROOT = Path.home() / ".local/share/app-delivery-locks"
@@ -211,6 +213,168 @@ def combine(run, head, baselines):
             raise ValueError("commit")
         current = new
     return current, []
+
+
+_VERSIONED_TITLE = re.compile(
+    r"^\[V((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))\]\s+(.{1,160})\Z")
+_MALFORMED_VERSION = re.compile(r"^\[V[^]]*\]")
+
+
+def _version_tuple(value):
+    if not isinstance(value, str) or not re.fullmatch(
+            r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", value):
+        return None
+    return tuple(int(part) for part in value.split("."))
+
+
+def release_metadata(title):
+    """Explicit task version in a pull title. A broken [V…] title is refused."""
+    if not isinstance(title, str):
+        return None
+    match = _VERSIONED_TITLE.fullmatch(title.strip())
+    if match:
+        return {"version": match[1], "title": match[2].strip()}
+    if _MALFORMED_VERSION.match(title.strip()):
+        raise ValueError("malformed versioned PR title")
+    return None
+
+
+def _load_notes(raw):
+    if not isinstance(raw, str):
+        return None
+    try:
+        notes = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(notes, list) or not notes or not isinstance(notes[0], dict):
+        return None
+    return notes
+
+
+def version_due(run, head, title):
+    """True when the title names the next patch and this head still has the older note.
+
+    Derived apps keep the merge helper from the day they were installed. This
+    decision ships with the coordinator, so a refresh can record the note
+    without that older helper.
+    """
+    if not sha(head) or not callable(run):
+        return False
+    try:
+        metadata = release_metadata(title)
+    except ValueError:
+        return False
+    if metadata is None:
+        return False
+    shown = run(["show", head + ":app/release_notes.json"])
+    if getattr(shown, "returncode", 1) != 0:
+        return False
+    notes = _load_notes(getattr(shown, "stdout", None))
+    current = _version_tuple(notes[0].get("version")) if notes else None
+    target = _version_tuple(metadata.get("version"))
+    if current is None or target is None or target == current:
+        return False
+    return target == (current[0], current[1], current[2] + 1)
+
+
+def _release_tree(run, tree, metadata):
+    if (not isinstance(metadata, dict) or _version_tuple(metadata.get("version")) is None
+            or not isinstance(metadata.get("title"), str) or not metadata["title"].strip()):
+        return None
+    shown = run(["show", tree + ":app/release_notes.json"])
+    if getattr(shown, "returncode", 1) != 0:
+        return None
+    notes = _load_notes(getattr(shown, "stdout", None))
+    current = _version_tuple(notes[0].get("version")) if notes else None
+    target = _version_tuple(metadata.get("version"))
+    if notes is None or current is None or target is None or target < current:
+        return None
+    if target == current:
+        existing = notes[0].get("changes")
+        if not isinstance(existing, list):
+            return None
+        title = metadata["title"].strip()
+        if title in existing:
+            return tree
+        notes[0]["changes"] = [*existing, title]
+    else:
+        if target != (current[0], current[1], current[2] + 1):
+            return None
+        title = metadata["title"].strip()
+        notes.insert(0, {
+            "version": metadata["version"], "title": title, "summary": title,
+            "changes": [title], "acceptance_required": True,
+            "acceptance_status": "pending", "validation_steps": [],
+        })
+    payload = (json.dumps(notes, ensure_ascii=False, indent=2) + "\n").encode()
+    index_fd, index_path = tempfile.mkstemp(prefix="delivery-release-index-")
+    os.close(index_fd)
+    blob_path = index_path + ".json"
+    try:
+        with open(blob_path, "wb") as handle:
+            handle.write(payload)
+        env = {**os.environ, "GIT_INDEX_FILE": index_path, "GIT_TERMINAL_PROMPT": "0"}
+        if getattr(run(["read-tree", tree], env=env), "returncode", 1) != 0:
+            return None
+        blob = run(["hash-object", "-w", blob_path])
+        blob_sha = (getattr(blob, "stdout", "") or "").strip()
+        if getattr(blob, "returncode", 1) != 0 or not sha(blob_sha):
+            return None
+        updated = run(["update-index", "--add", "--cacheinfo",
+                       "100644," + blob_sha + ",app/release_notes.json"], env=env)
+        if getattr(updated, "returncode", 1) != 0:
+            return None
+        written = run(["write-tree"], env=env)
+        result = (getattr(written, "stdout", "") or "").strip()
+        if getattr(written, "returncode", 1) != 0 or not sha(result):
+            return None
+        return result
+    finally:
+        for path in (index_path, blob_path):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+
+
+def record_release(run, head, title):
+    """One deterministic note commit. The same head and title stay one SHA.
+
+    The author and the parent timestamp match the MacCI note commit, so a
+    rejected push does not create a second commit on the next tick.
+    """
+    if not version_due(run, head, title):
+        return None
+    try:
+        metadata = release_metadata(title)
+    except ValueError:
+        return None
+    if metadata is None:
+        return None
+    tree = run(["rev-parse", head + "^{tree}"])
+    tree_sha = (getattr(tree, "stdout", "") or "").strip()
+    if getattr(tree, "returncode", 1) != 0 or not sha(tree_sha):
+        return None
+    new_tree = _release_tree(run, tree_sha, metadata)
+    if not sha(new_tree) or new_tree == tree_sha:
+        return None
+    when = run(["log", "-1", "--format=%ct", head])
+    stamp = (getattr(when, "stdout", "") or "").strip()
+    if getattr(when, "returncode", 1) != 0 or not stamp.isdigit():
+        return None
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0",
+           "GIT_AUTHOR_NAME": "MacCI", "GIT_AUTHOR_EMAIL": "macci@localhost",
+           "GIT_COMMITTER_NAME": "MacCI", "GIT_COMMITTER_EMAIL": "macci@localhost",
+           "GIT_AUTHOR_DATE": stamp + " +0000", "GIT_COMMITTER_DATE": stamp + " +0000"}
+    committed = run(
+        ["commit-tree", new_tree, "-p", head, "-m", "Record release " + metadata["version"]],
+        env=env)
+    if getattr(committed, "returncode", 1) != 0:
+        return None
+    new = (getattr(committed, "stdout", "") or "").strip()
+    if not sha(new) or new == head:
+        return None
+    return new
 
 
 class HeldLock:
