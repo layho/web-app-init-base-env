@@ -563,6 +563,7 @@ LIFECYCLE_CLEANUP_ROLES = {LIFECYCLE_CLEANUP_ROLE} | LIFECYCLE_AGENT_PURGE_ROLES
 LIFECYCLE_WORKSPACES = Path("/private/var/db/base-agent-workspaces")
 LIFECYCLE_AGENT_LOGS = Path("/Users/_basepreview/.local/share/base-agent")
 LIFECYCLE_AGENT_FILES = Path("/Users/_basepreview/.config/basepreview/apps")
+LIFECYCLE_AUTOMATION_FILES = {"app_coordinator.py", "delivery_lane.py", "merge_refresh.py"}
 LIFECYCLE_FIELDS = frozenset({
     "schema", "request_id", "correlation_id", "operation", "app_id",
     "environment", "generation", "resource_id", "policy_revision",
@@ -596,6 +597,13 @@ def _valid_purge_permit(permit, controller_uid):
             and permit["uid"] != controller_uid)
 
 
+def _automation_forge_base(value):
+    match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/api/v1", value)
+    if not match or int(match[1]) > 65535:
+        raise LifecycleRequestError("UNAVAILABLE")
+    return value.removesuffix("/api/v1")
+
+
 def _validate_lifecycle_status_request(request):
     if (type(request) is not dict or set(request) != LIFECYCLE_FIELDS
             or type(request["schema"]) is not int or request["schema"] != LIFECYCLE_SCHEMA):
@@ -618,7 +626,8 @@ def _validate_lifecycle_status_request(request):
     if (request["resource_id"] == "registration") != (request["operation"] in LIFECYCLE_REGISTRATION_OPERATIONS):
         raise LifecycleRequestError("INVALID_REQUEST")
     if request["resource_id"] in LIFECYCLE_AUTOMATION and request["operation"] not in {
-            "service.status", "request.status", "service.uninstall.plan", "service.uninstall"}:
+            "service.status", "request.status", "service.plan", "service.install",
+            "service.uninstall.plan", "service.uninstall"}:
         raise LifecycleRequestError("OPERATION_UNAVAILABLE")
     cleanup_operations = {"resource.cleanup", "resource.cleanup.plan"}
     if (request["resource_id"] in LIFECYCLE_CLEANUP_ROLES and request["operation"] not in cleanup_operations | {"request.status"}
@@ -683,7 +692,8 @@ def _validate_lifecycle_registry(data):
         for name, env in item["environments"].items():
             if (type(env) is not dict or not {"generation", "state", "services"} <= set(env)
                     or not set(env) <= {"generation", "state", "services", "start", "stop",
-                                        "restart", "install", "uninstall", "template", "cleanup", "purge_resources", "registration"}
+                                        "restart", "install", "uninstall", "template", "automation",
+                                        "cleanup", "purge_resources", "registration"}
                     or not _positive_revision(env["generation"])
                     or env["state"] not in ("active", "revoked") or type(env["services"]) is not list
                     or any(not isinstance(role, str) or role not in LIFECYCLE_ROLES | LIFECYCLE_AUTOMATION.keys()
@@ -694,6 +704,15 @@ def _validate_lifecycle_registry(data):
                 if name != "preview" or project in {"app", "base", "panel"}:
                     raise LifecycleRequestError("UNAVAILABLE")
                 automation_owners.add(project)
+            if "automation" in env:
+                automation = env["automation"]
+                if (name != "preview" or type(automation) is not dict
+                        or set(automation) != {"material", "runtime", "forge_instance"}
+                        or any(not isinstance(automation[key], str) or not SHA.fullmatch(automation[key])
+                               for key in ("material", "runtime"))
+                        or not isinstance(automation["forge_instance"], str)):
+                    raise LifecycleRequestError("UNAVAILABLE")
+                _automation_forge_base(automation["forge_instance"])
             if "registration" in env:
                 from urllib.parse import urlsplit
 
@@ -717,6 +736,9 @@ def _validate_lifecycle_registry(data):
                         raise ValueError()
                 except ValueError:
                     raise LifecycleRequestError("UNAVAILABLE") from None
+                if "automation" in env and (binding["provider"] != "gitea"
+                        or binding["forge_instance"] != env["automation"]["forge_instance"]):
+                    raise LifecycleRequestError("UNAVAILABLE")
             if "cleanup" in env:
                 cleanup = env["cleanup"]
                 if (name != "preview" or env["state"] != "revoked" or project in cleanup_owners
@@ -747,15 +769,17 @@ def _validate_lifecycle_registry(data):
                 active_ports.add(template["port"])
             for action in ("start", "stop", "restart", "install", "uninstall"):
                 grants = env.get(action, {})
-                roles = LIFECYCLE_ROLES if action == "install" else {"web", "db"}
-                if action == "uninstall":
+                roles = {"web", "db"}
+                if action in {"install", "uninstall"}:
                     roles = LIFECYCLE_ROLES | LIFECYCLE_AUTOMATION.keys()
                 if (type(grants) is not dict or not set(grants) <= roles
                         or not set(grants) <= set(env["services"])
                         or any(not isinstance(digest, str) or not (
                             (digest == "template" and template is not None)
+                            or (digest == "automation-template" and role in LIFECYCLE_AUTOMATION
+                                and "automation" in env and action in {"install", "uninstall"})
                             or (action != "install" and SHA.fullmatch(digest)))
-                            or (role in LIFECYCLE_AUTOMATION and not SHA.fullmatch(digest))
+                            or (role in LIFECYCLE_AUTOMATION and digest == "template")
                             for role, digest in grants.items())):
                     raise LifecycleRequestError("UNAVAILABLE")
     if (cleanup_owners | automation_owners) & project_collisions:
@@ -983,11 +1007,144 @@ def _control_lifecycle_service(action, label, account):
         return {"label": label, "state": "unknown", "exit_code": changed.returncode}
     if action == "stop" and after["state"] == "not_loaded":
         return {"label": label, "state": "not_loaded", "exit_code": 0}
-    periodic = action == "start" and label.endswith((".updater", ".feedback"))
+    periodic = action == "start" and (
+        label.endswith((".updater", ".feedback")) or label.startswith(LIFECYCLE_AUTOMATION["agent-poll"]))
     if (action != "stop" and after["state"] == "loaded" and after.get("username") == account
             and (periodic or after.get("pid")) and (action != "restart" or after["pid"] != before["pid"])):
         return {"label": label, "state": "loaded", "pid": after.get("pid"), "exit_code": 0}
     return {"label": label, "state": "unknown", "exit_code": changed.returncode}
+
+
+def _protected_automation_bytes(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                or info.st_mode & 0o022 or not 0 < info.st_size <= limit):
+            raise LifecycleRequestError("RESOURCE_MISMATCH")
+        data = stream.read(limit + 1)
+    if not 0 < len(data) <= limit:
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+    return data
+
+
+def _approved_automation_material(digest):
+    import base64
+
+    bundle = MAINTENANCE_ROOT / "automation-material" / digest
+    for parent in (MAINTENANCE_ROOT, bundle.parent, bundle):
+        info = parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise LifecycleRequestError("RESOURCE_MISMATCH")
+    raw = _protected_automation_bytes(bundle / "bundle.json", 1024 * 1024)
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+    envelope = json.loads(raw, object_pairs_hook=_strict_object)
+    if (type(envelope) is not dict or set(envelope) != {"schema", "files"} or envelope["schema"] != 1
+            or type(envelope["files"]) is not dict or set(envelope["files"]) != LIFECYCLE_AUTOMATION_FILES):
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+    for name, encoded in envelope["files"].items():
+        if not isinstance(encoded, str) or _protected_automation_bytes(bundle / name, 256 * 1024) != base64.b64decode(
+                encoded, validate=True):
+            raise LifecycleRequestError("RESOURCE_MISMATCH")
+    return bundle
+
+
+def _approved_agent_job_runtime(digest):
+    runtime = AGENT_RUNTIME_ROOT / digest
+    for directory in (AGENT_RUNTIME_ROOT, runtime):
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise LifecycleRequestError("RESOURCE_MISMATCH")
+    policy = read_policy(STATE_ROOT)
+    if (policy["trusted_digests"].get("agent-runtime") != digest
+            or (AGENT_RUNTIME_ROOT / "current").resolve() != runtime or agent_install is None or _artifact is None):
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+    files = tuple(agent_install.FILES)
+    bridge = "deploy/agent_service/hostops_lifecycle.py"
+    if bridge not in files and (runtime / bridge).is_file():
+        files += (bridge,)
+    if _artifact(runtime, files)[0] != digest:
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+    return runtime
+
+
+def _job_stdio(args, out, err):
+    # launchd starts a non-root account before this fixed command opens logs.
+    return ["/bin/bash", "-c",
+            'umask 077; out=$1; err=$2; shift 2; /bin/mkdir -p "${out%/*}" || exit 1; exec "$@" >>"$out" 2>>"$err"',
+            "app-init-service", str(out), str(err), *args]
+
+
+def _automation_job_template(registry, request, label, *, verify_inputs=True):
+    import pwd
+
+    app = registry["applications"][request["app_id"]]
+    config = app["environments"]["preview"]["automation"]
+    project = _coordinator_project(app["repository"])
+    role = request["resource_id"]
+    coordinator = role == "agent-coordinator"
+    username = "layho" if coordinator else "_basepreview"
+    account = pwd.getpwnam(username)
+    if account.pw_uid in (0, registry["controller_uid"]) or account.pw_dir != f"/Users/{username}":
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+    context = {"HOME": account.pw_dir, "PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+               "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1",
+               "LC_ALL": "C"}
+    if coordinator:
+        material = (_approved_automation_material(config["material"]) if verify_inputs
+                    else MAINTENANCE_ROOT / "automation-material" / config["material"])
+        workdir = LIFECYCLE_COORDINATOR_ROOT / project
+        forge_token = workdir / "gitea.token"
+        args = ["/opt/homebrew/bin/python3", "-I", "-B", "-c",
+                "import pathlib,runpy,sys; source=sys.argv.pop(1);"
+                "sys.path.insert(0,str(pathlib.Path(source).parent));runpy.run_path(source,run_name='__main__')",
+                str(material / "app_coordinator.py"), "--repository", app["repository"],
+                "--web", _automation_forge_base(config["forge_instance"]), "--token-file", str(forge_token),
+                "--merge-refresh", str(material / "merge_refresh.py")]
+        logs = Path(account.pw_dir) / "Library/Logs"
+        out, err = (logs / f"{project}-coordinator{suffix}.log" for suffix in ("", ".err"))
+        required = {forge_token}
+    else:
+        workdir = (_approved_agent_job_runtime(config["runtime"]) if verify_inputs
+                   else AGENT_RUNTIME_ROOT / config["runtime"])
+        app_token = LIFECYCLE_AGENT_FILES / f"{project}.token"
+        forge_token = LIFECYCLE_AGENT_FILES / f"{project}-forge.token"
+        helper = LIFECYCLE_AGENT_FILES / f"{project}-git-credential"
+        context.update(APP_FORGE_PROVIDER="gitea", APP_FORGE_BASE_URL=config["forge_instance"],
+                       APP_FORGE_TOKEN_FILE=str(forge_token), APP_VERIFY_PYTHON="/usr/bin/python3",
+                       BASE_PROJECT_GIT_CREDENTIAL_HELPER=str(helper), BASE_PROJECT_TOKEN_FILE=str(forge_token))
+        module = "github" if role == "agent-poll" else "project"
+        args = ["/Library/Developer/CommandLineTools/usr/bin/python3", "-I", "-B", "-c",
+                "import pathlib,runpy,sys;sys.path.insert(0,str(pathlib.Path.cwd().resolve()));"
+                f"runpy.run_module('deploy.agent_service.{module}',run_name='__main__')",
+                "--socket", "/private/var/db/base-agent/socket/service.sock"]
+        logs = LIFECYCLE_AGENT_LOGS
+        required = {app_token, forge_token}
+        if role == "agent-poll":
+            args.extend(["--application-token-file", str(app_token), "--github-token-file", str(forge_token)])
+            out, err = (logs / "poll-logs" / f"{project}.{stream}.log" for stream in ("out", "err"))
+        else:
+            args.extend(["--token-file", str(app_token), "--repository", app["repository"],
+                         "--workspaces", str(LIFECYCLE_WORKSPACES), "--watch"])
+            out, err = (logs / f"{project}-project.{stream}.log" for stream in ("out", "err"))
+            required.add(helper)
+    for file in required if verify_inputs else ():
+        info = file.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != account.pw_uid
+                or info.st_nlink != 1 or info.st_mode & 0o077 or not 0 < info.st_size <= 4096):
+            raise LifecycleRequestError("RESOURCE_MISMATCH")
+        directory = file.parent.lstat()
+        if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != account.pw_uid or directory.st_mode & 0o077:
+            raise LifecycleRequestError("RESOURCE_MISMATCH")
+    payload = {"Label": label, "UserName": username, "WorkingDirectory": str(workdir),
+               "ProgramArguments": _job_stdio(args, out, err), "EnvironmentVariables": context,
+               "RunAtLoad": True, "Umask": 0o077}
+    if role == "agent-poll":
+        payload["StartInterval"] = 120
+    else:
+        payload.update(KeepAlive=True, ThrottleInterval=10)
+    return plistlib.dumps(payload), username
 
 
 def _service_template(registry, request, label, *, allow_missing_checkout=False):
@@ -1031,9 +1188,7 @@ def _service_template(registry, request, label, *, allow_missing_checkout=False)
     # The non-root job opens its own logs. launchd never opens an
     # application-controlled log path with the bootstrap caller's privileges.
     logs = checkout / "logs"
-    args = ["/bin/bash", "-c",
-            'umask 077; /bin/mkdir -p logs || exit 1; out=$1; err=$2; shift 2; exec "$@" >>"$out" 2>>"$err"',
-            "app-init-service", str(logs / (label + ".out")), str(logs / (label + ".err")), *args]
+    args = _job_stdio(args, logs / (label + ".out"), logs / (label + ".err"))
     payload = {"Label": label, "UserName": account.pw_name, "WorkingDirectory": str(checkout),
                "ProgramArguments": args, "EnvironmentVariables": context, "RunAtLoad": True}
     if role in {"web", "db"}:
@@ -1051,8 +1206,12 @@ def _plan_registered_service(request, label, registry, root):
     digest = env.get(action, {}).get(request["resource_id"])
     if not digest:
         raise LifecycleRequestError("AUTH_DENIED")
-    template = digest == "template"
-    if template:
+    app_template = digest == "template"
+    template = digest in {"template", "automation-template"}
+    if digest == "automation-template":
+        desired, account = _automation_job_template(registry, request, label, verify_inputs=action == "install")
+        digest = hashlib.sha256(desired).hexdigest()
+    elif app_template:
         desired, account = _service_template(registry, request, label, allow_missing_checkout=True)
         digest = hashlib.sha256(desired).hexdigest()
     else:
@@ -1074,7 +1233,7 @@ def _plan_registered_service(request, label, registry, root):
         raise LifecycleRequestError("UNAVAILABLE")
     _check_service_binding(root, request, label, digest, require_binding=exists and template)
     observation = {"label": label, "state": state["state"], "action": action}
-    if template:
+    if app_template:
         observation.update(uid=env["template"]["uid"], port=env["template"]["port"])
     return observation
 
@@ -1142,8 +1301,11 @@ def _execute_registered_control(request, peer_uid, root, connection=None):
             raise LifecycleRequestError("AUTH_DENIED")
         definition = LIFECYCLE_LAUNCHD / (label + ".plist")
         try:
-            template = digest == "template"
-            if template:
+            template = digest in {"template", "automation-template"}
+            if digest == "automation-template":
+                desired, _ = _automation_job_template(registry, request, label, verify_inputs=action == "install")
+                digest = hashlib.sha256(desired).hexdigest()
+            elif digest == "template":
                 desired, _ = _service_template(registry, request, label, allow_missing_checkout=action == "uninstall")
                 digest = hashlib.sha256(desired).hexdigest()
             exists = os.path.lexists(definition)

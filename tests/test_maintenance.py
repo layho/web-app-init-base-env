@@ -923,8 +923,7 @@ def test_legacy_automation_jobs_are_preview_only_and_require_an_exact_removal_gr
                "generation": 4, "resource_id": "agent-poll", "policy_revision": 2}
     assert m.serve_request(request, 499, root=tmp_path)["observation"]["label"] == (
         "com.layho.base-agent.preview-poll.sample")
-    assert m.serve_request({**request, "operation": "service.install"}, 499, root=tmp_path)[
-        "code"] == "OPERATION_UNAVAILABLE"
+    assert m.serve_request({**request, "operation": "service.install"}, 499, root=tmp_path)["code"] == "AUTH_DENIED"
     assert m.serve_request({**request, "resource_id": "agent-project"}, 499, root=tmp_path)[
         "code"] == "RESOURCE_MISMATCH"
     env["uninstall"]["agent-poll"] = "template"
@@ -1046,3 +1045,43 @@ def test_purge_receipt_recovers_the_same_approved_operation_after_worker_interru
         assert m._record_lifecycle_observation(restarted, request, 499, interrupted) == result
     finally:
         restarted.close()
+
+
+@pytest.mark.parametrize("role", ["agent-poll", "agent-project", "agent-coordinator"])
+def test_automation_job_templates_use_fixed_nonroot_accounts_and_pinned_runtime(role, monkeypatch):
+    import plistlib
+    import pwd
+    import stat
+    from types import SimpleNamespace
+
+    repository = "owner/sample"
+    app_id = m.hashlib.sha256(repository.encode()).hexdigest()
+    request = {"app_id": app_id, "environment": "preview", "resource_id": role}
+    env = {"generation": 4, "state": "active", "services": [role],
+           "automation": {"material": "a" * 64, "runtime": "b" * 64,
+                          "forge_instance": "http://127.0.0.1:3111/api/v1"},
+           "install": {role: "automation-template"}, "uninstall": {role: "automation-template"}}
+    registry = m._validate_lifecycle_registry({"revision": 2, "controller_uid": 499, "applications": {
+        app_id: {"repository": repository, "environments": {"preview": env}},
+    }})
+    user = "layho" if role == "agent-coordinator" else "_basepreview"
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=501, pw_dir=f"/Users/{name}"))
+    monkeypatch.setattr(m, "_approved_automation_material", lambda digest: m.MAINTENANCE_ROOT / "automation-material" / digest)
+    monkeypatch.setattr(m, "_approved_agent_job_runtime", lambda digest: m.AGENT_RUNTIME_ROOT / digest)
+    directories = {m.LIFECYCLE_AGENT_FILES, m.LIFECYCLE_COORDINATOR_ROOT / "sample"}
+    monkeypatch.setattr(Path, "lstat", lambda path: SimpleNamespace(
+        st_uid=501, st_mode=(stat.S_IFDIR if path in directories else stat.S_IFREG) | 0o600,
+        st_nlink=1, st_size=64))
+    label = m.LIFECYCLE_AUTOMATION[role] + "sample"
+    raw, account = m._automation_job_template(registry, request, label)
+    parsed = plistlib.loads(raw)
+    assert parsed["UserName"] == account == user
+    assert parsed["Label"] == label
+    assert "StandardOutPath" not in parsed
+    if role == "agent-coordinator":
+        assert "http://127.0.0.1:3111" in parsed["ProgramArguments"]
+        assert str(m.MAINTENANCE_ROOT / "automation-material" / ("a" * 64) / "merge_refresh.py") in parsed["ProgramArguments"]
+    else:
+        assert parsed["WorkingDirectory"] == str(m.AGENT_RUNTIME_ROOT / ("b" * 64))
+        assert parsed["EnvironmentVariables"]["APP_FORGE_BASE_URL"] == "http://127.0.0.1:3111/api/v1"
+    assert m._automation_job_template(registry, request, label, verify_inputs=False)[0] == raw
