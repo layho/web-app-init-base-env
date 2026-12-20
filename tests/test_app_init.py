@@ -2126,7 +2126,7 @@ def test_uninstall_dry_run_distinguishes_inaccessible_from_absent(monkeypatch, t
 
 
 def test_interactive_privileged_read_honors_capture_and_timeout(monkeypatch):
-    monkeypatch.delenv("APP_INIT_SUDO_PASSWORD", raising=False)
+    monkeypatch.setenv("APP_INIT_SUDO_PASSWORD", "ignored-test-value")
     calls = []
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append((cmd, kw)))
     app_init.run_sudo(["cat", "/fixture"], capture=True, timeout=15)

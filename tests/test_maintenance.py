@@ -520,3 +520,53 @@ def test_runtime_digest_check_rejects_an_unmanaged_selection(monkeypatch, tmp_pa
     (tmp_path / "not-a-generation").mkdir()
     with pytest.raises(m.MaintenanceError, match="cannot be verified"):
         m._selected_runtime()
+
+
+def test_lifecycle_status_is_scoped_to_controller_app_generation_and_service(tmp_path, monkeypatch):
+    repository = "owner/sample"
+    app_id = m.hashlib.sha256(repository.encode()).hexdigest()
+    request = {"schema": 2, "request_id": str(uuid.uuid4()), "correlation_id": str(uuid.uuid4()),
+               "operation": "service.status", "app_id": app_id, "environment": "preview",
+               "generation": 4, "resource_id": "web", "policy_revision": 2}
+    registry = {"revision": 2, "controller_uid": 789, "applications": {
+        app_id: {"repository": repository, "environments": {
+            "preview": {"generation": 4, "state": "active", "services": ["web"]},
+            "main": {"generation": 4, "state": "revoked", "services": ["web"]},
+        }}}}
+    observed = []
+    monkeypatch.setattr(m, "_read_lifecycle_registry", lambda root: registry)
+    def observe(label, *, strict):
+        observed.append((label, strict))
+        return {"label": label, "state": "loaded", "pid": 123}
+    monkeypatch.setattr(m, "_bounded_launchctl_print", observe)
+    expected = (
+        ({"environment": "main"}, 789, "RESOURCE_MISMATCH"),
+        ({"app_id": "a" * 64}, 789, "RESOURCE_MISMATCH"),
+        ({"generation": 3}, 789, "GENERATION_STALE"),
+        ({"resource_id": "db"}, 789, "RESOURCE_MISMATCH"),
+        ({"policy_revision": 1}, 789, "POLICY_STALE"),
+        ({"operation": "service.install"}, 789, "OPERATION_UNAVAILABLE"),
+        ({"path": "/not/client/controlled"}, 789, "INVALID_REQUEST"),
+        ({"uid": 789}, 789, "INVALID_REQUEST"),
+        ({}, 501, "AUTH_DENIED"),
+    )
+    for change, peer, code in expected:
+        result = m.serve_request({**request, **change}, peer, root=tmp_path)
+        assert result == {"schema": 2, "accepted": False, "code": code}
+    assert observed == []
+    result = m.serve_request(request, 789, root=tmp_path)
+    assert result["accepted"] and result["code"] == "OK"
+    assert result["observation"]["pid"] == 123
+    assert observed == [(f"com.appinit.{app_id[:12]}.preview.web", True)]
+
+
+def test_lifecycle_registry_absent_and_symlink_fail_closed(tmp_path):
+    with pytest.raises(m.LifecycleRequestError, match="UNAVAILABLE"):
+        m._read_lifecycle_registry(tmp_path / "missing")
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(m.LifecycleRequestError, match="UNAVAILABLE"):
+        m._read_lifecycle_registry(alias)
+    with pytest.raises(m.LifecycleRequestError, match="INVALID_REQUEST"):
+        json.loads('{"operation":"service.status","operation":"service.install"}',
+                   object_pairs_hook=m._strict_object)

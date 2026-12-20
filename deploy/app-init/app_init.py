@@ -785,14 +785,10 @@ LAUNCH_DAEMONS = Path("/Library/LaunchDaemons")
 
 
 def run_sudo(args, *, capture=False, noninteractive=False, timeout=None):
-    """Interactive sudo by default; headless tests may provide a password."""
-    password = os.getenv("APP_INIT_SUDO_PASSWORD", "")
+    """Legacy administrator path uses only terminal authentication or a status probe."""
     options = {"capture_output": True} if capture else {}
     if timeout is not None:
         options["timeout"] = timeout
-    if password:
-        return subprocess.run(["/usr/bin/sudo", "-S", "-p", "", *args],
-                              input=password + "\n", text=True, check=False, **options)
     if noninteractive:
         return subprocess.run(["/usr/bin/sudo", "-n", *args], text=True,
                               check=False, **options)

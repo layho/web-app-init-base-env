@@ -73,7 +73,7 @@ RESERVED_SHA256 = {
     # 2026-12-13: recover lifecycle registrations, retry failed revocations, rotate IDs,
     # honor confirmed tombstones, and serialize restore with init/uninstall per app.
     # #513: observe uninstall actions and validate the fetched app base on upgrade retries.
-    "deploy/app-init/app_init.py": "8b4fd01424d436e425fcc0c68d872be1c098166e1bc2326757028c9043443e59",
+    "deploy/app-init/app_init.py": "cea94f91c8ba367c274cad4f71829cf1426f9bf4995ca6b03e333ee294c9339b",
     # 2026-12-13: persist generation-scoped lifecycle operation sets and restore history.
     "deploy/app-init/application_resources.py": "616d24fb759c2c579af554bb0352394cba46170a47f16e4a1be9cf49b5c06b28",
     # 2026-12-14: adopt manage.sh when the app only kept its own label, port, and origin.
@@ -86,7 +86,7 @@ RESERVED_SHA256 = {
     "deploy/app-init/upgrade_runtime_auto.py": "8d0a4685bcd2416dc93c719d8af6169d5f063de486069f82bf81f29158238911",
     # Reviewed W09-A protected maintenance service entry point.
     # 2026-12-10: the three delivery labels are com.layho.delivery.*.
-    "deploy/app-init/maintenance.py": "afb61aea9fcca89834fe59dd04702c9db4f1df3d7c8466ddb773471d52cefca3",
+    "deploy/app-init/maintenance.py": "42714744415b4d61db028c82c0500f4bd8ff155134bdd6c7a97168b5b250ff40",
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
     # #512 moves version refresh I/O to the existing worker and persists status for GET reads.
     "app/foundation_version.py": "1b5f9dea7c2d03d3a3ed7e43dcf1cf3354d555cf2a84f105b285166d1e2d3266",

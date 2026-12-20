@@ -1,0 +1,38 @@
+# HostOps 应用生命周期实施矩阵
+
+关联 GitHub #515。开发基线为 Gitea Preview `de811d8a13e5a657f05668caa6ad43c82f133126`，对照 Main `861dac5ff3e9623bd42c0c035066cea362de27f8`。Mac mini 上 `com.layho.base-maintenance` 在 system 域运行，程序为系统 Python，入口及 LaunchDaemon 由 root 持有。诊断用 `com.layho.hostops.agent` 在非 root 登录会话运行。现有维护 socket 为 root 持有，模式 0666，旧协议在服务端校验 peer UID 和旧策略。当前普通 shell 的 `sudo -n true` 需要密码。
+
+## R01～R29 核销与交付
+
+| 工序 | 评审和要求 | 核销、模块与回归 | 实机验收 |
+| --- | --- | --- | --- |
+| W01 | R02、R13、R18～R24、R26～R29。调用链与保护范围 | 见下表。保留 HostOps 只读任务、签名、heartbeat、MCP、现有 Web 诊断和 Preview 精确候选授权。密码环境变量入口已移除。 | 已只读核实两类服务运行身份和 sudo 状态。 |
+| W02 | R01、R03、R05、R06、R10～R12、R14、R25、R26、R29。信任主体、可信安装及双登记 | 已实现维护 daemon 的独立 schema 2 应用服务状态查询。peer UID 匹配独立 root 登记；请求 app/env/generation/resource 必须与登记匹配。无登记时拒绝。授权安装、控制器隔离与其余操作待接线。 | 待首次授权和独立身份实测。 |
+| W03 | R04、R07、R14、R15、R17、R28。持久执行、审计、限额和恢复 | 旧维护 ledger 可持久拒绝重复 ID；应用写操作需独立请求摘要、状态机、排空和未知结果对账。待实现。 | 待崩溃、重放、撤权、并发和审计失败验收。 |
+| W04 | R02、R03、R06、R11、R18～R24。app-init 集成、受控目录和服务操作 | 拆分非特权准备与可信固定操作，使用 #513 业务清单、非 root 服务账户和独立权限登记。迁移剩余旧 sudo 调用。 | 待探针初始化、普通卸载重装、独立批准彻底清理和故障恢复。 |
+| W05 | R07、R10、R17、R25、R27～R29。管理 UI 和 #516 公共接口 | 基座权限视图展示协议、范围、实际回执与授权状态。普通应用查询自身范围。授权管理经独立宿主可信入口。待接线。 | 待角色、应用隔离、Web 重启后回执查询验收。 |
+| W06 | R08、R09、R13、R16、R17。迁移与实际交付 | 保留原测试与发布门禁，逐应用核对数据、服务归属和回退。 | 待 Lifecycle Probe 全流程、真实非特权身份与无 sudo 缓存验收。宿主重启须另获授权。 |
+
+## 旧调用与迁移边界
+
+| 调用 | 固定操作或替代路径 | 授权及后置条件 |
+| --- | --- | --- |
+| `app_init.install_job` 的 install、bootstrap、bootout | 可信服务模板和资源 ID，Web/DB/Updater/Feedback | 宿主登记绑定应用、环境、代次和非 root 用户。验证真实 launchd 域、标签、运行 UID、状态及本地健康。 |
+| 应用 DB 准备和恢复 | 数据库初始化和迁移继续由应用账户运行；HostOps 注册该应用的 DB 服务 | 数据目录与资源登记一致，端口和 schema 通过现有探测。共享 PostgreSQL 及其他应用无授权。 |
+| Agent 生命周期的 controller-token 读取 | 可信侧调用现有 Agent Service 的代次注册、排空和注销 | 公共凭据留在可信侧。只返回应用专属能力，核对代次、撤权和来源。 |
+| 应用 Automation Installer | 非特权准备 + 已安装可信模板和固定运行时绑定 | 三个应用 launchd 任务由可信执行器注册，校验运行账户、路径和标签；可信侧不加载工作树安装脚本。 |
+| 应用服务 kickstart、bootout、配置 unlink | 枚举 restart、stop、uninstall | 由登记派生标签，检查停止、注销及配置移除。未核验归属的既有资源不能自动接管。 |
+| 凭据 chown 和专属目录、日志清理 | 精确资源 ID 的属主整理及清理 | 按登记核验文件类型、属主和目录链。彻底清理受独立授权约束，保留 Gitea 仓库。 |
+| `manage.sh` GUI / system 服务管理 | 逐步切换到登记的域和固定服务操作 | 不接收任意 PID。完成后核对无 GUI 条件和运行 SHA。 |
+| `preview_execute.py` 精确候选、Cloudflare 和 Gitea | 维持原非特权接口和各自独立授权 | HostOps 不授予部署接受权或 Tunnel、DNS 权限。 |
+| 老 HostOps 服务维护、特权安装与恢复 | 保留现有系统级可信入口，独立于应用生命周期 | 首次授权、范围扩大和可信运行时升级需宿主授权。普通仓库、测试或 Web 会话无此权力。 |
+
+## 已实现的本机查询契约
+
+请求以版本 `schema=2`、`request_id`、`correlation_id`、`operation`、`app_id`、`environment`、`generation`、`resource_id`、`policy_revision` 提交。`service.status` 接受登记的 `web`、`db`、`updater`、`feedback`。ID 来源为 #513 应用登记的规范仓库名摘要；服务标签由服务端派生。拒绝多余、重复和不合类型的字段。失败返回稳定错误码。查询只返回有界状态、退出码和 PID，调用者身份由连接取得。
+
+新查询授权文件位于既有维护状态目录 `application-lifecycle.json`。没有已安装的独立可信控制器和 root 登记时不可用。应用业务清单、Web 管理员会话、仓库权限、HostOps 诊断凭据及旧维护策略均不赋予此域权限。当前代码不布设该文件，写操作和宿主可信安装仍待交付。生产控制器须使用专属账户；普通 Agent 与它共享 UID 的配置无法成立。
+
+## 实施检查点
+
+执行前核对 Gitea 最新 Preview 和共享文件在途候选。先完成阶段专项与两轮源码审查，再送精确候选。候选源码、实际部署、宿主可信安装和实机验收分别记录。Lifecycle Probe 保留用于实机测试。

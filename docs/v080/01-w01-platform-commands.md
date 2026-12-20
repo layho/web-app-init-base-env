@@ -112,16 +112,11 @@ test_platform_registry.py 失败。
 
 ## App-init Gitea installation (W09 app-init)
 
-`deploy/app-init/app_init.py` keeps two narrowly scoped elevated command
-sites because it installs root-owned launchd jobs for a new macOS application:
-
-- Interactive app-init lifecycle reads capture the command output privately and honor the caller’s timeout. Administrator authentication uses the terminal.
-- `run_sudo([...])` calls `/usr/bin/sudo -S` when `APP_INIT_SUDO_PASSWORD` is
-  supplied for non-interactive verification, and otherwise uses the normal
-  interactive `sudo` path.
-- Both forms are limited to `launchctl bootout/bootstrap` and `install` of the
-  generated app's `com.appinit.*.plist`; the app-init process never runs the
-  whole installer as root and never writes application secrets to system logs.
+The legacy app-init installer uses terminal administrator authentication for
+elevated resource operations. Read-only checks for an existing authorization
+use the fixed noninteractive sudo form. Captured output and caller timeouts
+apply to both modes. The #515 lifecycle protocol replaces these call sites as
+fixed operations become available.
 
 The public HTTPS verification path uses `/usr/bin/curl` with `--noproxy '*'`
 because newly mapped Cloudflare hostnames can fail TLS through a host proxy.

@@ -244,7 +244,7 @@ def peer_uid(connection):
     raise MaintenanceError("peer identity unavailable")
 
 
-def _bounded_launchctl_print(label, timeout=4, domain="system"):
+def _bounded_launchctl_print(label, timeout=4, domain="system", *, strict=False):
     """Fixed-argv read-only launchctl print; only fixed fields escape.
 
     Raw launchctl output can carry environment values and paths, so the
@@ -256,6 +256,10 @@ def _bounded_launchctl_print(label, timeout=4, domain="system"):
     except (OSError, subprocess.SubprocessError):
         return {"label": label, "state": "unknown"}
     stdout = result.stdout or ""
+    if strict and result.returncode and not any(
+            detail in (result.stderr or "").lower() for detail in
+            ("could not find service", "service not found", "no such process")):
+        return {"label": label, "state": "unknown"}
     pid_match = re.search(r"(?m)^\s*pid = (\d+)", stdout)
     exit_match = re.search(r"(?m)^\s*last exit code = (\d+)", stdout)
     return {"label": label, "state": "loaded" if result.returncode == 0 else "not_loaded",
@@ -505,8 +509,129 @@ def validate_request(request, peer_uid, policy, now=None):
     return action, component, fields
 
 
+# Application lifecycle has a separate, operator-provisioned authorization
+# file. The legacy maintenance policy and HTTP HostOps credentials do not grant
+# access to this protocol.
+LIFECYCLE_SCHEMA = 2
+LIFECYCLE_REGISTRY = "application-lifecycle.json"
+LIFECYCLE_ROLES = frozenset({"web", "db", "updater", "feedback"})
+LIFECYCLE_FIELDS = frozenset({
+    "schema", "request_id", "correlation_id", "operation", "app_id",
+    "environment", "generation", "resource_id", "policy_revision",
+})
+
+
+class LifecycleRequestError(ValueError):
+    """A public code that cannot include request data or filesystem details."""
+
+
+def _strict_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise LifecycleRequestError("INVALID_REQUEST")
+        result[key] = value
+    return result
+
+
+def _positive_revision(value):
+    return type(value) is int and 0 < value < 2**31
+
+
+def _validate_lifecycle_status_request(request):
+    if (type(request) is not dict or set(request) != LIFECYCLE_FIELDS
+            or type(request["schema"]) is not int or request["schema"] != LIFECYCLE_SCHEMA):
+        raise LifecycleRequestError("INVALID_REQUEST")
+    for key, pattern in (("request_id", UUID), ("correlation_id", UUID), ("app_id", SHA)):
+        if not isinstance(request[key], str) or not pattern.fullmatch(request[key]):
+            raise LifecycleRequestError("INVALID_REQUEST")
+    if (request["environment"] not in ("main", "preview")
+            or not isinstance(request["resource_id"], str) or request["resource_id"] not in LIFECYCLE_ROLES
+            or not _positive_revision(request["generation"])
+            or not _positive_revision(request["policy_revision"])):
+        raise LifecycleRequestError("INVALID_REQUEST")
+    if request["operation"] != "service.status":
+        raise LifecycleRequestError("OPERATION_UNAVAILABLE")
+
+
+def _read_lifecycle_registry(root):
+    """Open the independent root-owned authorization registry by descriptor."""
+    try:
+        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            owner = os.fstat(directory)
+            if owner.st_uid != 0 or owner.st_mode & 0o022:
+                raise LifecycleRequestError("UNAVAILABLE")
+            fd = os.open(LIFECYCLE_REGISTRY, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                        or info.st_mode & 0o077 or info.st_size > 65536):
+                    raise LifecycleRequestError("UNAVAILABLE")
+                raw = stream.read(65537)
+        finally:
+            os.close(directory)
+        if len(raw) > 65536:
+            raise LifecycleRequestError("UNAVAILABLE")
+        data = json.loads(raw, object_pairs_hook=_strict_object)
+    except (OSError, ValueError, RecursionError):
+        raise LifecycleRequestError("UNAVAILABLE") from None
+    if (type(data) is not dict or set(data) != {"revision", "controller_uid", "applications"}
+            or not _positive_revision(data["revision"]) or not _positive_revision(data["controller_uid"])
+            or type(data["applications"]) is not dict or len(data["applications"]) > 100
+            or not all(SHA.fullmatch(app_id) for app_id in data["applications"])):
+        raise LifecycleRequestError("UNAVAILABLE")
+    # launchd labels use the short app id, so separate authorization subjects
+    # cannot be registered against the same launchd namespace.
+    if len({app_id[:12] for app_id in data["applications"]}) != len(data["applications"]):
+        raise LifecycleRequestError("UNAVAILABLE")
+    return data
+
+
+def _authorized_lifecycle_label(request, peer_uid, registry):
+    if peer_uid != registry["controller_uid"]:
+        raise LifecycleRequestError("AUTH_DENIED")
+    if request["policy_revision"] != registry["revision"]:
+        raise LifecycleRequestError("POLICY_STALE")
+    app = registry["applications"].get(request["app_id"])
+    if (type(app) is not dict or set(app) != {"repository", "environments"}
+            or not isinstance(app["repository"], str) or type(app["environments"]) is not dict):
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+    repository = app["repository"]
+    if (not re.fullmatch(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*", repository)
+            or repository == "layho/web-app-init-base-env"
+            or hashlib.sha256(repository.encode("ascii")).hexdigest() != request["app_id"]):
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+    env = app["environments"].get(request["environment"])
+    if (type(env) is not dict or set(env) != {"generation", "state", "services"}
+            or env["state"] != "active" or type(env["services"]) is not list
+            or request["resource_id"] not in env["services"]):
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+    if not _positive_revision(env["generation"]) or env["generation"] != request["generation"]:
+        raise LifecycleRequestError("GENERATION_STALE")
+    label = "com.appinit." + request["app_id"][:12]
+    if request["environment"] == "preview":
+        label += ".preview"
+    return label + "." + request["resource_id"]
+
+
+def _serve_lifecycle_status(request, peer_uid, root):
+    try:
+        _validate_lifecycle_status_request(request)
+        label = _authorized_lifecycle_label(request, peer_uid, _read_lifecycle_registry(root))
+    except LifecycleRequestError as error:
+        return {"schema": LIFECYCLE_SCHEMA, "accepted": False, "code": str(error)}
+    observed = _bounded_launchctl_print(label, strict=True)
+    return {"schema": LIFECYCLE_SCHEMA, "accepted": observed["state"] != "unknown",
+            "code": "UNKNOWN_OUTCOME" if observed["state"] == "unknown" else "OK",
+            "request_id": request["request_id"], "correlation_id": request["correlation_id"],
+            "observation": observed}
+
+
 def serve_request(request, peer_uid, *, root=STATE_ROOT):
     """Validate, execute once and audit. Duplicate ids are rejected atomically."""
+    if type(request) is dict and type(request.get("schema")) is int and request["schema"] == LIFECYCLE_SCHEMA:
+        return _serve_lifecycle_status(request, peer_uid, root)
     policy = read_policy(root)
     action, component, fields = validate_request(request, peer_uid, policy)
     db = open_ledger(root)
@@ -595,10 +720,10 @@ def serve(root=STATE_ROOT, socket_path=SOCKET_PATH):
                         break
                 if total > MAX_REQUEST_BYTES:
                     raise MaintenanceError("request too large")
-                request = json.loads(b"".join(chunks).decode("utf-8"))
+                request = json.loads(b"".join(chunks).decode("utf-8"), object_pairs_hook=_strict_object)
                 uid = peer_uid(connection)
                 response = serve_request(request, uid, root=root)
-            except (MaintenanceError, ValueError, UnicodeDecodeError, OSError, sqlite3.Error) as error:
+            except (MaintenanceError, ValueError, OSError, RecursionError, sqlite3.Error) as error:
                 audit_denial(uid if uid is not None else -1, str(error), root=root)
                 response = {"accepted": False, "status": "refused", "detail": str(error)[:200]}
             try:

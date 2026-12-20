@@ -126,7 +126,6 @@
     "result = subprocess.run(command, cwd=manifest[\"root\"], check=False, timeout=60,",
     "retry = subprocess.run(register, cwd=manifest[\"root\"], check=False, timeout=30,",
     "return subprocess.check_output([*command, *args], text=True, **({\"env\": env} if env is not None else {})).strip()",
-    "return subprocess.run([\"/usr/bin/sudo\", \"-S\", \"-p\", \"\", *args],",
     "return subprocess.run([\"/usr/bin/sudo\", \"-n\", *args], text=True,",
     "return subprocess.run([\"sudo\", *args], text=True, check=False, **options)",
     "subprocess.run(",
