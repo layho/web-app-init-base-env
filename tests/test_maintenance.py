@@ -1125,3 +1125,37 @@ def test_automation_token_files_are_private_atomic_and_never_overwrite_a_symlink
         assert other.read_bytes() == b"preserve\n"
     finally:
         os.close(fd)
+
+
+def test_preapproved_successor_cannot_activate_until_the_previous_generation_is_gone(tmp_path, monkeypatch):
+    repository = "owner/sample"
+    app_id = m.hashlib.sha256(repository.encode()).hexdigest()
+    advance_id = "f" * 8 + "-ffff-ffff-ffff-" + "f" * 12
+    template = {"uid": 501, "port": 22331}
+    next_scope = {"generation": 5, "state": "active", "services": ["web"], "template": template}
+    current = {"generation": 4, "state": "active", "services": ["web"], "template": template,
+               "successors": [{"request_id": advance_id, "profile": next_scope}]}
+    registry = {"revision": 2, "controller_uid": 499, "applications": {
+        app_id: {"repository": repository, "environments": {"preview": current}},
+    }}
+    grant = {"fingerprint": "a" * 64, "repository": repository, "environment": "preview",
+             "generation": 5, "revision": 2, "expires_at": 200, "permissions": {"generation.plan": ["generation"]}}
+    assert m._validated_controller_delegations([grant], m._validate_lifecycle_registry(registry), 100) == [grant]
+    monkeypatch.setattr(m, "LIFECYCLE_LAUNCHD", tmp_path)
+    monkeypatch.setattr(m, "_read_lifecycle_registry", lambda root: json.loads(json.dumps(registry)))
+    monkeypatch.setattr(m, "_open_lifecycle_ledger", lambda root: sqlite3.connect(tmp_path / "stage.db"))
+    (tmp_path / ".lifecycle-policy.lock").touch()
+    running = True
+    monkeypatch.setattr(m, "_bounded_launchctl_print", lambda label, **_: {
+        "state": "loaded" if running and label.endswith(".db") else "not_loaded"})
+    request = {"schema": 2, "request_id": advance_id, "correlation_id": advance_id,
+               "operation": "generation.advance", "app_id": app_id, "environment": "preview",
+               "generation": 4, "resource_id": "generation", "policy_revision": 2}
+    planned = {**request, "operation": "generation.plan", "generation": 5}
+    assert m.serve_request(planned, 499, root=tmp_path)["observation"]["state"] == "planned"
+    assert m.serve_request(request, 499, root=tmp_path)["code"] == "BUSY"
+    running = False
+    assert m.serve_request(request, 499, root=tmp_path)["observation"]["generation"] == 5
+    assert m.serve_request(planned, 499, root=tmp_path)["observation"]["state"] == "active"
+    assert m.serve_request(request, 499, root=tmp_path)["code"] == "GENERATION_STALE"
+    assert current["generation"] == 4

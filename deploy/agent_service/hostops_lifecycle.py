@@ -33,7 +33,8 @@ SHA = re.compile(r"[0-9a-f]{64}\Z")
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 REQUEST_FIELDS = {"request_id", "correlation_id", "operation", "resource_id"}
 UNSCOPED_READ_OPERATIONS = {"service.status", "request.status"}
-READ_OPERATIONS = UNSCOPED_READ_OPERATIONS | {"service.plan", "service.uninstall.plan", "resource.cleanup.plan"}
+READ_OPERATIONS = UNSCOPED_READ_OPERATIONS | {
+    "service.plan", "service.uninstall.plan", "resource.cleanup.plan", "generation.plan"}
 GRANT_FIELDS = {"fingerprint", "repository", "environment", "generation", "revision",
                 "expires_at", "permissions"}
 REGISTRATION_OPERATIONS = {
@@ -42,12 +43,13 @@ REGISTRATION_OPERATIONS = {
     "agent.drain": "drain_id", "agent.unregister": "unregister_id", "agent.restore": "restore_id",
 }
 OPERATIONS = {"service.status", "service.start", "service.stop", "service.restart",
-              "service.install", "service.uninstall", "resource.cleanup", "automation.prepare"
+              "service.install", "service.uninstall", "resource.cleanup", "automation.prepare", "generation.advance"
               } | READ_OPERATIONS | REGISTRATION_OPERATIONS.keys()
 RESOURCE_IDS = {"web", "db", "updater", "feedback", "agent-poll", "agent-project",
                 "agent-coordinator", "coordinator-runtime", "registration",
                 "agent-app-token", "agent-forge-token", "agent-git-helper", "agent-workspace", "coordinator-data",
-                "agent-poll-out", "agent-poll-err", "agent-project-out", "agent-project-err", "automation-inventory"}
+                "agent-poll-out", "agent-poll-err", "agent-project-out", "agent-project-err", "automation-inventory",
+                "generation"}
 
 
 def _strict_object(fields):
@@ -243,8 +245,10 @@ def match_registered_application(db, repository, request):
     ).fetchone()
     preparing = request["operation"] in {
         "service.plan", "service.install", "service.uninstall.plan", "service.uninstall", "request.status",
-        "resource.cleanup", "resource.cleanup.plan"}
+        "resource.cleanup", "resource.cleanup.plan", "generation.advance", "generation.plan"}
     if latest is None:
+        if request["environment"] == "main" and request["operation"] in {"generation.advance", "generation.plan"}:
+            return True
         # Main's automation registration belongs to the scheduler. app-init
         # checks that lifecycle before uninstall; this bridge can only send
         # fixed job operations that the independent host registry authorizes.
@@ -252,10 +256,12 @@ def match_registered_application(db, repository, request):
             return request["operation"] in OPERATIONS - REGISTRATION_OPERATIONS.keys() - {
                 "resource.cleanup", "resource.cleanup.plan"}
         return preparing and request["generation"] == 1
-    if preparing and latest["state"] == "removed" and latest["registration_generation"] + 1 == request["generation"]:
+    if (preparing and request["operation"] != "generation.advance" and latest["state"] == "removed"
+            and latest["registration_generation"] + 1 == request["generation"]):
         return True
     conditions = {
         "resource.cleanup": {"removed"}, "resource.cleanup.plan": {"removed"},
+        "generation.advance": {"removed"}, "generation.plan": {"active", "removed"},
         "service.uninstall": {"drained", "removed"},
         "service.uninstall.plan": {"active", "quiescing", "draining", "drained",
                                    "unregistering", "unregister_failed", "removed"},

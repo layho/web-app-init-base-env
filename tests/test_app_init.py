@@ -2651,3 +2651,41 @@ def test_hostops_purge_stops_before_mutation_until_ordinary_uninstall_is_complet
     assert {role for op, role in calls if op == "resource.cleanup"} == LIFECYCLE_AGENT_PURGE_ROLES
     first_write = next(i for i, (op, _) in enumerate(calls) if op == "resource.cleanup")
     assert all(op == "resource.cleanup.plan" for op, _ in calls[:first_write])
+
+
+def test_reinstall_resumes_the_preapproved_successor_without_repeating_an_advance(tmp_path, monkeypatch):
+    import application_resources
+
+    repository = "owner/successor-fixture"
+    root = tmp_path / "owner--successor-fixture"
+    root.mkdir()
+    label = "com.appinit." + hashlib.sha256(repository.encode()).hexdigest()[:12]
+    meta = {"repository": repository, "label": label, "port": 18321, "domain": "sample.example.test"}
+    pre = {**meta, "label": label + ".preview", "domain": "pre-sample.example.test", "port": 19321,
+           "environment": "preview"}
+    manifest = application_resources.create_manifest(root, meta, provider="gitea", preview_meta=pre)
+    for row in manifest["resources"]:
+        if row["kind"] not in {"path", "credential"} and row["disposition"] == "remove":
+            application_resources.record(root, resource=row["identity"], kind=row["kind"], resource_state="removed")
+    application_resources.record(root, state="uninstalled")
+    previous = {env: {"generation": 2, "delegation_file": tmp_path / (env + "-old"),
+                      "advance_id": str(app_init.uuid.uuid4())} for env in ("main", "preview")}
+    next_scope = {env: {"generation": 3, "delegation_file": tmp_path / (env + "-new")} for env in previous}
+    active = {"main"}
+    updates = []
+    def request(operation, resource, delegation, request_id, correlation_id, *, target):
+        env = target["environment"]
+        assert resource == "generation"
+        if operation == "generation.plan":
+            assert delegation == next_scope[env]["delegation_file"]
+            return {"accepted": True, "observation": {"resource": resource, "generation": 3,
+                    "state": "active" if env in active else "planned"}}
+        assert delegation == previous[env]["delegation_file"]
+        assert request_id == previous[env]["advance_id"]
+        updates.append(env)
+        active.add(env)
+        return {"accepted": False, "code": "HOSTOPS_UNKNOWN_OUTCOME"}
+    monkeypatch.setattr(app_init, "hostops_application_request", request)
+    app_init._activate_hostops_successor(root, repository, previous, next_scope)
+    app_init._activate_hostops_successor(root, repository, previous, next_scope)
+    assert updates == ["preview"]

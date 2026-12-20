@@ -565,6 +565,7 @@ LIFECYCLE_AGENT_LOGS = Path("/Users/_basepreview/.local/share/base-agent")
 LIFECYCLE_AGENT_FILES = Path("/Users/_basepreview/.config/basepreview/apps")
 LIFECYCLE_AUTOMATION_FILES = {"app_coordinator.py", "delivery_lane.py", "merge_refresh.py"}
 LIFECYCLE_AUTOMATION_INVENTORY = "automation-inventory"
+LIFECYCLE_GENERATION_ROLE = "generation"
 LIFECYCLE_FIELDS = frozenset({
     "schema", "request_id", "correlation_id", "operation", "app_id",
     "environment", "generation", "resource_id", "policy_revision",
@@ -618,14 +619,14 @@ def _validate_lifecycle_status_request(request):
     if (request["environment"] not in ("main", "preview")
             or not isinstance(request["resource_id"], str)
             or request["resource_id"] not in LIFECYCLE_ROLES | LIFECYCLE_AUTOMATION.keys()
-            | LIFECYCLE_CLEANUP_ROLES | {"registration", LIFECYCLE_AUTOMATION_INVENTORY}
+            | LIFECYCLE_CLEANUP_ROLES | {"registration", LIFECYCLE_AUTOMATION_INVENTORY, LIFECYCLE_GENERATION_ROLE}
             or not _positive_revision(request["generation"])
             or not _positive_revision(request["policy_revision"])):
         raise LifecycleRequestError("INVALID_REQUEST")
     if (not isinstance(request["operation"], str)
             or request["operation"] not in LIFECYCLE_CONTROLS | LIFECYCLE_REGISTRATION_OPERATIONS.keys()
             | {"service.status", "service.plan", "service.uninstall.plan", "request.status",
-               "resource.cleanup", "resource.cleanup.plan", "automation.prepare"}):
+               "resource.cleanup", "resource.cleanup.plan", "automation.prepare", "generation.advance", "generation.plan"}):
         raise LifecycleRequestError("OPERATION_UNAVAILABLE")
     if (request["resource_id"] == "registration") != (request["operation"] in LIFECYCLE_REGISTRATION_OPERATIONS):
         raise LifecycleRequestError("INVALID_REQUEST")
@@ -645,6 +646,8 @@ def _validate_lifecycle_status_request(request):
     if (preparing and request["resource_id"] != LIFECYCLE_AUTOMATION_INVENTORY
             or request["resource_id"] == LIFECYCLE_AUTOMATION_INVENTORY
             and request["operation"] not in {"automation.prepare", "request.status"}):
+        raise LifecycleRequestError("INVALID_REQUEST")
+    if (request["resource_id"] == LIFECYCLE_GENERATION_ROLE) != (request["operation"] in {"generation.advance", "generation.plan"}):
         raise LifecycleRequestError("INVALID_REQUEST")
     cleanup_operations = {"resource.cleanup", "resource.cleanup.plan"}
     if (request["resource_id"] in LIFECYCLE_CLEANUP_ROLES and request["operation"] not in cleanup_operations | {"request.status"}
@@ -710,7 +713,7 @@ def _validate_lifecycle_registry(data):
             if (type(env) is not dict or not {"generation", "state", "services"} <= set(env)
                     or not set(env) <= {"generation", "state", "services", "start", "stop",
                                         "restart", "install", "uninstall", "template", "automation",
-                                        "cleanup", "purge_resources", "registration"}
+                                        "cleanup", "purge_resources", "registration", "successors"}
                     or not _positive_revision(env["generation"])
                     or env["state"] not in ("active", "revoked") or type(env["services"]) is not list
                     or any(not isinstance(role, str) or role not in LIFECYCLE_ROLES | LIFECYCLE_AUTOMATION.keys()
@@ -721,6 +724,26 @@ def _validate_lifecycle_registry(data):
                 if name != "preview" or project in {"app", "base", "panel"}:
                     raise LifecycleRequestError("UNAVAILABLE")
                 automation_owners.add(project)
+            if "successors" in env:
+                successors = env["successors"]
+                if type(successors) is not list or not 1 <= len(successors) <= 8:
+                    raise LifecycleRequestError("UNAVAILABLE")
+                successor_ids = set()
+                for offset, successor in enumerate(successors, 1):
+                    if (type(successor) is not dict or set(successor) != {"request_id", "profile"}
+                            or not isinstance(successor["request_id"], str) or not UUID.fullmatch(successor["request_id"])
+                            or successor["request_id"] in successor_ids or type(successor["profile"]) is not dict):
+                        raise LifecycleRequestError("UNAVAILABLE")
+                    successor_ids.add(successor["request_id"])
+                    profile = successor["profile"]
+                    if ("successors" in profile or profile.get("generation") != env["generation"] + offset
+                            or profile.get("state") != "active" or profile.get("template") != env.get("template")):
+                        raise LifecycleRequestError("UNAVAILABLE")
+                    _validate_lifecycle_registry({"revision": data["revision"], "controller_uid": data["controller_uid"],
+                                                 "applications": {app_id: {"repository": item["repository"],
+                                                                          "environments": {name: profile}}}})
+                    if not set(profile["services"]) <= set(env["services"]):
+                        raise LifecycleRequestError("UNAVAILABLE")
             if "automation" in env:
                 automation = env["automation"]
                 if (name != "preview" or type(automation) is not dict
@@ -824,6 +847,12 @@ def _authorized_lifecycle_label(request, peer_uid, registry):
     env = app["environments"].get(request["environment"])
     if type(env) is not dict:
         raise LifecycleRequestError("RESOURCE_MISMATCH")
+    if request["operation"] == "generation.plan":
+        successor = _approved_successor(env)
+        if (request["generation"] != env["generation"]
+                and (successor is None or request["generation"] != successor["profile"]["generation"])):
+            raise LifecycleRequestError("GENERATION_STALE")
+        return LIFECYCLE_GENERATION_ROLE
     if not _positive_revision(env.get("generation")) or env["generation"] != request["generation"]:
         raise LifecycleRequestError("GENERATION_STALE")
     if request["resource_id"] == "registration":
@@ -842,14 +871,97 @@ def _authorized_lifecycle_label(request, peer_uid, registry):
                 or env.get("automation", {}).get("prepare_id") != request["request_id"]):
             raise LifecycleRequestError("AUTH_DENIED")
         return LIFECYCLE_AUTOMATION_INVENTORY
+    if request["resource_id"] == LIFECYCLE_GENERATION_ROLE:
+        if env["state"] not in {"active", "revoked"} or _approved_successor(env, request["request_id"]) is None:
+            raise LifecycleRequestError("AUTH_DENIED")
+        return LIFECYCLE_GENERATION_ROLE
     if env["state"] != "active" or request["resource_id"] not in env["services"]:
         raise LifecycleRequestError("RESOURCE_MISMATCH")
-    if request["resource_id"] in LIFECYCLE_AUTOMATION:
-        return LIFECYCLE_AUTOMATION[request["resource_id"]] + _coordinator_project(repository)
-    label = "com.appinit." + request["app_id"][:12]
-    if request["environment"] == "preview":
+    return _lifecycle_job_label(request["app_id"], repository, request["environment"], request["resource_id"])
+
+
+def _lifecycle_job_label(app_id, repository, environment, resource):
+    if resource in LIFECYCLE_AUTOMATION:
+        return LIFECYCLE_AUTOMATION[resource] + _coordinator_project(repository)
+    label = "com.appinit." + app_id[:12]
+    if environment == "preview":
         label += ".preview"
-    return label + "." + request["resource_id"]
+    return label + "." + resource
+
+
+def _approved_successor(env, request_id=None):
+    return next((item for item in env.get("successors", [])
+                 if item["profile"]["generation"] == env["generation"] + 1
+                 and (request_id is None or item["request_id"] == request_id)), None)
+
+
+def _effective_lifecycle_registry(root):
+    registry = _read_lifecycle_registry(root)
+    if not any(env.get("successors") for app in registry["applications"].values()
+               for env in app["environments"].values()):
+        return registry
+    db = _open_lifecycle_ledger(root)
+    try:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lifecycle_generation_cursor'").fetchone():
+            return registry
+        rows = db.execute("SELECT app, environment, generation FROM lifecycle_generation_cursor WHERE revision=?",
+                          (registry["revision"],)).fetchall()
+    finally:
+        db.close()
+    for app_id, environment, generation in rows:
+        envs = registry["applications"].get(app_id, {}).get("environments", {})
+        initial = envs.get(environment, {})
+        successors = initial.get("successors", [])
+        active = next((item["profile"] for item in successors if item["profile"]["generation"] == generation), None)
+        if active is None:
+            raise LifecycleRequestError("UNAVAILABLE")
+        envs[environment] = {**active, "successors": successors}
+    return registry
+
+
+def _advance_lifecycle_generation(request, peer_uid, root, connection=None):
+    import fcntl
+
+    fd = os.open(_lifecycle_policy_lock(root), os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise LifecycleRequestError("BUSY") from None
+        _require_lifecycle_connection(connection)
+        registry = _effective_lifecycle_registry(root)
+        _authorized_lifecycle_label(request, peer_uid, registry)
+        app = registry["applications"][request["app_id"]]
+        env = app["environments"][request["environment"]]
+        approved = _approved_successor(env, request["request_id"])
+        roles = LIFECYCLE_ROLES | LIFECYCLE_AUTOMATION.keys() if request["environment"] == "preview" else LIFECYCLE_ROLES
+        for role in roles:
+            label = _lifecycle_job_label(request["app_id"], app["repository"], request["environment"], role)
+            if (_bounded_launchctl_print(label, strict=True)["state"] != "not_loaded"
+                    or os.path.lexists(LIFECYCLE_LAUNCHD / (label + ".plist"))):
+                raise LifecycleRequestError("BUSY")
+        generation = approved["profile"]["generation"]
+        db = _open_lifecycle_ledger(root)
+        try:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lifecycle_service_bindings'").fetchone()
+                if table and db.execute("SELECT 1 FROM lifecycle_service_bindings WHERE app=? AND environment=?",
+                                        (request["app_id"], request["environment"])).fetchone():
+                    raise LifecycleRequestError("BUSY")
+                db.execute("""CREATE TABLE IF NOT EXISTS lifecycle_generation_cursor (
+                    revision INTEGER NOT NULL, app TEXT NOT NULL, environment TEXT NOT NULL, generation INTEGER NOT NULL,
+                    PRIMARY KEY(revision, app, environment))""")
+                key = (registry["revision"], request["app_id"], request["environment"])
+                current = db.execute("SELECT generation FROM lifecycle_generation_cursor WHERE revision=? AND app=? AND environment=?",
+                                     key).fetchone()
+                if current is not None and current[0] != request["generation"]:
+                    raise LifecycleRequestError("GENERATION_STALE")
+                db.execute("""INSERT INTO lifecycle_generation_cursor VALUES (?, ?, ?, ?)
+                    ON CONFLICT(revision, app, environment) DO UPDATE SET generation=excluded.generation""", (*key, generation))
+        finally:
+            db.close()
+    return {"resource": LIFECYCLE_GENERATION_ROLE, "state": "advanced", "generation": generation}
 
 
 LIFECYCLE_RECEIPT_LIMIT = 10_000
@@ -930,7 +1042,7 @@ def _record_lifecycle_observation(db, request, peer, observer):
     envelope = {"schema": LIFECYCLE_SCHEMA, **audit_metadata}
     digest = hashlib.sha256(json.dumps(
         request, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
-    resumable = (request["operation"] == "automation.prepare" or request["operation"] == "resource.cleanup"
+    resumable = (request["operation"] in {"automation.prepare", "generation.advance"} or request["operation"] == "resource.cleanup"
                  and request["resource_id"] in LIFECYCLE_AGENT_PURGE_ROLES)
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -1279,7 +1391,7 @@ def _prepare_automation_inventory(request, peer_uid, root, connection=None):
         except BlockingIOError:
             raise LifecycleRequestError("BUSY") from None
         _require_lifecycle_connection(connection)
-        registry = _read_lifecycle_registry(root)
+        registry = _effective_lifecycle_registry(root)
         _authorized_lifecycle_label(request, peer_uid, registry)
         app = registry["applications"][request["app_id"]]
         project = _coordinator_project(app["repository"])
@@ -1470,7 +1582,7 @@ def _execute_registered_control(request, peer_uid, root, connection=None):
         except BlockingIOError:
             raise LifecycleRequestError("BUSY") from None
         _require_lifecycle_connection(connection)
-        registry = _read_lifecycle_registry(root)
+        registry = _effective_lifecycle_registry(root)
         label = _authorized_lifecycle_label(request, peer_uid, registry)
         scope = registry["applications"][request["app_id"]]["environments"][request["environment"]]
         action = request["operation"].split(".", 1)[1]
@@ -1534,7 +1646,7 @@ def _cleanup_coordinator(request, peer_uid, root, connection=None):
         except BlockingIOError:
             raise LifecycleRequestError("BUSY") from None
         _require_lifecycle_connection(connection)
-        registry = _read_lifecycle_registry(root)
+        registry = _effective_lifecycle_registry(root)
         _authorized_lifecycle_label(request, peer_uid, registry)
         app = registry["applications"][request["app_id"]]
         permit = app["environments"]["preview"]["cleanup"]
@@ -1648,7 +1760,7 @@ def _purge_agent_resource(request, peer_uid, root, connection=None, *, apply=Tru
         except BlockingIOError:
             raise LifecycleRequestError("BUSY") from None
         _require_lifecycle_connection(connection)
-        registry = _read_lifecycle_registry(root)
+        registry = _effective_lifecycle_registry(root)
         role = _authorized_lifecycle_label(request, peer_uid, registry)
         app = registry["applications"][request["app_id"]]
         permit = app["environments"]["preview"]["purge_resources"][role]
@@ -1761,7 +1873,7 @@ def _purge_agent_resource(request, peer_uid, root, connection=None, *, apply=Tru
 def _serve_lifecycle_status(request, peer_uid, root, connection=None):
     try:
         _validate_lifecycle_status_request(request)
-        registry = _read_lifecycle_registry(root)
+        registry = _effective_lifecycle_registry(root)
         label = _authorized_lifecycle_label(request, peer_uid, registry)
         if label == "registration":
             return {"schema": LIFECYCLE_SCHEMA, "accepted": True, "code": "OK",
@@ -1776,6 +1888,12 @@ def _serve_lifecycle_status(request, peer_uid, root, connection=None):
             return {"schema": LIFECYCLE_SCHEMA, "accepted": True, "code": "OK",
                     "request_id": request["request_id"], "correlation_id": request["correlation_id"],
                     "observation": observation}
+        if request["operation"] == "generation.plan":
+            env = registry["applications"][request["app_id"]]["environments"][request["environment"]]
+            return {"schema": LIFECYCLE_SCHEMA, "accepted": True, "code": "OK",
+                    "request_id": request["request_id"], "correlation_id": request["correlation_id"],
+                    "observation": {"resource": LIFECYCLE_GENERATION_ROLE, "generation": request["generation"],
+                                    "state": "active" if env["generation"] == request["generation"] else "planned"}}
         observer = lambda: _bounded_launchctl_print(label, strict=True)
         if request["operation"] in LIFECYCLE_CONTROLS:
             env = registry["applications"][request["app_id"]]["environments"][request["environment"]]
@@ -1785,6 +1903,8 @@ def _serve_lifecycle_status(request, peer_uid, root, connection=None):
             observer = lambda: _execute_registered_control(request, peer_uid, root, connection)
         if request["operation"] == "automation.prepare":
             observer = lambda: _prepare_automation_inventory(request, peer_uid, root, connection)
+        if request["operation"] == "generation.advance":
+            observer = lambda: _advance_lifecycle_generation(request, peer_uid, root, connection)
         if request["operation"] == "resource.cleanup":
             if request["resource_id"] == LIFECYCLE_CLEANUP_ROLE:
                 observer = lambda: _cleanup_coordinator(request, peer_uid, root, connection)
@@ -2011,7 +2131,7 @@ def replace_lifecycle_registry(source, *, root=STATE_ROOT):
                 return proposed["revision"]
             if proposed["revision"] <= previous["revision"]:
                 raise LifecycleRequestError("POLICY_STALE")
-            _check_lifecycle_registry_transition(previous, proposed)
+            _check_lifecycle_registry_transition(_effective_lifecycle_registry(root), proposed)
         with tempfile.NamedTemporaryFile(mode="wb", dir=root, prefix=".lifecycle.", delete=False) as out:
             staged = Path(out.name)
             try:
@@ -2049,7 +2169,11 @@ def _validated_controller_delegations(data, registry, now):
         app_id = hashlib.sha256(entry["repository"].encode("utf-8")).hexdigest()
         app = registry["applications"].get(app_id, {})
         env = app.get("environments", {}).get(entry["environment"])
-        if not env or env["generation"] != entry["generation"]:
+        if env and env["generation"] != entry["generation"]:
+            successors = env.get("successors", [])
+            profile = next((item["profile"] for item in successors if item["profile"]["generation"] == entry["generation"]), None)
+            env = {**profile, "successors": successors} if profile is not None else None
+        if not env:
             raise LifecycleRequestError("GENERATION_STALE")
         if "registration" in entry and (env["state"] != "active"
                 or not env.get("registration") or entry["registration"] != env["registration"]):
@@ -2061,6 +2185,10 @@ def _validated_controller_delegations(data, registry, now):
             elif operation == "automation.prepare":
                 eligible = {LIFECYCLE_AUTOMATION_INVENTORY} if env["state"] == "active" and env.get(
                     "automation", {}).get("prepare_id") else set()
+            elif operation == "generation.advance":
+                eligible = {LIFECYCLE_GENERATION_ROLE} if _approved_successor(env) is not None else set()
+            elif operation == "generation.plan":
+                eligible = {LIFECYCLE_GENERATION_ROLE}
             elif operation in {"resource.cleanup", "resource.cleanup.plan"}:
                 eligible = set(env.get("purge_resources", {})) if env["state"] == "revoked" else set()
                 if operation == "resource.cleanup" and env["state"] == "revoked" and env.get("cleanup"):

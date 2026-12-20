@@ -2309,7 +2309,7 @@ def uninstall_application(repo, *, apply=False, purge_data=False, confirmation=N
             plan["privileged_transport"] = "hostops"
             plan["hostops_generations"] = {environment: scope["generation"] for environment, scope in scopes.items()}
             if purge_data:
-                _require_hostops_purge_ready(manifest)
+                _require_hostops_retired_app(manifest)
         plan["resources"] = manifest["resources"]
         _decorate_uninstall_plan(plan)
     finally:
@@ -2358,7 +2358,7 @@ def uninstall_application(repo, *, apply=False, purge_data=False, confirmation=N
                 current_plan["privileged_transport"] = "hostops"
                 current_plan["hostops_generations"] = plan["hostops_generations"]
                 if purge_data:
-                    _require_hostops_purge_ready(current)
+                    _require_hostops_retired_app(current)
             current_plan["resources"] = current["resources"]
             _decorate_uninstall_plan(current_plan)
             current_digest = hashlib.sha256(json.dumps(
@@ -3064,13 +3064,13 @@ def _remove_app_credential(resource, root, purge_data, *, apply=True, allow_sudo
     return "removed"
 
 
-def _require_hostops_purge_ready(manifest):
+def _require_hostops_retired_app(manifest):
     pending = [row["kind"] for row in manifest["resources"] if row["kind"] not in {"path", "credential"}
                and row["disposition"] == "remove" and row["state"] != "removed"]
     counts = manifest.get("lifecycle", {})
     active = any(row["state"] not in {"removed", "planned"} for row in counts.values())
     need(manifest["state"] in {"uninstalled", "uninstall_failed"} and not pending and not active,
-         "HostOps 彻底卸载前需完成普通卸载并确认公共调度和 Agent 已注销")
+         "HostOps 需完成普通卸载并确认公共调度和 Agent 已注销")
 
 
 def _purge_hostops_item(resource, manifest, scope, *, apply=True):
@@ -3328,11 +3328,16 @@ def _read_hostops_deployment_profile(path, repository):
     scopes = {}
     for environment, scope in data["environments"].items():
         required = {"generation", "delegation_file"}
-        allowed = required | {"registration_ids", "removal_ids", "purge_ids"} if environment == "preview" else required
+        allowed = required | {"advance_id"}
+        if environment == "preview":
+            allowed |= {"registration_ids", "removal_ids", "purge_ids"}
         need(type(scope) is dict and required <= set(scope) <= allowed
              and type(scope["delegation_file"]) is str and Path(scope["delegation_file"]).is_absolute(),
              f"HostOps {environment} 委托配置无效")
         _hostops_service_target(repository, environment, scope["generation"])
+        if "advance_id" in scope:
+            value = scope["advance_id"]
+            need(isinstance(value, str) and str(uuid.UUID(value)) == value, "HostOps 代次推进操作标识无效")
         if "registration_ids" in scope:
             ids = scope["registration_ids"]
             expected = {"register", "credential", "source"}
@@ -3353,6 +3358,44 @@ def _read_hostops_deployment_profile(path, repository):
     need(scopes["main"]["delegation_file"] != scopes["preview"]["delegation_file"],
          "HostOps Main 和 Preview 必须使用独立委托")
     return scopes
+
+
+def _activate_hostops_successor(root, repository, previous, successor):
+    import application_resources
+
+    def inspect(environment, scope):
+        target = _hostops_service_target(repository, environment, scope["generation"])
+        request_id = str(uuid.uuid4())
+        response = hostops_application_request("generation.plan", "generation", scope["delegation_file"],
+                                              request_id, request_id, target=target)
+        observation = response.get("observation")
+        need(response.get("accepted") is True and isinstance(observation, dict)
+             and observation.get("resource") == "generation" and observation.get("generation") == scope["generation"]
+             and observation.get("state") in {"active", "planned"},
+             f"HostOps {environment} 后继代次未获得预授权（{_hostops_receipt_code(response)}）")
+        return observation["state"]
+
+    with initialization_lock(application_lock_path(root.parent, repository)):
+        manifest = application_resources.load_manifest(root, expected_repository=repository)
+        states = {}
+        for environment, scope in successor.items():
+            need(scope["generation"] == previous[environment]["generation"] + 1,
+                 "HostOps 重装仅能激活已批准的下一代注册")
+            states[environment] = inspect(environment, scope)
+        if all(state == "active" for state in states.values()):
+            return
+        _require_hostops_retired_app(manifest)
+        for environment, state in states.items():
+            if state == "active":
+                continue
+            scope = previous[environment]
+            operation_id = scope.get("advance_id")
+            need(operation_id is not None, "缺少宿主已批准的代次推进标识")
+            target = _hostops_service_target(repository, environment, scope["generation"])
+            response = hostops_application_request("generation.advance", "generation", scope["delegation_file"],
+                                                  operation_id, operation_id, target=target)
+            need(inspect(environment, successor[environment]) == "active",
+                 f"HostOps {environment} 后继代次未激活（{_hostops_receipt_code(response)}）")
 
 
 def hostops_deploy_prepared(repository, profile):
@@ -3439,7 +3482,7 @@ def hostops_application_request(operation, resource, delegation_file, request_id
 
     read_only = plan or operation in {
         "service.status", "service.plan", "service.uninstall.plan", "request.status", "agent.status",
-        "resource.cleanup.plan"}
+        "resource.cleanup.plan", "generation.plan"}
     if operation not in {"service.status", "request.status"} and target is None:
         return {"accepted": False, "code": "HOSTOPS_TARGET_REQUIRED"}
     try:
@@ -3519,6 +3562,7 @@ def main():
     parser.add_argument("--uninstall", action="store_true", help="基于应用资源登记生成卸载计划；默认只读")
     parser.add_argument("--hostops-profile", type=Path, help="普通卸载的已批准 HostOps 配置")
     parser.add_argument("--hostops-init-profile", type=Path, help="使用独立 HostOps 授权完成正常应用初始化")
+    parser.add_argument("--hostops-previous-profile", type=Path, help="重装前使用已批准的旧代次配置激活后继代次")
     parser.add_argument("--restore-lifecycle", action="store_true",
                         help="恢复失败/中断卸载时已隔离的公共自动化；需要精确确认仓库")
     parser.add_argument("--apply-uninstall", action="store_true", help="执行已确认的应用卸载")
@@ -3600,6 +3644,8 @@ def main():
     if args.hostops_init_profile and (args.seed_only or args.uninstall or args.restore_lifecycle or args.plan
                                      or args.host_preflight or args.control_adapter or args.install_deps):
         parser.error("--hostops-init-profile requires the normal initialization path")
+    if args.hostops_previous_profile and not args.hostops_init_profile:
+        parser.error("--hostops-previous-profile requires --hostops-init-profile")
     if args.hostops_deploy_prepared:
         allowed = {"hostops_deploy_prepared", "repo", "confirm_repository", "gitea"}
         if any(value for key, value in vars(args).items() if key not in allowed):
@@ -3729,6 +3775,9 @@ def main():
         label = "com.appinit." + hashlib.sha256(repo_name.lower().encode()).hexdigest()[:12]
         approved_ports = None
         if scopes is not None:
+            if args.hostops_previous_profile:
+                previous = _read_hostops_deployment_profile(args.hostops_previous_profile, repo_name)
+                _activate_hostops_successor(root, repo_name, previous, scopes)
             approved_ports = (
                 _approved_hostops_port(repo_name, label, "main", scopes["main"]),
                 _approved_hostops_port(repo_name, label + ".preview", "preview", scopes["preview"]),

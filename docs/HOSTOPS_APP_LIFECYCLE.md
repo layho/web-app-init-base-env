@@ -57,6 +57,8 @@ Agent 注册响应中断时，`--hostops-agent-status --repo OWNER/REPO --hostop
 
 普通初始化使用 `app-init --gitea --hostops-init-profile PROFILE`，沿用现有仓库、域名和应用管理员凭据输入。Preview 的 `registration_ids` 还需包含宿主预先批准的 `prepare` UUID。端口只能取 HostOps 批准的 Main/Preview 端口对。初始化部署、Agent 登记及自动化配置继续使用原资源清单，固定准备操作拒绝认领没有账本归属的既有自动化目录或凭据。控制器核对应用专属 Agent 凭据，拒绝把公共 Agent 控制凭据写作应用 Forge 凭据。准备操作只写固定系统目录中的应用专属资源，启动任务继续核对受信制品。
 
+普通卸载后的重装可在首次宿主授权时登记后继代次。各环境的 `successors` 是按代次排列的已批准 scope 与提前生成的推进 UUID，后继沿用原端口、服务账户和应用范围。重装使用新配置并追加 `--hostops-previous-profile OLD_PROFILE`。旧配置的各环境通过 `advance_id` 指定已批准的操作。应用先验证业务卸载状态和后继委托。HostOps 验证旧任务已经注销及旧定义已经移除，再在现有账本原子推进。中断恢复按环境查询，已经推进的环境直接复用。彻底清理仍要求独立的数据删除授权。
+
 ## 可信维护入口的升级与回滚
 
 `deploy/hostops/install_maintenance_entry.py` 只替换既有维护服务入口。核对当前 root 保护文件与旧策略的入口摘要，验证宿主所有者从独立可信发布渠道核准的新摘要及递增发布代次，在重启既有维护服务前持久保存旧入口和旧策略。通过进程启动时取得的入口摘要验证新进程。失败时恢复旧入口和旧策略。进程中断后的 `rollback` 使用 root 保护的日志，遇到其他管理员变更则拒绝覆盖。应用服务不在该升级的启动范围内。
