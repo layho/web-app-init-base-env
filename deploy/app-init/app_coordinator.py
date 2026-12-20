@@ -84,6 +84,10 @@ def _install():
 
 _install()
 """
+# The interpreter's own sitecustomize is found first, so a site-packages
+# file of that name never runs. site.py executes this import while adding
+# the virtualenv.
+_PTH = "# foundation-page-overlay\nimport foundation_page_overlay\n"
 
 
 def load_page_sources(show):
@@ -148,10 +152,12 @@ def write_page_overlay(checkout, sources, *, overlay_dir, sitecustomize):
         raise ValueError("page overlay")
     overlay_dir = _inside(overlay_dir, venv)
     sitecustomize = _inside(sitecustomize, venv)
-    if sitecustomize.is_file():
-        current = sitecustomize.read_text(encoding="utf-8", errors="replace")
-        if _OVERLAY_MARKER not in current:
-            return "foreign"
+    hook = _inside(sitecustomize.with_name("foundation_page_overlay.py"), venv)
+    pth = _inside(sitecustomize.with_name("foundation-page-overlay.pth"), venv)
+    if hook.is_file() and _OVERLAY_MARKER not in hook.read_text(encoding="utf-8", errors="replace"):
+        return "foreign"
+    if pth.is_file() and _OVERLAY_MARKER not in pth.read_text(encoding="utf-8", errors="replace"):
+        return "foreign"
     changed = False
     overlay_dir.mkdir(parents=True, exist_ok=True)
     for rel, raw in sources.items():
@@ -161,8 +167,16 @@ def write_page_overlay(checkout, sources, *, overlay_dir, sitecustomize):
         _write_bytes(dest, bytes(raw))
         changed = True
     text = _SITECUSTOMIZE.encode("utf-8")
-    if not sitecustomize.is_file() or sitecustomize.read_bytes() != text:
-        _write_bytes(sitecustomize, text)
+    if not hook.is_file() or hook.read_bytes() != text:
+        _write_bytes(hook, text)
+        changed = True
+    pth_text = _PTH.encode("utf-8")
+    if not pth.is_file() or pth.read_bytes() != pth_text:
+        _write_bytes(pth, pth_text)
+        changed = True
+    if (sitecustomize.is_file() and not sitecustomize.is_symlink()
+            and _OVERLAY_MARKER in sitecustomize.read_text(encoding="utf-8", errors="replace")):
+        sitecustomize.unlink()
         changed = True
     return "updated" if changed else "unchanged"
 

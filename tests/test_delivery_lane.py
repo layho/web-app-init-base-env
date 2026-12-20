@@ -801,6 +801,7 @@ def test_page_overlay_accepts_an_in_checkout_venv_symlink(tmp_path):
     site = target / "lib" / "python3.14" / "site-packages"
     site.mkdir(parents=True)
     os.symlink(".venvs/py", checkout / ".venv")
+    (site / "sitecustomize.py").write_text(app_coordinator._SITECUSTOMIZE, encoding="utf-8")
     sources = {rel: (b"# " + rel.encode() + b"\n") for rel in app_coordinator.PAGE_MODULES}
     status = app_coordinator.write_page_overlay(
         checkout, sources,
@@ -808,7 +809,9 @@ def test_page_overlay_accepts_an_in_checkout_venv_symlink(tmp_path):
         sitecustomize=checkout / ".venv" / "lib" / "python3.14" / "site-packages" / "sitecustomize.py")
     assert status == "updated"
     assert (target / "foundation-page-overlay" / "app" / "pr_tracking.py").read_bytes() == sources["app/pr_tracking.py"]
-    assert "# foundation-page-overlay" in (site / "sitecustomize.py").read_text(encoding="utf-8")
+    assert (site / "foundation-page-overlay.pth").read_text(encoding="utf-8") == app_coordinator._PTH
+    assert "# foundation-page-overlay" in (site / "foundation_page_overlay.py").read_text(encoding="utf-8")
+    assert not (site / "sitecustomize.py").exists()
     assert not (checkout / "app").exists()
 
 
@@ -827,6 +830,8 @@ def test_page_overlay_rejects_a_venv_outside_the_checkout(tmp_path):
             sitecustomize=site / "sitecustomize.py")
     assert not (outside / "foundation-page-overlay").exists()
     assert not (site / "sitecustomize.py").exists()
+    assert not (site / "foundation_page_overlay.py").exists()
+    assert not (site / "foundation-page-overlay.pth").exists()
 
 
 def test_page_overlay_leaves_a_foreign_sitecustomize(tmp_path):
@@ -837,10 +842,24 @@ def test_page_overlay_leaves_a_foreign_sitecustomize(tmp_path):
         checkout, sources,
         overlay_dir=checkout / ".venv" / "foundation-page-overlay",
         sitecustomize=foreign)
-    assert status == "foreign"
+    assert status == "updated"
     assert foreign.read_text(encoding="utf-8") == "print('kept')\n"
+    assert (site / "foundation-page-overlay.pth").read_text(encoding="utf-8") == app_coordinator._PTH
     assert "app.main" not in app_coordinator.PAGE_MODULES
     assert "app/operations.py" not in app_coordinator.PAGE_MODULES
+
+
+def test_page_overlay_leaves_a_foreign_import_hook(tmp_path):
+    checkout, site, sources = _overlay_tree(tmp_path)
+    foreign = site / "foundation_page_overlay.py"
+    foreign.write_text("print('kept')\n", encoding="utf-8")
+    status = app_coordinator.write_page_overlay(
+        checkout, sources,
+        overlay_dir=checkout / ".venv" / "foundation-page-overlay",
+        sitecustomize=site / "sitecustomize.py")
+    assert status == "foreign"
+    assert foreign.read_text(encoding="utf-8") == "print('kept')\n"
+    assert not (site / "foundation-page-overlay.pth").exists()
 
 
 def test_page_overlay_is_idempotent_and_inert_under_pytest(tmp_path):
@@ -848,11 +867,13 @@ def test_page_overlay_is_idempotent_and_inert_under_pytest(tmp_path):
     import sys
     checkout, site, sources = _overlay_tree(tmp_path)
     overlay = checkout / ".venv" / "foundation-page-overlay"
-    custom = site / "sitecustomize.py"
+    anchor = site / "sitecustomize.py"
+    custom = site / "foundation_page_overlay.py"
     assert app_coordinator.write_page_overlay(
-        checkout, sources, overlay_dir=overlay, sitecustomize=custom) == "updated"
+        checkout, sources, overlay_dir=overlay, sitecustomize=anchor) == "updated"
     assert app_coordinator.write_page_overlay(
-        checkout, sources, overlay_dir=overlay, sitecustomize=custom) == "unchanged"
+        checkout, sources, overlay_dir=overlay, sitecustomize=anchor) == "unchanged"
+    assert (site / "foundation-page-overlay.pth").read_text(encoding="utf-8") == app_coordinator._PTH
     assert (overlay / "app" / "pr_tracking.py").read_bytes() == sources["app/pr_tracking.py"]
     before = list(sys.meta_path)
     previous = os.environ.get("PYTEST_CURRENT_TEST")
@@ -883,6 +904,41 @@ def test_page_overlay_is_idempotent_and_inert_under_pytest(tmp_path):
             os.environ["PYTEST_CURRENT_TEST"] = previous
         sys.modules.pop("sitecustomize", None)
         sys.modules.pop("sitecustomize_overlay", None)
+        sys.modules.pop("foundation_page_overlay", None)
+
+
+def test_pth_hook_installs_the_finder(tmp_path):
+    import site
+    import sys
+    checkout, site_dir, sources = _overlay_tree(tmp_path)
+    overlay = checkout / ".venv" / "foundation-page-overlay"
+    assert app_coordinator.write_page_overlay(
+        checkout, sources, overlay_dir=overlay,
+        sitecustomize=site_dir / "sitecustomize.py") == "updated"
+    before = list(sys.meta_path)
+    previous = os.environ.get("PYTEST_CURRENT_TEST")
+    argv = sys.argv
+    sys.modules.pop("foundation_page_overlay", None)
+    sys.path.insert(0, str(site_dir))
+    try:
+        os.environ.pop("PYTEST_CURRENT_TEST", None)
+        sys.argv = ["uvicorn"]
+        site.addpackage(str(site_dir), "foundation-page-overlay.pth", set())
+        finder = next(item for item in sys.meta_path if type(item).__name__ == "_Finder")
+        spec = finder.find_spec("app.pr_tracking", None)
+        assert spec is not None and spec.origin.endswith("app/pr_tracking.py")
+        assert finder.find_spec("app.operations", None) is None
+        assert finder.find_spec("app.main", None) is None
+    finally:
+        sys.argv = argv
+        sys.meta_path[:] = before
+        if str(site_dir) in sys.path:
+            sys.path.remove(str(site_dir))
+        sys.modules.pop("foundation_page_overlay", None)
+        if previous is None:
+            os.environ.pop("PYTEST_CURRENT_TEST", None)
+        else:
+            os.environ["PYTEST_CURRENT_TEST"] = previous
 
 
 def test_web_process_match_requires_uid_checkout_and_uvicorn():
