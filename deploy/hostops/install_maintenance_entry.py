@@ -120,17 +120,15 @@ def _unique_object(pairs):
     return result
 
 
-def _enable_automation_search(path):
+def _enable_automation_access(path, permissions):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         info = os.fstat(fd)
         if info.st_uid != 0 or info.st_mode & 0o022:
             raise ReleaseError("untrusted automation directory")
-        # Jobs need to open exact, approved filenames. Keep directory listing
-        # private when the existing mode does not grant it.
         mode = stat.S_IMODE(info.st_mode)
-        if mode & 0o111 != 0o111:
-            os.fchmod(fd, mode | 0o111)
+        if mode & permissions != permissions:
+            os.fchmod(fd, mode | permissions)
             os.fsync(fd)
     finally:
         os.close(fd)
@@ -183,7 +181,7 @@ def stage_automation(source, expected, *, runtime=RUNTIME):
         else:
             with tempfile.TemporaryDirectory(prefix=".bundle-", dir=parent) as scratch:
                 staging = Path(scratch) / "release"
-                staging.mkdir(mode=0o711)
+                staging.mkdir(mode=0o755)
                 for name, content in files.items():
                     _replace(staging / name, content, 0o644)
                 _replace(staging / "bundle.json", bundle, 0o644)
@@ -193,10 +191,11 @@ def stage_automation(source, expected, *, runtime=RUNTIME):
                     os.fsync(directory)
                 finally:
                     os.close(directory)
-        # The activation process may run with umask 077. Repair only the
-        # verified bundle and its fixed parent after checking all contents.
-        _enable_automation_search(target)
-        _enable_automation_search(parent)
+        # Python lists the verified directory to resolve sibling imports.
+        # The parent only needs search permission for the exact bundle path.
+        # Explicit modes also repair paths created under a private umask.
+        _enable_automation_access(target, 0o555)
+        _enable_automation_access(parent, 0o111)
     return {"state": "staged", "automation_sha256": expected}
 
 

@@ -144,7 +144,8 @@ def test_automation_material_is_digest_bound_and_never_runs_the_bundled_programs
         os.umask(previous_umask)
     parent = runtime / "automation-material"
     target = parent / expected
-    assert stat.S_IMODE(parent.stat().st_mode) == stat.S_IMODE(target.stat().st_mode) == 0o711
+    assert stat.S_IMODE(parent.stat().st_mode) == 0o711
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755
     assert stat.S_IMODE((target / "app_coordinator.py").stat().st_mode) == 0o644
     assert (target / "app_coordinator.py").read_bytes() == raw
     assert entry.read_bytes() == b"previous = True\n"
@@ -154,7 +155,8 @@ def test_automation_material_is_digest_bound_and_never_runs_the_bundled_programs
     unrelated = parent / ("e" * 64)
     unrelated.mkdir(mode=0o700)
     assert installer.stage_automation(source, expected, runtime=runtime)["state"] == "staged"
-    assert stat.S_IMODE(parent.stat().st_mode) == stat.S_IMODE(target.stat().st_mode) == 0o711
+    assert stat.S_IMODE(parent.stat().st_mode) == 0o711
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755
     assert stat.S_IMODE(unrelated.stat().st_mode) == 0o700
     parent.chmod(0o700)
     target.chmod(0o700)
