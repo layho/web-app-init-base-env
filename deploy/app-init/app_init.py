@@ -2145,6 +2145,29 @@ def _uninstall_hostops_job(resource, manifest, scopes, *, apply=True):
         name = f"https://app-init/hostops/{repository}/{environment}/{scope['generation']}/uninstall/{role}"
         operation_id = str(uuid.uuid5(uuid.NAMESPACE_URL, name))
         receipt = _hostops_job_receipt("service.uninstall", role, scope["delegation_file"], operation_id, target)
+        previous = receipt.get("observation")
+        if (_hostops_receipt_code(receipt) == "UNKNOWN_OUTCOME" and isinstance(previous, dict)
+                and previous.get("label") == label and previous.get("state") == "unknown"
+                and previous.get("exit_code") == 0):
+            # launchctl accepted bootout but can finish after the worker's
+            # observation. Keep the original receipt and finish removing the
+            # exact definition only after the trusted plan confirms it stopped.
+            deadline = time.monotonic() + 3
+            while True:
+                check_id = str(uuid.uuid4())
+                planned = hostops_application_request("service.uninstall.plan", role, scope["delegation_file"],
+                                                    check_id, check_id, target=target)
+                stopped = planned.get("observation")
+                if (planned.get("accepted") is not True or not isinstance(stopped, dict)
+                        or stopped.get("label") != label):
+                    break
+                if stopped.get("state") == "not_loaded":
+                    operation_id = str(uuid.uuid5(uuid.NAMESPACE_URL, name + "/finish-stopped"))
+                    receipt = _hostops_job_receipt("service.uninstall", role, scope["delegation_file"], operation_id, target)
+                    break
+                if stopped.get("state") != "loaded" or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.2)
     else:
         operation_id = str(uuid.uuid4())
         receipt = hostops_application_request("service.uninstall.plan", role, scope["delegation_file"],

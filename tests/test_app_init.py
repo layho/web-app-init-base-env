@@ -2689,3 +2689,52 @@ def test_reinstall_resumes_the_preapproved_successor_without_repeating_an_advanc
     app_init._activate_hostops_successor(root, repository, previous, next_scope)
     app_init._activate_hostops_successor(root, repository, previous, next_scope)
     assert updates == ["preview"]
+
+
+def test_hostops_uninstall_continues_after_confirming_bootout_reached_not_loaded(tmp_path, monkeypatch):
+    label = "com.appinit.493c94a38aa0.web"
+    repo = "layho/issue513-lifecycle-probe"
+    resource = {"identity": {"environment": "main", "label": label}}
+    manifest = {"repository": repo, "app_identity": {"label": "com.appinit.493c94a38aa0"}}
+    scopes = {"main": {"generation": 3, "delegation_file": tmp_path / "main.token"}}
+    calls = []
+
+    def operation(op, role, token, request_id, target):
+        calls.append((op, role, request_id))
+        assert target == {"repository": repo, "environment": "main", "generation": 3}
+        if len([x for x in calls if x[0] == "service.uninstall"]) % 2:
+            return {"accepted": False, "code": "UNKNOWN_OUTCOME",
+                    "observation": {"label": label, "state": "unknown", "exit_code": 0}}
+        return {"accepted": True, "code": "OK", "observation": {"label": label, "state": "not_loaded"}}
+
+    def plan(op, role, token, request_id, correlation_id, *, target):
+        calls.append((op, role, request_id))
+        return {"accepted": True, "observation": {"label": label, "state": "not_loaded"}}
+
+    monkeypatch.setattr(app_init, "_hostops_job_receipt", operation)
+    monkeypatch.setattr(app_init, "hostops_application_request", plan)
+    for _ in range(2):
+        assert app_init._uninstall_hostops_job(resource, manifest, scopes) == "removed"
+    assert [c[0] for c in calls[:3]] == ["service.uninstall", "service.uninstall.plan", "service.uninstall"]
+    assert calls[0][2] != calls[2][2]
+    assert calls[0][2] == calls[3][2] and calls[2][2] == calls[5][2]
+
+
+def test_hostops_uninstall_never_continues_without_a_matching_stopped_plan(tmp_path, monkeypatch):
+    label = "com.appinit.493c94a38aa0.web"
+    resource = {"identity": {"environment": "main", "label": label}}
+    manifest = {"repository": "layho/issue513-lifecycle-probe", "app_identity": {"label": "com.appinit.493c94a38aa0"}}
+    scopes = {"main": {"generation": 3, "delegation_file": tmp_path / "main.token"}}
+    calls = []
+
+    def operation(*args):
+        calls.append(args)
+        return {"accepted": False, "code": "UNKNOWN_OUTCOME",
+                "observation": {"label": label, "state": "unknown", "exit_code": 0}}
+
+    monkeypatch.setattr(app_init, "_hostops_job_receipt", operation)
+    monkeypatch.setattr(app_init, "hostops_application_request", lambda *a, **kw: {
+        "accepted": True, "observation": {"label": "different-job", "state": "not_loaded"}})
+    with pytest.raises(RuntimeError, match="UNKNOWN_OUTCOME"):
+        app_init._uninstall_hostops_job(resource, manifest, scopes)
+    assert len(calls) == 1
