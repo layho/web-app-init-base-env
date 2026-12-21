@@ -1082,7 +1082,10 @@ def _record_lifecycle_observation(db, request, peer, observer):
                 result = json.loads(row[7])
                 if request["operation"] == "request.status":
                     return {**envelope, "accepted": True, "code": "OK", "receipt": result}
-                if not resumable or result.get("code") not in {"UNKNOWN_OUTCOME", "BUSY", "CONTROLLER_DISCONNECTED"}:
+                retry_codes = {"UNKNOWN_OUTCOME", "BUSY", "CONTROLLER_DISCONNECTED"}
+                if request["operation"] == "automation.prepare":
+                    retry_codes.add("RESOURCE_MISMATCH")
+                if not resumable or result.get("code") not in retry_codes:
                     return result
         else:
             if request["operation"] == "request.status":
@@ -1232,19 +1235,34 @@ def _job_stdio(args, out, err):
             "app-init-service", str(out), str(err), *args]
 
 
-def _automation_job_template(registry, request, label, *, verify_inputs=True):
+def _automation_account(name, controller_uid):
     import pwd
 
+    account = pwd.getpwnam(name)
+    resource_home = Path("/Users") / name
+    login_homes = {str(resource_home)}
+    if name == "_basepreview":
+        # A launchd-only account may have no login home. Its existing
+        # app runtime uses the separately owned, fixed resource directory.
+        login_homes.update(("/var/empty", "/private/var/empty"))
+        if account.pw_shell not in {"/usr/bin/false", "/bin/false", "/sbin/nologin"}:
+            raise LifecycleRequestError("RESOURCE_MISMATCH")
+    if account.pw_uid in (0, controller_uid) or account.pw_dir not in login_homes:
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+    fd = _open_inventory_parent(resource_home, account.pw_uid, 0o022)
+    os.close(fd)
+    return account, resource_home
+
+
+def _automation_job_template(registry, request, label, *, verify_inputs=True):
     app = registry["applications"][request["app_id"]]
     config = app["environments"]["preview"]["automation"]
     project = _coordinator_project(app["repository"])
     role = request["resource_id"]
     coordinator = role == "agent-coordinator"
     username = "layho" if coordinator else "_basepreview"
-    account = pwd.getpwnam(username)
-    if account.pw_uid in (0, registry["controller_uid"]) or account.pw_dir != f"/Users/{username}":
-        raise LifecycleRequestError("RESOURCE_MISMATCH")
-    context = {"HOME": account.pw_dir, "PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+    account, resource_home = _automation_account(username, registry["controller_uid"])
+    context = {"HOME": str(resource_home), "PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
                "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1",
                "LC_ALL": "C"}
     if coordinator:
@@ -1258,7 +1276,7 @@ def _automation_job_template(registry, request, label, *, verify_inputs=True):
                 str(material / "app_coordinator.py"), "--repository", app["repository"],
                 "--web", _automation_forge_base(config["forge_instance"]), "--token-file", str(forge_token),
                 "--merge-refresh", str(material / "merge_refresh.py")]
-        logs = Path(account.pw_dir) / "Library/Logs"
+        logs = resource_home / "Library/Logs"
         out, err = (logs / f"{project}-coordinator{suffix}.log" for suffix in ("", ".err"))
         required = {forge_token}
     else:
@@ -1424,7 +1442,6 @@ def _write_inventory_file(root, directory, name, account, data, mode, request_id
 
 def _prepare_automation_inventory(request, peer_uid, root, connection=None):
     import fcntl
-    import pwd
 
     fd = os.open(_lifecycle_policy_lock(root), os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as lock, ExitStack() as stack:
@@ -1440,10 +1457,9 @@ def _prepare_automation_inventory(request, peer_uid, root, connection=None):
         config = app["environments"]["preview"]["automation"]
         _approved_automation_material(config["material"])
         _approved_agent_job_runtime(config["runtime"])
-        accounts = {name: pwd.getpwnam(name) for name in ("_basepreview", "layho", "_basecodex")}
-        if (len({account.pw_uid for account in accounts.values()}) != len(accounts)
-                or any(account.pw_uid in (0, registry["controller_uid"]) or account.pw_dir != f"/Users/{name}"
-                       for name, account in accounts.items())):
+        accounts = {name: _automation_account(name, registry["controller_uid"])[0]
+                    for name in ("_basepreview", "layho", "_basecodex")}
+        if len({account.pw_uid for account in accounts.values()}) != len(accounts):
             raise LifecycleRequestError("RESOURCE_MISMATCH")
         preview = accounts["_basepreview"]
         operator = accounts["layho"]

@@ -1094,7 +1094,7 @@ def test_purge_receipt_recovers_the_same_approved_operation_after_worker_interru
 
 
 @pytest.mark.parametrize("role", ["agent-poll", "agent-project", "agent-coordinator"])
-def test_automation_job_templates_use_fixed_nonroot_accounts_and_pinned_runtime(role, monkeypatch):
+def test_automation_job_templates_use_fixed_nonroot_accounts_and_pinned_runtime(role, monkeypatch, tmp_path):
     import plistlib
     import pwd
     import stat
@@ -1111,7 +1111,10 @@ def test_automation_job_templates_use_fixed_nonroot_accounts_and_pinned_runtime(
         app_id: {"repository": repository, "environments": {"preview": env}},
     }})
     user = "layho" if role == "agent-coordinator" else "_basepreview"
-    monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=501, pw_dir=f"/Users/{name}"))
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(
+        pw_uid=501, pw_dir="/var/empty" if name == "_basepreview" else f"/Users/{name}",
+        pw_shell="/usr/bin/false" if name == "_basepreview" else "/bin/zsh"))
+    monkeypatch.setattr(m, "_open_inventory_parent", lambda path, uid, denied: os.open(tmp_path, os.O_RDONLY))
     monkeypatch.setattr(m, "_approved_automation_material", lambda digest: m.MAINTENANCE_ROOT / "automation-material" / digest)
     monkeypatch.setattr(m, "_approved_agent_job_runtime", lambda digest: m.AGENT_RUNTIME_ROOT / digest)
     directories = {m.LIFECYCLE_AGENT_FILES, m.LIFECYCLE_COORDINATOR_ROOT / "sample"}
@@ -1122,6 +1125,7 @@ def test_automation_job_templates_use_fixed_nonroot_accounts_and_pinned_runtime(
     raw, account = m._automation_job_template(registry, request, label)
     parsed = plistlib.loads(raw)
     assert parsed["UserName"] == account == user
+    assert parsed["EnvironmentVariables"]["HOME"] == f"/Users/{user}"
     assert parsed["Label"] == label
     assert "StandardOutPath" not in parsed
     if role == "agent-coordinator":
@@ -1131,6 +1135,44 @@ def test_automation_job_templates_use_fixed_nonroot_accounts_and_pinned_runtime(
         assert parsed["WorkingDirectory"] == str(m.AGENT_RUNTIME_ROOT / ("b" * 64))
         assert parsed["EnvironmentVariables"]["APP_FORGE_BASE_URL"] == "http://127.0.0.1:3111/api/v1"
     assert m._automation_job_template(registry, request, label, verify_inputs=False)[0] == raw
+
+
+def test_automation_account_fails_closed_if_fixed_home_is_not_trusted(monkeypatch):
+    import pwd
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(pwd, "getpwnam", lambda _name: SimpleNamespace(
+        pw_uid=487, pw_dir="/var/empty", pw_shell="/usr/bin/false"))
+
+    def unsafe(path, uid, denied):
+        assert (path, uid, denied) == (Path("/Users/_basepreview"), 487, 0o022)
+        raise m.LifecycleRequestError("RESOURCE_MISMATCH")
+
+    monkeypatch.setattr(m, "_open_inventory_parent", unsafe)
+    with pytest.raises(m.LifecycleRequestError, match="RESOURCE_MISMATCH"):
+        m._automation_account("_basepreview", 499)
+
+
+def test_automation_prepare_can_revalidate_original_mismatch_without_accepting_changed_request(tmp_path):
+    request_id = str(uuid.uuid4())
+    request = {"schema": 2, "request_id": request_id, "correlation_id": request_id,
+               "operation": "automation.prepare", "app_id": "a" * 64,
+               "environment": "preview", "generation": 4, "resource_id": m.LIFECYCLE_AUTOMATION_INVENTORY,
+               "policy_revision": 2, "credentials": {"application": "a" * 43, "forge": "b" * 43}}
+    db = sqlite3.connect(tmp_path / "receipt.db")
+    def prior_rejection():
+        raise m.LifecycleRequestError("RESOURCE_MISMATCH")
+    try:
+        r = m._record_lifecycle_observation(db, request, 499, prior_rejection)
+        assert not r["accepted"] and r["code"] == "RESOURCE_MISMATCH"
+        changed = {**request, "credentials": {**request["credentials"], "forge": "c" * 43}}
+        with pytest.raises(m.LifecycleRequestError, match="REQUEST_CONFLICT"):
+            m._record_lifecycle_observation(db, changed, 499, prior_rejection)
+        succeeded = m._record_lifecycle_observation(db, request, 499, lambda: {"state": "prepared"})
+        assert succeeded["accepted"] is True
+        assert m._record_lifecycle_observation(db, request, 499, prior_rejection) == succeeded
+    finally:
+        db.close()
 
 
 def test_automation_inventory_cannot_claim_unmanaged_or_different_project_data(tmp_path, monkeypatch):
