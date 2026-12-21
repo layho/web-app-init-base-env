@@ -1,10 +1,14 @@
 """The bridge upgrade accepts only a clean coordinator commit with matching pins."""
 
+import base64
 import hashlib
+import json
+import os
 import plistlib
 import subprocess
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 from deploy.agent_service.executors import CHECK_SOURCE
 from deploy.agent_service.release_upgrade import (
@@ -187,3 +191,42 @@ def test_pre_hostops_generation_retains_exact_identity(tmp_path):
     (tmp_path / bridge).write_text("unexpected = True")
     with pytest.raises(UpgradeRefused):
         _verify_generation(tmp_path, prior, [lifecycle, bridge])
+
+
+def test_preview_predecessor_cannot_override_an_independently_selected_hostops_release(tmp_path, monkeypatch):
+    import pytest
+    from deploy.agent_service import release_upgrade as updater
+
+    predecessor, candidate, next_release = "a" * 64, "b" * 64, "c" * 64
+    real_lstat, real_fstat = Path.lstat, os.fstat
+    receipt = tmp_path / "entry-release.json"
+
+    def trusted_state(path):
+        info = real_lstat(path)
+        if path == tmp_path:
+            return SimpleNamespace(st_mode=info.st_mode, st_uid=0)
+        return info
+
+    def trusted_receipt(fd):
+        info = real_fstat(fd)
+        if info.st_ino == real_lstat(receipt).st_ino:
+            return SimpleNamespace(st_mode=info.st_mode, st_uid=0, st_nlink=info.st_nlink, st_size=info.st_size)
+        return info
+
+    tmp_path.chmod(0o700)
+    monkeypatch.setattr(Path, "lstat", trusted_state)
+    monkeypatch.setattr(os, "fstat", trusted_receipt)
+    assert not updater._owner_pinned_predecessor(candidate, predecessor, tmp_path)
+    journal = {"state": "applied", "candidate_agent_runtime": candidate,
+               "previous_policy": base64.b64encode(json.dumps({"trusted_digests": {"agent-runtime": predecessor}}).encode()).decode()}
+    receipt.write_text(json.dumps(journal))
+    receipt.chmod(0o600)
+    assert updater._owner_pinned_predecessor(candidate, predecessor, tmp_path)
+    assert not updater._owner_pinned_predecessor(candidate, next_release, tmp_path)
+    assert not updater._owner_pinned_predecessor(next_release, predecessor, tmp_path)
+    journal["state"] = "rolled_back"
+    receipt.write_text(json.dumps(journal))
+    assert not updater._owner_pinned_predecessor(candidate, predecessor, tmp_path)
+    receipt.chmod(0o644)
+    with pytest.raises(UpgradeRefused, match="receipt is untrusted"):
+        updater._owner_pinned_predecessor(candidate, predecessor, tmp_path)

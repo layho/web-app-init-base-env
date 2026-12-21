@@ -7,6 +7,7 @@ executor checker all agree. A failed health check is restored by the reviewed
 installer. The previous generation directory is left in place for rollback.
 """
 
+import base64
 import hashlib
 import json
 import os
@@ -21,6 +22,7 @@ import time
 
 RUNTIME = Path("/usr/local/libexec/base-agent")
 INSTALL_ROOT = Path("/usr/local/libexec/base-agent-upgrade")
+MAINTENANCE_STATE = Path("/private/var/db/base-maintenance")
 SBIN = Path("/usr/local/sbin/base-agent-install")
 TARGET = Path("/etc/basepreview/macci-target.json")
 SOCK = Path("/private/var/db/base-agent/socket/service.sock")
@@ -359,6 +361,38 @@ def _read_file(path, limit=65536):
         return handle.read(limit + 1)
 
 
+def _owner_pinned_predecessor(current, target, state=MAINTENANCE_STATE):
+    """Keep an independently activated HostOps release when Preview still pins its predecessor."""
+    if current == target:
+        return False
+    try:
+        directory = state.lstat()
+        if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != 0 or directory.st_mode & 0o077:
+            raise UpgradeRefused("maintenance release state is untrusted")
+        receipt_path = state / "entry-release.json"
+        fd = os.open(receipt_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    with os.fdopen(fd, "rb") as receipt:
+        info = os.fstat(receipt.fileno())
+        limit = 512 * 1024
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                or info.st_mode & 0o077 or info.st_size > limit):
+            raise UpgradeRefused("maintenance release receipt is untrusted")
+        raw = receipt.read(limit + 1)
+    try:
+        if len(raw) > limit:
+            raise ValueError()
+        entry = json.loads(raw)
+        if (entry.get("state") not in {"pending", "applied"}
+                or entry.get("candidate_agent_runtime") != current):
+            return False
+        previous = json.loads(base64.b64decode(entry["previous_policy"], validate=True))
+        return previous["trusted_digests"].get("agent-runtime") == target
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise UpgradeRefused("maintenance release receipt is invalid") from None
+
+
 def _ensure_check(target, fallbacks):
     """Copy the reviewed checker into the generation. A different checker is refused."""
     destination = RUNTIME / target / "check.py"
@@ -470,6 +504,11 @@ def apply_once():
             pinned_installer=pinned_installer, installer_hash=installer_hash,
             clean=clean, committer=committer, busy=False,
         )
+        if choice == "upgrade" and _owner_pinned_predecessor(current, pinned_digest):
+            if not _health(current):
+                raise UpgradeRefused("host-owner Agent release is unhealthy; review its explicit rollback")
+            _log("host owner selected " + current[:12] + "; Preview still pins its predecessor")
+            return "current"
         if choice == "current":
             if _busy():
                 _log("current " + pinned_digest[:12])
