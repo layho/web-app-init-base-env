@@ -120,6 +120,22 @@ def _unique_object(pairs):
     return result
 
 
+def _enable_automation_search(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            raise ReleaseError("untrusted automation directory")
+        # Jobs need to open exact, approved filenames. Keep directory listing
+        # private when the existing mode does not grant it.
+        mode = stat.S_IMODE(info.st_mode)
+        if mode & 0o111 != 0o111:
+            os.fchmod(fd, mode | 0o111)
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def stage_automation(source, expected, *, runtime=RUNTIME):
     """Stage fixed non-root job scripts without activating any service."""
     if os.geteuid() != 0:
@@ -148,7 +164,7 @@ def stage_automation(source, expected, *, runtime=RUNTIME):
         files[name] = raw
     _protected_directory(runtime)
     parent = runtime / "automation-material"
-    parent.mkdir(mode=0o755, exist_ok=True)
+    parent.mkdir(mode=0o711, exist_ok=True)
     _protected_directory(parent)
     target = parent / expected
     lock_fd = os.open(parent / ".staging.lock", os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
@@ -167,7 +183,7 @@ def stage_automation(source, expected, *, runtime=RUNTIME):
         else:
             with tempfile.TemporaryDirectory(prefix=".bundle-", dir=parent) as scratch:
                 staging = Path(scratch) / "release"
-                staging.mkdir(mode=0o755)
+                staging.mkdir(mode=0o711)
                 for name, content in files.items():
                     _replace(staging / name, content, 0o644)
                 _replace(staging / "bundle.json", bundle, 0o644)
@@ -177,6 +193,10 @@ def stage_automation(source, expected, *, runtime=RUNTIME):
                     os.fsync(directory)
                 finally:
                     os.close(directory)
+        # The activation process may run with umask 077. Repair only the
+        # verified bundle and its fixed parent after checking all contents.
+        _enable_automation_search(target)
+        _enable_automation_search(parent)
     return {"state": "staged", "automation_sha256": expected}
 
 

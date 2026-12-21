@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import stat
 import subprocess
 
 import pytest
@@ -135,16 +136,32 @@ def test_automation_material_is_digest_bound_and_never_runs_the_bundled_programs
     material = json.dumps(document).encode("ascii")
     source.write_bytes(material)
     expected = installer._hash(material)
-    assert installer.stage_automation(source, expected, runtime=runtime) == {
-        "state": "staged", "automation_sha256": expected}
-    assert installer.stage_automation(source, expected, runtime=runtime)["state"] == "staged"
-    target = runtime / "automation-material" / expected
+    previous_umask = os.umask(0o077)
+    try:
+        assert installer.stage_automation(source, expected, runtime=runtime) == {
+            "state": "staged", "automation_sha256": expected}
+    finally:
+        os.umask(previous_umask)
+    parent = runtime / "automation-material"
+    target = parent / expected
+    assert stat.S_IMODE(parent.stat().st_mode) == stat.S_IMODE(target.stat().st_mode) == 0o711
+    assert stat.S_IMODE((target / "app_coordinator.py").stat().st_mode) == 0o644
     assert (target / "app_coordinator.py").read_bytes() == raw
     assert entry.read_bytes() == b"previous = True\n"
     assert not (state / "entry-release.json").exists()
+    parent.chmod(0o700)
+    target.chmod(0o700)
+    unrelated = parent / ("e" * 64)
+    unrelated.mkdir(mode=0o700)
+    assert installer.stage_automation(source, expected, runtime=runtime)["state"] == "staged"
+    assert stat.S_IMODE(parent.stat().st_mode) == stat.S_IMODE(target.stat().st_mode) == 0o711
+    assert stat.S_IMODE(unrelated.stat().st_mode) == 0o700
+    parent.chmod(0o700)
+    target.chmod(0o700)
     (target / "delivery_lane.py").write_bytes(b"changed = True\n")
     with pytest.raises(installer.ReleaseError, match="differs from the approved bundle"):
         installer.stage_automation(source, expected, runtime=runtime)
+    assert stat.S_IMODE(parent.stat().st_mode) == stat.S_IMODE(target.stat().st_mode) == 0o700
     assert (target / "delivery_lane.py").read_bytes() == b"changed = True\n"
 
 
