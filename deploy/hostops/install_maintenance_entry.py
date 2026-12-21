@@ -283,14 +283,16 @@ def _restore(entry, policy, journal, record, activate):
 
 def change_entry(source=None, expected=None, generation=None, *, runtime=RUNTIME, state=STATE,
                  activate=_activate, status=_policy_status, agent_runtime=None,
-                 verify_agent=_verify_live_agent_release, prior_agent_runtime=None):
+                 verify_agent=_verify_live_agent_release, prior_agent_runtime=None, maintenance_only=False):
     """Apply a pinned entry or resume rollback from the durable prior bytes."""
     if os.geteuid() != 0:
         raise ReleaseError("maintenance entry changes require the host owner")
     _protected_directory(runtime)
     _protected_directory(state)
     entry, policy = runtime / "maintenance.py", state / "policy.json"
-    journal = state / "entry-release.json"
+    if maintenance_only and (agent_runtime is not None or prior_agent_runtime is not None):
+        raise ReleaseError("maintenance-only upgrade cannot change the Agent release")
+    journal = state / ("entry-maintenance-refresh.json" if maintenance_only else "entry-release.json")
     lock_fd = os.open(state / ".entry-release.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(lock_fd, "rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -321,6 +323,8 @@ def change_entry(source=None, expected=None, generation=None, *, runtime=RUNTIME
         prior_entry = _read(entry, ENTRY_LIMIT, protected=True)
         prior_policy = _read(policy, 16384, protected=True)
         configuration = json.loads(prior_policy)
+        if maintenance_only:
+            verify_agent(configuration["trusted_digests"]["agent-runtime"])
         before_hash = _hash(prior_entry)
         if configuration["trusted_digests"].get("maintenance-entry") != before_hash:
             raise ReleaseError("installed entry differs from its current trusted pin")
@@ -364,21 +368,23 @@ def main():
     upgrade.add_argument("--approved-sha256", required=True)
     upgrade.add_argument("--generation", type=int, required=True)
     upgrade.add_argument("--agent-runtime-sha256")
+    upgrade.add_argument("--maintenance-only", action="store_true")
     automation = command.add_parser("stage-automation")
     automation.add_argument("--bundle", type=Path, required=True)
     automation.add_argument("--approved-sha256", required=True)
-    command.add_parser("rollback")
+    rollback = command.add_parser("rollback")
+    rollback.add_argument("--maintenance-only", action="store_true")
     args = parser.parse_args()
     if sys.platform != "darwin":
         parser.error("macOS system launchd is required")
     try:
         if args.action == "upgrade":
             result = change_entry(args.entry, args.approved_sha256, args.generation,
-                                  agent_runtime=args.agent_runtime_sha256)
+                                  agent_runtime=args.agent_runtime_sha256, maintenance_only=args.maintenance_only)
         elif args.action == "stage-automation":
             result = stage_automation(args.bundle, args.approved_sha256)
         else:
-            result = change_entry()
+            result = change_entry(maintenance_only=args.maintenance_only)
     except (OSError, ValueError, KeyError, ReleaseError, http.client.HTTPException, subprocess.SubprocessError) as error:
         print(json.dumps({"state": "failed", "detail": str(error) if isinstance(error, ReleaseError)
                           else type(error).__name__}))

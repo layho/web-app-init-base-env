@@ -946,6 +946,30 @@ def test_legacy_automation_jobs_are_preview_only_and_require_an_exact_removal_gr
     assert m.serve_request(request, 499, root=tmp_path)["code"] == "UNAVAILABLE"
 
 
+def test_uninstall_plan_checks_legacy_live_binding_once_with_explicit_requirement(tmp_path, monkeypatch):
+    label = "com.appinit.0123456789ab.web"
+    (tmp_path / (label + ".plist")).touch()
+    request = {"operation": "service.uninstall.plan", "app_id": "a" * 64,
+               "environment": "main", "resource_id": "web"}
+    digest = "b" * 64
+    registry = {"controller_uid": 499, "applications": {request["app_id"]: {
+        "environments": {"main": {"uninstall": {"web": digest}}},
+    }}}
+    calls = []
+
+    def binding(root, actual_request, actual_label, actual_digest, *, require_binding):
+        calls.append((root, actual_request, actual_label, actual_digest, require_binding))
+
+    monkeypatch.setattr(m, "LIFECYCLE_LAUNCHD", tmp_path)
+    monkeypatch.setattr(m, "_check_service_binding", binding)
+    monkeypatch.setattr(m, "_registered_service_user", lambda *_args: "layho")
+    monkeypatch.setattr(m, "_bounded_launchctl_print", lambda *_args, **_kwargs: {"state": "loaded", "username": "layho"})
+    assert m._plan_registered_service(request, label, registry, tmp_path) == {
+        "label": label, "state": "loaded", "action": "uninstall",
+    }
+    assert calls == [(tmp_path, request, label, digest, False)]
+
+
 @pytest.mark.parametrize("policy_state", ["active", "revoked"])
 def test_credential_purge_uses_only_the_approved_file_and_nonroot_execution(tmp_path, monkeypatch, policy_state):
     import pwd

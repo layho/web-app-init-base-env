@@ -91,6 +91,28 @@ def test_pending_upgrade_can_be_reverted_without_using_candidate_code(installed)
     assert (entry.read_bytes(), policy.read_bytes()) == before
 
 
+def test_maintenance_only_upgrade_and_rollback_preserve_the_agent_release_hold(installed):
+    runtime, state, entry, policy, candidate = installed
+    configuration = json.loads(policy.read_bytes())
+    configuration["trusted_digests"]["agent-runtime"] = "b" * 64
+    policy.write_text(json.dumps(configuration))
+    paired_release = state / "entry-release.json"
+    paired_release.write_text('{"state":"applied","candidate_agent_runtime":"' + "b" * 64 + '"}')
+    original_receipt = paired_release.read_bytes()
+    original_entry = entry.read_bytes()
+    verified = []
+    verify = verified.append
+    activate = lambda *args, **kwargs: None
+    installer.change_entry(candidate, installer._hash(candidate.read_bytes()), 1, runtime=runtime, state=state,
+                           activate=activate, status=lambda: {"policy_version": 5},
+                           verify_agent=verify, maintenance_only=True)
+    assert verified == ["b" * 64]
+    assert paired_release.read_bytes() == original_receipt
+    installer.change_entry(runtime=runtime, state=state, activate=activate, maintenance_only=True)
+    assert paired_release.read_bytes() == original_receipt
+    assert entry.read_bytes() == original_entry
+
+
 def test_trusted_release_acl_rejects_write_grants():
     assert installer._readonly_acl("mode details\n 0: user:_basepreview allow list,search,readattr,readextattr")
     assert not installer._readonly_acl("mode details\n 0: user:_basepreview allow add_file,delete_child")

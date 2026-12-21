@@ -1569,7 +1569,6 @@ def _plan_registered_service(request, label, registry, root):
         if account is not None and account != registered:
             raise LifecycleRequestError("RESOURCE_MISMATCH")
         account = registered
-        _check_service_binding(root, request, label, digest)
     elif state["state"] != "not_loaded":
         raise LifecycleRequestError("RESOURCE_MISMATCH")
     if state["state"] == "loaded" and state.get("username") != account:
@@ -2383,7 +2382,12 @@ def _start_lifecycle_listener(root):
                 connection, _ = listener.accept()
             except OSError:
                 break
-            _handle_connection(connection, root, lifecycle=True)
+            try:
+                _handle_connection(connection, root, lifecycle=True)
+            except Exception as error:
+                # The handler closes the failed connection. Keep accepting
+                # other scoped requests and leave a safe diagnostic in launchd.
+                print(f"application lifecycle handler failed: {type(error).__name__}", file=sys.stderr, flush=True)
 
     threading.Thread(target=serve_application, daemon=True, name="application-lifecycle").start()
     return listener
