@@ -63,7 +63,9 @@ def _strict_object(fields):
 
 def _read_grants():
     try:
-        root = os.open(POLICY.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        # The macOS service has a named search ACE on this directory and a
+        # separate read ACE on the fixed grant file. It cannot list siblings.
+        root = os.open(POLICY.parent, getattr(os, "O_SEARCH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             parent = os.fstat(root)
             if parent.st_uid != 0 or parent.st_mode & 0o022:

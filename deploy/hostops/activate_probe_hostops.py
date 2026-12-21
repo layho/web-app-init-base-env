@@ -199,6 +199,32 @@ def selection(name):
     return str(path.readlink())
 
 
+def restore_selection(name, target):
+    if name not in {"current", "known-good"} or not DIGEST.fullmatch(target):
+        raise Abort("invalid Agent rollback selection")
+    with tempfile.TemporaryDirectory(prefix=".rollback-", dir=AGENT_ROOT) as temp:
+        link = Path(temp) / name
+        # Darwin applies the process umask to symlinks. Service accounts
+        # must be able to resolve the same root-controlled release as before.
+        previous_mask = os.umask(0o022)
+        try:
+            link.symlink_to(target)
+        finally:
+            os.umask(previous_mask)
+        os.replace(link, AGENT_ROOT / name)
+    sync_dir(AGENT_ROOT)
+
+
+def repair_reverted_selections(record, expected):
+    if not record or record.get("stage") != "rolled_back":
+        return
+    for name in ("current", "known-good"):
+        if (record.get("selection", {}).get(name) == expected and selection(name) == expected
+                and stat.S_IMODE((AGENT_ROOT / name).lstat().st_mode) == 0o700):
+            restore_selection(name, expected)
+            log("repair_rollback_selection", "complete", name)
+
+
 def approved_material(directory, expected, stage):
     raw = read(directory / "manifest.json", 65536)
     if not DIGEST.fullmatch(expected) or digest(raw) != expected:
@@ -266,6 +292,25 @@ def agent_connection():
     return Local("localhost", timeout=2)
 
 
+def verify_delegations(target, count):
+    account = pwd.getpwnam("_baseagent")
+    verifier = (
+        "import json,sys\n"
+        "sys.path.insert(0,sys.argv[1])\n"
+        "from deploy.agent_service.hostops_lifecycle import _read_grants\n"
+        "from deploy.agent_service.store import ServiceError\n"
+        "try:\n"
+        "    print(json.dumps({'count':len(_read_grants())}))\n"
+        "except ServiceError:\n"
+        "    print(json.dumps({'code':'HOSTOPS_DELEGATION_UNAVAILABLE'}))\n"
+        "    raise SystemExit(1) from None\n"
+    )
+    observed = command("/usr/bin/python3", "-IB", "-c", verifier, str(AGENT_ROOT / target),
+                       user=account.pw_uid, group=account.pw_gid, extra_groups=[], timeout=5)
+    if json.loads(observed.stdout) != {"count": count}:
+        raise Abort("Agent Service read a different delegation inventory")
+
+
 def send_probe(token, payload, expected_status, expected_error=None):
     connection = agent_connection()
     try:
@@ -275,7 +320,10 @@ def send_probe(token, payload, expected_status, expected_error=None):
         body = json.loads(response.read(4096))
         if (response.status != expected_status or (body.get("accepted") is True) != (expected_status == 200)
                 or (expected_error is not None and body.get("error") != expected_error)):
-            raise Abort("scoped Agent bridge verification failed (HTTP " + str(response.status) + ")")
+            code = body.get("error") or body.get("code")
+            reason = (f", {code}" if isinstance(code, str)
+                      and re.fullmatch(r"hostops_[a-z_]{1,55}|[A-Z_]{1,64}", code) else "")
+            raise Abort(f"scoped Agent bridge verification failed (HTTP {response.status}{reason})")
     finally:
         connection.close()
 
@@ -526,12 +574,7 @@ def restore(record, helper):
                 IPC.rmdir()
                 sync_dir(IPC.parent)
             for name, target in record["selection"].items():
-                directory = AGENT_ROOT
-                with tempfile.TemporaryDirectory(prefix=".rollback-", dir=directory) as temp:
-                    link = Path(temp) / name
-                    link.symlink_to(target)
-                    os.replace(link, directory / name)
-                sync_dir(directory)
+                restore_selection(name, target)
             start(AGENT)
             wait_agent(helper, record["selection"]["current"])
             start(MAINTENANCE)
@@ -596,6 +639,7 @@ def activate(directory, expected, expected_prior, *, recover=False):
         target = manifest["agent_runtime_sha256"]
         for parent in {AGENT_ROOT, STATE, MAINT_ROOT, LAUNCH, *(p.parent for p in FILES)}:
             helper["_protected_directory"](parent)
+        prior = None
         if JOURNAL.exists():
             prior = json.loads(read(JOURNAL, 4 * 1024 * 1024, root=True))
             if prior["stage"] not in {"rolled_back", "complete"}:
@@ -624,6 +668,7 @@ def activate(directory, expected, expected_prior, *, recover=False):
                                            "deploy/agent_service/hostops_lifecycle.py"}:
             raise Abort("Agent artifact includes changes outside the approved HostOps bridge")
         helper["_verify_live_agent_release"](before)
+        repair_reverted_selections(prior, before)
         old_policy = json.loads(read(STATE / "policy.json", 16384, root=True))
         before_status = helper["_policy_status"]()
         entry_sha256 = digest(read(MAINT_ROOT / "maintenance.py", 256 * 1024, root=True))
@@ -681,6 +726,7 @@ def activate(directory, expected, expected_prior, *, recover=False):
             save(record, "authorize_probe")
             appctl(stage, "authorize-app-lifecycle", stage / "registry.json")
             appctl(stage, "authorize-agent-delegations", stage / "delegations.json")
+            verify_delegations(target, len(grants))
             helper["change_entry"](stage / "maintenance.py", manifest["sha256"]["maintenance.py"], generation,
                                    agent_runtime=target, prior_agent_runtime=before)
             save(record, "verify_probe")

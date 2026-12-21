@@ -136,6 +136,7 @@ def host(tmp_path, monkeypatch):
     monkeypatch.setattr(probe, "profiles", lambda action, *_args, **_kw: inject("publish_profiles") if action == "write" else None)
     monkeypatch.setattr(probe, "probe_policy", lambda *_args: ({"applications": {probe.APP: {}}}, [], {}))
     monkeypatch.setattr(probe, "verify_scope", lambda *_args: inject("verify_probe"))
+    monkeypatch.setattr(probe, "verify_delegations", lambda *_args: inject("read_delegations"))
     original_lstat = Path.lstat
 
     def lstat(path):
@@ -150,7 +151,8 @@ def host(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("failure", [
-    "stop_timer", "switch_agent", "authorize_probe", "switch_maintenance", "verify_probe", "resume_timer", "publish_profiles",
+    "stop_timer", "switch_agent", "authorize_probe", "read_delegations", "switch_maintenance", "verify_probe",
+    "resume_timer", "publish_profiles",
 ])
 def test_partial_switch_restores_config_services_and_schedule(host, tmp_path, failure):
     host.options["fail"] = failure
@@ -179,6 +181,42 @@ def test_success_enables_verified_release_before_reopening_task_admission(host, 
     assert host.jobs == host.original_jobs and not host.options["frozen"]
     assert host.events[-1] == ("signal", "SIGCONT")
     assert probe.REGISTRY.exists() and probe.GRANTS.exists()
+
+
+def test_darwin_rollback_preserves_service_access_to_release_links(host):
+    import sys
+
+    if sys.platform != "darwin":
+        pytest.skip("Darwin applies umask to symbolic links")
+    old_mask = os.umask(0o077)
+    try:
+        for name in ("current", "known-good"):
+            link = probe.AGENT_ROOT / name
+            link.unlink()
+            link.symlink_to(host.before)
+            assert (link.lstat().st_mode & 0o777) == 0o700
+        record = {"stage": "rolled_back", "selection": {"current": host.before, "known-good": host.before}}
+        probe.repair_reverted_selections(record, host.before)
+        for name in record["selection"]:
+            assert (probe.AGENT_ROOT / name).lstat().st_mode & 0o777 == 0o755
+            assert probe.selection(name) == host.before
+        assert os.umask(old_mask) == 0o077
+    finally:
+        os.umask(old_mask)
+
+
+@pytest.mark.parametrize("body, expected", [
+    ({"error": "hostops_delegation_unavailable"}, "HTTP 503, hostops_delegation_unavailable"),
+    ({"error": "synthetic secret payload"}, "HTTP 503)"),
+])
+def test_bridge_failure_reports_only_machine_readable_reason(monkeypatch, body, expected):
+    response = SimpleNamespace(status=503, read=lambda _limit: json.dumps(body).encode())
+    connection = SimpleNamespace(request=lambda *_args: None, getresponse=lambda: response, close=lambda: None)
+    monkeypatch.setattr(probe, "agent_connection", lambda: connection)
+    with pytest.raises(probe.Abort) as error:
+        probe.send_probe("synthetic", {}, 200)
+    assert expected in str(error.value)
+    assert "synthetic secret payload" not in str(error.value)
 
 
 def test_probe_resource_paths_match_maintenance_when_launch_account_has_no_login_home(monkeypatch):

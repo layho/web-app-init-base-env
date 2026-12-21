@@ -1,10 +1,38 @@
 import hashlib
+import os
 import uuid
 
 import pytest
 
 from deploy.agent_service import hostops_lifecycle
 from deploy.agent_service.store import ServiceError
+
+
+@pytest.mark.skipif(not hasattr(os, "O_SEARCH") or os.geteuid() == 0, reason="requires non-root search-only directory access")
+def test_delegation_reader_uses_search_without_listing_config(tmp_path, monkeypatch):
+    config = tmp_path / "config"
+    config.mkdir()
+    policy = config / "hostops-lifecycle.json"
+    policy.write_text("[]")
+    policy.chmod(0o600)
+    monkeypatch.setattr(hostops_lifecycle, "POLICY", policy)
+    fstat = os.fstat
+
+    def root_owned(fd):
+        values = list(fstat(fd))
+        values[4] = 0
+        return os.stat_result(values)
+
+    monkeypatch.setattr(os, "fstat", root_owned)
+    config.chmod(0o100)
+    try:
+        with pytest.raises(PermissionError):
+            os.open(config, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        assert hostops_lifecycle._read_grants() == []
+        with pytest.raises(PermissionError):
+            os.listdir(config)
+    finally:
+        config.chmod(0o700)
 
 
 def test_scope_comes_from_separate_host_delegation():
