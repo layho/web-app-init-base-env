@@ -970,8 +970,8 @@ def test_uninstall_plan_checks_legacy_live_binding_once_with_explicit_requiremen
     assert calls == [(tmp_path, request, label, digest, False)]
 
 
-@pytest.mark.parametrize("policy_state", ["active", "revoked"])
-def test_credential_purge_uses_only_the_approved_file_and_nonroot_execution(tmp_path, monkeypatch, policy_state):
+@pytest.mark.parametrize(("policy_state", "tracked"), [("active", False), ("revoked", False), ("active", True)])
+def test_credential_purge_uses_only_the_approved_file_and_nonroot_execution(tmp_path, monkeypatch, policy_state, tracked):
     import pwd
     import subprocess
     from types import SimpleNamespace
@@ -1002,8 +1002,22 @@ def test_credential_purge_uses_only_the_approved_file_and_nonroot_execution(tmp_
     monkeypatch.setattr(m, "LIFECYCLE_LAUNCHD", root)
     state = "running"
     monkeypatch.setattr(m, "_bounded_launchctl_print", lambda *args, **kwargs: {"state": state})
+    monkeypatch.setattr(m, "_open_lifecycle_ledger", lambda root: sqlite3.connect(tmp_path / "inventory.db"))
     monkeypatch.setattr(m, "_read_lifecycle_registry", lambda root: m._validate_lifecycle_registry(registry))
     monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid()))
+    if tracked:
+        prepare_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        scope = registry["applications"][app_id]["environments"]["preview"]
+        scope["automation"] = {"prepare_id": prepare_id, "runtime": "a" * 64, "material": "b" * 64,
+                               "forge_instance": "http://127.0.0.1:3000/api/v1"}
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            m._write_inventory_file(root, fd, target.name, pwd.getpwnam("_basepreview"), b"rotated\n",
+                                    0o600, {**request, "request_id": prepare_id},
+                                    request["resource_id"], permit)
+        finally:
+            os.close(fd)
+        assert target.stat().st_ino != previous.st_ino
     run = subprocess.run
     calls = []
     def under_same_test_user(args, *, user, group, extra_groups, **kwargs):
@@ -1019,6 +1033,8 @@ def test_credential_purge_uses_only_the_approved_file_and_nonroot_execution(tmp_
     state = "not_loaded"
     with pytest.raises(m.LifecycleRequestError, match="AUTH_DENIED"):
         m._purge_agent_resource({**request, "resource_id": "agent-app-token"}, 499, root)
+    with pytest.raises(m.LifecycleRequestError, match="GENERATION_STALE"):
+        m._purge_agent_resource({**request, "generation": 3}, 499, root)
     moved = directory / "old-token"
     target.rename(moved)
     target.symlink_to(other)
@@ -1026,6 +1042,19 @@ def test_credential_purge_uses_only_the_approved_file_and_nonroot_execution(tmp_
         m._purge_agent_resource(request, 499, root)
     target.unlink()
     moved.rename(target)
+    if tracked:
+        with sqlite3.connect(tmp_path / "inventory.db") as db:
+            db.execute("UPDATE lifecycle_credential_inventory SET committed=0")
+        with pytest.raises(m.LifecycleRequestError, match="RESOURCE_MISMATCH"):
+            m._purge_agent_resource(request, 499, root, apply=False)
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            m._write_inventory_file(root, fd, target.name, pwd.getpwnam("_basepreview"), b"rotated\n",
+                                    0o600, {**request, "request_id": prepare_id},
+                                    request["resource_id"], permit)
+        finally:
+            os.close(fd)
+        assert m._purge_agent_resource(request, 499, root, apply=False)["state"] == "present"
     assert m._purge_agent_resource(request, 499, root)["state"] == "removed"
     assert m._purge_agent_resource(request, 499, root)["state"] == "removed"
     assert calls == ["sample-forge.token"]
@@ -1211,7 +1240,7 @@ def test_automation_token_files_are_private_atomic_and_never_overwrite_a_symlink
     account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
     fd = os.open(application, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        m._write_inventory_file(root, fd, "token", account, b"scoped\n", 0o600, "approved", 0)
+        m._write_inventory_file(root, fd, "token", account, b"scoped\n", 0o600, {"request_id": "approved"})
         target = application / "token"
         assert target.read_bytes() == b"scoped\n"
         assert target.stat().st_mode & 0o777 == 0o600
@@ -1221,8 +1250,75 @@ def test_automation_token_files_are_private_atomic_and_never_overwrite_a_symlink
         other.write_bytes(b"preserve\n")
         target.symlink_to(other)
         with pytest.raises(m.LifecycleRequestError, match="RESOURCE_MISMATCH"):
-            m._write_inventory_file(root, fd, "token", account, b"new\n", 0o600, "approved", 0)
+            m._write_inventory_file(root, fd, "token", account, b"new\n", 0o600, {"request_id": "approved"})
         assert other.read_bytes() == b"preserve\n"
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("interruption", ["rename", "fsync"])
+def test_scoped_credential_replacement_recovers_without_reauthorizing_a_path(tmp_path, monkeypatch, interruption):
+    from types import SimpleNamespace
+
+    root = tmp_path / "trusted"
+    root.mkdir(mode=0o700)
+    app = tmp_path / "app"
+    app.mkdir(mode=0o700)
+    name = "sample.token"
+    target = app / name
+    target.write_bytes(b"original\n")
+    target.chmod(0o600)
+    initial = target.stat()
+    permit = {"device": initial.st_dev, "inode": initial.st_ino, "uid": initial.st_uid}
+    account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+    request = {"app_id": "a" * 64, "policy_revision": 1, "generation": 4, "request_id": "approved"}
+    role = "agent-app-token"
+    database = root / "identity.db"
+    monkeypatch.setattr(m, "_open_lifecycle_ledger", lambda root: sqlite3.connect(database))
+    fd = os.open(app, os.O_RDONLY | os.O_DIRECTORY)
+
+    def replace(**kwargs):
+        return m._write_inventory_file(root, fd, name, account, b"replacement\n", 0o600,
+                                       kwargs.get("request", request), role, permit)
+
+    def observed(**updates):
+        with sqlite3.connect(database) as db:
+            return m._credential_inventory(db, m._credential_inventory_key({**request, **updates}, role))
+
+    try:
+        with monkeypatch.context() as interrupted:
+            method = os.replace if interruption == "rename" else os.fsync
+
+            def fault(*args, **kwargs):
+                if (interruption == "rename" and kwargs.get("dst_dir_fd") == fd
+                        or interruption == "fsync" and args[0] == fd):
+                    raise OSError("simulated interruption")
+                return method(*args, **kwargs)
+
+            interrupted.setattr(m.os, "replace" if interruption == "rename" else "fsync", fault)
+            with pytest.raises(OSError, match="simulated interruption"):
+                replace()
+        assert observed()[3] == 0
+        assert observed(generation=3) is None
+        assert observed(policy_revision=2) is None
+        assert observed(app_id="b" * 64) is None
+        assert target.read_bytes() == (b"original\n" if interruption == "rename" else b"replacement\n")
+        replace()
+        committed = observed()
+        assert committed[3] == 1
+        assert committed[2] == m._inventory_identity(target.stat())
+        assert committed[2] != committed[1]
+        replace()
+        assert observed() == committed
+        with pytest.raises(m.LifecycleRequestError, match="RESOURCE_MISMATCH"):
+            replace(request={**request, "policy_revision": 2, "request_id": "unattested"})
+        target.rename(app / "moved")
+        target.write_bytes(b"replacement\n")
+        target.chmod(0o600)
+        with pytest.raises(m.LifecycleRequestError, match="RESOURCE_MISMATCH"):
+            replace()
+        with pytest.raises(m.LifecycleRequestError, match="RESOURCE_MISMATCH"):
+            replace(request={**request, "generation": 5, "request_id": "successor"})
     finally:
         os.close(fd)
 

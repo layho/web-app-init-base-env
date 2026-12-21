@@ -79,6 +79,8 @@ sudo /usr/bin/python3 -I /path/to/verified/install_maintenance_entry.py rollback
 
 自动化运行时材料通过同一个管理员安装器的 `stage-automation` 子命令预置。宿主所有者独立核准整个 JSON bundle 的 SHA-256。bundle 只接受固定的 `app_coordinator.py`、`delivery_lane.py` 和 `merge_refresh.py`，内容为 base64。安装器只校验并原子存放材料，脚本执行及应用注册另走已授权的生命周期入口。若已存代次内容不一致，安装器拒绝覆盖。
 
+维护服务在替换三项固定 Agent 运行凭据前，将原 inode 和已同步到磁盘的新 inode 写入现有私有回执数据库，绑定应用、授权修订、代次、资源角色及预批准的准备请求。原子替换完成并核实后提交登记。中断时仅同一请求可根据已登记的两个 inode 恢复。彻底清理仍需要原清理授权，并核对本代次已提交记录或原先独立批准的 inode。旧版本没有记录的替换无法自动认领。
+
 应用自动化模板只在 Preview 注册。宿主登记绑定已批准的自动化材料摘要、现行 Agent 制品摘要和本机 Gitea API。运行时用固定的 poll、project、coordinator 角色生成系统任务，保持独立的非 root 运行账户。模板安装读取受保护制品，核对已经准备的应用专属凭据路径，启动过程中不以 root 执行协调器或应用代码。
 
 ## 实施检查点

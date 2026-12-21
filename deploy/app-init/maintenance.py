@@ -1414,12 +1414,63 @@ def _inventory_directory(parent_path, parent, project, account, *, workspace=Fal
     return directory
 
 
-def _write_inventory_file(root, directory, name, account, data, mode, request_id, slot):
+def _inventory_identity(info):
+    return (info.st_dev, info.st_ino, info.st_uid) if info is not None else None
+
+
+def _permit_identity(permit):
+    if not permit or permit.get("absent"):
+        return None
+    return (permit["device"], permit["inode"], permit["uid"])
+
+
+def _credential_inventory_key(request, role, generation=None):
+    return (request["app_id"], request["policy_revision"],
+            request["generation"] if generation is None else generation, role)
+
+
+def _credential_inventory(db, key):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='lifecycle_credential_inventory' "
+                      "AND type='table'").fetchone():
+        return None
+    row = db.execute("SELECT operation, prior_device, prior_inode, prior_uid, device, inode, uid, committed "
+                     "FROM lifecycle_credential_inventory WHERE app=? AND revision=? AND generation=? AND role=?",
+                     key).fetchone()
+    return (row[0], tuple(row[1:4]) if row[1] is not None else None, tuple(row[4:7]), row[7]) if row else None
+
+
+def _lock_credential_inventory(root, request, stack, *, exclusive):
+    import fcntl
+
+    fd = os.open(Path(root) / (".credentials-" + request["app_id"] + ".lock"),
+                 os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    handle = stack.enter_context(os.fdopen(fd, "rb"))
+    info = os.fstat(handle.fileno())
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_nlink != 1 or info.st_mode & 0o077):
+        raise LifecycleRequestError("UNAVAILABLE")
+    try:
+        fcntl.flock(handle, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise LifecycleRequestError("BUSY") from None
+    return fd
+
+
+def _write_inventory_file(root, directory, name, account, data, mode, request, role=None, permit=None):
     current = _inventory_leaf(directory, name)
     if current is not None and (not stat.S_ISREG(current.st_mode) or current.st_uid != account.pw_uid
                                 or current.st_nlink != 1 or current.st_mode & 0o077):
         raise LifecycleRequestError("RESOURCE_MISMATCH")
-    address = Path(root) / f".app-secret-{request_id}-{slot}"
+    request_id = request["request_id"]
+    address = Path(root) / f".app-secret-{request_id}-{role or 'coordinator'}"
+    if role is not None:
+        db = _open_lifecycle_ledger(root)
+        try:
+            _replace_inventory_credential(db, request, role, permit, current, address,
+                                          directory, name, account, data, mode)
+        finally:
+            db.close()
+        return
     if os.path.lexists(address):
         previous = address.lstat()
         if (not stat.S_ISREG(previous.st_mode) or previous.st_uid not in (0, account.pw_uid)
@@ -1440,6 +1491,81 @@ def _write_inventory_file(root, directory, name, account, data, mode, request_id
             address.unlink(missing_ok=True)
 
 
+def _replace_inventory_credential(db, request, role, permit, current, address, directory, name,
+                                  account, data, mode):
+    key = _credential_inventory_key(request, role)
+    request_id = request["request_id"]
+    identity = _inventory_identity(current)
+    row = _credential_inventory(db, key)
+    if row is None:
+        previous = _credential_inventory(db, _credential_inventory_key(request, role, request["generation"] - 1))
+        if previous is not None and not previous[3]:
+            raise LifecycleRequestError("RESOURCE_MISMATCH")
+        approved = previous[2] if previous is not None else _permit_identity(permit)
+        if identity is not None and identity != approved:
+            raise LifecycleRequestError("RESOURCE_MISMATCH")
+        # A crash before committing the intent can leave an unused private
+        # temporary file. It has never authorized a destination inode.
+        address.unlink(missing_ok=True)
+        fd = os.open(address, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), mode)
+            os.fchown(stream.fileno(), account.pw_uid, account.pw_gid)
+            os.fsync(stream.fileno())
+            replacement = _inventory_identity(os.fstat(stream.fileno()))
+        parent = os.open(address.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+        # The exact staged inode is durable before it can become visible at
+        # the approved name. No cleanup authority derives from the name.
+        with db:
+            db.execute("""CREATE TABLE IF NOT EXISTS lifecycle_credential_inventory (
+                app TEXT NOT NULL, revision INTEGER NOT NULL, generation INTEGER NOT NULL,
+                role TEXT NOT NULL, operation TEXT NOT NULL,
+                prior_device INTEGER, prior_inode INTEGER, prior_uid INTEGER,
+                device INTEGER NOT NULL, inode INTEGER NOT NULL, uid INTEGER NOT NULL,
+                committed INTEGER NOT NULL CHECK(committed IN (0, 1)),
+                PRIMARY KEY(app, revision, generation, role))""")
+            db.execute("INSERT INTO lifecycle_credential_inventory VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                       (*key, request_id, *(identity or (None, None, None)), *replacement))
+        row = (request_id, identity, replacement, 0)
+
+    operation, prior, replacement, committed = row
+    if operation != request_id:
+        raise LifecycleRequestError("REQUEST_CONFLICT")
+    if committed:
+        if identity != replacement:
+            raise LifecycleRequestError("RESOURCE_MISMATCH")
+        return
+    if identity != replacement:
+        if identity != prior:
+            raise LifecycleRequestError("RESOURCE_MISMATCH")
+        try:
+            staged = address.lstat()
+        except FileNotFoundError:
+            raise LifecycleRequestError("RESOURCE_MISMATCH") from None
+        if (not stat.S_ISREG(staged.st_mode) or staged.st_nlink != 1 or staged.st_mode & 0o077
+                or _inventory_identity(staged) != replacement
+                or _inventory_identity(_inventory_leaf(directory, name)) != prior):
+            raise LifecycleRequestError("RESOURCE_MISMATCH")
+        os.replace(address, name, dst_dir_fd=directory)
+    os.fsync(directory)
+    parent = os.open(address.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+    if _inventory_identity(_inventory_leaf(directory, name)) != replacement:
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+    with db:
+        db.execute("UPDATE lifecycle_credential_inventory SET committed=1 "
+                   "WHERE app=? AND revision=? AND generation=? AND role=?", key)
+
+
 def _prepare_automation_inventory(request, peer_uid, root, connection=None):
     import fcntl
 
@@ -1455,6 +1581,7 @@ def _prepare_automation_inventory(request, peer_uid, root, connection=None):
         app = registry["applications"][request["app_id"]]
         project = _coordinator_project(app["repository"])
         config = app["environments"]["preview"]["automation"]
+        _lock_credential_inventory(root, request, stack, exclusive=True)
         _approved_automation_material(config["material"])
         _approved_agent_job_runtime(config["runtime"])
         accounts = {name: _automation_account(name, registry["controller_uid"])[0]
@@ -1500,11 +1627,13 @@ def _prepare_automation_inventory(request, peer_uid, root, connection=None):
                   "printf 'username=_basepreview\\npassword=%s\\n' \"$(/bin/cat \"$TOKEN_FILE\")\"\n")
         values = ((credentials["application"] + "\n", 0o600),
                   (credentials["forge"] + "\n", 0o600), (script, 0o700))
-        for slot, (name, (content, mode)) in enumerate(zip(paths, values)):
+        permits = app["environments"]["preview"].get("purge_resources", {})
+        roles = ("agent-app-token", "agent-forge-token", "agent-git-helper")
+        for role, name, (content, mode) in zip(roles, paths, values):
             _write_inventory_file(root, files, name, preview, content.encode("ascii"), mode,
-                                  request["request_id"], slot)
+                                  request, role, permits.get(role) or config.get("adopt", {}).get(role))
         _write_inventory_file(root, coordinator, "gitea.token", operator,
-                              (credentials["forge"] + "\n").encode("ascii"), 0o600, request["request_id"], len(paths))
+                              (credentials["forge"] + "\n").encode("ascii"), 0o600, request)
     return {"resource": LIFECYCLE_AUTOMATION_INVENTORY, "state": "prepared"}
 
 
@@ -1835,6 +1964,9 @@ def _purge_agent_resource(request, peer_uid, root, connection=None, *, apply=Tru
         app = registry["applications"][request["app_id"]]
         scope = app["environments"]["preview"]
         permit = scope["purge_resources"][role]
+        credential_lock = None
+        if role in LIFECYCLE_AGENT_FILE_SUFFIXES:
+            credential_lock = _lock_credential_inventory(root, request, stack, exclusive=False)
         # The Agent bridge has checked the retired business generation.
         # Independently check the targets that could still use these resources.
         if scope["state"] == "active":
@@ -1860,6 +1992,8 @@ def _purge_agent_resource(request, peer_uid, root, connection=None, *, apply=Tru
                 raise LifecycleRequestError("BUSY") from None
             # The worker holds both locks if the daemon exits before it does.
             inherited_locks = (lock.fileno(), invocation.fileno())
+            if credential_lock is not None:
+                inherited_locks += (credential_lock,)
         coordinator = role == LIFECYCLE_COORDINATOR_DATA
         account = pwd.getpwnam("layho" if coordinator else "_basepreview")
         if account.pw_uid in (0, registry["controller_uid"]) or account.pw_uid != permit.get("uid", account.pw_uid):
@@ -1899,9 +2033,17 @@ def _purge_agent_resource(request, peer_uid, root, connection=None, *, apply=Tru
                 item = os.stat(name, dir_fd=directory, follow_symlinks=False)
             except FileNotFoundError:
                 return {"resource": role, "state": "removed"}
-            if permit.get("absent"):
-                raise LifecycleRequestError("RESOURCE_MISMATCH")
-            initial = (permit["device"], permit["inode"], permit["uid"])
+            initial = _permit_identity(permit)
+            if credential_lock is not None:
+                db = _open_lifecycle_ledger(root)
+                try:
+                    row = _credential_inventory(db, _credential_inventory_key(request, role))
+                finally:
+                    db.close()
+                if row is not None:
+                    if not row[3] or row[0] != scope.get("automation", {}).get("prepare_id"):
+                        raise LifecycleRequestError("RESOURCE_MISMATCH")
+                    initial = row[2]
             if (item.st_dev != parent.st_dev or (item.st_dev, item.st_ino, item.st_uid) != initial
                     or (tree and not stat.S_ISDIR(item.st_mode))
                     or (not tree and (not stat.S_ISREG(item.st_mode) or item.st_mode & file_modes or item.st_nlink != 1))):
