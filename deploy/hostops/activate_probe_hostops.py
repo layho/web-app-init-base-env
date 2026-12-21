@@ -73,15 +73,16 @@ def log(stage, state, detail=None):
     print(json.dumps({"stage": stage, "state": state, **({"detail": detail} if detail else {})}), flush=True)
 
 
-def read(path, limit, *, root=False):
+def read(path, limit, *, root=False, allow_empty=False):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit
+        minimum = 0 if allow_empty else 1
+        if (not stat.S_ISREG(info.st_mode) or not minimum <= info.st_size <= limit
                 or (root and (info.st_uid != 0 or info.st_nlink != 1 or info.st_mode & 0o022))):
             raise Abort("unsafe input: " + path.name)
         data = stream.read(limit + 1)
-    if not 0 < len(data) <= limit:
+    if not minimum <= len(data) <= limit:
         raise Abort("input size limit: " + path.name)
     return data
 
@@ -204,7 +205,7 @@ def approved_material(directory, expected, stage):
     for name, sha in {**fixed, **{"agent-source/" + p: h for p, h in inventory.items()}}.items():
         if not re.fullmatch(r"[a-zA-Z0-9_./-]+", name) or any(s in ("", ".", "..") for s in name.split("/")):
             raise Abort("unexpected candidate path")
-        data = read(directory / name, 1024 * 1024)
+        data = read(directory / name, 1024 * 1024, allow_empty=name.startswith("agent-source/"))
         if digest(data) != sha:
             raise Abort("candidate file digest differs: " + name)
         output = stage / name

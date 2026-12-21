@@ -248,3 +248,23 @@ def test_candidate_files_are_verified_before_staging_their_bytes(tmp_path):
     with pytest.raises(probe.Abort, match="candidate file digest differs"):
         probe.approved_material(directory, probe.digest(raw), stage)
     assert not list(stage.iterdir())
+
+
+def test_candidate_bundle_preserves_an_empty_python_package_file(tmp_path):
+    directory = tmp_path / "material"
+    stage = tmp_path / "stage"
+    directory.mkdir()
+    stage.mkdir()
+    init = directory / "agent-source/app/__init__.py"
+    init.parent.mkdir(parents=True)
+    init.touch()
+    for name in probe.BUNDLE:
+        (directory / name).write_bytes(b"approved")
+    inventory = {"app/__init__.py": probe.digest(b"")}
+    manifest = {"sha256": {name: probe.digest(b"approved") for name in probe.BUNDLE},
+                "agent_source": inventory, "agent_runtime_sha256": probe.digest(
+                    json.dumps(inventory, sort_keys=True, separators=(",", ":")).encode())}
+    raw = probe.encoded(manifest)
+    (directory / "manifest.json").write_bytes(raw)
+    assert probe.approved_material(directory, probe.digest(raw), stage) == manifest
+    assert (stage / "agent-source/app/__init__.py").read_bytes() == b""
