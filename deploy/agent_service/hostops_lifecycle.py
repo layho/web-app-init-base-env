@@ -243,9 +243,12 @@ def match_registered_application(db, repository, request):
            ORDER BY registration_generation DESC LIMIT 1""",
         (repository, request["environment"]),
     ).fetchone()
+    if request["operation"] in {"resource.cleanup", "resource.cleanup.plan"}:
+        return (request["environment"] == "preview" and latest is not None
+                and latest["registration_generation"] == request["generation"] and latest["state"] == "removed")
     preparing = request["operation"] in {
         "service.plan", "service.install", "service.uninstall.plan", "service.uninstall", "request.status",
-        "resource.cleanup", "resource.cleanup.plan", "generation.advance", "generation.plan"}
+        "generation.advance", "generation.plan"}
     if latest is None:
         if request["environment"] == "main" and request["operation"] in {"generation.advance", "generation.plan"}:
             return True
@@ -260,7 +263,6 @@ def match_registered_application(db, repository, request):
             and latest["registration_generation"] + 1 == request["generation"]):
         return True
     conditions = {
-        "resource.cleanup": {"removed"}, "resource.cleanup.plan": {"removed"},
         "generation.advance": {"removed"}, "generation.plan": {"active", "removed"},
         "service.uninstall": {"drained", "removed"},
         "service.uninstall.plan": {"active", "quiescing", "draining", "drained",

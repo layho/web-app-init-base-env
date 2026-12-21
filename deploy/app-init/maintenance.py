@@ -815,7 +815,7 @@ def _validate_lifecycle_registry(data):
                 cleanup_owners.add(project)
             if "purge_resources" in env:
                 permits = env["purge_resources"]
-                if (name != "preview" or env["state"] != "revoked" or project in {"app", "base", "panel"}
+                if (name != "preview" or project in {"app", "base", "panel"}
                         or type(permits) is not dict
                         or not permits or not set(permits) <= LIFECYCLE_AGENT_PURGE_ROLES
                         or any(not _valid_purge_permit(permit, data["controller_uid"]) for permit in permits.values())
@@ -884,7 +884,8 @@ def _authorized_lifecycle_label(request, peer_uid, registry):
     if request["resource_id"] in LIFECYCLE_CLEANUP_ROLES:
         resource = request["resource_id"]
         permit = env.get("cleanup") if resource == LIFECYCLE_CLEANUP_ROLE else env.get("purge_resources", {}).get(resource)
-        if (env["state"] != "revoked" or not permit or permit["request_id"] != request["request_id"]):
+        if (not permit or permit["request_id"] != request["request_id"]
+                or (resource == LIFECYCLE_CLEANUP_ROLE and env["state"] != "revoked")):
             raise LifecycleRequestError("AUTH_DENIED")
         return resource
     if request["resource_id"] == LIFECYCLE_AUTOMATION_INVENTORY:
@@ -1817,7 +1818,18 @@ def _purge_agent_resource(request, peer_uid, root, connection=None, *, apply=Tru
         registry = _effective_lifecycle_registry(root)
         role = _authorized_lifecycle_label(request, peer_uid, registry)
         app = registry["applications"][request["app_id"]]
-        permit = app["environments"]["preview"]["purge_resources"][role]
+        scope = app["environments"]["preview"]
+        permit = scope["purge_resources"][role]
+        # The Agent bridge has checked the retired business generation.
+        # Independently check the targets that could still use these resources.
+        if scope["state"] == "active":
+            for environment in app["environments"]:
+                roles = LIFECYCLE_ROLES | LIFECYCLE_AUTOMATION.keys() if environment == "preview" else LIFECYCLE_ROLES
+                for resource in roles:
+                    label = _lifecycle_job_label(request["app_id"], app["repository"], environment, resource)
+                    if (_bounded_launchctl_print(label, strict=True)["state"] != "not_loaded"
+                            or os.path.lexists(LIFECYCLE_LAUNCHD / (label + ".plist"))):
+                        raise LifecycleRequestError("BUSY")
         inherited_locks = ()
         if apply:
             invocation_fd = os.open(Path(root) / (".purge-" + permit["request_id"] + ".lock"),
@@ -2244,14 +2256,14 @@ def _validated_controller_delegations(data, registry, now):
             elif operation == "generation.plan":
                 eligible = {LIFECYCLE_GENERATION_ROLE}
             elif operation in {"resource.cleanup", "resource.cleanup.plan"}:
-                eligible = set(env.get("purge_resources", {})) if env["state"] == "revoked" else set()
+                eligible = set(env.get("purge_resources", {}))
                 if operation == "resource.cleanup" and env["state"] == "revoked" and env.get("cleanup"):
                     eligible.add(LIFECYCLE_CLEANUP_ROLE)
             elif operation in ("service.status", "request.status"):
                 eligible = set(env["services"]) if env["state"] == "active" else set()
                 if operation == "request.status" and env["state"] == "revoked" and env.get("cleanup"):
                     eligible.add(LIFECYCLE_CLEANUP_ROLE)
-                if operation == "request.status" and env["state"] == "revoked":
+                if operation == "request.status":
                     eligible.update(env.get("purge_resources", {}))
                 if operation == "request.status" and env["state"] == "active" and env.get("automation", {}).get("prepare_id"):
                     eligible.add(LIFECYCLE_AUTOMATION_INVENTORY)

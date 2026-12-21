@@ -946,7 +946,8 @@ def test_legacy_automation_jobs_are_preview_only_and_require_an_exact_removal_gr
     assert m.serve_request(request, 499, root=tmp_path)["code"] == "UNAVAILABLE"
 
 
-def test_credential_purge_uses_only_the_approved_file_and_nonroot_execution(tmp_path, monkeypatch):
+@pytest.mark.parametrize("policy_state", ["active", "revoked"])
+def test_credential_purge_uses_only_the_approved_file_and_nonroot_execution(tmp_path, monkeypatch, policy_state):
     import pwd
     import subprocess
     from types import SimpleNamespace
@@ -965,7 +966,7 @@ def test_credential_purge_uses_only_the_approved_file_and_nonroot_execution(tmp_
     permit = {"request_id": request_id, "device": previous.st_dev, "inode": previous.st_ino, "uid": previous.st_uid}
     registry = {"revision": 2, "controller_uid": 499, "applications": {
         app_id: {"repository": repo, "environments": {
-            "preview": {"generation": 4, "state": "revoked", "services": [],
+            "preview": {"generation": 4, "state": policy_state, "services": [],
                         "purge_resources": {"agent-forge-token": permit}},
         }},
     }}
@@ -974,6 +975,9 @@ def test_credential_purge_uses_only_the_approved_file_and_nonroot_execution(tmp_
                "generation": 4, "resource_id": "agent-forge-token", "policy_revision": 2}
     (root / ".lifecycle-policy.lock").touch()
     monkeypatch.setattr(m, "LIFECYCLE_AGENT_FILES", directory)
+    monkeypatch.setattr(m, "LIFECYCLE_LAUNCHD", root)
+    state = "running"
+    monkeypatch.setattr(m, "_bounded_launchctl_print", lambda *args, **kwargs: {"state": state})
     monkeypatch.setattr(m, "_read_lifecycle_registry", lambda root: m._validate_lifecycle_registry(registry))
     monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid()))
     run = subprocess.run
@@ -984,6 +988,11 @@ def test_credential_purge_uses_only_the_approved_file_and_nonroot_execution(tmp_
         calls.append(args[-5])
         return run([sys.executable, *args[1:]], **kwargs)
     monkeypatch.setattr(m.subprocess, "run", under_same_test_user)
+    if policy_state == "active":
+        with pytest.raises(m.LifecycleRequestError, match="BUSY"):
+            m._purge_agent_resource(request, 499, root)
+        assert target.exists() and not calls
+    state = "not_loaded"
     with pytest.raises(m.LifecycleRequestError, match="AUTH_DENIED"):
         m._purge_agent_resource({**request, "resource_id": "agent-app-token"}, 499, root)
     moved = directory / "old-token"

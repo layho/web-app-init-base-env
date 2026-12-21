@@ -111,6 +111,8 @@ def test_bridge_business_check_requires_latest_generation_and_disambiguates_forg
         db, "owner/sample", {"environment": "preview", "generation": 1, "operation": "service.install"})
     assert not hostops_lifecycle.match_registered_application(
         db, "owner/sample", {"environment": "preview", "generation": 2, "operation": "service.install"})
+    assert not hostops_lifecycle.match_registered_application(
+        db, "owner/sample", {"environment": "preview", "generation": 1, "operation": "resource.cleanup"})
     assert hostops_lifecycle.match_registered_application(
         db, "owner/sample", {"environment": "main", "generation": 2, "operation": "service.install",
                              "resource_id": "db"})
@@ -125,6 +127,8 @@ def test_bridge_business_check_requires_latest_generation_and_disambiguates_forg
     assert not hostops_lifecycle.match_registered_application(db, "owner/sample", request)
     assert hostops_lifecycle.match_registered_application(
         db, "owner/sample", {**request, "operation": "resource.cleanup"})
+    assert not hostops_lifecycle.match_registered_application(
+        db, "owner/sample", {**request, "operation": "resource.cleanup", "generation": 3})
     assert hostops_lifecycle.match_registered_application(
         db, "owner/sample", {**request, "operation": "service.install", "generation": 3})
     assert not hostops_lifecycle.match_registered_application(

@@ -59,6 +59,8 @@ Agent 注册响应中断时，`--hostops-agent-status --repo OWNER/REPO --hostop
 
 普通卸载后的重装可在首次宿主授权时登记后继代次。各环境的 `successors` 是按代次排列的已批准 scope 与提前生成的推进 UUID，后继沿用原端口、服务账户和应用范围。重装使用新配置并追加 `--hostops-previous-profile OLD_PROFILE`。旧配置的各环境通过 `advance_id` 指定已批准的操作。应用先验证业务卸载状态和后继委托。HostOps 验证旧任务已经注销及旧定义已经移除，再在现有账本原子推进。中断恢复按环境查询，已经推进的环境直接复用。彻底清理仍要求独立的数据删除授权。
 
+首次授权可同时预置独立的彻底清理许可。许可绑定注册代次、资源、请求 ID 和既有资源的设备、inode、属主，或明确的缺失预期。Agent Service 只在同一代次确认为已注销后转发清理请求，维护服务核对 Main/Preview 的专属系统任务均已注销，再执行实际资源预检。资源身份改变时原许可失效。
+
 ## 可信维护入口的升级与回滚
 
 `deploy/hostops/install_maintenance_entry.py` 只替换既有维护服务入口。核对当前 root 保护文件与旧策略的入口摘要，验证宿主所有者从独立可信发布渠道核准的新摘要及递增发布代次，在重启既有维护服务前持久保存旧入口和旧策略。通过进程启动时取得的入口摘要验证新进程。失败时恢复旧入口和旧策略。进程中断后的 `rollback` 使用 root 保护的日志，遇到其他管理员变更则拒绝覆盖。应用服务不在该升级的启动范围内。
@@ -66,6 +68,8 @@ Agent 注册响应中断时，`--hostops-agent-status --repo OWNER/REPO --hostop
 宿主所有者须按现有发布授权流程独立核准安装器和候选入口。用系统 Python 隔离模式执行已放入可信位置的安装器。候选入口文件只作为数据读取，摘要匹配后才放入 root 保护目录。普通应用 PR、CI 或升级调度无法调用此入口。已有维护服务的策略、账本、依赖及 launchd 定义沿用现状。当前只验证了隔离事务，未在宿主启用新入口。
 
 现有 Agent Service 已按独立授权升级时，可用 `upgrade --agent-runtime-sha256 SHA256` 随维护入口更新维护策略中的 Agent 指纹。安装器核对 root 所选的服务代次、Unix socket 对端的专属服务账户和健康接口报告的运行指纹。这一参数只更新维护策略，Agent Service 的上线与回滚仍由其现有安装流程处理。维护入口更新失败时，原维护入口和策略一并恢复。如果策略另有变更，回滚会保留现场并要求核对。
+
+宿主所有者可用 Agent 安装器的 `--rollback-from-sha256 CURRENT_SHA256` 回退。命令要求目标是 root 已暂存且全量摘要匹配的历史制品，进入安装锁后再次核对当前制品确为 `CURRENT_SHA256`。已有维护回执记录独立授权的切换时，公共自动升级器会保留该运行制品，直到 Preview 的指纹离开上一代。指向其他候选的常规调度仍按既有条件校验。
 
 ```bash
 sudo /usr/bin/python3 -I /path/to/verified/install_maintenance_entry.py upgrade \
