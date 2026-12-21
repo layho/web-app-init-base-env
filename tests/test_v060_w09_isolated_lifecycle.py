@@ -74,7 +74,8 @@ RESERVED_SHA256 = {
     # honor confirmed tombstones, and serialize restore with init/uninstall per app.
     # #513: observe uninstall actions and validate the fetched app base on upgrade retries.
     # 2026-12-21: generated apps copy application_root.py with the page modules.
-    "deploy/app-init/app_init.py": "db03a7c2312a9984acf3a16bc55d7d241d984301314ab5ff75d6515dfefd6ec7",
+    # 2026-12-21: a new derived app records runtime_mode single and does not provision Preview.
+    "deploy/app-init/app_init.py": "56be1f4e8e8832b7d78ecd557399dfc67471f9a4a7a2c39666118b70f0d4593c",
     # 2026-12-13: persist generation-scoped lifecycle operation sets and restore history.
     "deploy/app-init/application_resources.py": "616d24fb759c2c579af554bb0352394cba46170a47f16e4a1be9cf49b5c06b28",
     # 2026-12-14: adopt manage.sh when the app only kept its own label, port, and origin.

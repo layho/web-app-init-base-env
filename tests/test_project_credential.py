@@ -62,13 +62,3 @@ def test_admin_token_helper_is_refused(tmp_path, monkeypatch):
 def test_bridge_source_has_no_shared_helper_path():
     source = (ROOT / "deploy/agent_service/project.py").read_text()
     assert SHARED not in source
-
-
-def test_pytest_does_not_read_the_host_runtime_mode(monkeypatch):
-    from deploy.agent_service.project import installed_runtime_mode
-    monkeypatch.delenv("APP_RUNTIME_MODE_OVERRIDE", raising=False)
-    assert installed_runtime_mode("layho/xz-ti-hunter") == ""
-    monkeypatch.setenv("APP_RUNTIME_MODE_OVERRIDE", "single")
-    assert installed_runtime_mode("layho/xz-ti-hunter") == "single"
-    monkeypatch.setenv("APP_RUNTIME_MODE_OVERRIDE", "elsewhere")
-    assert installed_runtime_mode("layho/xz-ti-hunter") == ""

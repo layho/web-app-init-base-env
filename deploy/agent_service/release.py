@@ -10,9 +10,7 @@ import time
 from tempfile import TemporaryDirectory
 
 from .client import RequestError
-from .project import (
-    ProjectError, actions_receipt, git, installed_runtime_mode, task_branch, valid_sha,
-)
+from .project import ProjectError, actions_receipt, git, task_branch, valid_sha
 from .store import ServiceError
 
 RECEIPT = ("repository", "project", "environment", "task", "pr", "head", "base", "merge", "tree", "run_id")
@@ -223,10 +221,6 @@ class IsolatedRelease:
         return self.report(sha, "changed")["state"]
 
     def tick(self, *, accept_sha=None):
-        # Single mode has one publisher: the application coordinator. This
-        # path must not also deploy Main or Preview.
-        if installed_runtime_mode(self.project.repo) == "single":
-            return {"state": "complete"}
         with self.project.tick_lock(), closing(sqlite3.connect(self.state)) as db:
             db.row_factory = sqlite3.Row
             db.execute("""CREATE TABLE IF NOT EXISTS deliveries (

@@ -4,7 +4,6 @@ from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
-import plistlib
 import re
 import os
 import sqlite3
@@ -968,48 +967,6 @@ def verify_task_documents(checkout, documents):
     return destination
 
 
-def installed_runtime_mode(repository):
-    """Read runtime_mode from the installed Main checkout of this repository.
-
-    Tests never read the host plists. A missing key keeps the Preview clone.
-    Duplicate checkouts that disagree stay on Preview.
-    """
-    if os.environ.get("PYTEST_CURRENT_TEST"):
-        mode = os.environ.get("APP_RUNTIME_MODE_OVERRIDE", "")
-        return mode if mode in {"single", "dual"} else ""
-    if not isinstance(repository, str) or repository in {"", "layho/web-app-init-base-env"}:
-        return ""
-    root = Path("/Library/LaunchDaemons")
-    if not root.is_dir():
-        return ""
-    modes = []
-    for path in sorted(root.glob("com.appinit.*.web.plist")):
-        if ".preview." in path.name or path.is_symlink() or not path.is_file():
-            continue
-        try:
-            data = plistlib.loads(path.read_bytes())
-        except (OSError, ValueError, TypeError, plistlib.InvalidFileException):
-            continue
-        work = data.get("WorkingDirectory") if isinstance(data, dict) else None
-        if not isinstance(work, str) or not work.startswith("/"):
-            continue
-        checkout = Path(work)
-        if checkout.name.endswith("-preview") or checkout.is_symlink() or not checkout.is_dir():
-            continue
-        try:
-            meta = json.loads((checkout / ".app-init.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError):
-            continue
-        if not isinstance(meta, dict) or meta.get("repository") != repository:
-            continue
-        mode = meta.get("runtime_mode")
-        if mode in {"single", "dual"}:
-            modes.append(mode)
-    if "dual" in modes:
-        return "dual"
-    return "single" if modes else ""
-
-
 class Project:
     def __init__(self, socket, token, repo, workspaces, *, forge=None):
         self.socket, self.token = socket, token
@@ -1048,11 +1005,10 @@ class Project:
             return checkout
         with TemporaryDirectory(dir=self.root, prefix=".clone-") as staging:
             target = Path(staging) / "checkout"
-            baseline = "main" if installed_runtime_mode(self.repo) == "single" else "preview"
             git(staging, *self.credential_args(), "clone", "--single-branch",
-                "--branch", baseline, "--", self.forge.remote, str(target))
+                "--branch", "preview", "--", self.forge.remote, str(target))
             git(target, "switch", "-c", task_branch(task))
-            # HEAD here is the cloned delivery baseline. Do not derive it later from a moved branch.
+            # HEAD here is the cloned Preview commit. Do not derive it later from a moved branch.
             git(target, "update-ref", "refs/agent/baseline", "HEAD")
             # The executor gets a local branch. Only the project bridge pushes.
             git(target, "remote", "remove", "origin")
