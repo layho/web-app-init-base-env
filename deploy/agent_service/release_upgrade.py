@@ -325,9 +325,11 @@ def _verify_generation(directory, digest, inventory):
     candidates = [tuple(inventory)]
     # Verify the immediately preceding release against its original inventory.
     # The incoming artifact still requires the complete pinned manifest.
-    lifecycle = "deploy/agent_service/application_lifecycle.py"
-    if lifecycle in inventory and not os.path.lexists(directory / lifecycle):
-        candidates.append(tuple(name for name in inventory if name != lifecycle))
+    lifecycle = {"deploy/agent_service/application_lifecycle.py",
+                 "deploy/agent_service/hostops_lifecycle.py"}
+    absent = {name for name in lifecycle & set(inventory) if not os.path.lexists(directory / name)}
+    if absent:
+        candidates.append(tuple(name for name in inventory if name not in absent))
     budget = "deploy/agent_service/budget.py"
     quota = "deploy/agent_service/codex_quota.py"
     grok = "deploy/agent_service/grok.py"

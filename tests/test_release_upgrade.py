@@ -171,3 +171,19 @@ def test_pre_lifecycle_generation_still_requires_exact_digest(tmp_path):
     path.write_text("version = 2")
     with pytest.raises(UpgradeRefused):
         _verify_generation(tmp_path, digest, [old, added])
+
+
+def test_pre_hostops_generation_retains_exact_identity(tmp_path):
+    import pytest
+    from deploy.agent_service.release_upgrade import _artifact, _verify_generation
+
+    lifecycle = "deploy/agent_service/application_lifecycle.py"
+    bridge = "deploy/agent_service/hostops_lifecycle.py"
+    path = tmp_path / lifecycle
+    path.parent.mkdir(parents=True)
+    path.write_text("version = 1")
+    prior = _artifact(tmp_path, [lifecycle])
+    _verify_generation(tmp_path, prior, [lifecycle, bridge])
+    (tmp_path / bridge).write_text("unexpected = True")
+    with pytest.raises(UpgradeRefused):
+        _verify_generation(tmp_path, prior, [lifecycle, bridge])
