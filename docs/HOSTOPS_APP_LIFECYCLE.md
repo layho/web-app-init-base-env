@@ -65,6 +65,8 @@ Agent 注册响应中断时，`--hostops-agent-status --repo OWNER/REPO --hostop
 
 宿主所有者须按现有发布授权流程独立核准安装器和候选入口。用系统 Python 隔离模式执行已放入可信位置的安装器。候选入口文件只作为数据读取，摘要匹配后才放入 root 保护目录。普通应用 PR、CI 或升级调度无法调用此入口。已有维护服务的策略、账本、依赖及 launchd 定义沿用现状。当前只验证了隔离事务，未在宿主启用新入口。
 
+现有 Agent Service 已按独立授权升级时，可用 `upgrade --agent-runtime-sha256 SHA256` 随维护入口更新维护策略中的 Agent 指纹。安装器核对 root 所选的服务代次、Unix socket 对端的专属服务账户和健康接口报告的运行指纹。这一参数只更新维护策略，Agent Service 的上线与回滚仍由其现有安装流程处理。维护入口更新失败时，原维护入口和策略一并恢复。如果策略另有变更，回滚会保留现场并要求核对。
+
 ```bash
 sudo /usr/bin/python3 -I /path/to/verified/install_maintenance_entry.py upgrade \
   --entry /path/to/approved/maintenance.py --approved-sha256 APPROVED_SHA256 --generation RELEASE_GENERATION

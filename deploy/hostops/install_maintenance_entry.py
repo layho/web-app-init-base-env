@@ -8,9 +8,11 @@ import argparse
 import base64
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import socket
 import stat
@@ -25,6 +27,8 @@ import uuid
 RUNTIME = Path("/usr/local/libexec/base-maintenance")
 STATE = Path("/private/var/db/base-maintenance")
 SOCKET = Path("/private/var/run/base-maintenance.sock")
+AGENT_RUNTIME = Path("/usr/local/libexec/base-agent")
+AGENT_SOCKET = Path("/private/var/db/base-agent/socket/service.sock")
 SERVICE = "system/com.layho.base-maintenance"
 ENTRY_LIMIT = 256 * 1024
 JOURNAL_LIMIT = 2 * ENTRY_LIMIT
@@ -219,6 +223,42 @@ def _activate(expected, revision, *, legacy=False):
     raise ReleaseError("maintenance runtime identity was not confirmed")
 
 
+def _verify_live_agent_release(expected):
+    if not isinstance(expected, str) or not DIGEST.fullmatch(expected):
+        raise ReleaseError("invalid independently approved Agent release digest")
+    generation = AGENT_RUNTIME / expected
+    _protected_directory(generation)
+    selected = AGENT_RUNTIME / "current"
+    if not selected.is_symlink() or selected.lstat().st_uid != 0 or selected.resolve() != generation:
+        raise ReleaseError("approved Agent release is not the live selection")
+    account = pwd.getpwnam("_baseagent")
+    endpoint = AGENT_SOCKET.lstat()
+    if not stat.S_ISSOCK(endpoint.st_mode) or account.pw_uid == 0 or endpoint.st_uid != account.pw_uid:
+        raise ReleaseError("Agent release health endpoint is untrusted")
+
+    class LocalAgent(http.client.HTTPConnection):
+        def connect(self):
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.settimeout(3)
+            self.sock.connect(str(AGENT_SOCKET))
+            peer = self.sock.getsockopt(0, socket.LOCAL_PEERCRED, 76)
+            if len(peer) < 8 or struct.unpack_from("=I", peer, 4)[0] != account.pw_uid:
+                raise ReleaseError("Agent release health peer is untrusted")
+
+    connection = LocalAgent("localhost", timeout=3)
+    try:
+        connection.request("GET", "/v1/health")
+        reply = connection.getresponse()
+        payload = reply.read(4097)
+        if reply.status != 200 or len(payload) > 4096:
+            raise ReleaseError("approved Agent release did not identify itself")
+        body = json.loads(payload)
+        if type(body) is not dict or body.get("release") != expected:
+            raise ReleaseError("approved Agent release did not identify itself")
+    finally:
+        connection.close()
+
+
 def _restore(entry, policy, journal, record, activate):
     prior_entry = base64.b64decode(record["previous_entry"], validate=True)
     prior_policy = base64.b64decode(record["previous_policy"], validate=True)
@@ -228,10 +268,11 @@ def _restore(entry, policy, journal, record, activate):
         raise ReleaseError("rollback receipt is corrupt")
     current_entry = _hash(_read(entry, ENTRY_LIMIT, protected=True))
     current_policy = json.loads(_read(policy, 16384, protected=True))
-    pin = current_policy["trusted_digests"].pop("maintenance-entry", None)
-    data["trusted_digests"].pop("maintenance-entry")
-    if (current_entry not in {previous, record["candidate"]}
-            or pin not in {previous, record["candidate"]} or current_policy != data):
+    proposed_policy = json.loads(prior_policy)
+    proposed_policy["trusted_digests"]["maintenance-entry"] = record["candidate"]
+    if "candidate_agent_runtime" in record:
+        proposed_policy["trusted_digests"]["agent-runtime"] = record["candidate_agent_runtime"]
+    if current_entry not in {previous, record["candidate"]} or current_policy not in (data, proposed_policy):
         raise ReleaseError("maintenance changed outside the recorded release; review before rollback")
     _replace(entry, prior_entry, 0o644)
     _replace(policy, prior_policy, 0o600)
@@ -241,7 +282,8 @@ def _restore(entry, policy, journal, record, activate):
 
 
 def change_entry(source=None, expected=None, generation=None, *, runtime=RUNTIME, state=STATE,
-                 activate=_activate, status=_policy_status):
+                 activate=_activate, status=_policy_status, agent_runtime=None,
+                 verify_agent=_verify_live_agent_release):
     """Apply a pinned entry or resume rollback from the durable prior bytes."""
     if os.geteuid() != 0:
         raise ReleaseError("maintenance entry changes require the host owner")
@@ -271,6 +313,8 @@ def change_entry(source=None, expected=None, generation=None, *, runtime=RUNTIME
         candidate = _read(source, ENTRY_LIMIT)
         if _hash(candidate) != expected:
             raise ReleaseError("candidate digest differs from the approved entry")
+        if agent_runtime is not None:
+            verify_agent(agent_runtime)
         prior_entry = _read(entry, ENTRY_LIMIT, protected=True)
         prior_policy = _read(policy, 16384, protected=True)
         configuration = json.loads(prior_policy)
@@ -288,6 +332,9 @@ def change_entry(source=None, expected=None, generation=None, *, runtime=RUNTIME
             "previous_legacy": "entry_sha256" not in before,
         }
         configuration["trusted_digests"]["maintenance-entry"] = expected
+        if agent_runtime is not None:
+            configuration["trusted_digests"]["agent-runtime"] = agent_runtime
+            record["candidate_agent_runtime"] = agent_runtime
         _replace(journal, _json(record), 0o600)
         try:
             _replace(entry, candidate, 0o644)
@@ -298,7 +345,10 @@ def change_entry(source=None, expected=None, generation=None, *, runtime=RUNTIME
             raise ReleaseError("candidate activation failed; prior trusted entry restored") from None
         record["state"] = "applied"
         _replace(journal, _json(record), 0o600)
-        return {"state": "applied", "generation": generation, "entry_sha256": expected}
+        result = {"state": "applied", "generation": generation, "entry_sha256": expected}
+        if agent_runtime is not None:
+            result["agent_runtime_sha256"] = agent_runtime
+        return result
 
 
 def main():
@@ -308,6 +358,7 @@ def main():
     upgrade.add_argument("--entry", type=Path, required=True)
     upgrade.add_argument("--approved-sha256", required=True)
     upgrade.add_argument("--generation", type=int, required=True)
+    upgrade.add_argument("--agent-runtime-sha256")
     automation = command.add_parser("stage-automation")
     automation.add_argument("--bundle", type=Path, required=True)
     automation.add_argument("--approved-sha256", required=True)
@@ -317,12 +368,13 @@ def main():
         parser.error("macOS system launchd is required")
     try:
         if args.action == "upgrade":
-            result = change_entry(args.entry, args.approved_sha256, args.generation)
+            result = change_entry(args.entry, args.approved_sha256, args.generation,
+                                  agent_runtime=args.agent_runtime_sha256)
         elif args.action == "stage-automation":
             result = stage_automation(args.bundle, args.approved_sha256)
         else:
             result = change_entry()
-    except (OSError, ValueError, KeyError, ReleaseError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError, ReleaseError, http.client.HTTPException, subprocess.SubprocessError) as error:
         print(json.dumps({"state": "failed", "detail": str(error) if isinstance(error, ReleaseError)
                           else type(error).__name__}))
         return 1

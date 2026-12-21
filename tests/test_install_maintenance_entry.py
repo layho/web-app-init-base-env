@@ -134,3 +134,43 @@ def test_staging_rejects_an_unapproved_hash_or_a_noncanonical_inventory(installe
     with pytest.raises(installer.ReleaseError, match="fixed inventory"):
         installer.stage_automation(source, installer._hash(source.read_bytes()), runtime=runtime)
     assert not (runtime / "automation-material").exists()
+
+
+def test_lifecycle_entry_upgrade_can_pin_only_the_approved_live_agent_release(installed):
+    runtime, state, entry, policy, candidate = installed
+    prior = (entry.read_bytes(), policy.read_bytes())
+    release = "b" * 64
+    expected = installer._hash(candidate.read_bytes())
+
+    def refuse(_):
+        raise installer.ReleaseError("release is not live")
+
+    with pytest.raises(installer.ReleaseError, match="not live"):
+        installer.change_entry(candidate, expected, 2, runtime=runtime, state=state, agent_runtime=release,
+                               verify_agent=refuse)
+    assert (entry.read_bytes(), policy.read_bytes()) == prior
+    verified = []
+    result = installer.change_entry(
+        candidate, expected, 2, runtime=runtime, state=state, agent_runtime=release,
+        verify_agent=verified.append, activate=lambda *a, **kw: None, status=lambda: {"policy_version": 5})
+    assert verified == [release] and result["agent_runtime_sha256"] == release
+    pins = json.loads(policy.read_bytes())["trusted_digests"]
+    assert pins["agent-runtime"] == release and pins["maintenance-entry"] == expected
+    installer.change_entry(runtime=runtime, state=state, activate=lambda *a, **kw: None)
+    assert (entry.read_bytes(), policy.read_bytes()) == prior
+
+
+def test_lifecycle_entry_rollback_refuses_to_overwrite_an_external_agent_pin(installed):
+    runtime, state, entry, policy, candidate = installed
+    expected = installer._hash(candidate.read_bytes())
+    installer.change_entry(
+        candidate, expected, 2, runtime=runtime, state=state, agent_runtime="b" * 64,
+        verify_agent=lambda _: None, activate=lambda *a, **kw: None, status=lambda: {"policy_version": 5})
+    updated = json.loads(policy.read_bytes())
+    updated["trusted_digests"]["agent-runtime"] = "c" * 64
+    policy.write_text(json.dumps(updated))
+
+    with pytest.raises(installer.ReleaseError, match="changed outside"):
+        installer.change_entry(runtime=runtime, state=state, activate=lambda *a, **kw: None)
+    assert entry.read_bytes() == candidate.read_bytes()
+    assert json.loads(policy.read_bytes()) == updated
