@@ -53,6 +53,30 @@ def test_app_init_metadata_enables_generic_tracking(tmp_path, monkeypatch):
     assert not p.enabled()
 
 
+def test_legacy_preview_without_environment_record_uses_derived_host(tmp_path, monkeypatch):
+    import json
+    repo = "layho/macmini-office-app-panel"
+    path = tmp_path / ".app-init.json"
+    path.write_text(json.dumps({"repository": repo, "domain": "panel.layho.com"}))
+    monkeypatch.setattr(p, "METADATA", path)
+    monkeypatch.delenv("APP_BASE_PREVIEW", raising=False)
+    monkeypatch.setenv("TRACK_BRANCH", "preview")
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://pre-panel.layho.com")
+    assert p.target() == (repo, "preview")
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://panel.layho.com")
+    assert p.target() is None
+    path.write_text(json.dumps({
+        "repository": repo, "domain": "panel.layho.com",
+        "environments": {"preview": {
+            "domain": "pre-panel.layho.com",
+            "public_origin": "https://elsewhere.example"}}}))
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://pre-panel.layho.com")
+    assert p.target() is None
+    path.write_text(json.dumps({"repository": repo, "domain": "pre-panel.layho.com"}))
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://pre-pre-panel.layho.com")
+    assert p.target() is None
+
+
 def test_base_preview_uses_preview_and_invalid_metadata_is_rejected(tmp_path, monkeypatch):
     import json
     path = tmp_path / ".app-init.json"
@@ -846,6 +870,21 @@ def test_legacy_deployment_reader_keeps_an_update_behind_heartbeats(tmp_path):
     assert all(row["code"] != "update_no_change" for row in rows)
 
 
+def test_missing_preview_checkout_is_not_a_deploy_failure(tmp_path):
+    plain = tmp_path / "web-app-init-base-env"
+    plain.mkdir()
+    assert p.preview_station_absent(plain) is False
+    main = tmp_path / "layho--app"
+    main.mkdir()
+    (main / ".app-init.json").write_text("{}\n", encoding="utf-8")
+    assert p.preview_station_absent(main) is True
+    preview = tmp_path / "layho--app-preview"
+    preview.mkdir()
+    (preview / ".app-init.json").write_text("{}\n", encoding="utf-8")
+    assert p.preview_station_absent(main) is False
+    assert p.preview_station_absent(preview) is False
+
+
 def test_preview_note_attaches_without_enabling_acceptance():
     import base64
     import json
@@ -857,9 +896,11 @@ def test_preview_note_attaches_without_enabling_acceptance():
     assert parsed == {"version": "0.1.1", "title": "测试"}
     projection = {"acceptance": {"enabled": False, "state": "unavailable", "ready": False},
                   "versions_by_sha": {}, "candidate_updates": {}, "releases": [{"version": "0.1.0"}]}
-    p.attach_preview_release(projection, M, lambda _sha: parsed)
+    p.attach_preview_release(projection, M, lambda _sha: parsed, "7" * 40)
     assert projection["acceptance"]["enabled"] is False
     assert projection["acceptance"]["ready"] is False
+    assert projection["acceptance"].get("decision") is None
+    assert projection["acceptance"]["main_sha"] == "7" * 40
     assert projection["acceptance"]["preview_sha"] == M
     assert projection["versions_by_sha"][M] == "0.1.1"
     assert projection["candidate_updates"][M]["title"] == "测试"

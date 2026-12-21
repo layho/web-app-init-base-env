@@ -1,6 +1,7 @@
 """Shared delivery queue. Local git only; no forge and no installed coordinator."""
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -226,6 +227,12 @@ class Forge:
             return self.statuses.get(head, [])
         if method == "GET" and path.startswith("/labels"):
             return [{"id": 7, "name": "preview-demand"}]
+        if method == "GET" and path.startswith("/issues/"):
+            number = int(path.rsplit("/", 1)[1])
+            for item in self.issues:
+                if item.get("number") == number:
+                    return item
+            return None
         if method == "GET" and path.startswith("/issues"):
             return [item for item in self.issues if item.get("state") == "open"]
         if method == "POST" and path == "/issues":
@@ -368,6 +375,63 @@ def test_publish_moves_preview_and_main_together(tmp_path, monkeypatch):
     assert len(merged) == 1 and merged[0][2]["do"] == "manually-merged"
     assert merged[0][2]["merge_commit_id"] == built
     assert forge.prs[0]["state"] == "closed"
+
+
+def test_accepted_preview_tip_fast_forwards_main_after_the_pull_closes(tmp_path, monkeypatch):
+    monkeypatch.setattr(delivery_lane, "LOCK_ROOT", tmp_path / "locks")
+    work, origin = repository(tmp_path, "accepted")
+    git(work, "checkout", "-q", "main")
+    commit(work, "upgrade.txt", "v0810\n", "v0810")
+    git(work, "push", "-q", "origin", "main")
+    git(work, "checkout", "-q", "preview")
+    git(work, "merge", "--no-ff", "-q", "-m", "take upgrade", "main")
+    git(work, "push", "-q", "origin", "preview")
+    git(work, "checkout", "-q", "-b", "agent/business", "preview")
+    business = commit(work, "business.txt", "biz-kept\n", "business")
+    git(work, "push", "-q", "origin", "agent/business")
+    preview = git(origin, "rev-parse", "refs/heads/preview").stdout.strip()
+    merge = load_merge()
+    folder = tmp_path / "calc"
+    git(folder, "init", "--bare", "-q")
+    git(folder, "fetch", "-q", str(origin), "refs/heads/preview:refs/heads/preview",
+        business + ":refs/heads/head")
+    built = merge.deterministic_merge(folder, preview, business)
+    forge = Forge(origin)
+    forge.statuses[business] = receipt(business, preview, built)
+    forge.prs.append({
+        "number": 35, "draft": False, "title": "[V0.1.1] test",
+        "head": {"sha": business, "ref": "agent/business"},
+        "base": {"ref": "preview", "sha": preview},
+    })
+    main_before = git(origin, "rev-parse", "refs/heads/main").stdout.strip()
+    coordinator(tmp_path, origin, forge).tick()
+    assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == built
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main_before
+    station = tmp_path / "layho--accepted-preview"
+    receipt_dir = station / "logs" / "release-acceptance"
+    receipt_dir.mkdir(parents=True)
+    payload = json.dumps({"issue": 91, "decision": "accepted", "at": "2026-12-21T00:00:00+00:00"})
+    fd = os.open(receipt_dir / (built + ".json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(payload)
+    stale = "[BASE_ACCEPTANCE] " + json.dumps(
+        {"schema": 1, "candidate_sha": built, "expected_main_sha": "a" * 40},
+        sort_keys=True, separators=(",", ":"))
+    issue = {
+        "number": 91, "state": "open", "title": "[BASE-ACCEPTANCE " + built + "]", "body": stale,
+    }
+    forge.issues.append(issue)
+    monkeypatch.setattr(app_coordinator, "_checkouts_for", lambda _repo: [station])
+    coordinator(tmp_path, origin, forge).tick()
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main_before
+    issue["body"] = "[BASE_ACCEPTANCE] " + json.dumps(
+        {"schema": 1, "candidate_sha": built, "expected_main_sha": main_before},
+        sort_keys=True, separators=(",", ":"))
+    coordinator(tmp_path, origin, forge).tick()
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == built
+    loose = tmp_path / "loose-preview"
+    loose.mkdir()
+    assert app_coordinator.read_acceptance_receipt(loose, built) is None
 
 
 def test_unfetchable_head_does_not_block_the_other_request(tmp_path, monkeypatch):

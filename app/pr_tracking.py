@@ -54,11 +54,21 @@ def target():
             return None
         branch = os.getenv("TRACK_BRANCH", "main")
         if branch == "preview":
-            preview = obj.get("environments", {}).get("preview", {})
-            domain = "pre-" + domain
-            if (not isinstance(preview, dict) or preview.get("domain") != domain
-                    or preview.get("public_origin") != "https://" + domain):
+            # A recorded preview block must match the derived hostname. An
+            # installation from before that block existed uses the same
+            # derivation and still has to present that public origin.
+            if domain.startswith(("pre-", "pre.")):
                 return None
+            derived = "pre-" + domain
+            recorded = obj.get("environments")
+            if recorded is None:
+                domain = derived
+            else:
+                preview = recorded.get("preview", {}) if isinstance(recorded, dict) else None
+                if (not isinstance(preview, dict) or preview.get("domain") != derived
+                        or preview.get("public_origin") != "https://" + derived):
+                    return None
+                domain = derived
         elif branch != "main":
             return None
         return (repo, branch) if os.getenv("APP_PUBLIC_ORIGIN") == "https://" + domain else None
@@ -1020,16 +1030,48 @@ def release_note_from_contents(payload):
     return {"version": version, "title": title[:300]}
 
 
-def attach_preview_release(projection, preview_sha, read_note):
+def preview_station_absent(checkout=None):
+    """True when this checkout is main and no sibling preview checkout is installed.
+
+    A missing directory is not a failed deploy. The preview updater never
+    starts, so its failure hold and rollback do not run.
+    """
+    root = Path(checkout) if checkout is not None else APP_ROOT
+    try:
+        if root.is_symlink() or not root.is_dir():
+            return False
+        if root.name.endswith("-preview"):
+            return False
+        # The foundation checkout has no app metadata. Only an installed
+        # derived app can be missing its sibling preview station.
+        identity = root / ".app-init.json"
+        if not (identity.is_file() and not identity.is_symlink()):
+            return False
+        sibling = root.with_name(root.name + "-preview")
+        if sibling.is_symlink():
+            return False
+        meta = sibling / ".app-init.json"
+        return not (sibling.is_dir() and meta.is_file() and not meta.is_symlink())
+    except OSError:
+        return False
+
+
+def attach_preview_release(projection, preview_sha, read_note, main_sha=None):
     """Show a derived app's preview note without enabling acceptance.
 
     The running release list stays the checkout's own notes. A candidate row
-    needs the preview tip and the version recorded on that commit.
+    needs the preview tip and the version recorded on that commit. A published
+    main SHA is recorded without an acceptance decision; a missing receipt
+    stays unverified and is not backfilled.
     """
-    if not isinstance(projection, dict) or not valid_sha(preview_sha):
+    if not isinstance(projection, dict):
         return projection
     acceptance = projection.get("acceptance")
     if not isinstance(acceptance, dict) or acceptance.get("enabled") is True:
+        return projection
+    if valid_sha(main_sha) and not valid_sha(acceptance.get("main_sha")):
+        acceptance["main_sha"] = main_sha
+    if not valid_sha(preview_sha):
         return projection
     if valid_sha(acceptance.get("preview_sha")):
         return projection
@@ -1219,10 +1261,13 @@ def project_snapshot(data=None, *, running_sha=None):
             deploy_state = "failed"
         else:
             deploy_state = "unverified"
-        row["deployment"] = {
+        deployment = {
             "state": deploy_state,
             "at": running_event["at"] if deployed_by_running and running_event else event["at"] if event else None,
         }
+        if (deploy_state == "unverified" and delivered and preview_station_absent()):
+            deployment["blocked_reason"] = "preview_environment_absent"
+        row["deployment"] = deployment
         _mark_merged_preview(row, data.get("preview_sha"))
     data["projection_stale"] = relation_unknown
     active_stamp = instant(data.get("active_synced_at"))

@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import stat
 import shutil
 import signal
 import subprocess
@@ -214,6 +215,59 @@ def _site_packages(checkout):
     return found[0]
 
 
+def preview_station_missing(checkouts):
+    """Main web checkout exists and no preview web checkout is installed."""
+    names = []
+    for checkout in checkouts:
+        name = getattr(checkout, "name", "")
+        if isinstance(name, str):
+            names.append(name)
+    return any(not name.endswith("-preview") for name in names) and not any(
+        name.endswith("-preview") for name in names)
+
+
+def read_acceptance_receipt(checkout, sha):
+    """Read one owner receipt for an exact candidate. Never writes one.
+
+    A missing file, a symlink, or a file another user can change stays false.
+    The filename is the candidate. The body must name an acceptance issue.
+    """
+    if not delivery_lane.sha(sha):
+        return None
+    root = Path(checkout)
+    directory = root / "logs" / "release-acceptance"
+    path = directory / (sha + ".json")
+    try:
+        if root.is_symlink() or not root.is_dir() or directory.is_symlink() or path.is_symlink():
+            return None
+        for holder in (root, root / "logs", directory):
+            if holder.is_symlink() or not holder.is_dir():
+                return None
+            info = holder.stat()
+            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                return None
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > 4096):
+            return None
+        raw = os.read(fd, 4097)
+    finally:
+        os.close(fd)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, ValueError):
+        return None
+    issue = data.get("issue") if isinstance(data, dict) else None
+    if (not isinstance(data, dict) or data.get("decision") != "accepted"
+            or type(issue) is not int or issue <= 0):
+        return None
+    return data
+
+
 def _checkouts_for(repository):
     root = Path("/Library/LaunchDaemons")
     if not root.is_dir():
@@ -401,8 +455,9 @@ class Coordinator:
             version_due = bool(self.lane.version_due(self._run(folder), head, title))
         except (OSError, ValueError):
             version_due = False
-        # This process cannot see the acceptance button. Main publication stays
-        # in the existing delivery action that runs only after that button.
+        # Main moves only after the preview station has a durable acceptance
+        # receipt and the matching open authorization issue. A missing receipt
+        # stays wait_acceptance. This process does not write either record.
         return self.lane.queue_action({
             "policy": "acceptance",
             "preview": preview, "main": main, "head": head,
@@ -418,10 +473,55 @@ class Coordinator:
             "preview_conflict": preview_conflict,
             "recovery_conflict": False,
             "main_can_fast_forward": main_can_fast_forward,
-            "acceptance_ready": False,
+            "acceptance_ready": self._acceptance_ready(computed, main),
             "version_due": version_due,
             "pr_open": pr.get("state") != "closed" and pr.get("merged") is not True,
         })
+
+    def _acceptance_ready(self, computed, main):
+        if not self.lane.sha(computed) or not self.lane.sha(main):
+            return False
+        for checkout in _checkouts_for(self.repo):
+            if not checkout.name.endswith("-preview"):
+                continue
+            receipt = read_acceptance_receipt(checkout, computed)
+            if receipt and self._issue_authorizes(computed, receipt["issue"], main):
+                return True
+        return False
+
+    def _issue_authorizes(self, sha, issue, main):
+        row = self.api("GET", "/issues/" + str(issue))
+        if not isinstance(row, dict) or row.get("state") != "open" or type(row.get("number")) is not int:
+            return False
+        if row.get("pull_request") or row.get("title") != "[BASE-ACCEPTANCE " + sha + "]" or row.get("number") != issue:
+            return False
+        body = row.get("body") or ""
+        marker = "[BASE_ACCEPTANCE] "
+        if not isinstance(body, str) or not body.startswith(marker) or "\n" in body:
+            return False
+        try:
+            payload = json.loads(body[len(marker):])
+        except ValueError:
+            return False
+        expected = payload.get("expected_main_sha") if isinstance(payload, dict) else None
+        return (isinstance(payload, dict) and payload.get("schema") == 1
+                and payload.get("candidate_sha") == sha and expected == main
+                and self.lane.sha(expected))
+
+    def _note_missing_preview_station(self):
+        """The main updater cannot select a preview SHA that has no station.
+
+        deploy_application_environments remains the installer. This tick does
+        not clone, sudo, or write a LaunchDaemon.
+        """
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        try:
+            checkouts = _checkouts_for(self.repo)
+        except OSError:
+            return
+        if preview_station_missing(checkouts):
+            print("preview_environment_absent " + self.repo, flush=True)
 
     def _push(self, folder, commit, ref):
         return self._push_refs(folder, commit, [ref])
@@ -699,6 +799,7 @@ class Coordinator:
 
     def tick(self):
         self.publish_page_modules()
+        self._note_missing_preview_station()
         held = self.lane.try_lock(self.repo)
         if held is None:
             print("held " + self.repo, flush=True)
@@ -708,10 +809,29 @@ class Coordinator:
         finally:
             held.release()
 
+    def _publish_accepted_main(self, preview, main):
+        """Fast-forward Main to the preview tip the owner already accepted.
+
+        A closed pull request is no longer in the open queue. The receipt and
+        the open authorization issue remain the only permission to move Main.
+        """
+        if preview == main or not self._acceptance_ready(preview, main):
+            return
+        folder, missing = self._fetch([preview, main])
+        try:
+            if preview in missing or main in missing or not self._ancestor(folder, main, preview):
+                print("deferred main: not a fast-forward", flush=True)
+                return
+            if self._push_refs(folder, preview, ["main"]):
+                print("published main " + preview, flush=True)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
     def _tick_locked(self):
         preview, main = self._branch("preview"), self._branch("main")
         if preview is None or main is None:
             return
+        self._publish_accepted_main(preview, main)
         pulls = self.api("GET", "/pulls?state=open&limit=50") or []
         if not isinstance(pulls, list):
             return

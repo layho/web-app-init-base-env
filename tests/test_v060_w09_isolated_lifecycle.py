@@ -83,7 +83,7 @@ RESERVED_SHA256 = {
     # #513 generation-bound scheduler lifecycle and auto-merge revocation.
     "deploy/app-init/upgrade_pr.py": "ccdd120659a538c9981fee9a7381f819c029281fe624055e7d5f4bedc5111fcf",
     "deploy/app-init/upgrade_scheduler.py": "b75f01e2f3d038d67897ac93dc5b892332dea5f79320dc4060ad94e4a05a33d8",
-    "deploy/app-init/scheduler_lifecycle.py": "b3735fdd9ebfb3f42cef549773e08e5fd84324668ab9b444a01bdfb40a2836be",
+    "deploy/app-init/scheduler_lifecycle.py": "922f0a4fdf278e3c2d8deda03dabe019a798f68b5b5492aa072b51433354efb4",
     "deploy/app-init/upgrade_auto_merge.py": "01b08f0bcbb49e8a167bc18ba1789213e2d34a3a08a075c7d61db7ebf6e259bc",
     "deploy/app-init/upgrade_runtime_auto.py": "8d0a4685bcd2416dc93c719d8af6169d5f063de486069f82bf81f29158238911",
     # Reviewed W09-A protected maintenance service entry point.
