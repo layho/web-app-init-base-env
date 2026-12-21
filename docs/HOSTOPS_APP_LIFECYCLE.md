@@ -84,3 +84,11 @@ sudo /usr/bin/python3 -I /path/to/verified/install_maintenance_entry.py rollback
 ## 实施检查点
 
 执行前核对 Gitea 最新 Preview 和共享文件在途候选。先完成阶段专项与两轮源码审查，再送精确候选。候选源码、实际部署、宿主可信安装和实机验收分别记录。Lifecycle Probe 保留用于实机测试。
+
+### Lifecycle Probe 首次联合启用
+
+一次性管理员入口 `deploy/hostops/activate_probe_hostops.py` 仅接受独立批准的候选材料清单摘要及运行中的上一代 Agent 摘要。材料来自精确候选 tree。入口先校验制品、当前和已知良好的代次、维护进程、LaunchDaemon、已有业务注册。所有候选执行文件均在校验后进入 root 私有目录。
+
+入口暂停现有 Agent 升级定时任务，再短暂停止 Agent 进程的任务接收，核对租约和执行器子进程。繁忙时恢复原调度。空闲时更新现有 Agent、维护入口和升级器，并仅登记 Lifecycle Probe。通过实际 Unix socket 核验制品、Probe 只读操作及跨仓库拒绝后，重新开放任务接收。终端只显示阶段及状态。委托凭据由应用账户保存到私有配置目录。
+
+任一提交前阶段失败，入口使用持久事务记录恢复原制品选择、服务定义、维护策略、执行器及升级调度。进程遭强制终止时，用相同候选材料和两项独立核准摘要重跑入口并加 `--recover`。已经完成配置、只剩开放任务接收的事务从该阶段继续。正常启用无需重新启动 Mac mini。安装器测试和精确候选回执之外，宿主切换及完整生命周期仍需实机核验。

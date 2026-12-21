@@ -387,6 +387,11 @@ def _owner_pinned_predecessor(current, target, state=MAINTENANCE_STATE):
         if (entry.get("state") not in {"pending", "applied"}
                 or entry.get("candidate_agent_runtime") != current):
             return False
+        actual_previous = entry.get("previous_agent_runtime")
+        if actual_previous is not None:
+            if not isinstance(actual_previous, str) or not _SHA.fullmatch(actual_previous):
+                raise ValueError()
+            return actual_previous == target
         previous = json.loads(base64.b64decode(entry["previous_policy"], validate=True))
         return previous["trusted_digests"].get("agent-runtime") == target
     except (AttributeError, KeyError, TypeError, ValueError):

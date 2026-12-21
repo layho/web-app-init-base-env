@@ -171,6 +171,9 @@
     "completed = subprocess.run(",
     "update_result = subprocess.run([sys.executable, \"-B\", str(updater)],"
   ],
+  "deploy/hostops/activate_probe_hostops.py": [
+    "result = subprocess.run(args, capture_output=True, check=False, timeout=timeout, env=ENV, **options)"
+  ],
   "deploy/hostops/diagnostics.py": [
     "result = subprocess.run("
   ],

@@ -283,7 +283,7 @@ def _restore(entry, policy, journal, record, activate):
 
 def change_entry(source=None, expected=None, generation=None, *, runtime=RUNTIME, state=STATE,
                  activate=_activate, status=_policy_status, agent_runtime=None,
-                 verify_agent=_verify_live_agent_release):
+                 verify_agent=_verify_live_agent_release, prior_agent_runtime=None):
     """Apply a pinned entry or resume rollback from the durable prior bytes."""
     if os.geteuid() != 0:
         raise ReleaseError("maintenance entry changes require the host owner")
@@ -315,6 +315,9 @@ def change_entry(source=None, expected=None, generation=None, *, runtime=RUNTIME
             raise ReleaseError("candidate digest differs from the approved entry")
         if agent_runtime is not None:
             verify_agent(agent_runtime)
+        if prior_agent_runtime is not None and (agent_runtime is None or prior_agent_runtime == agent_runtime
+                or not isinstance(prior_agent_runtime, str) or not DIGEST.fullmatch(prior_agent_runtime)):
+            raise ReleaseError("invalid prior Agent runtime observation")
         prior_entry = _read(entry, ENTRY_LIMIT, protected=True)
         prior_policy = _read(policy, 16384, protected=True)
         configuration = json.loads(prior_policy)
@@ -335,6 +338,8 @@ def change_entry(source=None, expected=None, generation=None, *, runtime=RUNTIME
         if agent_runtime is not None:
             configuration["trusted_digests"]["agent-runtime"] = agent_runtime
             record["candidate_agent_runtime"] = agent_runtime
+            if prior_agent_runtime is not None:
+                record["previous_agent_runtime"] = prior_agent_runtime
         _replace(journal, _json(record), 0o600)
         try:
             _replace(entry, candidate, 0o644)

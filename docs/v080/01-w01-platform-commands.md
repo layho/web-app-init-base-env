@@ -26,7 +26,7 @@ tests/test_platform_registry.py 强制：新增未登记的 subprocess/os 调用
 
 | 命令 | 生产调用点 | 结论 |
 |---|---|---|
-| ps | `deploy/hostops/preview_observer.py` | 已收敛到适配器（BSD 形式）；无其它生产 ps 调用点 |
+| ps | `deploy/hostops/preview_observer.py`、`deploy/hostops/activate_probe_hostops.py` | BSD 形式。首次启用只读取现有 Agent Service 主进程的暂停状态 |
 | pgrep | 无 | 不新增；需要时走适配器 |
 | stat | 无外部调用（均用 `os.stat/lstat/fstat`） | 维持标准库 |
 | sed/grep/find/date/timeout | 无外部调用（标准库/正则实现） | 不引入 |
@@ -158,3 +158,9 @@ application LaunchDaemon with a fixed `launchctl print system/<label>` call;
 it only skips rewriting/restarting an identical plist when that app-scoped
 service is active. A missing/inactive service follows the existing bootstrap
 recovery path. No shared service label is queried or restarted by this check.
+
+The #515 first HostOps activation wrapper runs fixed macOS launchd operations on the
+existing Agent, executor, upgrade timer and maintenance labels. It invokes the system
+Python with digest-verified Agent/maintenance installers. The other Python invocations
+drop to the Agent Service or Probe operator account for a read-only lease query or
+private profile publication. No request data can select a command or a launchd target.
