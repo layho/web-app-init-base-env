@@ -59,6 +59,7 @@ AGENT_ROLES = {"agent-poll": AGENT + ".preview-poll." + PROJECT,
 BUNDLE = {"automation-bundle.json", "install-agent.py", "install-maintenance-entry.py",
           "maintenance.py", "release-upgrade.py"}
 ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
+TRANSACTION_FD = None
 
 
 class Abort(RuntimeError):
@@ -114,6 +115,10 @@ def encoded(value):
 
 
 def command(*args, check=True, timeout=15, **options):
+    # A root child changing launchd or an installed release can outlive a
+    # killed terminal process. Keep recovery out until that child exits.
+    if TRANSACTION_FD is not None and "user" not in options:
+        options["pass_fds"] = (TRANSACTION_FD,)
     result = subprocess.run(args, capture_output=True, check=False, timeout=timeout, env=ENV, **options)
     if check and result.returncode:
         action = next((Path(arg).name for arg in args[1:] if arg.endswith(".py")), Path(args[0]).name)
@@ -714,6 +719,7 @@ def activate(directory, expected, expected_prior, *, recover=False):
 
 
 def main():
+    global TRANSACTION_FD
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("material", type=Path)
     parser.add_argument("--approved-manifest-sha256", required=True)
@@ -732,7 +738,11 @@ def main():
             if not stat.S_ISREG(item.st_mode) or item.st_uid != 0 or item.st_nlink != 1 or item.st_mode & 0o077:
                 raise Abort("untrusted activation transaction lock")
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            activate(args.material, args.approved_manifest_sha256, args.approved_prior_sha256, recover=args.recover)
+            TRANSACTION_FD = lock.fileno()
+            try:
+                activate(args.material, args.approved_manifest_sha256, args.approved_prior_sha256, recover=args.recover)
+            finally:
+                TRANSACTION_FD = None
     except (Exception, KeyboardInterrupt) as error:
         log("installation", "failed", str(error) if isinstance(error, Abort) else type(error).__name__)
         return 1

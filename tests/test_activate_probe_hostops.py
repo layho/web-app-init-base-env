@@ -268,3 +268,19 @@ def test_candidate_bundle_preserves_an_empty_python_package_file(tmp_path):
     (directory / "manifest.json").write_bytes(raw)
     assert probe.approved_material(directory, probe.digest(raw), stage) == manifest
     assert (stage / "agent-source/app/__init__.py").read_bytes() == b""
+
+
+def test_root_children_hold_the_joint_lock_but_nonroot_workers_do_not_inherit_it(tmp_path, monkeypatch):
+    calls = []
+    def run(*args, **kw):
+        calls.append(kw)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(probe.subprocess, "run", run)
+    lock = tmp_path / "lock"
+    with lock.open("w") as descriptor:
+        monkeypatch.setattr(probe, "TRANSACTION_FD", descriptor.fileno())
+        probe.command("/bin/launchctl", "print", "system/base-agent")
+        probe.command("/usr/bin/python3", "-IB", "-c", "pass", user=501)
+        assert calls[0]["pass_fds"] == (descriptor.fileno(),)
+        assert "pass_fds" not in calls[1]
