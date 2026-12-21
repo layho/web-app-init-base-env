@@ -192,6 +192,23 @@ def test_normal_app_cannot_publish(github, monkeypatch):
     assert not github[2]
 
 
+def test_derived_preview_station_can_accept_and_main_cannot(github, monkeypatch):
+    monkeypatch.delenv("APP_BASE_PREVIEW", raising=False)
+    monkeypatch.setenv("TRACK_BRANCH", "main")
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://hunter.layho.com")
+    monkeypatch.setenv("APP_INIT_PORT", "20865")
+    monkeypatch.setenv("APP_FORGE_TOKEN", "test-only")
+    assert acceptance.enabled() is False
+    monkeypatch.setenv("TRACK_BRANCH", "preview")
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://pre-hunter.layho.com")
+    assert acceptance.enabled() is True
+    monkeypatch.setenv("APP_BASE_PREVIEW", "1")
+    assert acceptance.enabled() is False
+    monkeypatch.delenv("APP_BASE_PREVIEW")
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://hunter.layho.com")
+    assert acceptance.enabled() is False
+
+
 def test_lost_local_receipt_reuses_owner_issue(github):
     acceptance.submit(RUNNING, "0.1.2", True)
     acceptance.receipt_path(RUNNING).unlink()

@@ -846,6 +846,21 @@ def test_legacy_deployment_reader_keeps_an_update_behind_heartbeats(tmp_path):
     assert all(row["code"] != "update_no_change" for row in rows)
 
 
+def test_missing_preview_checkout_is_not_a_deploy_failure(tmp_path):
+    plain = tmp_path / "web-app-init-base-env"
+    plain.mkdir()
+    assert p.preview_station_absent(plain) is False
+    main = tmp_path / "layho--app"
+    main.mkdir()
+    (main / ".app-init.json").write_text("{}\n", encoding="utf-8")
+    assert p.preview_station_absent(main) is True
+    preview = tmp_path / "layho--app-preview"
+    preview.mkdir()
+    (preview / ".app-init.json").write_text("{}\n", encoding="utf-8")
+    assert p.preview_station_absent(main) is False
+    assert p.preview_station_absent(preview) is False
+
+
 def test_preview_note_attaches_without_enabling_acceptance():
     import base64
     import json
@@ -857,9 +872,11 @@ def test_preview_note_attaches_without_enabling_acceptance():
     assert parsed == {"version": "0.1.1", "title": "测试"}
     projection = {"acceptance": {"enabled": False, "state": "unavailable", "ready": False},
                   "versions_by_sha": {}, "candidate_updates": {}, "releases": [{"version": "0.1.0"}]}
-    p.attach_preview_release(projection, M, lambda _sha: parsed)
+    p.attach_preview_release(projection, M, lambda _sha: parsed, "7" * 40)
     assert projection["acceptance"]["enabled"] is False
     assert projection["acceptance"]["ready"] is False
+    assert projection["acceptance"].get("decision") is None
+    assert projection["acceptance"]["main_sha"] == "7" * 40
     assert projection["acceptance"]["preview_sha"] == M
     assert projection["versions_by_sha"][M] == "0.1.1"
     assert projection["candidate_updates"][M]["title"] == "测试"
