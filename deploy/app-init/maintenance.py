@@ -1456,6 +1456,17 @@ def _lock_credential_inventory(root, request, stack, *, exclusive):
     return fd
 
 
+def _remove_inventory_staging(address, owner):
+    try:
+        previous = address.lstat()
+    except FileNotFoundError:
+        return
+    if (not stat.S_ISREG(previous.st_mode) or previous.st_uid not in (0, owner)
+            or previous.st_nlink != 1 or previous.st_mode & 0o077):
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+    address.unlink()
+
+
 def _write_inventory_file(root, directory, name, account, data, mode, request, role=None, permit=None):
     current = _inventory_leaf(directory, name)
     if current is not None and (not stat.S_ISREG(current.st_mode) or current.st_uid != account.pw_uid
@@ -1471,12 +1482,7 @@ def _write_inventory_file(root, directory, name, account, data, mode, request, r
         finally:
             db.close()
         return
-    if os.path.lexists(address):
-        previous = address.lstat()
-        if (not stat.S_ISREG(previous.st_mode) or previous.st_uid not in (0, account.pw_uid)
-                or previous.st_nlink != 1 or previous.st_mode & 0o077):
-            raise LifecycleRequestError("RESOURCE_MISMATCH")
-        address.unlink()
+    _remove_inventory_staging(address, account.pw_uid)
     fd = os.open(address, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as stream:
         try:
@@ -1506,7 +1512,7 @@ def _replace_inventory_credential(db, request, role, permit, current, address, d
             raise LifecycleRequestError("RESOURCE_MISMATCH")
         # A crash before committing the intent can leave an unused private
         # temporary file. It has never authorized a destination inode.
-        address.unlink(missing_ok=True)
+        _remove_inventory_staging(address, account.pw_uid)
         fd = os.open(address, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)

@@ -1286,6 +1286,12 @@ def test_scoped_credential_replacement_recovers_without_reauthorizing_a_path(tmp
             return m._credential_inventory(db, m._credential_inventory_key({**request, **updates}, role))
 
     try:
+        staged = root / ".app-secret-approved-agent-app-token"
+        staged.symlink_to(target)
+        with pytest.raises(m.LifecycleRequestError, match="RESOURCE_MISMATCH"):
+            replace()
+        assert target.read_bytes() == b"original\n" and staged.is_symlink()
+        staged.unlink()
         with monkeypatch.context() as interrupted:
             method = os.replace if interruption == "rename" else os.fsync
 
