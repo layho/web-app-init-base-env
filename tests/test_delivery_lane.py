@@ -962,6 +962,13 @@ def test_page_overlay_is_idempotent_and_inert_under_pytest(tmp_path):
         root_spec = finder.find_spec("app.application_root", None)
         assert root_spec is not None and root_spec.origin.endswith("app/application_root.py")
         assert finder.find_spec("app.operations", None) is None
+        sys.argv = ["/tmp/pytest/__main__.py", "-q", "--tb=no"]
+        assert finder.find_spec("app.pr_tracking", None) is None
+        os.environ["PYTEST_CURRENT_TEST"] = "host-gate"
+        sys.argv = ["uvicorn"]
+        assert finder.find_spec("app.pr_tracking", None) is None
+        os.environ.pop("PYTEST_CURRENT_TEST", None)
+        assert finder.find_spec("app.pr_tracking", None) is not None
     finally:
         sys.argv = argv
         sys.meta_path[:] = before
