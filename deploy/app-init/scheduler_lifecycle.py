@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+from urllib.parse import urlsplit
 
 import upgrade_pr
 
@@ -310,12 +311,41 @@ def _pending_candidate_count(root, repository):
                     or info.st_mode & 0o077 or info.st_size > 65536):
                 return None
             status = json.load(handle)
-        return int(isinstance(status, dict) and isinstance(status.get("pr_url"), str)
-                   and status.get("state") not in {"current", "closed_pr", "waiting_adoption"})
+        if not isinstance(status, dict) or status.get("repository") != repository:
+            return None
+        if status.get("state") in {"current", "closed_pr", "waiting_adoption"} or status.get("pr_url") is None:
+            return 0
     except FileNotFoundError:
         return 0
-    except (OSError, ValueError, UnicodeError):
+    except (OSError, ValueError, TypeError, KeyError):
         return None
+    try:
+        return _reconcile_pending_candidate(repository, status)
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def _reconcile_pending_candidate(repository, status):
+    # Fenced registrations no longer tick, so the last observation cannot
+    # notice a candidate closed on Forge after quiesce. Query the exact
+    # repository, target branch and PR number without running the scheduler.
+    url, target = status.get("pr_url"), status.get("target_sha")
+    if not isinstance(url, str) or not isinstance(target, str) or not upgrade_pr.SHA.fullmatch(target):
+        return None
+    parts = urlsplit(url)
+    match = re.fullmatch("/" + re.escape(repository) + r"/pulls?/([1-9][0-9]*)", parts.path)
+    if (not match or parts.scheme not in {"http", "https"} or not parts.hostname
+            or parts.username is not None or parts.password is not None or parts.query or parts.fragment):
+        return None
+    branch = "base-upgrade/" + target
+    rows = upgrade_pr.pull_rows(repository, state="all", branch=branch)
+    exact = [row for row in rows if row.get("number") == int(match[1]) and row.get("url") == url
+             and row.get("headRefName") == branch and row.get("baseRefName") == "main"]
+    if len(exact) != 1 or exact[0].get("state") not in {"OPEN", "CLOSED", "MERGED"}:
+        return None
+    if exact[0]["state"] == "OPEN":
+        return 1
+    return sum(row.get("headRefName", "").startswith("base-upgrade/") for row in upgrade_pr.pull_rows(repository))
 
 
 @_serialized
@@ -470,14 +500,16 @@ def drain(root, identity, generation, operation_id):
     with _journal_lock(root):
         journal = _load(root)
         item, disposition = _operation_item_in(journal, identity, generation, "drain", operation_id)
-        if disposition == "replay":
-            return _result(item, code="already_applied")
-        if item["state"] not in {"quiescing", "draining", "drained", "unregister_failed"}:
-            raise LifecycleError("not_quiesced")
-        item["state"] = "draining" if item["state"] != "unregister_failed" else item["state"]
-        item["updated_at"] = _now()
-        _set_last_operation(item, "drain", operation_id, "started")
-        _save(root, journal)
+        if disposition != "replay":
+            if item["state"] not in {"quiescing", "draining", "drained", "unregister_failed"}:
+                raise LifecycleError("not_quiesced")
+            item["state"] = "draining" if item["state"] != "unregister_failed" else item["state"]
+            item["updated_at"] = _now()
+            _set_last_operation(item, "drain", operation_id, "started")
+            _save(root, journal)
+    if disposition == "replay":
+        return _result(item, code="already_applied",
+                       pending_candidates=_pending_candidate_count(root, identity["repository"]))
     if _try_action_lock(root, identity):
         with _journal_lock(root):
             journal = _load(root)
@@ -488,16 +520,17 @@ def drain(root, identity, generation, operation_id):
             _save(root, journal)
         return _result(item, code="busy", actions_in_flight=1,
                        pending_candidates=_pending_candidate_count(root, identity["repository"]))
+    pending = _pending_candidate_count(root, identity["repository"])
     with _journal_lock(root):
         journal = _load(root)
         item = _registration_in(journal, identity, generation)
         if item["state"] not in {"quiescing", "draining", "drained", "unregister_failed"}:
             raise LifecycleError("not_quiesced")
-        item["state"] = "drained"
+        item["state"] = "drained" if pending == 0 else "draining"
         item["updated_at"] = _now()
-        _set_last_operation(item, "drain", operation_id, "completed")
+        _set_last_operation(item, "drain", operation_id, "completed" if pending == 0 else "busy")
         _save(root, journal)
-    return _result(item, code="ok", pending_candidates=_pending_candidate_count(root, identity["repository"]))
+    return _result(item, code="ok" if pending == 0 else "busy", pending_candidates=pending)
 
 
 @_serialized

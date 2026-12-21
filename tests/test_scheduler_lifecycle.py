@@ -57,6 +57,51 @@ def teardown(root, ident, generation, operation_ids=None):
     return lifecycle.unregister(root, ident, generation, ids["unregister"])
 
 
+def test_fenced_drain_rechecks_exact_closed_pr_without_writing_scheduler_cache(env, monkeypatch):
+    ident = identity()
+    registered = register(env, ident)
+    generation = registered["registration_generation"]
+    ids = phase_ids()
+    target = "a" * 40
+    url = f"http://127.0.0.1:3000/{REPO}/pulls/21"
+    branch = "base-upgrade/" + target
+    observed = env / ("status-" + hashlib.sha256(REPO.encode()).hexdigest() + ".json")
+    observed.write_text(json.dumps({"repository": REPO, "state": "draft_created", "target_sha": target, "pr_url": url}))
+    observed.chmod(0o600)
+    before = observed.read_bytes()
+    remote = {"state": "OPEN", "open": []}
+
+    def pulls(repository, *, state="open", branch=None):
+        assert repository == REPO
+        if state == "open":
+            return remote["open"]
+        assert state == "all" and branch == "base-upgrade/" + target
+        return [{"number": 21, "url": url, "headRefName": branch, "baseRefName": "main", "state": remote["state"]}]
+
+    monkeypatch.setattr(upgrade_pr, "pull_rows", pulls)
+    lifecycle.quiesce(env, ident, generation, ids["quiesce"])
+    pending = lifecycle.drain(env, ident, generation, ids["drain"])
+    assert pending["state"] == "draining" and pending["scheduler"]["pending_upgrade_candidates"] == 1
+    remote["state"] = "CLOSED"
+    remote["open"] = [{"headRefName": "base-upgrade/another-target"}]
+    pending = lifecycle.drain(env, ident, generation, ids["drain"])
+    assert pending["state"] == "draining" and pending["scheduler"]["pending_upgrade_candidates"] == 1
+    remote["open"] = []
+    drained = lifecycle.drain(env, ident, generation, ids["drain"])
+    assert drained["state"] == "drained" and drained["scheduler"]["pending_upgrade_candidates"] == 0
+    assert observed.read_bytes() == before
+
+
+def test_fenced_candidate_remains_unknown_if_forge_reply_does_not_match(env, monkeypatch):
+    target = "a" * 40
+    p = env / ("status-" + hashlib.sha256(REPO.encode()).hexdigest() + ".json")
+    p.write_text(json.dumps({"repository": REPO, "state": "draft_created", "target_sha": target,
+                             "pr_url": f"http://127.0.0.1:3000/{REPO}/pulls/21"}))
+    p.chmod(0o600)
+    monkeypatch.setattr(upgrade_pr, "pull_rows", lambda *args, **kwargs: [])
+    assert lifecycle._pending_candidate_count(env, REPO) is None
+
+
 def test_identity_canonicalization_and_environment_scope(env, monkeypatch):
     monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1/api/v1")
     normalized = lifecycle.make_identity(
