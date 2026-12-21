@@ -285,15 +285,16 @@ def probe_resource_locations():
         "agent-workspace": (Path("/private/var/db/base-agent-workspaces") / PROJECT, "_basepreview", True),
         "coordinator-data": (Path("/private/var/db/base-agent-app-automation") / PROJECT, "layho", True),
     }
-    account_home = Path(pwd.getpwnam("_basepreview").pw_dir)
+    # The service account's login home can be /var/empty. These are the
+    # resource roots used by the installed jobs and the maintenance helper.
+    credential_dir = Path("/Users/_basepreview/.config/basepreview/apps")
+    log_dir = Path("/Users/_basepreview/.local/share/base-agent")
     for role, suffix in {"agent-app-token": ".token", "agent-forge-token": "-forge.token",
                          "agent-git-helper": "-git-credential"}.items():
-        locations[role] = (account_home / ".config/basepreview/apps" / (PROJECT + suffix), "_basepreview", False)
+        locations[role] = (credential_dir / (PROJECT + suffix), "_basepreview", False)
     for role, suffix in {"agent-poll-out": ".out.log", "agent-poll-err": ".err.log",
                          "agent-project-out": "-project.out.log", "agent-project-err": "-project.err.log"}.items():
-        directory = account_home / ".local/share/base-agent"
-        if role.startswith("agent-poll"):
-            directory /= "poll-logs"
+        directory = log_dir / "poll-logs" if role.startswith("agent-poll") else log_dir
         locations[role] = (directory / (PROJECT + suffix), "_basepreview", False)
     return locations
 

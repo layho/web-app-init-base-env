@@ -181,6 +181,36 @@ def test_success_enables_verified_release_before_reopening_task_admission(host, 
     assert probe.REGISTRY.exists() and probe.GRANTS.exists()
 
 
+def test_probe_resource_paths_match_maintenance_when_launch_account_has_no_login_home(monkeypatch):
+    import runpy
+
+    source = Path(__file__).resolve().parents[1] / "deploy/app-init/maintenance.py"
+    helper = runpy.run_path(str(source))
+    monkeypatch.setattr(probe.pwd, "getpwnam", lambda account: SimpleNamespace(pw_dir="/var/empty"))
+    locations = probe.probe_resource_locations()
+    for role, suffix in helper["LIFECYCLE_AGENT_FILE_SUFFIXES"].items():
+        assert locations[role] == (helper["LIFECYCLE_AGENT_FILES"] / (probe.PROJECT + suffix),
+                                   "_basepreview", False)
+    for role, suffix in helper["LIFECYCLE_AGENT_LOG_SUFFIXES"].items():
+        base = helper["LIFECYCLE_AGENT_LOGS"]
+        if role.startswith("agent-poll"):
+            base /= "poll-logs"
+        assert locations[role] == (base / (probe.PROJECT + suffix), "_basepreview", False)
+
+
+def test_probe_policy_still_rejects_a_redirected_credential(tmp_path, monkeypatch):
+    real = tmp_path.resolve() / "credential"
+    real.write_text("synthetic content")
+    link = real.with_name("redirected")
+    link.symlink_to(real)
+    monkeypatch.setattr(probe, "probe_resource_locations", lambda: {
+        "agent-app-token": (link, "_basepreview", False)})
+    monkeypatch.setattr(probe.pwd, "getpwnam", lambda account: SimpleNamespace(pw_uid=501))
+    row = [3, "gitea", "http://127.0.0.1:3000/api/v1", str(uuid.uuid4()), "active"]
+    with pytest.raises(probe.Abort, match="Probe path changed type: agent-app-token"):
+        probe.probe_policy(row, "a" * 64, "b" * 64)
+
+
 def test_only_probe_bindings_pass_the_existing_root_registry_and_grant_validators(tmp_path, monkeypatch):
     import runpy
     import time
