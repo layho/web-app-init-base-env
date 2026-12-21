@@ -2,7 +2,8 @@
 
 Business pull requests and foundation-upgrade pull requests share one lane.
 The lane fast-forwards Preview only to a tested candidate. Main stays where
-it is until the existing acceptance action publishes it. A moved Preview or Main
+it is until the existing acceptance action publishes it. runtime_mode single
+reuses this queue and publishes only Main. A moved Preview or Main
 baseline rebuilds the candidate on the pull-request branch and waits for a new
 test. A non-fast-forward push is not retried with force. A conflict opens one
 preview-demand repair task.
@@ -37,6 +38,7 @@ _PRIORITY = {"record_version": 0, "reconcile_merged": 1, "publish_main": 2,
              "publish_preview": 3, "recover_merge": 4, "retarget_preview": 5, "repair": 6}
 _ACT = {"record_version", "reconcile_merged", "publish_main", "publish_preview",
         "recover_merge", "retarget_preview", "repair"}
+_FOUNDATION = "layho/web-app-init-base-env"
 # Page modules the running checkout does not receive until an accepted main
 # upgrade. app/main.py stays in the checkout so the site title is unchanged.
 # app/operations.py stays too: generated apps rewrite its updater label.
@@ -44,9 +46,11 @@ PAGE_MODULES = (
     "app/application_root.py",
     "app/pr_tracking.py",
     "app/feedback_delivery.py",
+    "app/feedback_queue.py",
     "app/development_tasks.py",
     "app/release_acceptance.py",
     "scripts/sync_development_tasks.py",
+    "scripts/sync_feedback.py",
 )
 _OVERLAY_MARKER = "# foundation-page-overlay"
 _SITECUSTOMIZE = """# foundation-page-overlay
@@ -58,9 +62,11 @@ _FILES = {
     "app.application_root": "app/application_root.py",
     "app.pr_tracking": "app/pr_tracking.py",
     "app.feedback_delivery": "app/feedback_delivery.py",
+    "app.feedback_queue": "app/feedback_queue.py",
     "app.development_tasks": "app/development_tasks.py",
     "app.release_acceptance": "app/release_acceptance.py",
     "scripts.sync_development_tasks": "scripts/sync_development_tasks.py",
+    "scripts.sync_feedback": "scripts/sync_feedback.py",
 }
 
 def _install():
@@ -393,13 +399,15 @@ class Coordinator:
                 return {"head": match.group(1), "base": match.group(2), "merge": match.group(3)}
         return None
 
-    def _fetch(self, commits):
+    def _fetch(self, commits, *, preview=True):
         folder = tempfile.mkdtemp(prefix="app-coordinator-")
         result = self.git(["init", "--bare", "--quiet", folder])
         if result.returncode:
             raise RuntimeError("repository")
         remote = self.auth_remote()
-        for ref in ("main", "preview"):
+        # An installed single runtime has no Preview ref. Missing it must not
+        # abort the Main queue. The mode switch still fetches both.
+        for ref in (("main", "preview") if preview else ("main",)):
             result = self.git(["--git-dir", folder, "fetch", "-q", remote,
                                f"+refs/heads/{ref}:refs/heads/{ref}"])
             if result.returncode:
@@ -429,6 +437,73 @@ class Coordinator:
             return self.git(["--git-dir", folder, *args], env=env)
         return run
 
+    def _installed_runtime_mode(self):
+        """Mode recorded on the installed Main checkout. Tests do not read the host."""
+        if self.repo == _FOUNDATION:
+            return ""
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            mode = getattr(self, "_runtime_mode_override", "") or ""
+            return mode if mode in {"single", "dual"} else ""
+        modes = []
+        try:
+            checkouts = _checkouts_for(self.repo)
+        except OSError:
+            return ""
+        for checkout in checkouts:
+            if checkout.name.endswith("-preview"):
+                continue
+            try:
+                meta = json.loads((checkout / ".app-init.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                continue
+            mode = meta.get("runtime_mode") if isinstance(meta, dict) else None
+            if mode in {"single", "dual"}:
+                modes.append(mode)
+        if "dual" in modes:
+            return "dual"
+        return "single" if modes else ""
+
+    def _tree_runtime_mode(self, folder, sha):
+        if not self.lane.sha(sha):
+            return ""
+        shown = self.git(["--git-dir", folder, "show", sha + ":.app-init.json"])
+        if shown.returncode or not shown.stdout:
+            return ""
+        try:
+            meta = json.loads(shown.stdout)
+        except (UnicodeError, ValueError, TypeError):
+            return ""
+        mode = meta.get("runtime_mode") if isinstance(meta, dict) else None
+        return mode if mode in {"single", "dual"} else ""
+
+    def _publishes_main_only(self, folder, head):
+        """True when this request must move Main and must not move Preview.
+
+        An installed dual app cannot be flipped by a pull request. The
+        foundation repository never consults the field. A missing installed
+        mode can publish the candidate that introduces runtime_mode single.
+        """
+        if self.repo == _FOUNDATION:
+            return False
+        installed = self._installed_runtime_mode()
+        if installed == "dual":
+            return False
+        if installed == "single":
+            return True
+        return self._tree_runtime_mode(folder, head) == "single"
+
+    def _single_lane(self, folder, head, base_ref, main):
+        if not self._publishes_main_only(folder, head):
+            return False
+        if self._installed_runtime_mode() == "single":
+            return True
+        # The mode commit itself is authorized only by an exact candidate
+        # bound to the current Main. Until then this queue stays on Preview.
+        if base_ref != "main":
+            return False
+        receipt = self._receipt(head) or {}
+        return receipt.get("head") == head and receipt.get("base") == main
+
     def _decision(self, pr, preview, main, folder):
         head_obj = pr.get("head") or {}
         base_obj = pr.get("base") or {}
@@ -437,20 +512,24 @@ class Coordinator:
         if not self.lane.sha(head) or not isinstance(ref, str) or not _REF.fullmatch(ref):
             return None
         upgrade = ref.startswith("base-upgrade/")
-        if base_ref == "main" and not upgrade:
+        single = self._single_lane(folder, head, base_ref, main)
+        if base_ref == "main" and not upgrade and not single:
             return None
         if base_ref not in {"preview", "main"}:
             return None
         receipt = self._receipt(head) or {}
+        # Single mode's only baseline is the current Main SHA. The lane still
+        # returns its internal publish_preview action; the push below is Main.
+        fact_preview = main if single else preview
         contains_main = self._ancestor(folder, main, head)
-        contains_preview = self._ancestor(folder, preview, head)
-        preview_contains_head = self._ancestor(folder, head, preview)
+        contains_preview = self._ancestor(folder, fact_preview, head)
+        preview_contains_head = self._ancestor(folder, head, fact_preview)
         main_contains_head = self._ancestor(folder, head, main)
         computed = ""
         preview_conflict = False
         main_can_fast_forward = False
-        if receipt.get("base") == preview and contains_main:
-            built = self.merge.deterministic_merge(folder, preview, head)
+        if receipt.get("base") == fact_preview and contains_main:
+            built = self.merge.deterministic_merge(folder, fact_preview, head)
             if built and self.lane.sha(built):
                 computed = built
                 main_can_fast_forward = self._ancestor(folder, main, built)
@@ -465,10 +544,12 @@ class Coordinator:
             version_due = False
         # Main moves only after the preview station has a durable acceptance
         # receipt and the matching open authorization issue. A missing receipt
-        # stays wait_acceptance. This process does not write either record.
+        # stays wait_acceptance. Single mode reuses auto_main and does not
+        # read that receipt. This process does not write either record.
         return self.lane.queue_action({
-            "policy": "acceptance",
-            "preview": preview, "main": main, "head": head,
+            "policy": "auto_main" if single else "acceptance",
+            "runtime_mode": "single" if single else "",
+            "preview": fact_preview, "main": main, "head": head,
             "base_ref": base_ref, "upgrade": upgrade,
             "ever_tested": bool(receipt),
             "contains_main": contains_main, "contains_preview": contains_preview,
@@ -481,7 +562,7 @@ class Coordinator:
             "preview_conflict": preview_conflict,
             "recovery_conflict": False,
             "main_can_fast_forward": main_can_fast_forward,
-            "acceptance_ready": self._acceptance_ready(computed, main),
+            "acceptance_ready": False if single else self._acceptance_ready(computed, main),
             "version_due": version_due,
             "pr_open": pr.get("state") != "closed" and pr.get("merged") is not True,
         })
@@ -520,8 +601,11 @@ class Coordinator:
         """The main updater cannot select a preview SHA that has no station.
 
         deploy_application_environments remains the installer. This tick does
-        not clone, sudo, or write a LaunchDaemon.
+        not clone, sudo, or write a LaunchDaemon. Single mode has no Preview
+        station and does not report one as missing.
         """
+        if self._installed_runtime_mode() == "single":
+            return
         if os.environ.get("PYTEST_CURRENT_TEST"):
             return
         try:
@@ -668,9 +752,11 @@ class Coordinator:
                 print("recorded version " + str(number) + " " + new, flush=True)
             return
         if action == "reconcile_merged":
-            current = self._branch("preview")
+            single = self._publishes_main_only(folder, head)
+            published = main if single else preview
+            current = self._branch("main" if single else "preview")
             title = pr.get("title") if isinstance(pr.get("title"), str) else ""
-            if current != preview or not self._ancestor(folder, head, preview):
+            if current != published or not self._ancestor(folder, head, published):
                 print("deferred " + str(number) + ": baseline moved", flush=True)
                 return
             receipt = self._receipt(head) or {}
@@ -678,26 +764,31 @@ class Coordinator:
                 print("deferred " + str(number) + ": receipt moved", flush=True)
                 return
             # Record the merge that already exists. Do not create another commit.
-            merged = self._record_existing_merge(number, preview, head)
+            merged = self._record_existing_merge(number, published, head)
             closed = isinstance(merged, dict) and (merged.get("merged") is True or merged.get("state") == "closed")
             print(("reconciled " if closed else "deferred ") + str(number), flush=True)
             return
         if action == "retarget_preview":
+            if self._publishes_main_only(folder, head):
+                return
             updated = self.api("PATCH", "/pulls/" + str(number), {"base": "preview"})
             base = ((updated or {}).get("base") or {}).get("ref")
             print(("retargeted " if base == "preview" else "deferred ") + str(number), flush=True)
             return
         if action == "recover_merge":
-            new, paths = self.lane.combine(self._run(folder), head, [main, preview])
+            single = self._publishes_main_only(folder, head)
+            baselines = [main] if single else [main, preview]
+            new, paths = self.lane.combine(self._run(folder), head, baselines)
             if paths:
                 self._repair(number, preview, main, head, paths)
                 return
             if new == head:
                 receipt = self._receipt(head) or {}
-                if receipt.get("base") == preview:
+                baseline = main if single else preview
+                if receipt.get("base") == baseline:
                     return
-                new = self.lane.same_tree_commit(
-                    self._run(folder), head, "Retest " + preview + " " + main)
+                message = "Retest " + main if single else "Retest " + preview + " " + main
+                new = self.lane.same_tree_commit(self._run(folder), head, message)
                 if new == head:
                     return
             if not self._push(folder, new, ref):
@@ -708,14 +799,18 @@ class Coordinator:
             self._repair(number, preview, main, head, ["conflict"])
             return
         if action in {"publish_preview", "publish_main"}:
-            branch = "preview" if action == "publish_preview" else "main"
+            # publish_preview stays the lane's internal action. Single mode
+            # pushes and logs only Main.
+            single = self._publishes_main_only(folder, head)
+            branch = "main" if single else ("preview" if action == "publish_preview" else "main")
+            baseline = main if single else preview
             current = self._branch(branch)
-            expected = preview if branch == "preview" else main
+            expected = main if branch == "main" else preview
             if current != expected:
                 print("deferred " + str(number) + ": baseline moved", flush=True)
                 return
             receipt = self._receipt(head) or {}
-            built = self.merge.deterministic_merge(folder, preview, head)
+            built = self.merge.deterministic_merge(folder, baseline, head)
             if built != receipt.get("merge"):
                 print("deferred " + str(number) + ": receipt moved", flush=True)
                 return
@@ -836,10 +931,17 @@ class Coordinator:
             shutil.rmtree(folder, ignore_errors=True)
 
     def _tick_locked(self):
-        preview, main = self._branch("preview"), self._branch("main")
-        if preview is None or main is None:
-            return
-        self._publish_accepted_main(preview, main)
+        single = self._installed_runtime_mode() == "single"
+        if single:
+            main = self._branch("main")
+            if main is None:
+                return
+            preview = main
+        else:
+            preview, main = self._branch("preview"), self._branch("main")
+            if preview is None or main is None:
+                return
+            self._publish_accepted_main(preview, main)
         pulls = self.api("GET", "/pulls?state=open&limit=50") or []
         if not isinstance(pulls, list):
             return
@@ -852,7 +954,7 @@ class Coordinator:
             if self.lane.sha(head):
                 heads.append(head)
                 eligible.append(pr)
-        folder, missing = self._fetch(heads)
+        folder, missing = self._fetch(heads, preview=not single)
         try:
             eligible = [pr for pr in eligible if (pr.get("head") or {}).get("sha") not in missing]
             if not eligible:

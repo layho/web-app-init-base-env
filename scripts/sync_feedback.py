@@ -14,12 +14,28 @@ from app import pr_tracking
 
 
 def feedback_repository():
-    if os.getenv("TRACK_BRANCH") == "preview" and os.getenv("APP_BASE_PREVIEW") != "1":
+    """Repository for this process. Unverified Preview never guesses an app.
+
+    Import time, with no public origin, still returns the template repository
+    so generated apps can replace that literal. A verified Main target is the
+    installed application, including a single-runtime formal site.
+    """
+    if os.getenv("APP_BASE_PREVIEW") == "1":
+        return "layho/web-app-init-base-env"
+    track = os.getenv("TRACK_BRANCH", "main")
+    if track == "preview":
         target = pr_tracking.target()
-        if target != ("example/web-app", "preview"):
+        if not (isinstance(target, tuple) and len(target) == 2 and target[1] == "preview"):
             raise ValueError("Unverified application Preview feedback repository")
         return target[0]
-    return "layho/web-app-init-base-env" if os.getenv("APP_BASE_PREVIEW") == "1" else "example/web-app"
+    if track == "main":
+        try:
+            target = pr_tracking.target()
+        except (OSError, ValueError, TypeError):
+            target = None
+        if isinstance(target, tuple) and len(target) == 2 and target[1] == "main" and target[0]:
+            return target[0]
+    return "example/web-app"
 
 
 REPO = feedback_repository()
@@ -86,10 +102,21 @@ def read_progress(path):
         return github("GET", path, diagnostic=True)
     return github("GET", path)
 def feedback_source():
-    if os.getenv("TRACK_BRANCH") == "preview" and os.getenv("APP_BASE_PREVIEW") != "1":
+    if os.getenv("APP_BASE_PREVIEW") == "1":
+        return "base.layho.com"
+    track = os.getenv("TRACK_BRANCH", "main")
+    origin = os.getenv("APP_PUBLIC_ORIGIN", "")
+    if track == "preview":
         feedback_repository()
-        return os.environ["APP_PUBLIC_ORIGIN"].removeprefix("https://")
-    return "base.layho.com" if os.getenv("APP_BASE_PREVIEW") == "1" else "app.example.com"
+        return origin.removeprefix("https://")
+    if track == "main" and origin.startswith("https://"):
+        try:
+            target = pr_tracking.target()
+        except (OSError, ValueError, TypeError):
+            target = None
+        if isinstance(target, tuple) and len(target) == 2 and target[1] == "main":
+            return origin.removeprefix("https://")
+    return "app.example.com"
 
 
 def issue_body(entry, source="app.example.com"):
@@ -172,6 +199,80 @@ def find_existing_issue(entry):
         page += 1
 
 
+def _unclaimed_development_issue(issue, entry, label):
+    """Open, uncommented, unassigned development issue that still needs the label."""
+    if not isinstance(issue, dict) or issue.get("state") != "open" or issue.get("pull_request"):
+        return False
+    comments = issue.get("comments")
+    if type(comments) is int and comments > 0:
+        return False
+    assignees = issue.get("assignees")
+    if assignees not in (None, []):
+        return False
+    body = issue.get("body")
+    if not isinstance(body, str) or f"Category: {entry.category}" not in body.splitlines():
+        return False
+    labels = issue.get("labels") or []
+    if any(isinstance(item, dict) and item.get("name") == label for item in labels):
+        return False
+    return True
+
+
+def label_unclaimed_development(db, label):
+    """Add the existing development label to synced issues that nobody has claimed.
+
+    Single mode only. This never creates an issue. Claim state that cannot be
+    read skips the whole pass. Closed, commented, assigned, and already linked
+    issues stay as they are.
+    """
+    if pr_tracking.runtime_mode() != "single" or not label:
+        return
+    try:
+        payload = feedback_queue.agent_pool.call("application", "execution/feedback")
+    except Exception:
+        print("development label skipped: claim state unavailable", flush=True)
+        return
+    rows = payload.get("feedback") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        print("development label skipped: claim state unavailable", flush=True)
+        return
+    linked = set()
+    for row in rows:
+        if not isinstance(row, dict) or row.get("external_id") is None:
+            continue
+        external = row["external_id"]
+        linked.add(external)
+        if isinstance(external, str) and external.isdigit():
+            linked.add(int(external))
+    items = db.scalars(select(UserFeedback).where(
+        UserFeedback.status == "synced",
+        UserFeedback.category.in_(("bug", "suggestion")),
+    ).order_by(UserFeedback.id)).all()
+    for entry in items:
+        number = entry.github_issue_number
+        if type(number) is not int or number <= 0 or number in linked:
+            continue
+        try:
+            issue = github("GET", f"/repos/{REPO}/issues/{number}")
+        except (urllib.error.URLError, ValueError, KeyError):
+            print("development label skipped: issue unreadable", flush=True)
+            return
+        if not _unclaimed_development_issue(issue, entry, label):
+            continue
+        try:
+            posted = github("POST", f"/repos/{REPO}/issues/{number}/labels",
+                            {"labels": forge_label_ids([label])})
+        except (urllib.error.URLError, ValueError, KeyError):
+            print("development label skipped: label was not acknowledged", flush=True)
+            return
+        if not isinstance(posted, list) or not any(
+            isinstance(item, dict) and item.get("name") == label for item in posted
+        ):
+            print("development label skipped: label was not acknowledged", flush=True)
+            return
+        print("labeled development issue", number, flush=True)
+
+
 def main():
     if not feedback_token():
         print("GitHub feedback token missing; items remain queued")
@@ -219,6 +320,8 @@ def main():
                     reason = detail if detail.startswith("GH-REST-") else describe_transport_failure(exc)
                 print(f"Feedback sync failed for ID {entry.id}: {operation}: {reason}", flush=True)
                 return 1
+        if label:
+            label_unclaimed_development(db, label)
     return 0
 
 def refresh_progress():

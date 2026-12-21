@@ -418,7 +418,7 @@ def copy_foundation(source, target, repository, title, domain, port, label):
     (target / "app/release_notes.json").write_text(json.dumps(notes, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     metadata = {
         "repository": repository, "domain": domain, "port": port, "label": label,
-        "title": title, "foundation": foundation,
+        "title": title, "foundation": foundation, "runtime_mode": "single",
     }
     from dual_environment import environment_plan
     metadata["environments"] = environment_plan(metadata)["environments"]
@@ -1299,6 +1299,16 @@ def reserve_environment_ports(home, repository, label, port, preview_port):
     return resource_root
 
 
+def reserve_main_port(home, label, port):
+    """Reserve the formal port only. A single-runtime app does not take a Preview port."""
+    from port_reservation import PortError, reserve
+
+    try:
+        reserve(app_init_resource_root(home), port, label, "main")
+    except PortError as error:
+        raise RuntimeError(f"Main 端口预留失败：{error}") from None
+
+
 def select_and_reserve_environment_ports(home, repository, label, start, config, domain, *, before_reserve=None):
     from port_reservation import release
 
@@ -1407,6 +1417,8 @@ def deploy_application_environments(root, meta, password, username, token, confi
         record_init_progress(root, "main_deployment", "running")
         deploy(root, meta, password, username, token, config, track="main")
         record_init_progress(root, "main_deployment", "complete", git(root, "rev-parse", "HEAD"))
+    if meta.get("runtime_mode") == "single":
+        return root, dict(meta, environment="main")
     preview_root = prepare_preview_checkout(root, remote, github_login=github_login, token=token)
     preview_meta = preview_metadata(meta)
     configure_github_transport(preview_root, remote)
@@ -3074,25 +3086,30 @@ def main():
         title = requested_title or title
         need(0 < len(title) <= 128, "应用名称长度须为 1–128 个字符")
         # Re-runs retain recorded ports even while this app's own services listen there.
-        # New applications reserve a deterministic, collision-checked pair.
+        # New applications default to one formal environment. An existing file
+        # without runtime_mode, and a retained identity, keep the Preview pair.
+        keep_preview = True
         if metadata_path.is_file():
             existing_metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
             need(existing_metadata.get("repository") == repo_name
                  and existing_metadata.get("domain") == domain, "已有应用配置与输入不一致")
+            keep_preview = existing_metadata.get("runtime_mode") != "single"
             port = existing_metadata.get("port")
             need(type(port) is int and 18000 <= port < 29000, "已有应用端口配置无效")
             environment_rows = existing_metadata.get("environments") or {}
             preview_port = (environment_rows.get("preview") or {}).get("port", port + 1000)
-            need(type(preview_port) is int and 18000 <= preview_port < 29000 and preview_port != port,
-                 "已有 Preview 端口配置无效")
-            need((environment_rows.get("preview") or {}).get("domain", preview_domain(domain))
-                 == preview_domain(domain), "已有 Preview 域名配置与正式域名不匹配")
+            if keep_preview:
+                need(type(preview_port) is int and 18000 <= preview_port < 29000 and preview_port != port,
+                     "已有 Preview 端口配置无效")
+                need((environment_rows.get("preview") or {}).get("domain", preview_domain(domain))
+                     == preview_domain(domain), "已有 Preview 域名配置与正式域名不匹配")
         elif retained_identity is not None:
             port = retained_identity["port"]
             preview_port = retained_identity["preview_port"]
             need(18000 <= port < 29000 and 18000 <= preview_port < 29000 and port != preview_port,
                  "已卸载应用端口登记无效；拒绝生成新身份")
         else:
+            keep_preview = False
             port, preview_port = find_environment_ports(
                 18000 + int(label.rsplit(".", 1)[-1], 16) % 8000,
                 home=Path.home(), repository=repo_name,
@@ -3126,7 +3143,8 @@ def main():
             # prompting for credentials. A used domain must fail cleanly while
             # the host is still untouched.
             map_domain(config, domain, port)
-            map_domain(config, preview_domain(domain), preview_port)
+            if keep_preview:
+                map_domain(config, preview_domain(domain), preview_port)
             username = prompt("管理员用户名：", "APP_INIT_USERNAME").strip()
             need(0 < len(username) <= 128, "管理员用户名不能为空")
             password = prompt("管理员密码（隐藏输入）：", "APP_INIT_PASSWORD", secret=True)
@@ -3161,11 +3179,13 @@ def main():
             is_new_app = not root.exists()
             if (not args.seed_only and not (root / ".env").is_file()
                     and not (preview_checkout_directory(root) / ".env").is_file()):
-                if metadata_path.is_file():
+                if metadata_path.is_file() and keep_preview:
                     try:
                         reserve_environment_ports(Path.home(), repo_name, label, port, preview_port)
                     except RuntimeError as error:
                         raise RuntimeError(f"恢复应用记录的端口对失败：{error}") from None
+                elif metadata_path.is_file() or not keep_preview:
+                    reserve_main_port(Path.home(), label, port)
                 else:
                     port, preview_port = select_and_reserve_environment_ports(
                         Path.home(), repo_name, label, port, config, domain,

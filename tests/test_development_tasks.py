@@ -1485,3 +1485,14 @@ def test_release_status_is_independent_of_unknown_historical_ancestry(tmp_path, 
     assert statuses["pr_tracking"]["sanitized_error"] == "PublicationEvidenceUnknown"
     assert statuses["release_notes"]["stale"] == (state == "unknown")
     assert snapshot["release_notes"]["acceptance"]["state"] == state
+
+
+def test_single_runtime_hides_preview_acceptance_labels(monkeypatch):
+    monkeypatch.setattr(development_tasks, "runtime_mode", lambda: "single")
+    running = {"merge_state": "merged", "delivered_preview": True,
+               "deployment": {"state": "running"}}
+    assert development_tasks.pr_stage(running) == ("当前版本运行中", "已完成")
+    absent = {"merge_state": "merged", "delivered_preview": True,
+              "deployment": {"state": "unverified", "blocked_reason": "preview_environment_absent"}}
+    assert development_tasks.pr_stage(absent)[0] == "已合并，等待部署"
+    assert "预览环境未安装" not in development_tasks.pr_stage(absent)[0]

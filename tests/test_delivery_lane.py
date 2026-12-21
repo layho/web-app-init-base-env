@@ -40,6 +40,17 @@ def facts(**over):
     return base
 
 
+def test_single_runtime_skips_preview_bases_and_publishes_from_main():
+    assert delivery_lane.queue_action(facts(runtime_mode="single", base_ref="preview")) == "wait_test"
+    assert delivery_lane.queue_action(facts(
+        runtime_mode="single", base_ref="preview", upgrade=True)) == "wait_test"
+    assert delivery_lane.queue_action(facts(upgrade=True, base_ref="main")) == "retarget_preview"
+    assert delivery_lane.queue_action(facts(
+        runtime_mode="single", policy="auto_main", base_ref="main",
+        preview=MAIN, main=MAIN, receipt_base=MAIN, computed_merge=MERGE,
+        contains_main=True, main_can_fast_forward=True)) == "publish_preview"
+
+
 def test_queue_keeps_one_decision_for_both_policies():
     assert delivery_lane.queue_action(facts()) == "publish_preview"
     assert delivery_lane.queue_action(facts(contains_main=False)) == "recover_merge"
@@ -849,6 +860,126 @@ def test_untested_request_does_not_enable_manual_merge(tmp_path, monkeypatch):
     assert forge.allow_manual_merge is False
     assert not any(call[0] == "PATCH" and call[1] == "" for call in forge.calls)
     assert not any(call[0] == "POST" and str(call[1]).endswith("/merge") for call in forge.calls)
+
+
+def _main_request(tmp_path, name):
+    work, origin = repository(tmp_path, name)
+    git(work, "checkout", "-q", "-b", "agent/business", "main")
+    business = commit(work, "business.txt", "biz-kept\n", "business")
+    git(work, "push", "-q", "origin", "agent/business")
+    main = git(origin, "rev-parse", "refs/heads/main").stdout.strip()
+    preview = git(origin, "rev-parse", "refs/heads/preview").stdout.strip()
+    folder = tmp_path / "calc"
+    git(folder, "init", "--bare", "-q")
+    git(folder, "fetch", "-q", str(origin), "refs/heads/main:refs/heads/main",
+        business + ":refs/heads/head")
+    built = load_merge().deterministic_merge(folder, main, business)
+    return work, origin, business, main, preview, built
+
+
+def test_single_runtime_publishes_main_and_leaves_preview(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(delivery_lane, "LOCK_ROOT", tmp_path / "locks")
+    _work, origin, business, main, preview, built = _main_request(tmp_path, "single-publish")
+    forge = Forge(origin)
+    forge.statuses[business] = receipt(business, main, built)
+    forge.prs.append({
+        "number": 44, "draft": False, "title": "single baseline",
+        "head": {"sha": business, "ref": "agent/business"},
+        "base": {"ref": "main", "sha": main},
+    })
+    coord = coordinator(tmp_path, origin, forge)
+    coord._runtime_mode_override = "single"
+    coord.tick()
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == built
+    assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == preview
+    assert "published main 44 " + built in capsys.readouterr().out
+    assert "published preview" not in capsys.readouterr().out
+
+
+def test_main_request_without_runtime_mode_does_not_publish(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(delivery_lane, "LOCK_ROOT", tmp_path / "locks")
+    _work, origin, business, main, preview, built = _main_request(tmp_path, "legacy-main")
+    forge = Forge(origin)
+    forge.statuses[business] = receipt(business, main, built)
+    forge.prs.append({
+        "number": 44, "draft": False, "title": "single baseline",
+        "head": {"sha": business, "ref": "agent/business"},
+        "base": {"ref": "main", "sha": main},
+    })
+    coordinator(tmp_path, origin, forge).tick()
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main
+    assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == preview
+    assert "published main" not in capsys.readouterr().out
+
+
+def test_mode_commit_publishes_main_when_the_receipt_binds_current_main(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(delivery_lane, "LOCK_ROOT", tmp_path / "locks")
+    work, origin = repository(tmp_path, "mode-switch")
+    git(work, "checkout", "-q", "-b", "agent/mode", "main")
+    business = commit(work, ".app-init.json",
+                      '{"repository":"layho/xz-ti-hunter","runtime_mode":"single"}\n', "mode")
+    git(work, "push", "-q", "origin", "agent/mode")
+    main = git(origin, "rev-parse", "refs/heads/main").stdout.strip()
+    preview = git(origin, "rev-parse", "refs/heads/preview").stdout.strip()
+    folder = tmp_path / "calc"
+    git(folder, "init", "--bare", "-q")
+    git(folder, "fetch", "-q", str(origin), "refs/heads/main:refs/heads/main",
+        business + ":refs/heads/head")
+    built = load_merge().deterministic_merge(folder, main, business)
+    forge = Forge(origin)
+    forge.statuses[business] = receipt(business, main, built)
+    forge.prs.append({
+        "number": 50, "draft": False, "title": "single baseline",
+        "head": {"sha": business, "ref": "agent/mode"},
+        "base": {"ref": "main", "sha": main},
+    })
+    coordinator(tmp_path, origin, forge).tick()
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == built
+    assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == preview
+    assert "published main 50 " + built in capsys.readouterr().out
+
+
+def test_single_runtime_does_not_retarget_or_publish_a_preview_request(tmp_path, monkeypatch):
+    monkeypatch.setattr(delivery_lane, "LOCK_ROOT", tmp_path / "locks")
+    work, origin = repository(tmp_path, "skip-preview")
+    git(work, "checkout", "-q", "-b", "base-upgrade/" + ("a" * 40), "preview")
+    business = commit(work, "business.txt", "upgrade\n", "upgrade")
+    git(work, "push", "-q", "origin", "base-upgrade/" + ("a" * 40))
+    preview = git(origin, "rev-parse", "refs/heads/preview").stdout.strip()
+    main = git(origin, "rev-parse", "refs/heads/main").stdout.strip()
+    forge = Forge(origin)
+    forge.statuses[business] = receipt(business, preview, "d" * 40)
+    forge.prs.append({
+        "number": 39, "draft": False, "title": "chore: upgrade foundation",
+        "head": {"sha": business, "ref": "base-upgrade/" + ("a" * 40)},
+        "base": {"ref": "preview", "sha": preview},
+    })
+    coord = coordinator(tmp_path, origin, forge)
+    coord._runtime_mode_override = "single"
+    coord.tick()
+    assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == preview
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main
+    assert git(origin, "rev-parse", "refs/heads/base-upgrade/" + ("a" * 40)).stdout.strip() == business
+    assert not any(call[0] == "PATCH" for call in forge.calls)
+
+
+def test_installed_single_publishes_main_without_a_preview_ref(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(delivery_lane, "LOCK_ROOT", tmp_path / "locks")
+    _work, origin, business, main, _preview, built = _main_request(tmp_path, "no-preview-ref")
+    git(origin, "update-ref", "-d", "refs/heads/preview")
+    forge = Forge(origin)
+    forge.statuses[business] = receipt(business, main, built)
+    forge.prs.append({
+        "number": 44, "draft": False, "title": "single baseline",
+        "head": {"sha": business, "ref": "agent/business"},
+        "base": {"ref": "main", "sha": main},
+    })
+    coord = coordinator(tmp_path, origin, forge)
+    coord._runtime_mode_override = "single"
+    coord.tick()
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == built
+    assert "published main 44 " + built in capsys.readouterr().out
+    assert git(origin, "rev-parse", "refs/heads/preview", check=False).returncode != 0
 
 
 def _overlay_tree(tmp_path):
