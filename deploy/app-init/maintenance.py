@@ -318,11 +318,22 @@ def _selected_runtime():
     raise MaintenanceError("agent runtime selection cannot be verified")
 
 
-def _runtime_digest_check(policy):
+def _agent_runtime_artifact(runtime):
     if agent_install is None or _artifact is None:
         raise MaintenanceError("trusted agent installer unavailable")
+    inventory = tuple(agent_install.FILES)
+    # The installed maintenance helper can predate either lifecycle module.
+    # Only these reviewed additions are allowed, and their bytes participate
+    # in the same independently approved digest as the original inventory.
+    additions = ("deploy/agent_service/application_lifecycle.py",
+                 "deploy/agent_service/hostops_lifecycle.py")
+    inventory += tuple(name for name in additions if name not in inventory and os.path.lexists(runtime / name))
+    return _artifact(runtime, inventory)[0]
+
+
+def _runtime_digest_check(policy):
     selected, target = _selected_runtime()
-    observed = _artifact(selected)[0]
+    observed = _agent_runtime_artifact(selected)
     if target and observed != target:
         raise MaintenanceError("agent runtime generation does not match its selection")
     expected = policy["trusted_digests"].get("agent-runtime")
@@ -1208,11 +1219,7 @@ def _approved_agent_job_runtime(digest):
     if (policy["trusted_digests"].get("agent-runtime") != digest
             or (AGENT_RUNTIME_ROOT / "current").resolve() != runtime or agent_install is None or _artifact is None):
         raise LifecycleRequestError("RESOURCE_MISMATCH")
-    files = tuple(agent_install.FILES)
-    bridge = "deploy/agent_service/hostops_lifecycle.py"
-    if bridge not in files and (runtime / bridge).is_file():
-        files += (bridge,)
-    if _artifact(runtime, files)[0] != digest:
+    if _agent_runtime_artifact(runtime) != digest:
         raise LifecycleRequestError("RESOURCE_MISMATCH")
     return runtime
 

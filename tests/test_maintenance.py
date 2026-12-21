@@ -391,10 +391,7 @@ def test_environment_backup_and_restore_drill(tmp_path, monkeypatch):
 
 def test_runtime_digest_check_fails_closed(monkeypatch):
     policy = {"trusted_digests": {"agent-runtime": "a" * 64}}
-    class Installer:
-        pass
-    monkeypatch.setattr(m, "agent_install", Installer())
-    monkeypatch.setattr(m, "_artifact", lambda root: ("b" * 64, {}))
+    monkeypatch.setattr(m, "_agent_runtime_artifact", lambda root: "b" * 64)
     with pytest.raises(m.MaintenanceError, match="cannot be verified|does not match"):
         m._runtime_digest_check(policy)
 
@@ -495,22 +492,38 @@ def test_service_domain_separates_system_and_operator_agents(monkeypatch):
 def test_runtime_digest_check_reads_the_selected_generation(monkeypatch, tmp_path):
     policy = {"trusted_digests": {"agent-runtime": "a" * 64}}
     received = {}
-    monkeypatch.setattr(m, "agent_install", object())
     monkeypatch.setattr(m, "AGENT_RUNTIME_ROOT", tmp_path)
     (tmp_path / ("a" * 64)).mkdir()
     (tmp_path / "current").symlink_to(tmp_path / ("a" * 64), target_is_directory=True)
-    monkeypatch.setattr(m, "_artifact", lambda root: (received.update(root=str(root)), ("a" * 64, {}))[1])
+    monkeypatch.setattr(m, "_agent_runtime_artifact", lambda root: (received.update(root=str(root)), "a" * 64)[1])
     assert m._runtime_digest_check(policy) == "a" * 64
     assert received["root"].endswith("/current")
 
 
 def test_runtime_digest_check_rejects_a_generation_mismatch(monkeypatch, tmp_path):
     policy = {"trusted_digests": {"agent-runtime": "b" * 64}}
-    monkeypatch.setattr(m, "agent_install", object())
     monkeypatch.setattr(m, "AGENT_RUNTIME_ROOT", tmp_path)
     (tmp_path / ("a" * 64)).mkdir()
     (tmp_path / "current").symlink_to(tmp_path / ("a" * 64), target_is_directory=True)
-    monkeypatch.setattr(m, "_artifact", lambda root: ("c" * 64, {}))
+    monkeypatch.setattr(m, "_agent_runtime_artifact", lambda root: "c" * 64)
+    with pytest.raises(m.MaintenanceError, match="does not match its selection"):
+        m._runtime_digest_check(policy)
+
+
+def test_legacy_maintenance_installer_verifies_both_lifecycle_modules(tmp_path, monkeypatch):
+    paths = ("app/__init__.py", "deploy/agent_service/application_lifecycle.py",
+             "deploy/agent_service/hostops_lifecycle.py")
+    for name in paths:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# " + name)
+    approved = m._artifact(tmp_path, paths)[0]
+    monkeypatch.setattr(m.agent_install, "FILES", paths[:1])
+    monkeypatch.setattr(m, "_selected_runtime", lambda: (tmp_path, approved))
+    policy = {"trusted_digests": {"agent-runtime": approved}}
+    assert m._runtime_digest_check(policy) == approved
+
+    (tmp_path / paths[1]).unlink()
     with pytest.raises(m.MaintenanceError, match="does not match its selection"):
         m._runtime_digest_check(policy)
 
