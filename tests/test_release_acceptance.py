@@ -468,10 +468,24 @@ def test_candidate_update_details_never_reuses_unrelated_pr(monkeypatch):
     assert main.candidate_update_details(sha) == {}
 
 
+def _foundation_station(monkeypatch):
+    """Bind examples that name the foundation repository to that station.
+
+    A derived installation keeps ``.app-init.json``. These examples are not
+    that installation: an unverified checkout must not retarget their URLs.
+    """
+    monkeypatch.setenv("APP_BASE_PREVIEW", "1")
+    monkeypatch.setenv("APP_PUBLIC_ORIGIN", "https://base.layho.com")
+    monkeypatch.delenv("TRACK_BRANCH", raising=False)
+    monkeypatch.delenv("APP_INIT_PORT", raising=False)
+    monkeypatch.delenv("APP_FORGE_PROVIDER", raising=False)
+    monkeypatch.delenv("APP_FORGE_BASE_URL", raising=False)
+
+
 def test_gitea_update_record_uses_tested_merge_of_an_open_delivery(monkeypatch):
     from app import main, pr_tracking, release_acceptance
     sha, other = "a" * 40, "b" * 40
-    monkeypatch.setenv("APP_BASE_PREVIEW", "1")
+    _foundation_station(monkeypatch)
     monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
     monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
     monkeypatch.setattr(pr_tracking, "read_snapshot", lambda: {"prs": [
@@ -662,6 +676,7 @@ def test_features_are_aggregated_by_pull_request_and_bounded(github, monkeypatch
 
 def test_blank_subjects_do_not_hide_a_later_pull_request(monkeypatch):
     """A blank subject must not occupy a pull-request key or the 50-row cap."""
+    _foundation_station(monkeypatch)
     commits = [{"sha": "1" * 40, "commit": {"message": "\n"}},
                {"sha": "2" * 40, "commit": {"message": "   "}},
                {"commit": {"message": "Fix the acceptance list (#445)"}}]
@@ -795,6 +810,7 @@ def test_acceptance_page_drops_unsafe_feature_rows(monkeypatch):
 
 
 def test_features_resolve_pull_requests_for_coordinator_commits(monkeypatch):
+    _foundation_station(monkeypatch)
     acc = acceptance
     commits = [{"sha": "a" * 40, "commit": {"message": "[V0.8.0] some coordinated change"}}]
 
@@ -1010,6 +1026,7 @@ def test_gitea_receipt_prefers_numeric_status_id_over_clock(monkeypatch):
 
 
 def test_gitea_features_keep_history_imports_and_current_pulls_apart(monkeypatch):
+    _foundation_station(monkeypatch)
     monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
     monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
     head, merge = "a" * 40, "b" * 40
@@ -1043,6 +1060,7 @@ def test_gitea_features_keep_history_imports_and_current_pulls_apart(monkeypatch
 
 def test_acceptance_page_keeps_only_safe_feature_and_issue_urls(monkeypatch):
     from app import main
+    _foundation_station(monkeypatch)
     projected = main.project_acceptance_features({"features": [
         {"pr": 49, "title": "current", "source": "gitea",
          "url": "http://127.0.0.1:3000/layho/web-app-init-base-env/pulls/49"},
