@@ -23,7 +23,7 @@ FILES = (
     "app/__init__.py", "app/agent_service_client.py", "app/github_budget.py",
     *("deploy/agent_service/" + name for name in (
         "__init__.py", "budget.py", "client.py", "codex.py", "codex_quota.py", "enrollment.py", "execution.py", "executor.py", "hosts.py", "notifications.py", "notify_channels.py", "sessions.py",
-        "application_lifecycle.py", "github.py", "grok.py", "macci.py", "polling.py", "project.py", "release.py", "server.py", "store.py",
+        "application_lifecycle.py", "github.py", "hostops_lifecycle.py", "grok.py", "macci.py", "polling.py", "project.py", "release.py", "server.py", "store.py",
         "service/base-agent.service", "service/com.layho.base-agent.plist",
     )),
 )
@@ -116,35 +116,31 @@ def select(root, version, name="current"):
         os.replace(link, current)
 
 
+def verified_generation(root, version):
+    if not re.fullmatch(r"[0-9a-f]{64}", str(version)):
+        raise ValueError("existing runtime selection cannot be verified")
+    directory = root / version
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise ValueError("unsafe installed generation")
+    # A historical generation is still required to match its originally
+    # approved SHA-256, with every present file in the approved inventory.
+    inventory = tuple(name for name in FILES if os.path.lexists(directory / name))
+    if not inventory:
+        raise ValueError("existing runtime selection cannot be verified")
+    observed, files = artifact(directory, inventory)
+    if observed != str(version):
+        raise ValueError("existing runtime selection cannot be verified")
+    return files
+
+
 def activate(root, version, restart, verify):
     current = root / "current"
     def read_link(link):
         if link.is_symlink():
             target = link.readlink()
-            if not re.fullmatch(r"[0-9a-f]{64}", str(target)):
-                raise ValueError("existing runtime selection cannot be verified")
-            directory = root / target
-            # The generation was written with exactly the inventory of its
-            # release; try the documented historical inventories, then the
-            # files of the current inventory that are actually present (the
-            # digest still has to equal the directory name, so a missing or
-            # extra file cannot be verified).
-            candidates = [FILES]
-            if not os.path.lexists(directory / BUDGET_MODULE):
-                candidates.append(PRE_BUDGET_FILES if os.path.lexists(directory / GROK_MODULE)
-                                  else LEGACY_FILES)
-            elif not os.path.lexists(directory / QUOTA_MODULE):
-                candidates.append(PRE_QUOTA_FILES)
-            candidates.append(tuple(name for name in FILES
-                                    if os.path.lexists(directory / name)))
-            for inventory in candidates:
-                try:
-                    observed = artifact(directory, inventory)[0]
-                except (OSError, ValueError):
-                    continue
-                if observed == str(target):
-                    return target
-            raise ValueError("existing runtime selection cannot be verified")
+            verified_generation(root, target)
+            return target
         if link.exists():
             raise ValueError("refusing to replace an unmanaged runtime path")
         return None
@@ -434,12 +430,19 @@ def stopped_codex_launcher():
         return stream.read(32769)
 
 
-def install(source, expected, host, *, public_preview=False):
+def install(source, expected, host, *, public_preview=False, rollback_from=None):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}", host):
         raise ValueError("invalid host identity")
-    digest, files = artifact(source)
-    if digest != expected:
-        raise ValueError("release digest mismatch")
+    if rollback_from is not None:
+        if not public_preview or source != ROOT / expected:
+            raise ValueError("rollback requires the exact installed public Preview generation")
+        if not re.fullmatch(r"[0-9a-f]{64}", rollback_from):
+            raise ValueError("rollback requires the exact currently selected digest")
+        digest, files = expected, verified_generation(ROOT, expected)
+    else:
+        digest, files = artifact(source)
+        if digest != expected:
+            raise ValueError("release digest mismatch")
     if public_preview and sys.platform != "darwin":
         raise ValueError("public Preview profile is only supported on macOS")
     if sys.platform == "darwin":
@@ -467,7 +470,14 @@ def install(source, expected, host, *, public_preview=False):
         definition = public_preview_definition(definition)
     safe_directory(ROOT.parent)
     with installation(ROOT):
-        stage(ROOT, digest, files)
+        if rollback_from is not None:
+            current = ROOT / "current"
+            if not current.is_symlink() or str(current.readlink()) != rollback_from:
+                raise ValueError("current release changed; refusing to roll back a different release")
+            if verified_generation(ROOT, expected) != files:
+                raise ValueError("rollback generation changed during maintenance")
+        else:
+            stage(ROOT, digest, files)
         created = not unit.exists() and not unit.is_symlink()
         rollback_definition = None
         if public_preview and created:
@@ -551,15 +561,17 @@ def main():
     parser.add_argument("--digest")
     parser.add_argument("--host")
     parser.add_argument("--public-preview", action="store_true")
+    parser.add_argument("--rollback-from-sha256")
     args = parser.parse_args()
-    if args.digest is None and args.host is None:
+    if args.digest is None and args.host is None and args.rollback_from_sha256 is None:
         print(artifact(args.source)[0])
         return
     if os.geteuid() or args.digest is None or args.host is None:
         parser.error("activation requires an authorized root operator and an exact digest/host")
     os.umask(0o022)
     try:
-        install(args.source, args.digest, args.host, public_preview=args.public_preview)
+        install(args.source, args.digest, args.host, public_preview=args.public_preview,
+                rollback_from=args.rollback_from_sha256)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Agent Service installation failed: {error}\n")
     print(f"Verified Agent Service release {args.digest}")
