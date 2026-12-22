@@ -19,6 +19,7 @@ import sqlite3
 import subprocess
 import stat
 import sys
+import types
 import tarfile
 import time
 import threading
@@ -29,15 +30,40 @@ import uuid
 
 
 def _sibling(name):
-    """MacCI modules are imported both as scripts and from the repository root."""
+    """Load a checkout helper, or the copy stored in this installed module.
+
+    The runtime installer ships only runner.py, merge_preview.py, and
+    preview_journal.py. The dispatcher stub's directory has no fourth module.
+    """
     try:
         return __import__(name)
     except ImportError:
         folder = str(Path(__file__).resolve().parent)
         if folder not in sys.path:
             sys.path.append(folder)
-        return __import__(name)
+        try:
+            return __import__(name)
+        except ImportError:
+            return _embedded_helper(name)
 
+
+def _embedded_helper(name):
+    loaded = sys.modules.get(name)
+    if isinstance(loaded, types.ModuleType):
+        return loaded
+    source = _EMBEDDED_HELPERS.get(name)
+    if source is None:
+        raise ImportError(name)
+    module = types.ModuleType(name)
+    exec(compile(source, name + ".py", "exec"), module.__dict__)
+    sys.modules[name] = module
+    return module
+
+
+_EMBEDDED_HELPERS = {
+    "merge_refresh": '"""Exact base+head merge when GitHub\'s pull merge ref is stale.\n\nGitHub keeps merge_commit_sha pointed at the old preview after that branch\nmoves. Callers rebuild one commit from the live base and the PR head. The\nresult is never an ancestor of preview: a conflict or a missing object returns\nNone, and the caller retests only this exact pair. The cache key is the pair,\nand it expires by time even when the head is unchanged.\n"""\nimport os\nimport subprocess\nimport time\n\nNAME = "MacCI"\nEMAIL = "macci@localhost"\nTTL = 60\n_CACHE = {}\n\n\ndef _valid(value):\n    return isinstance(value, str) and len(value) == 40 and value.islower() and all(c in "0123456789abcdef" for c in value)\n\n\ndef deterministic_merge(folder, base, head):\n    """Return the merge commit SHA, or None when the pair does not merge cleanly."""\n    if not _valid(base) or not _valid(head) or base == head:\n        return None\n    try:\n        tree = subprocess.check_output(\n            ["git", "-C", str(folder), "merge-tree", "--write-tree", base, head],\n            text=True, stderr=subprocess.DEVNULL, timeout=60).strip()\n    except (OSError, subprocess.SubprocessError):\n        return None\n    if not _valid(tree):\n        return None\n    try:\n        when = subprocess.check_output(\n            ["git", "-C", str(folder), "log", "-1", "--format=%ct", base],\n            text=True, stderr=subprocess.DEVNULL, timeout=30).strip()\n    except (OSError, subprocess.SubprocessError):\n        return None\n    if not when.isdigit():\n        return None\n    env = dict(os.environ)\n    env.update(GIT_AUTHOR_NAME=NAME, GIT_AUTHOR_EMAIL=EMAIL, GIT_AUTHOR_DATE=when,\n               GIT_COMMITTER_NAME=NAME, GIT_COMMITTER_EMAIL=EMAIL, GIT_COMMITTER_DATE=when)\n    try:\n        sha = subprocess.check_output(\n            ["git", "-C", str(folder), "commit-tree", tree, "-p", base, "-p", head,\n             "-m", f"Merge {head} into {base}"],\n            text=True, env=env, stderr=subprocess.DEVNULL, timeout=30).strip()\n        parents = subprocess.check_output(\n            ["git", "-C", str(folder), "rev-parse", sha + "^1", sha + "^2"],\n            text=True, stderr=subprocess.DEVNULL, timeout=30).split()\n    except (OSError, subprocess.SubprocessError):\n        return None\n    if not _valid(sha) or parents != [base, head] or sha in {base, head}:\n        return None\n    return sha\n\n\ndef cached_merge(repo, base, head, build):\n    """Reuse one pair only inside TTL. A new base or head is a cache miss."""\n    key = (repo, base, head)\n    now = time.monotonic()\n    row = _CACHE.get(key)\n    if row is not None and 0 <= now - row[0] < TTL:\n        return row[1]\n    value = build()\n    _CACHE[key] = (now, value)\n    if len(_CACHE) > 24:\n        oldest = min(_CACHE, key=lambda item: _CACHE[item][0])\n        del _CACHE[oldest]\n    return value\n\n\ndef clear_cache():\n    _CACHE.clear()\n',
+    "github_read_cache": '"""Short-lived GitHub GET cache for MacCI.\n\nEntries expire by time even when the URL still names the same commit. After\nthe TTL, the caller revalidates with ETag. Status and check-run URLs are not\nserved from the TTL: a receipt can appear without the commit changing.\n"""\nimport hashlib\nimport json\nimport os\nimport re\nimport sqlite3\nimport stat\nimport time\nfrom pathlib import Path\n\nTTL = 30\nMAX_ROWS = 64\nMAX_BODY = 1024 * 1024\nETAG = re.compile(r\'(?:W/)?"[^"\\r\\n]{1,255}"\')\n\n\ndef _key(url, token):\n    return hashlib.sha256((url + "\\n" + token).encode()).hexdigest()\n\n\ndef _usable(root):\n    try:\n        info = Path(root).lstat()\n    except OSError:\n        return False\n    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077\n\n\nclass GitHubGetCache:\n    def __init__(self, root):\n        self.root = Path(root)\n        self.path = self.root / "github-get-cache.sqlite3"\n\n    def _connect(self):\n        if not _usable(self.root):\n            return None\n        db = sqlite3.connect(self.path, timeout=2)\n        os.chmod(self.path, 0o600)\n        db.execute("""CREATE TABLE IF NOT EXISTS gets (\n                   key TEXT PRIMARY KEY, etag TEXT, checked INTEGER NOT NULL, body BLOB NOT NULL)""")\n        return db\n\n    def lookup(self, url, token):\n        db = self._connect()\n        if db is None:\n            return None\n        try:\n            row = db.execute("SELECT etag,checked,body FROM gets WHERE key=?", (_key(url, token),)).fetchone()\n        finally:\n            db.close()\n        if row is None:\n            return None\n        etag, checked, body = row\n        fresh = isinstance(checked, int) and 0 <= int(time.time()) - checked < TTL\n        try:\n            payload = json.loads(body)\n        except (UnicodeError, ValueError):\n            return None\n        return {"etag": etag, "fresh": fresh, "payload": payload}\n\n    def store(self, url, token, body, etag):\n        if not isinstance(body, (bytes, bytearray)) or len(body) > MAX_BODY:\n            return\n        if etag is not None and not ETAG.fullmatch(etag):\n            etag = None\n        try:\n            payload = json.loads(body)\n        except (UnicodeError, ValueError):\n            return\n        db = self._connect()\n        if db is None:\n            return\n        try:\n            db.execute("INSERT OR REPLACE INTO gets VALUES (?,?,?,?)",\n                       (_key(url, token), etag, int(time.time()), body))\n            db.execute("DELETE FROM gets WHERE key IN (SELECT key FROM gets ORDER BY checked DESC LIMIT -1 OFFSET ?)",\n                       (MAX_ROWS,))\n            db.commit()\n        finally:\n            db.close()\n        return payload\n\n    def touch(self, url, token):\n        db = self._connect()\n        if db is None:\n            return\n        try:\n            db.execute("UPDATE gets SET checked=? WHERE key=?", (int(time.time()), _key(url, token)))\n            db.commit()\n        finally:\n            db.close()\n\n\ndef allows_ttl(url):\n    """Receipts change without the commit id changing, so they stay live."""\n    return "/statuses" not in url and "check-runs" not in url\n\n\ndef consume(response, cache, url, token):\n    code = getattr(response, "status", None)\n    if code is None:\n        code = response.getcode()\n    if code == 304:\n        cache.touch(url, token)\n        hit = cache.lookup(url, token)\n        if hit is None:\n            raise RuntimeError("GitHub cache revalidation missed its saved body")\n        return hit["payload"]\n    raw = response.read()\n    payload = json.loads(raw)\n    cache.store(url, token, raw, response.headers.get("ETag"))\n    return payload\n',
+}
 
 merge_refresh = _sibling("merge_refresh")
 github_read_cache = _sibling("github_read_cache")
