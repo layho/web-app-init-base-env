@@ -116,7 +116,7 @@ MAINTENANCE_FILES = (
     "deploy/agent_service/macos_executor.py",
     "deploy/app-init/credentials.py",
 )
-MAINTENANCE_DIGEST = "d4e4af27589f6b25b5558471fd469004560d4ee2527ed30447fb5f2b5c3b5418"
+MAINTENANCE_DIGEST = "63db97e23bf737f648b4b6df0d0cb862a1a20dbb1332c8955e100d5ecd28e82c"
 PLIST_DIGEST = "b02ddb47cda9f22f46f9ca6bd2f49b66ebd3c5b57834e9869533197eb758b2a0"
 
 
@@ -321,6 +321,25 @@ def _selected_runtime():
 def _agent_runtime_artifact(runtime):
     if agent_install is None or _artifact is None:
         raise MaintenanceError("trusted agent installer unavailable")
+    if SHA.fullmatch(runtime.name):
+        record = STATE_ROOT / ("agent-runtime-files-" + runtime.name + ".json")
+        try:
+            fd = os.open(record, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            pass
+        else:
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                        or info.st_mode & 0o077 or not 0 < info.st_size <= 16384):
+                    raise MaintenanceError("unsafe Agent runtime inventory")
+                inventory = json.loads(stream.read(16385))
+            if (type(inventory) is not list or not 0 < len(inventory) <= 256
+                    or any(not isinstance(name, str) or not re.fullmatch(
+                        r"(?:app|deploy/agent_service)/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*", name)
+                           for name in inventory) or len(set(inventory)) != len(inventory)):
+                raise MaintenanceError("invalid Agent runtime inventory")
+            return _artifact(runtime, inventory)[0]
     inventory = tuple(agent_install.FILES)
     # The installed maintenance helper can predate either lifecycle module.
     # Only these reviewed additions are allowed, and their bytes participate
@@ -760,10 +779,10 @@ def _validate_lifecycle_registry(data):
             if "automation" in env:
                 automation = env["automation"]
                 if (name != "preview" or type(automation) is not dict
-                        or not {"material", "runtime", "forge_instance"} <= set(automation)
+                        or not {"material", "forge_instance"} <= set(automation)
                         or not set(automation) <= {"material", "runtime", "forge_instance", "prepare_id", "adopt"}
                         or any(not isinstance(automation[key], str) or not SHA.fullmatch(automation[key])
-                               for key in ("material", "runtime"))
+                               for key in ("material", "runtime") if key in automation)
                         or not isinstance(automation["forge_instance"], str)
                         or ("prepare_id" in automation and (not isinstance(automation["prepare_id"], str)
                                                            or not UUID.fullmatch(automation["prepare_id"])))):
@@ -1018,21 +1037,26 @@ def _existing_service_binding(db, label):
     return None
 
 
-def _check_service_binding(root, request, label, digest, *, require_binding):
+def _read_service_binding(root, label):
     ledger = ledger_path(root)
     info = ledger.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077 or info.st_nlink != 1:
         raise LifecycleRequestError("UNAVAILABLE")
     db = sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True, timeout=1)
     try:
-        current = _existing_service_binding(db, label)
-        if current != _service_binding(request, digest) and (require_binding or current is not None):
-            raise LifecycleRequestError("RESOURCE_MISMATCH")
+        return _existing_service_binding(db, label)
     finally:
         db.close()
 
 
-def _bind_template_service(root, request, label, digest, *, definition_exists, install=False, release=False):
+def _check_service_binding(root, request, label, digest, *, require_binding):
+    current = _read_service_binding(root, label)
+    if current != _service_binding(request, digest) and (require_binding or current is not None):
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+
+
+def _bind_template_service(root, request, label, digest, *, definition_exists, install=False, release=False,
+                           rebind_absent=False):
     db = _open_lifecycle_ledger(root)
     try:
         with db:
@@ -1040,10 +1064,14 @@ def _bind_template_service(root, request, label, digest, *, definition_exists, i
             db.execute(_SERVICE_BINDING_SCHEMA)
             current = _existing_service_binding(db, label)
             desired = _service_binding(request, digest)
-            if current != desired and (current is not None or definition_exists):
+            rebind = (rebind_absent and install and not definition_exists and current is not None
+                      and current[:3] == desired[:3])
+            if current != desired and (current is not None or definition_exists) and not rebind:
                 raise LifecycleRequestError("RESOURCE_MISMATCH")
             if release:
                 db.execute("DELETE FROM lifecycle_service_bindings WHERE label=?", (label,))
+            elif rebind and current != desired:
+                db.execute("UPDATE lifecycle_service_bindings SET digest=? WHERE label=?", (digest, label))
             elif install and current is None:
                 db.execute("INSERT INTO lifecycle_service_bindings VALUES (?, ?, ?, ?, ?)", (label, *desired))
             elif not install and current is None:
@@ -1213,15 +1241,19 @@ def _approved_automation_material(digest):
     return bundle
 
 
-def _approved_agent_job_runtime(digest):
+def _approved_agent_job_runtime():
+    policy = read_policy(STATE_ROOT)
+    digest = policy["trusted_digests"].get("agent-runtime")
+    if not isinstance(digest, str) or not SHA.fullmatch(digest):
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
     runtime = AGENT_RUNTIME_ROOT / digest
     for directory in (AGENT_RUNTIME_ROOT, runtime):
         info = directory.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             raise LifecycleRequestError("RESOURCE_MISMATCH")
-    policy = read_policy(STATE_ROOT)
-    if (policy["trusted_digests"].get("agent-runtime") != digest
-            or (AGENT_RUNTIME_ROOT / "current").resolve() != runtime or agent_install is None or _artifact is None):
+    if (not (AGENT_RUNTIME_ROOT / "current").is_symlink()
+            or str((AGENT_RUNTIME_ROOT / "current").readlink()) != digest
+            or agent_install is None or _artifact is None):
         raise LifecycleRequestError("RESOURCE_MISMATCH")
     if _agent_runtime_artifact(runtime) != digest:
         raise LifecycleRequestError("RESOURCE_MISMATCH")
@@ -1280,8 +1312,7 @@ def _automation_job_template(registry, request, label, *, verify_inputs=True):
         out, err = (logs / f"{project}-coordinator{suffix}.log" for suffix in ("", ".err"))
         required = {forge_token}
     else:
-        workdir = (_approved_agent_job_runtime(config["runtime"]) if verify_inputs
-                   else AGENT_RUNTIME_ROOT / config["runtime"])
+        workdir = _approved_agent_job_runtime()
         app_token = LIFECYCLE_AGENT_FILES / f"{project}.token"
         forge_token = LIFECYCLE_AGENT_FILES / f"{project}-forge.token"
         helper = LIFECYCLE_AGENT_FILES / f"{project}-git-credential"
@@ -1589,7 +1620,7 @@ def _prepare_automation_inventory(request, peer_uid, root, connection=None):
         config = app["environments"]["preview"]["automation"]
         _lock_credential_inventory(root, request, stack, exclusive=True)
         _approved_automation_material(config["material"])
-        _approved_agent_job_runtime(config["runtime"])
+        _approved_agent_job_runtime()
         accounts = {name: _automation_account(name, registry["controller_uid"])[0]
                     for name in ("_basepreview", "layho", "_basecodex")}
         if len({account.pw_uid for account in accounts.values()}) != len(accounts):
@@ -1704,17 +1735,16 @@ def _plan_registered_service(request, label, registry, root):
         raise LifecycleRequestError("AUTH_DENIED")
     app_template = digest == "template"
     template = digest in {"template", "automation-template"}
+    definition = LIFECYCLE_LAUNCHD / (label + ".plist")
+    exists = os.path.lexists(definition)
     if digest == "automation-template":
-        desired, account = _automation_job_template(registry, request, label, verify_inputs=action == "install")
-        digest = hashlib.sha256(desired).hexdigest()
+        _, digest, account = _automation_service_binding(root, registry, request, label, action, exists)
     elif app_template:
         desired, account = _service_template(registry, request, label, allow_missing_checkout=True)
         digest = hashlib.sha256(desired).hexdigest()
     else:
         account = None
     state = _bounded_launchctl_print(label, strict=True, identity=True)
-    definition = LIFECYCLE_LAUNCHD / (label + ".plist")
-    exists = os.path.lexists(definition)
     if exists:
         registered = _registered_service_user(label, digest, registry["controller_uid"])
         if account is not None and account != registered:
@@ -1731,6 +1761,24 @@ def _plan_registered_service(request, label, registry, root):
     if app_template:
         observation.update(uid=env["template"]["uid"], port=env["template"]["port"])
     return observation
+
+
+def _automation_service_binding(root, registry, request, label, action, exists):
+    if not exists and action == "install":
+        desired, account = _automation_job_template(registry, request, label)
+        return desired, hashlib.sha256(desired).hexdigest(), account
+    # Existing launchd bytes were bound when installed. Validate that exact
+    # definition for replay/removal even after the host pin moves forward.
+    binding = _read_service_binding(root, label)
+    if binding is None:
+        if exists:
+            raise LifecycleRequestError("RESOURCE_MISMATCH")
+        return None, None, None
+    digest = binding[3]
+    if binding != _service_binding(request, digest) or not SHA.fullmatch(digest):
+        raise LifecycleRequestError("RESOURCE_MISMATCH")
+    account = "layho" if request["resource_id"] == "agent-coordinator" else "_basepreview"
+    return None, digest, account
 
 
 def _install_registered_definition(label, desired):
@@ -1797,13 +1845,15 @@ def _execute_registered_control(request, peer_uid, root, connection=None):
         definition = LIFECYCLE_LAUNCHD / (label + ".plist")
         try:
             template = digest in {"template", "automation-template"}
+            automation_template = digest == "automation-template"
+            expected_account = None
+            exists = os.path.lexists(definition)
             if digest == "automation-template":
-                desired, _ = _automation_job_template(registry, request, label, verify_inputs=action == "install")
-                digest = hashlib.sha256(desired).hexdigest()
+                desired, digest, expected_account = _automation_service_binding(
+                    root, registry, request, label, action, exists)
             elif digest == "template":
                 desired, _ = _service_template(registry, request, label, allow_missing_checkout=action == "uninstall")
                 digest = hashlib.sha256(desired).hexdigest()
-            exists = os.path.lexists(definition)
             if action == "uninstall" and not exists:
                 if _bounded_launchctl_print(label, strict=True)["state"] != "not_loaded":
                     raise LifecycleRequestError("RESOURCE_MISMATCH")
@@ -1815,13 +1865,17 @@ def _execute_registered_control(request, peer_uid, root, connection=None):
             if template:
                 if action == "install" and not exists and _bounded_launchctl_print(label, strict=True)["state"] != "not_loaded":
                     raise LifecycleRequestError("RESOURCE_MISMATCH")
-                _bind_template_service(root, request, label, digest, definition_exists=exists, install=action == "install")
+                _bind_template_service(root, request, label, digest, definition_exists=exists,
+                                       install=action == "install", rebind_absent=automation_template)
                 if action == "install":
-                    _install_registered_definition(label, desired)
+                    if not automation_template or desired is not None:
+                        _install_registered_definition(label, desired)
                     action = "start"
             else:
                 _check_service_binding(root, request, label, digest, require_binding=False)
             account = _registered_service_user(label, digest, registry["controller_uid"])
+            if expected_account is not None and expected_account != account:
+                raise LifecycleRequestError("RESOURCE_MISMATCH")
         except LifecycleRequestError:
             raise
         except (OSError, ValueError, KeyError, plistlib.InvalidFileException):

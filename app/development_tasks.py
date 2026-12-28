@@ -5,6 +5,7 @@ import re
 
 from app.application_root import root as application_root
 from app.feedback_progress import progress_from_comments
+from app.pr_tracking import runtime_mode
 
 CACHE_PATH = application_root(__file__) / "logs" / "development-tasks.json"
 
@@ -16,7 +17,7 @@ def task_category(task: dict) -> str:
         return "closed"
     if task.get("published_in_main") is True:
         return "done"
-    if task.get("delivered_preview") is True:
+    if task.get("delivered_preview") is True and runtime_mode() != "single":
         return "review"
     if task.get("status") == "已完成" or (task.get("source") == "pr" and stage == "用户验收通过 · 已正式发布"):
         return "done"
@@ -185,7 +186,7 @@ def pr_stage(pr: dict) -> tuple[str, str]:
         return "代码已正式发布 · 历史 PR 记录", "已完成"
     if merge == "merged" and pr.get("published_in_main"):
         return "代码已正式发布", "已完成"
-    if merge in {"open", "draft"} and pr.get("delivered_preview"):
+    if merge in {"open", "draft"} and pr.get("delivered_preview") and runtime_mode() != "single":
         return "已交付 · 预览已包含", "待验收"
     if (pr.get("conflict") or {}).get("blocked"):
         return "合并冲突", "受阻"
@@ -195,15 +196,20 @@ def pr_stage(pr: dict) -> tuple[str, str]:
         return "等待开发确认", "开发中"
     if merge == "merged":
         if deploy == "running":
+            if runtime_mode() == "single":
+                return "当前版本运行中", "已完成"
             return "当前版本运行中 · 待验收确认", "待验收"
         if deploy == "deployed":
+            if runtime_mode() == "single":
+                return "已有部署记录", "已完成"
             return "已有部署记录 · 待验收确认", "待验收"
         if deploy == "failed":
             return "部署失败", "受阻"
         # Preview containing the merge is not a running deployment. The
         # feedback chain already says the merge is waiting for that deploy.
         if pr.get("delivered_preview"):
-            if (pr.get("deployment") or {}).get("blocked_reason") == "preview_environment_absent":
+            if (runtime_mode() != "single"
+                    and (pr.get("deployment") or {}).get("blocked_reason") == "preview_environment_absent"):
                 return "已合并，等待部署 · 预览环境未安装", "待部署"
             return "已合并，等待部署", "待部署"
         return "已合并 · 部署待核验", "待验收"
@@ -394,7 +400,7 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | No
                      else "关联代码已正式发布 · 需求待结项")
         elif (active and all(p.get("delivered_preview") for p in active)
               and not all(p.get("merge_state") == "merged" for p in active)):
-            stage = "已交付 · 预览已包含"
+            stage = "代码开发与合并中" if runtime_mode() == "single" else "已交付 · 预览已包含"
         elif any((p.get("conflict") or {}).get("blocked") for p in active):
             stage = "关联代码存在冲突"
         elif any(x in {"failure", "error"} for x in tests):
@@ -406,7 +412,7 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | No
         elif any(x not in {"running", "deployed"} for x in deploys):
             merged_delivery = (all(p.get("merge_state") == "merged" for p in active)
                                and all(p.get("delivered_preview") for p in active))
-            if merged_delivery and any(
+            if merged_delivery and runtime_mode() != "single" and any(
                     (p.get("deployment") or {}).get("blocked_reason") == "preview_environment_absent"
                     for p in active):
                 stage = "已合并，等待部署 · 预览环境未安装"
@@ -421,7 +427,7 @@ def unified_tasks(issue_tasks: list[dict], tracking: dict, executions: dict | No
         elif any((p.get("acceptance") or {}).get("decision") == "rejected" for p in active):
             stage = "验收不通过 · 待修复"
         else:
-            stage = "代码已部署 · 待验收确认"
+            stage = "代码已部署" if runtime_mode() == "single" else "代码已部署 · 待验收确认"
         result.append({
             **task, "key": "issue-" + str(number), "source": "issue",
             "pr_number": None, "pr_numbers": [p["number"] for p in linked],

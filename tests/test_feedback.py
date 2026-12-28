@@ -523,3 +523,71 @@ def test_application_feedback_isolation(tmp_path, monkeypatch, provider):
     monkeypatch.setenv("APP_BASE_PREVIEW", "1")
     assert sync_feedback.feedback_repository() == feedback_queue.FOUNDATION_REPOSITORY
     assert sync_feedback.feedback_source() == "base.layho.com"
+
+
+def test_single_runtime_labels_only_unclaimed_synced_issues(client, monkeypatch):
+    from app.models import UserFeedback
+
+    repo = "layho/xz-ti-hunter"
+    monkeypatch.setattr(sync_feedback, "REPO", repo)
+    monkeypatch.setattr(sync_feedback, "TOKEN", "local-test-only")
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setattr(feedback_queue.pr_tracking, "target", lambda: (repo, "main"))
+    monkeypatch.setattr(feedback_queue.pr_tracking, "runtime_mode", lambda: "single")
+    claims = {"feedback": []}
+
+    def agent(_service, route):
+        if route == "execution/feedback":
+            return claims
+        return {
+            "identity": {"repository": repo, "environment": "main"},
+            "sources": {"sources": [{
+                "kind": "gitea", "location": repo, "scope": "preview-demand"}]},
+        }[route]
+
+    monkeypatch.setattr(feedback_queue.agent_pool, "call", agent)
+    with sync_feedback.SessionLocal() as db:
+        db.add(UserFeedback(category="suggestion", message="submitted requirement",
+                            status="synced", github_issue_number=44, version_enabled=False))
+        db.add(UserFeedback(category="acceptance", message="old receipt",
+                            status="synced", github_issue_number=41, version_enabled=False))
+        db.add(UserFeedback(category="suggestion", message="already closed",
+                            status="synced", github_issue_number=34, version_enabled=False))
+        db.commit()
+    calls = []
+
+    def github(method, path, data=None):
+        calls.append((method, path.split("?", 1)[0]))
+        if method == "GET" and path.endswith("/labels?per_page=100"):
+            return [{"id": 9, "name": "preview-demand"}]
+        if method == "GET" and path.endswith("/issues/44"):
+            return {"number": 44, "state": "open", "comments": 0, "assignees": [],
+                    "body": "Category: suggestion\n", "labels": []}
+        if method == "GET" and path.endswith("/issues/34"):
+            return {"number": 34, "state": "closed", "comments": 0, "assignees": [],
+                    "body": "Category: suggestion\n", "labels": []}
+        if method == "POST" and path.endswith("/issues/44/labels"):
+            return [{"id": 9, "name": "preview-demand"}]
+        raise AssertionError(method + " " + path)
+
+    monkeypatch.setattr(sync_feedback, "github", github)
+    assert sync_feedback.main() == 0
+    assert ("POST", f"/repos/{repo}/issues") not in calls
+    assert ("POST", f"/repos/{repo}/issues/44/labels") in calls
+    assert not any(path.endswith("/issues/41/labels") for _method, path in calls)
+    assert not any(path.endswith("/issues/34/labels") for _method, path in calls)
+    calls.clear()
+    claims["feedback"] = [{"external_id": 44}]
+    assert sync_feedback.main() == 0
+    assert not any(method == "POST" for method, _path in calls)
+
+    def unavailable(_service, route):
+        if route == "execution/feedback":
+            raise RuntimeError("claim state down")
+        return agent(_service, route)
+
+    monkeypatch.setattr(feedback_queue.agent_pool, "call", unavailable)
+    calls.clear()
+    claims["feedback"] = []
+    assert sync_feedback.main() == 0
+    assert not any(method == "POST" for method, _path in calls)

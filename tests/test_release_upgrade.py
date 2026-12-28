@@ -10,6 +10,8 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from deploy.agent_service.executors import CHECK_SOURCE
 from deploy.agent_service.release_upgrade import (
     CHECK_SHA256, UpgradeRefused, commit_is_preview, decide, launcher_action,
@@ -17,6 +19,105 @@ from deploy.agent_service.release_upgrade import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "interrupted"])
+def test_runtime_switch_commits_or_restores_the_host_pin(tmp_path, monkeypatch, outcome):
+    from deploy.agent_service import release_upgrade as updater
+
+    runtime = tmp_path / "runtime"
+    state = tmp_path / "state"
+    runtime.mkdir()
+    state.mkdir()
+    old, new = "a" * 64, "b" * 64
+    inventory = ("app/github_budget.py",)
+    for name in ("current", "known-good"):
+        (runtime / name).symlink_to(old)
+    original = {"version": 4, "trusted_digests": {"agent-runtime": old, "maintenance-entry": "c" * 64},
+                "authorized_uids": [0, 501]}
+    path = state / "policy.json"
+    path.write_text(json.dumps(original))
+    registry = state / "application-lifecycle.json"
+    registry.write_text("unchanged application and generation grants")
+    unit = tmp_path / "service.plist"
+    launchers = [tmp_path / name for name in ("codex.py", "deepseek.py", "grok.py")]
+    for file in [unit, *launchers]:
+        file.write_bytes(b"original")
+    monkeypatch.setattr(updater, "RUNTIME", runtime)
+    monkeypatch.setattr(updater, "MAINTENANCE_STATE", state)
+    monkeypatch.setattr(updater, "AGENT_UNIT", unit)
+    monkeypatch.setattr(updater, "LAUNCHERS", launchers)
+    monkeypatch.setattr(updater, "_protected_bytes", lambda p, *args: p.read_bytes())
+    monkeypatch.setattr(updater, "_health", lambda digest: True)
+    monkeypatch.setattr(updater, "_busy", lambda: False)
+    monkeypatch.setattr(updater, "_artifact", lambda folder, files: folder.name)
+    for name in ("_bootout", "_bootstrap", "_align_installed", "_bridges_follow"):
+        monkeypatch.setattr(updater, name, lambda *args: None)
+    monkeypatch.setattr(updater, "_service_loaded", lambda label: False)
+    journal = state / "agent-runtime-upgrade.json"
+
+    def install(args, *, pass_fds):
+        assert pass_fds == (31, 32)
+        assert journal.is_file()
+        assert updater._runtime_policy()["trusted_digests"]["agent-runtime"] == old
+        updater._select_generation("current", new)
+        unit.write_bytes(b"proposed")
+        if outcome == "failure":
+            raise RuntimeError("health rejected")
+        if outcome == "interrupted":
+            raise KeyboardInterrupt
+        updater._select_generation("known-good", new)
+
+    monkeypatch.setattr(updater, "_run", install)
+
+    def switch():
+        updater._switch_reviewed_runtime(tmp_path, old, new, inventory, inventory, journal, (31, 32))
+
+    if outcome == "success":
+        switch()
+        assert updater._stable_generation(new)
+        assert updater._runtime_policy()["trusted_digests"]["agent-runtime"] == new
+        assert json.loads((state / f"agent-runtime-files-{new}.json").read_text()) == list(inventory)
+    else:
+        with pytest.raises(RuntimeError if outcome == "failure" else KeyboardInterrupt):
+            switch()
+        if outcome == "interrupted":
+            assert journal.is_file()
+            updater._recover_runtime_upgrade(journal)
+        assert updater._stable_generation(old)
+        assert updater._runtime_policy() == original
+        assert unit.read_bytes() == b"original"
+    assert not journal.exists()
+    assert registry.read_text() == "unchanged application and generation grants"
+    receipt = json.loads((state / "agent-runtime-upgrade-last.json").read_text())
+    assert receipt["state"] == ("applied" if outcome == "success" else "rolled_back")
+
+
+def test_upgrader_fences_concurrent_lifecycle_initialization(tmp_path, monkeypatch):
+    import fcntl
+    from deploy.agent_service import release_upgrade as updater
+
+    state, ipc = tmp_path / "state", tmp_path / "ipc"
+    for path in (state, ipc):
+        path.mkdir(mode=0o700)
+    (state / "application-lifecycle.json").touch()
+    lock = ipc / "policy.lock"
+    lock.touch(mode=0o600)
+    lstat, fstat = Path.lstat, os.fstat
+    def as_root(info):
+        fields = list(info)
+        fields[4] = 0
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "lstat", lambda p: as_root(lstat(p)))
+    monkeypatch.setattr(os, "fstat", lambda fd: as_root(fstat(fd)))
+    monkeypatch.setattr(updater, "MAINTENANCE_STATE", state)
+    monkeypatch.setattr(updater, "LIFECYCLE_LOCK", lock)
+    with lock.open("rb") as dispatch:
+        with updater._maintenance_fence():
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(dispatch, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(dispatch, fcntl.LOCK_SH | fcntl.LOCK_NB)
 
 
 def test_reviewed_checker_pin_matches_the_executor_source():

@@ -30,7 +30,10 @@ def registered_label(repository):
         return None
     try:
         identity = agent_pool.call("application", "identity")
-        if identity.get("repository") != repository or identity.get("environment") != "preview":
+        if identity.get("repository") != repository:
+            return None
+        # Single-runtime apps register on the formal site. The source name stays.
+        if identity.get("environment") != "preview" and pr_tracking.runtime_mode() != "single":
             return None
         sources = agent_pool.call("application", "sources")["sources"]
     except HTTPException:

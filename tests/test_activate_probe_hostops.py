@@ -246,7 +246,7 @@ def test_probe_policy_still_rejects_a_redirected_credential(tmp_path, monkeypatc
     monkeypatch.setattr(probe.pwd, "getpwnam", lambda account: SimpleNamespace(pw_uid=501))
     row = [3, "gitea", "http://127.0.0.1:3000/api/v1", str(uuid.uuid4()), "active"]
     with pytest.raises(probe.Abort, match="Probe path changed type: agent-app-token"):
-        probe.probe_policy(row, "a" * 64, "b" * 64)
+        probe.probe_policy(row, "a" * 64)
 
 
 def test_only_probe_bindings_pass_the_existing_root_registry_and_grant_validators(tmp_path, monkeypatch):
@@ -272,7 +272,8 @@ def test_only_probe_bindings_pass_the_existing_root_registry_and_grant_validator
         account = "layho" if role == "agent-coordinator" else "_basepreview"
         (tmp_path / (unit + ".plist")).write_bytes(plistlib.dumps({"Label": unit, "UserName": account}))
     row = [3, "gitea", "http://127.0.0.1:3000/api/v1", str(uuid.uuid4()), "active"]
-    policy, grants, files = probe.probe_policy(row, "a" * 64, "b" * 64)
+    policy, grants, files = probe.probe_policy(row, "a" * 64)
+    assert "runtime" not in policy["applications"][probe.APP]["environments"]["preview"]["automation"]
     assert helper["_validate_lifecycle_registry"](policy) == policy
     assert helper["_validated_controller_delegations"](grants, policy, int(time.time())) == grants
     assert set(policy["applications"]) == {probe.APP}

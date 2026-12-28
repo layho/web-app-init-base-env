@@ -1030,6 +1030,21 @@ def release_note_from_contents(payload):
     return {"version": version, "title": title[:300]}
 
 
+def runtime_mode():
+    """Long-term mode from this checkout. Missing means today's dual behavior.
+
+    The foundation host ignores the field. Directory layout is not a mode.
+    """
+    if os.getenv("APP_BASE_PREVIEW") == "1":
+        return ""
+    try:
+        obj = json.loads(METADATA.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return ""
+    mode = obj.get("runtime_mode") if isinstance(obj, dict) else None
+    return mode if mode in {"single", "dual"} else ""
+
+
 def preview_station_absent(checkout=None):
     """True when this checkout is main and no sibling preview checkout is installed.
 
@@ -1265,7 +1280,8 @@ def project_snapshot(data=None, *, running_sha=None):
             "state": deploy_state,
             "at": running_event["at"] if deployed_by_running and running_event else event["at"] if event else None,
         }
-        if (deploy_state == "unverified" and delivered and preview_station_absent()):
+        if (deploy_state == "unverified" and delivered and preview_station_absent()
+                and runtime_mode() != "single"):
             deployment["blocked_reason"] = "preview_environment_absent"
         row["deployment"] = deployment
         _mark_merged_preview(row, data.get("preview_sha"))

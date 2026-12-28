@@ -1145,7 +1145,8 @@ def test_automation_job_templates_use_fixed_nonroot_accounts_and_pinned_runtime(
         pw_shell="/usr/bin/false" if name == "_basepreview" else "/bin/zsh"))
     monkeypatch.setattr(m, "_open_inventory_parent", lambda path, uid, denied: os.open(tmp_path, os.O_RDONLY))
     monkeypatch.setattr(m, "_approved_automation_material", lambda digest: m.MAINTENANCE_ROOT / "automation-material" / digest)
-    monkeypatch.setattr(m, "_approved_agent_job_runtime", lambda digest: m.AGENT_RUNTIME_ROOT / digest)
+    # A legacy application pin cannot select the installed runtime.
+    monkeypatch.setattr(m, "_approved_agent_job_runtime", lambda: m.AGENT_RUNTIME_ROOT / ("c" * 64))
     directories = {m.LIFECYCLE_AGENT_FILES, m.LIFECYCLE_COORDINATOR_ROOT / "sample"}
     monkeypatch.setattr(Path, "lstat", lambda path: SimpleNamespace(
         st_uid=501, st_mode=(stat.S_IFDIR if path in directories else stat.S_IFREG) | 0o600,
@@ -1161,9 +1162,49 @@ def test_automation_job_templates_use_fixed_nonroot_accounts_and_pinned_runtime(
         assert "http://127.0.0.1:3111" in parsed["ProgramArguments"]
         assert str(m.MAINTENANCE_ROOT / "automation-material" / ("a" * 64) / "merge_refresh.py") in parsed["ProgramArguments"]
     else:
-        assert parsed["WorkingDirectory"] == str(m.AGENT_RUNTIME_ROOT / ("b" * 64))
+        assert parsed["WorkingDirectory"] == str(m.AGENT_RUNTIME_ROOT / ("c" * 64))
         assert parsed["EnvironmentVariables"]["APP_FORGE_BASE_URL"] == "http://127.0.0.1:3111/api/v1"
     assert m._automation_job_template(registry, request, label, verify_inputs=False)[0] == raw
+
+
+def test_automation_removal_uses_the_installed_generation_binding(monkeypatch, tmp_path):
+    request = {"app_id": "a" * 64, "environment": "preview", "generation": 1, "resource_id": "agent-project"}
+    old = "b" * 64
+    monkeypatch.setattr(m, "_read_service_binding", lambda *_: m._service_binding(request, old))
+    monkeypatch.setattr(m, "_automation_job_template",
+                        lambda *args: pytest.fail("existing bindings must not resolve the new runtime"))
+    assert m._automation_service_binding(tmp_path, {}, request, "label", "uninstall", True) == (
+        None, old, "_basepreview")
+    for changes in ({"generation": 2}, {"app_id": "c" * 64}):
+        with pytest.raises(m.LifecycleRequestError, match="RESOURCE_MISMATCH"):
+            m._automation_service_binding(tmp_path, {}, {**request, **changes}, "label", "uninstall", True)
+
+
+def test_job_runtime_requires_equal_host_pin_and_selected_artifact(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    old, new = "a" * 64, "b" * 64
+    (tmp_path / old).mkdir()
+    (tmp_path / new).mkdir()
+    selection = tmp_path / "current"
+    selection.symlink_to(old)
+    policy = {"trusted_digests": {"agent-runtime": old}}
+    original = Path.lstat
+    monkeypatch.setattr(Path, "lstat", lambda path: SimpleNamespace(
+        st_mode=original(path).st_mode, st_uid=0))
+    monkeypatch.setattr(m, "AGENT_RUNTIME_ROOT", tmp_path)
+    monkeypatch.setattr(m, "read_policy", lambda _: policy)
+    monkeypatch.setattr(m, "_agent_runtime_artifact", lambda path: path.name)
+    assert m._approved_agent_job_runtime() == tmp_path / old
+    selection.unlink()
+    selection.symlink_to(new)
+    with pytest.raises(m.LifecycleRequestError, match="RESOURCE_MISMATCH"):
+        m._approved_agent_job_runtime()
+    policy["trusted_digests"]["agent-runtime"] = new
+    assert m._approved_agent_job_runtime() == tmp_path / new
+    monkeypatch.setattr(m, "_agent_runtime_artifact", lambda path: old)
+    with pytest.raises(m.LifecycleRequestError, match="RESOURCE_MISMATCH"):
+        m._approved_agent_job_runtime()
 
 
 def test_automation_account_fails_closed_if_fixed_home_is_not_trusted(monkeypatch):

@@ -21,8 +21,8 @@ from .github_budget import BudgetDeferred, TrustStoreUnavailable, describe_trans
 from . import api_performance
 from .application_root import root as application_root
 
-REPO = "layho/web-app-init-base-env"
-OWNER = REPO.split("/", 1)[0]
+FOUNDATION_REPO = "layho/web-app-init-base-env"
+OWNER = FOUNDATION_REPO.split("/", 1)[0]
 # Preview web opens acceptance issues as basepreview-web. The publisher comments
 # as the repository owner. publish_main already trusts this pair on Gitea.
 GITEA_ISSUE_LOGINS = frozenset({OWNER, "basepreview-web"})
@@ -284,8 +284,97 @@ def github(path, data=None, *, consumer="delivery"):
     finally:
         api_performance.record("forge_ms", (time.perf_counter() - started) * 1000)
 
+
+def bound_repository():
+    """Repository this process may query.
+
+    A verified installation uses its own repository. The foundation name is
+    only the fallback when this process is not a derived application. A
+    derived checkout that fails verification does not inherit that name.
+    """
+    tracking = None
+    current = None
+    try:
+        import app.pr_tracking as tracking
+        current = tracking.target()
+    except (OSError, ValueError, TypeError, KeyError, ImportError):
+        tracking = None
+        current = None
+    if (tracking is not None and isinstance(current, tuple) and len(current) == 2
+            and tracking.valid_repository(current[0])):
+        return current[0]
+    if _derived_install_present(tracking):
+        return None
+    return FOUNDATION_REPO
+
+
+def _derived_install_present(tracking):
+    if _derived_preview_station():
+        return True
+    if tracking is None:
+        try:
+            import app.pr_tracking as tracking
+        except (ImportError, OSError):
+            return True
+    meta = getattr(tracking, "METADATA", None)
+    if meta is None:
+        return True
+    try:
+        if meta.is_symlink():
+            return True
+        return meta.is_file()
+    except OSError:
+        return True
+
+
+class _ServingRepository:
+    """Browser links read this as text. Equality stays the foundation station.
+
+    Installed checkouts interpolate REPO into page URLs and are not replaced
+    by the page overlay. A string conversion follows the verified install.
+    Comparisons such as target == (REPO, "preview") keep meaning the foundation.
+    """
+
+    def _text(self):
+        repo = bound_repository()
+        return repo if isinstance(repo, str) else ""
+
+    def __str__(self):
+        return self._text()
+
+    def __repr__(self):
+        return repr(self._text())
+
+    def __format__(self, spec):
+        return format(self._text(), spec)
+
+    def __eq__(self, other):
+        return other == FOUNDATION_REPO
+
+    def __hash__(self):
+        return hash(FOUNDATION_REPO)
+
+    def __add__(self, other):
+        return self._text() + other
+
+    def __radd__(self, other):
+        return other + self._text()
+
+    def split(self, *args):
+        return self._text().split(*args)
+
+    def lower(self):
+        return self._text().lower()
+
+
+REPO = _ServingRepository()
+
+
 def api(path, data=None, *, consumer="delivery"):
-    return github(f"/repos/{REPO}{path}", data, consumer=consumer)
+    repo = bound_repository()
+    if not isinstance(repo, str):
+        raise AcceptanceError("GH-REPO：当前安装没有已验证的应用仓库")
+    return github(f"/repos/{repo}{path}", data, consumer=consumer)
 
 
 def valid_sha(value):
@@ -484,8 +573,12 @@ def features(baseline, candidate, *, consumer="delivery"):
 def _feature_url(source, number):
     if type(number) is not int or number <= 0:
         return None
+    repo = bound_repository()
+    if not isinstance(repo, str):
+        return None
     if source == "github":
-        return f"https://github.com/{REPO}/pull/{number}"
+        # These numbers are historical GitHub pulls, not the serving repository.
+        return f"https://github.com/{FOUNDATION_REPO}/pull/{number}"
     if source != "gitea":
         return None
     base = forge_base().rstrip("/")
@@ -495,7 +588,7 @@ def _feature_url(source, number):
         root, kind = base[:-len("/api/v1")], "pulls"
     else:
         root, kind = base, "pulls"
-    return root.rstrip("/") + f"/{REPO}/{kind}/{number}"
+    return root.rstrip("/") + f"/{repo}/{kind}/{number}"
 
 
 def _gitea_pull_index(consumer):
@@ -541,7 +634,10 @@ def _associated_pull(sha, consumer):
 
 
 def _ancestry_key(ancestor, descendant):
-    identity = (forge_provider(), forge_base(), REPO, ancestor, descendant)
+    repo = bound_repository()
+    if not isinstance(repo, str):
+        repo = ""
+    identity = (forge_provider(), forge_base(), repo, ancestor, descendant)
     return "|".join(identity)
 
 
@@ -602,7 +698,7 @@ def _compare_request(path):
             repo = current[0]
     except (OSError, ValueError, TypeError, KeyError):
         repo = None
-    if isinstance(repo, str) and repo != REPO:
+    if isinstance(repo, str) and repo != FOUNDATION_REPO:
         return github(f"/repos/{repo}{path}")
     return api(path)
 

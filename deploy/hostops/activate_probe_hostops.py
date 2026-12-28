@@ -347,7 +347,7 @@ def probe_resource_locations():
     return locations
 
 
-def probe_policy(row, material, agent):
+def probe_policy(row, material):
     if not row or len(row) != 5:
         raise Abort("Probe has no active Preview registration")
     generation, provider, forge, registration_id, state = row
@@ -427,7 +427,7 @@ def probe_policy(row, material, agent):
                                 **{key + "_id": value for key, value in ids.items()}}
                 for operation in ("status", *ids):
                     permissions[f"agent.{operation}"] = ["registration"]
-                config = {"runtime": agent, "material": material, "forge_instance": forge, "prepare_id": next_id()}
+                config = {"material": material, "forge_instance": forge, "prepare_id": next_id()}
                 if offset:
                     registration.update(credential_request_id=next_id(), source_operation_id=next_id())
                     entry["registration_ids"] = {
@@ -685,7 +685,7 @@ def activate(directory, expected, expected_prior, *, recover=False):
         if rows["busy"] or upgrade["_busy"]():
             raise Abort("active Agent execution found; no shared state was changed")
         profiles("check")
-        policy, grants, tokens = probe_policy(rows["probe"], manifest["sha256"]["automation-bundle.json"], target)
+        policy, grants, tokens = probe_policy(rows["probe"], manifest["sha256"]["automation-bundle.json"])
         for name, value in (("registry", policy), ("delegations", grants)):
             atomic(stage / (name + ".json"), encoded(value), 0o600)
         generation = 1

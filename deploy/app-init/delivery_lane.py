@@ -28,8 +28,9 @@ def queue_action(facts):
     """Next action for one pull request already in an application queue.
 
     policy auto_main is the derived-application rule: a tested candidate that
-    is already on Preview may fast-forward Main. policy acceptance is the
-    foundation rule: Main waits for the existing acceptance gate.
+    is already on Preview may fast-forward Main. runtime_mode single keeps
+    that policy and uses the Main SHA as the only baseline. policy acceptance
+    is the foundation rule: Main waits for the existing acceptance gate.
     """
     if not isinstance(facts, dict):
         raise ValueError("facts")
@@ -59,9 +60,14 @@ def queue_action(facts):
     # the same request again after this queue moved Preview and Main.
     if facts.get("preview_contains_head") and facts.get("main_contains_head"):
         return "done"
-    if facts.get("upgrade") and facts.get("base_ref") != "preview":
+    # Single mode never retargets or rebuilds a request that is still based
+    # on Preview. Those open requests stay where they are.
+    single = facts.get("runtime_mode") == "single"
+    if single and facts.get("base_ref") != "main":
+        return "wait_test"
+    if facts.get("upgrade") and facts.get("base_ref") != "preview" and not single:
         return "retarget_preview"
-    if facts.get("base_ref") != "preview":
+    if facts.get("base_ref") != "preview" and not single:
         return "wait_test"
     if not facts.get("ever_tested"):
         return "wait_test"
