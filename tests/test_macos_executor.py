@@ -1,4 +1,5 @@
 import errno
+import hashlib
 import inspect
 import json
 import os
@@ -13,7 +14,7 @@ import pytest
 
 from deploy.agent_service.executor import ServiceUnavailable, ipc_failure_label
 from deploy.agent_service.install import (
-    classify_service_definition, service_definition, write_service_definition,
+    artifact, classify_service_definition, service_definition, write_service_definition,
 )
 from deploy.agent_service import macos_executor
 from deploy.agent_service.macos_executor import (
@@ -84,9 +85,10 @@ def test_launcher_pins_release_and_does_not_replay_socket_acl():
     assert "use_group = False" in source
     assert DIGEST in source
     assert "runtime changed; operator review required" in source
-    # The Executor authorizes installed bytes independently of the candidate checkout.
-    assert DIGEST == "eee4f28c9a74549e4451e420e18c54f3772aa53d8a07c7a63d2a0f173f65b6b0"
-    assert INSTALLER_DIGEST == "e921064a4b948daf537903bde94d3cf5d7bff5768e417eb1f9aa3ba17c283ff6"
+    # Both checked-in review pins must match their complete release bytes.
+    root = Path(__file__).resolve().parents[1]
+    assert DIGEST == artifact(root)[0]
+    assert INSTALLER_DIGEST == hashlib.sha256((root / "deploy/agent_service/install.py").read_bytes()).hexdigest()
     user_search = inspect.getsource(macos_executor.add_user_search)
     assert "allow search" in user_search
     assert "allow write" not in user_search
