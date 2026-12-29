@@ -77,7 +77,8 @@ RESERVED_SHA256 = {
     # #515: prepared service deployment uses the scoped HostOps bridge.
     # 2026-12-21: a new derived app records runtime_mode single and does not provision Preview.
     # 2026-12-29: generated apps copy agent_branch_link.py with those page modules.
-    "deploy/app-init/app_init.py": "184a94f632f44333d0b16b23b5cf6ebc972528d285f6227fb067c0b1873674d6",
+    # 2026-12-29: generated apps copy the page-overlay contract used by /api/health.
+    "deploy/app-init/app_init.py": "26474c13ddf9473be1e652546bfee773d4f18d83e4dc4534874b8265eff40825",
     # 2026-12-13: persist generation-scoped lifecycle operation sets and restore history.
     "deploy/app-init/application_resources.py": "14d5592d108b6227de3a7c52f9eaf48abde3d2431d5538f13643012cb5d4ba7e",
     # 2026-12-14: adopt manage.sh when the app only kept its own label, port, and origin.
