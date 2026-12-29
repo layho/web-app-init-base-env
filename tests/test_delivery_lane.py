@@ -1291,11 +1291,20 @@ def _module_name(rel):
     return rel.removesuffix(".py").replace("/", ".")
 
 
+def _package_attr(name):
+    parent_name, _, child = name.rpartition(".")
+    if not parent_name or parent_name not in sys.modules:
+        return None, None
+    return sys.modules[parent_name], child
+
+
 def _use_overlay(tmp_path, sources):
     """Install the real .pth hook and yield the overlay directory.
 
     Pytest hides the hook. The caller imports after entering this context,
     with PYTEST_CURRENT_TEST unset and argv shaped like the web process.
+    ``from app import pr_tracking`` returns the package attribute, so restoring
+    only ``sys.modules`` would leave later tests bound to this overlay.
     """
     import site
     checkout, site_dir, _ignored = _overlay_tree(tmp_path)
@@ -1309,10 +1318,19 @@ def _use_overlay(tmp_path, sources):
     names = [_module_name(rel) for rel in app_coordinator.PAGE_MODULES]
     names.append("foundation_page_overlay")
     saved = {name: sys.modules.pop(name, None) for name in names}
+    attrs = {}
+    for name in names:
+        parent, child = _package_attr(name)
+        if parent is not None and hasattr(parent, child):
+            attrs[name] = getattr(parent, child)
+            delattr(parent, child)
     sys.path.insert(0, str(site_dir))
     try:
         os.environ.pop("PYTEST_CURRENT_TEST", None)
         sys.argv = ["uvicorn", "app.main:app"]
+        # A finder already installed by this interpreter would answer after the
+        # temporary overlay file is removed. Only the hook under test is active.
+        sys.meta_path[:] = [item for item in before if type(item).__name__ != "_Finder"]
         site.addpackage(str(site_dir), "foundation-page-overlay.pth", set())
         yield overlay
     finally:
@@ -1325,6 +1343,13 @@ def _use_overlay(tmp_path, sources):
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = module
+            parent, child = _package_attr(name)
+            if parent is None:
+                continue
+            if name in attrs:
+                setattr(parent, child, attrs[name])
+            elif hasattr(parent, child):
+                delattr(parent, child)
         if previous is None:
             os.environ.pop("PYTEST_CURRENT_TEST", None)
         else:
@@ -1521,21 +1546,26 @@ def test_deploy_health_sees_the_feedback_contract_not_only_401():
     route = source.split("def list_feedback", 1)[1].split("\ndef ", 1)[0]
     assert "page_contract.apply_feedback_surface" in route
     assert "Depends(authorize)" in source.split("def list_feedback", 1)[0][-400:]
+    created_database = "DATABASE_URL" not in os.environ
     os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
-    from app import main
-    assert main.health() == {"status": "ok"}
-    original = main.page_contract.feedback_overlay_smoke
-
-    def broken(runtime=""):
-        raise AttributeError("present_single_runtime")
-
-    main.page_contract.feedback_overlay_smoke = broken
     try:
-        response = main.health()
+        from app import main
+        assert main.health() == {"status": "ok"}
+        original = main.page_contract.feedback_overlay_smoke
+
+        def broken(runtime=""):
+            raise AttributeError("present_single_runtime")
+
+        main.page_contract.feedback_overlay_smoke = broken
+        try:
+            response = main.health()
+        finally:
+            main.page_contract.feedback_overlay_smoke = original
+        assert response.status_code == 503
+        assert response.body == b'{"status":"unavailable"}'
     finally:
-        main.page_contract.feedback_overlay_smoke = original
-    assert response.status_code == 503
-    assert response.body == b'{"status":"unavailable"}'
+        if created_database:
+            os.environ.pop("DATABASE_URL", None)
 
 
 def test_application_root_stays_inside_the_checkout(tmp_path):
