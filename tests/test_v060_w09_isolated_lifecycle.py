@@ -75,7 +75,7 @@ RESERVED_SHA256 = {
     # #513: observe uninstall actions and validate the fetched app base on upgrade retries.
     # 2026-12-21: generated apps copy application_root.py with the page modules.
     # #515: prepared service deployment uses the scoped HostOps bridge.
-    "deploy/app-init/app_init.py": "494452cdd3f9097b76f8a2d6e79b48ccfe5ae20b4cd553eaec77a1ae9c9adee7",
+    "deploy/app-init/app_init.py": "1f75baaa2dd801ad02e06fa5b7de6cc1a4713f7f29ab8592f1bb8abb5bb89bf9",
     # 2026-12-13: persist generation-scoped lifecycle operation sets and restore history.
     "deploy/app-init/application_resources.py": "14d5592d108b6227de3a7c52f9eaf48abde3d2431d5538f13643012cb5d4ba7e",
     # 2026-12-14: adopt manage.sh when the app only kept its own label, port, and origin.
@@ -88,7 +88,7 @@ RESERVED_SHA256 = {
     "deploy/app-init/upgrade_runtime_auto.py": "8d0a4685bcd2416dc93c719d8af6169d5f063de486069f82bf81f29158238911",
     # Reviewed W09-A protected maintenance service entry point.
     # 2026-12-10: the three delivery labels are com.layho.delivery.*.
-    "deploy/app-init/maintenance.py": "c074057600761ebaf35a0e0d75d918f90df8c7cfd048e3066c783ffa8a8cc5e4",
+    "deploy/app-init/maintenance.py": "8a04cde4988b7c69cc5ecd9c62085da09f2e15f4b8a87ceb6cb19b5a18fb0616",
     "app/module_sdk.py": "7e14a207afc455725bf70b8b3e5c22790a583b65ed4ebb4c4997acff7d324b8e",
     # #512 moves version refresh I/O to the existing worker and persists status for GET reads.
     "app/foundation_version.py": "1b5f9dea7c2d03d3a3ed7e43dcf1cf3354d555cf2a84f105b285166d1e2d3266",

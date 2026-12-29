@@ -61,6 +61,27 @@ def test_scope_comes_from_separate_host_delegation():
             hostops_lifecycle.build_request(credential, body, load_grants=lambda: [grant], now=time)
 
 
+def test_renewable_delegation_does_not_weaken_expiration_or_generation_binding():
+    token = "d" * 43
+    target = {"repository": "owner/sample", "environment": "preview", "generation": 2}
+    grant = {**target, "fingerprint": hashlib.sha256(token.encode()).hexdigest(),
+             "revision": 8, "expires_at": 12, "renew_until": 24,
+             "permissions": {"service.install": ["web"]}}
+    payload = {"request_id": str(uuid.uuid4()), "correlation_id": str(uuid.uuid4()),
+               "operation": "service.install", "resource_id": "web", "target": target}
+    with pytest.raises(ServiceError, match="hostops_delegation_expired"):
+        hostops_lifecycle.build_request(token, payload, load_grants=lambda: [grant], now=12)
+    renewed = {**grant, "expires_at": 24}
+    result = hostops_lifecycle.build_request(token, payload, load_grants=lambda: [renewed], now=12)
+    assert result["generation"] == 2
+    with pytest.raises(ServiceError, match="hostops_target_mismatch"):
+        hostops_lifecycle.build_request(token, {**payload, "target": {**target, "generation": 3}},
+                                       load_grants=lambda: [renewed], now=12)
+    with pytest.raises(ServiceError, match="hostops_delegation_unavailable"):
+        hostops_lifecycle.build_request(token, payload,
+                                       load_grants=lambda: [{**renewed, "expires_at": 25}], now=12)
+
+
 def test_forward_requires_business_registry_and_never_sends_delegation():
     import time
 

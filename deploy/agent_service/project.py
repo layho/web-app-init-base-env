@@ -400,7 +400,7 @@ def diff_has_effective_path(text):
     return any(line.strip() for line in (text or "").splitlines())
 
 
-def development_is_unproven(checkout, task):
+def development_is_unproven(checkout, task, *, checked_head=None):
     """True when this worktree has no development result past a trusted baseline.
 
     A commit that only records Quality Guard copies or the no-change marker
@@ -410,14 +410,23 @@ def development_is_unproven(checkout, task):
         if (not checkout.is_dir() or checkout.is_symlink() or checkout.resolve() != checkout
                 or git(checkout, "branch", "--show-current") != task_branch(task)):
             return True
-        baseline = pin_baseline(checkout)
+        baseline = (pin_baseline(checkout) if checked_head is None
+                    else git(checkout, "rev-parse", "--verify", "refs/agent/baseline"))
         if not valid_sha(baseline):
             return True
         head = git(checkout, "rev-parse", "HEAD")
+        if checked_head is not None and head != checked_head:
+            raise ProjectError("task HEAD changed after local checks")
         if not valid_sha(head) or head == baseline:
             return True
         return not diff_has_effective_path(git(checkout, *effective_change_args(baseline, head)))
-    except (OSError, subprocess.CalledProcessError, ServiceError, ProjectError):
+    except (OSError, subprocess.CalledProcessError, ServiceError) as error:
+        if checked_head is not None:
+            raise ProjectError("checked workspace Git proof unavailable; retaining publication") from error
+        return True
+    except ProjectError:
+        if checked_head is not None:
+            raise
         return True
 
 
@@ -1292,7 +1301,8 @@ class Project:
         # An empty or unbaselined worktree is not a delivery, for every development task.
         # A missing directory is handled by the recovery scan; an already-pushed head can
         # still bind the remote branch when this bridge no longer has the checkout.
-        if checkout.is_dir() and not checkout.is_symlink() and development_is_unproven(checkout, task):
+        if checkout.is_dir() and not checkout.is_symlink() and development_is_unproven(
+                checkout, task, checked_head=head):
             if type(job.get("id")) is int:
                 self.call("execution/reopen-uncommitted", {"id": job["id"]})
             return None

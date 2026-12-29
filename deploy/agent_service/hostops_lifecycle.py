@@ -93,7 +93,7 @@ def _verified_grant(grants, token, now):
     fingerprint = hashlib.sha256(token.encode("ascii")).hexdigest()
     matches = []
     for grant in grants:
-        if (type(grant) is not dict or set(grant) not in (GRANT_FIELDS, GRANT_FIELDS | {"registration"})
+        if (type(grant) is not dict or not GRANT_FIELDS <= grant.keys() <= GRANT_FIELDS | {"registration", "renew_until"}
                 or not isinstance(grant["fingerprint"], str) or not SHA.fullmatch(grant["fingerprint"])):
             raise ServiceError(503, "hostops_delegation_unavailable")
         if hmac.compare_digest(fingerprint, grant["fingerprint"]):
@@ -112,6 +112,9 @@ def _verified_grant(grants, token, now):
             or any(type(roles) is not list
                    or any(not isinstance(role, str) or role not in RESOURCE_IDS for role in roles)
                    for roles in permissions.values())):
+        raise ServiceError(503, "hostops_delegation_unavailable")
+    if "renew_until" in grant and (type(grant["renew_until"]) is not int
+            or grant["expires_at"] > grant["renew_until"]):
         raise ServiceError(503, "hostops_delegation_unavailable")
     if grant["expires_at"] <= now:
         raise ServiceError(403, "hostops_delegation_expired")

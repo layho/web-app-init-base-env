@@ -815,6 +815,92 @@ def test_host_owner_cannot_delegate_a_resource_outside_the_installed_policy():
         m._validated_controller_delegations([{**grant, "generation": 2}], registry, 100)
 
 
+def test_renewal_only_refreshes_approved_unexpired_owner_scope():
+    repo = "owner/sample"
+    app_id = m.hashlib.sha256(repo.encode()).hexdigest()
+    now = 300000
+    env = {"generation": 2, "state": "active", "services": ["web"]}
+    registry = {"revision": 11, "controller_uid": 499, "applications": {
+        app_id: {"repository": repo, "environments": {"main": env}}}}
+    grant = {"fingerprint": "a" * 64, "repository": repo, "environment": "main",
+             "generation": 2, "revision": 11, "expires_at": now - 1,
+             "renew_until": now + m.DELEGATION_TTL + 20, "permissions": {"service.status": ["web"]}}
+    expected = {**grant, "expires_at": now + m.DELEGATION_TTL}
+    legacy = {k: v for k, v in grant.items() if k != "renew_until"}
+    assert m._renewal_projection([grant], registry, now) == [expected]
+    assert m._renewal_projection([expected], registry, now + 1) == [expected]
+    assert m._renewal_projection([legacy], registry, now) == [legacy]
+    for change in ({"generation": 1}, {"revision": 10}, {"environment": "preview"},
+                   {"repository": "owner/other"}, {"renew_until": now - 1}):
+        record = {**grant, **change}
+        assert m._renewal_projection([record], registry, now) == [record]
+    shortened = {**grant, "renew_until": now + 30}
+    assert m._renewal_projection([shortened], registry, now) == [{**shortened, "expires_at": now + 30}]
+    with pytest.raises(m.LifecycleRequestError, match="AUTH_DENIED"):
+        m._renewal_projection([{**grant, "permissions": {"service.status": ["db"]}}], registry, now)
+    env["state"] = "revoked"
+    assert m._renewal_projection([grant], registry, now) == [grant]
+
+
+def test_controller_delegation_retry_preserves_previous_snapshot_on_write_failure(tmp_path, monkeypatch):
+    path = tmp_path / "grants.json"
+    path.write_bytes(b"previous")
+
+    def fail_acl(*args):
+        raise m.LifecycleRequestError("UNAVAILABLE")
+
+    monkeypatch.setattr(m, "_set_lifecycle_acl", fail_acl)
+    with pytest.raises(m.LifecycleRequestError, match="UNAVAILABLE"):
+        m._write_controller_delegations(path, b"updated", "_baseagent")
+    assert path.read_bytes() == b"previous"
+    assert list(tmp_path.iterdir()) == [path]
+    monkeypatch.setattr(m, "_set_lifecycle_acl", lambda *_: None)
+    m._write_controller_delegations(path, b"updated", "_baseagent")
+    assert path.read_bytes() == b"updated"
+
+
+def test_daemon_renewal_waits_for_the_host_runtime_trust_cutover(tmp_path, monkeypatch):
+    grant_dir = tmp_path / "config"
+    grant_dir.mkdir()
+    path = grant_dir / "hostops-lifecycle.json"
+    path.write_text('[{"expires_at":1}]')
+    path.chmod(0o600)
+    policy_lock = m._lifecycle_policy_lock(tmp_path)
+    policy_lock.touch()
+    monkeypatch.setattr(m, "CONTROLLER_DELEGATIONS", path)
+    monkeypatch.setattr(m.os, "geteuid", lambda: 0)
+
+    def root_owned(info):
+        values = list(info)
+        values[4] = 0
+        return os.stat_result(values)
+
+    original_lstat, original_fstat = Path.lstat, os.fstat
+    monkeypatch.setattr(Path, "lstat", lambda item: root_owned(original_lstat(item)))
+    monkeypatch.setattr(os, "fstat", lambda fd: root_owned(original_fstat(fd)))
+    monkeypatch.setattr(m, "_effective_lifecycle_registry", lambda root: {"controller_uid": 499})
+    monkeypatch.setattr(m, "_renewal_projection", lambda *_: [{"expires_at": 200}])
+    policy = {"trusted_digests": {"maintenance-entry": "approved-entry", "agent-runtime": "previous"}}
+    monkeypatch.setattr(m, "read_policy", lambda root: policy)
+    monkeypatch.setattr(m, "_controller_account", lambda uid: "_baseagent")
+    monkeypatch.setattr(m, "_set_lifecycle_acl", lambda *_: None)
+
+    def verify_runtime(policy):
+        if policy["trusted_digests"]["agent-runtime"] != "running":
+            raise m.MaintenanceError("agent runtime digest does not match the authorized policy")
+
+    monkeypatch.setattr(m, "_runtime_digest_check", verify_runtime)
+    with pytest.raises(m.LifecycleRequestError, match="POLICY_STALE"):
+        m._renew_controller_delegations(tmp_path, "old-entry")
+    with pytest.raises(m.MaintenanceError, match="agent runtime digest"):
+        m._renew_controller_delegations(tmp_path, "approved-entry")
+    assert json.loads(path.read_text()) == [{"expires_at": 1}]
+    policy["trusted_digests"]["agent-runtime"] = "running"
+    assert m._renew_controller_delegations(tmp_path, "approved-entry") == 1
+    assert m._renew_controller_delegations(tmp_path, "approved-entry") == 0
+    assert json.loads(path.read_text()) == [{"expires_at": 200}]
+
+
 def test_registration_authorization_checks_live_scope_before_business_write(tmp_path, monkeypatch):
     repo = "owner/sample"
     app_id = m.hashlib.sha256(repo.encode()).hexdigest()

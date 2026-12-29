@@ -116,7 +116,7 @@ MAINTENANCE_FILES = (
     "deploy/agent_service/macos_executor.py",
     "deploy/app-init/credentials.py",
 )
-MAINTENANCE_DIGEST = "63db97e23bf737f648b4b6df0d0cb862a1a20dbb1332c8955e100d5ecd28e82c"
+MAINTENANCE_DIGEST = "f026596e604dff57f8a60c7b7cad56f282e2495db1d6b1f9d95e1a839c566c0e"
 PLIST_DIGEST = "b02ddb47cda9f22f46f9ca6bd2f49b66ebd3c5b57834e9869533197eb758b2a0"
 
 
@@ -1428,6 +1428,12 @@ def _inventory_directory(parent_path, parent, project, account, *, workspace=Fal
                     _set_lifecycle_acl(path, "_basecodex",
                                        "list,add_file,search,delete,add_subdirectory,delete_child,readattr,writeattr,"
                                        "readextattr,writeextattr,readsecurity,file_inherit,directory_inherit")
+                    # The executor creates Git objects under its own UID with
+                    # umask 077. The project bridge must be able to read those
+                    # files even though it owns only the surrounding checkout.
+                    _lifecycle_acl_grant(path, account.pw_name,
+                                         "read,search,readattr,readextattr,readsecurity,"
+                                         "file_inherit,directory_inherit")
                 os.chown(preview, account.pw_uid, account.pw_gid)
             os.chown(staging, account.pw_uid, account.pw_gid)
             os.rename(staging, project, dst_dir_fd=parent)
@@ -2352,16 +2358,24 @@ def _controller_account(uid):
     return account.pw_name
 
 
+def _lifecycle_acl_grant(path, account, permissions):
+    result = subprocess.run(
+        ["/bin/chmod", "+a", f"user:{account} allow {permissions}", str(path)],
+        capture_output=True, stdin=subprocess.DEVNULL, check=False, timeout=4,
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+    )
+    if result.returncode:
+        raise LifecycleRequestError("UNAVAILABLE")
+
+
 def _set_lifecycle_acl(path, account, permissions):
     # These two entries are entirely owned by the maintenance listener.
     # Replace any earlier grant instead of leaving access for a rotated UID.
-    commands = (["/bin/chmod", "-N", str(path)],
-                ["/bin/chmod", "+a", f"user:{account} allow {permissions}", str(path)])
-    for command in commands:
-        result = subprocess.run(command, capture_output=True, stdin=subprocess.DEVNULL,
-                                check=False, timeout=4, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
-        if result.returncode:
-            raise LifecycleRequestError("UNAVAILABLE")
+    result = subprocess.run(["/bin/chmod", "-N", str(path)], capture_output=True, stdin=subprocess.DEVNULL,
+                            check=False, timeout=4, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+    if result.returncode:
+        raise LifecycleRequestError("UNAVAILABLE")
+    _lifecycle_acl_grant(path, account, permissions)
 
 
 def _lifecycle_policy_lock(root):
@@ -2432,6 +2446,12 @@ def replace_lifecycle_registry(source, *, root=STATE_ROOT):
     return proposed["revision"]
 
 
+DELEGATION_TTL = 24 * 60 * 60
+DELEGATION_RENEW_WINDOW = 60 * 60
+DELEGATION_OWNER_TTL = 30 * DELEGATION_TTL
+CONTROLLER_DELEGATIONS = Path("/private/var/db/base-agent/config/hostops-lifecycle.json")
+
+
 def _validated_controller_delegations(data, registry, now):
     fields = {"fingerprint", "repository", "environment", "generation", "revision",
               "expires_at", "permissions"}
@@ -2439,7 +2459,7 @@ def _validated_controller_delegations(data, registry, now):
         raise LifecycleRequestError("INVALID_REQUEST")
     records = set()
     for entry in data:
-        if (type(entry) is not dict or set(entry) not in (fields, fields | {"registration"})
+        if (type(entry) is not dict or not fields <= entry.keys() <= fields | {"registration", "renew_until"}
                 or not isinstance(entry["fingerprint"], str) or not SHA.fullmatch(entry["fingerprint"])
                 or entry["fingerprint"] in records or not isinstance(entry["repository"], str)
                 or entry["environment"] not in ("main", "preview")
@@ -2447,6 +2467,10 @@ def _validated_controller_delegations(data, registry, now):
                 or not _positive_revision(entry["revision"]) or entry["revision"] != registry["revision"]
                 or type(entry["expires_at"]) is not int or entry["expires_at"] <= now
                 or type(entry["permissions"]) is not dict):
+            raise LifecycleRequestError("INVALID_REQUEST")
+        if "renew_until" in entry and (type(entry["renew_until"]) is not int
+                or not entry["expires_at"] <= entry["renew_until"] <= now + DELEGATION_OWNER_TTL
+                or entry["expires_at"] > now + DELEGATION_TTL):
             raise LifecycleRequestError("INVALID_REQUEST")
         records.add(entry["fingerprint"])
         app_id = hashlib.sha256(entry["repository"].encode("utf-8")).hexdigest()
@@ -2497,14 +2521,108 @@ def _validated_controller_delegations(data, registry, now):
     return data
 
 
-def replace_controller_delegations(source):
-    """Root-only provisioning of fingerprints for the existing Agent controller."""
-    import fcntl
+def _write_controller_delegations(path, raw, account):
     import tempfile
+
+    if len(raw) > 65536:
+        raise LifecycleRequestError("INVALID_REQUEST")
+    with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, prefix=".hostops-grants.", delete=False) as out:
+        staged = Path(out.name)
+        try:
+            out.write(raw)
+            out.flush()
+            _set_lifecycle_acl(staged, account, "read")
+            os.fsync(out.fileno())
+            os.replace(staged, path)
+            parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+        finally:
+            staged.unlink(missing_ok=True)
+
+
+def _renewal_projection(data, registry, now):
+    if type(data) is not list or len(data) > 100:
+        raise LifecycleRequestError("INVALID_REQUEST")
+    results = []
+    for entry in data:
+        if (type(entry) is not dict or "renew_until" not in entry
+                or type(entry.get("expires_at")) is not int or type(entry["renew_until"]) is not int
+                or not entry["expires_at"] <= entry["renew_until"] <= now + DELEGATION_OWNER_TTL
+                or not now < entry["renew_until"]
+                or entry["expires_at"] > now + DELEGATION_RENEW_WINDOW):
+            results.append(entry)
+            continue
+        repository = entry.get("repository")
+        if not isinstance(repository, str):
+            raise LifecycleRequestError("INVALID_REQUEST")
+        app = registry["applications"].get(hashlib.sha256(repository.encode()).hexdigest(), {})
+        env = app.get("environments", {}).get(entry.get("environment"), {})
+        # Renew the active grant or the independently approved immediate successor.
+        # Preserve every existing binding. Older generations and revoked profiles
+        # must never be made live by a renewal.
+        successor = _approved_successor(env)
+        eligible = env
+        if successor and entry.get("generation") == successor["profile"]["generation"]:
+            eligible = successor["profile"]
+        if (eligible.get("state") != "active" or entry.get("generation") != eligible.get("generation")
+                or entry.get("revision") != registry["revision"] or app.get("repository") != repository):
+            results.append(entry)
+            continue
+        renewed = {**entry, "expires_at": min(now + DELEGATION_TTL, entry["renew_until"])}
+        _validated_controller_delegations([renewed], registry, now)
+        results.append(renewed)
+    return results
+
+
+def _renew_controller_delegations(root, entry_digest):
+    """Refresh only expressly renewable leases with a still-valid owner deadline."""
+    import fcntl
 
     if os.geteuid() != 0:
         raise LifecycleRequestError("AUTH_DENIED")
-    directory = Path("/private/var/db/base-agent/config")
+    path = CONTROLLER_DELEGATIONS
+    fd = os.open(_lifecycle_policy_lock(root), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not path.exists():
+            return 0
+        for parent in (path.parent.parent, path.parent):
+            item = parent.lstat()
+            if not stat.S_ISDIR(item.st_mode) or item.st_uid != 0 or item.st_mode & 0o022:
+                raise LifecycleRequestError("UNAVAILABLE")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            item = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(item.st_mode) or item.st_uid != 0 or item.st_mode & 0o037
+                    or item.st_nlink != 1 or item.st_size > 65536):
+                raise LifecycleRequestError("UNAVAILABLE")
+            data = json.load(stream, object_pairs_hook=_strict_object)
+        registry = _effective_lifecycle_registry(root)
+        renewed = _renewal_projection(data, registry, int(time.time()))
+        count = sum(old != new for old, new in zip(data, renewed))
+        if count:
+            policy = read_policy(root)
+            entry = policy["trusted_digests"].get("maintenance-entry")
+            if not entry or entry_digest != entry:
+                raise LifecycleRequestError("POLICY_STALE")
+            _runtime_digest_check(policy)
+            account = _controller_account(registry["controller_uid"])
+            if account != "_baseagent":
+                raise LifecycleRequestError("CONTROLLER_NOT_DEDICATED")
+            _write_controller_delegations(path, json.dumps(renewed, sort_keys=True).encode(), account)
+        return count
+
+
+def replace_controller_delegations(source):
+    """Root-only provisioning of fingerprints for the existing Agent controller."""
+    import fcntl
+
+    if os.geteuid() != 0:
+        raise LifecycleRequestError("AUTH_DENIED")
+    directory = CONTROLLER_DELEGATIONS.parent
     for parent in (Path("/private/var/db"), directory.parent, directory):
         info = parent.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
@@ -2525,21 +2643,7 @@ def replace_controller_delegations(source):
         if account != "_baseagent":
             raise LifecycleRequestError("CONTROLLER_NOT_DEDICATED")
         _validated_controller_delegations(data, registry, int(time.time()))
-        with tempfile.NamedTemporaryFile(mode="wb", dir=directory, prefix=".hostops-grants.", delete=False) as out:
-            staged = Path(out.name)
-            try:
-                out.write(raw)
-                out.flush()
-                os.fsync(out.fileno())
-                _set_lifecycle_acl(staged, account, "read")
-                os.replace(staged, directory / "hostops-lifecycle.json")
-                parent_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                try:
-                    os.fsync(parent_fd)
-                finally:
-                    os.close(parent_fd)
-            finally:
-                staged.unlink(missing_ok=True)
+        _write_controller_delegations(CONTROLLER_DELEGATIONS, raw, account)
     return len(data)
 
 
@@ -2564,6 +2668,7 @@ def _start_lifecycle_listener(root):
     bound = False
     try:
         registry = _read_lifecycle_registry(root)
+        entry_digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
         account = _controller_account(registry["controller_uid"])
         parent = _prepare_lifecycle_ipc_parent()
         _set_lifecycle_acl(parent, account, "search")
@@ -2608,6 +2713,25 @@ def _start_lifecycle_listener(root):
                 print(f"application lifecycle handler failed: {type(error).__name__}", file=sys.stderr, flush=True)
 
     threading.Thread(target=serve_application, daemon=True, name="application-lifecycle").start()
+
+    def renew_delegations():
+        problem = None
+        while listener.fileno() >= 0:
+            try:
+                count = _renew_controller_delegations(root, entry_digest)
+            except (OSError, ValueError, KeyError, RecursionError, sqlite3.Error,
+                    LifecycleRequestError, MaintenanceError, subprocess.SubprocessError) as error:
+                current = str(error) if isinstance(error, LifecycleRequestError) else type(error).__name__
+                if current != problem:
+                    print(f"hostops delegation renewal deferred: {current}", file=sys.stderr, flush=True)
+                problem = current
+            else:
+                if count or problem:
+                    print(f"hostops delegation renewal checked: {count} leases", flush=True)
+                problem = None
+            time.sleep(60)
+
+    threading.Thread(target=renew_delegations, daemon=True, name="hostops-delegation-renewal").start()
     return listener
 
 

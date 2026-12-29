@@ -312,6 +312,26 @@ def test_publish_reopens_the_clone_and_keeps_a_real_commit(tmp_path):
     assert calls == []
 
 
+def test_checked_publication_retries_when_git_proof_cannot_be_read(tmp_path, monkeypatch):
+    from deploy.agent_service import project as bridge
+
+    checkout = tmp_path / "task1"
+    head = _seed(checkout, "task1")
+    project = Project.__new__(Project)
+    project.root = tmp_path
+    project.call = lambda *_: pytest.fail("the checked execution must remain unchanged")
+    original_git = bridge.git
+
+    def unreadable(path, *args):
+        if args[:2] == ("rev-parse", "--verify"):
+            raise subprocess.CalledProcessError(128, "git")
+        return original_git(path, *args)
+
+    monkeypatch.setattr(bridge, "git", unreadable)
+    with pytest.raises(ProjectError, match="retaining publication"):
+        project.publish({"id": 147, "task": "task1", "checked_head": head})
+
+
 def test_recovery_scan_reopens_only_the_unmoved_document_branch(tmp_path):
     task = "task1"
     checkout = tmp_path / task

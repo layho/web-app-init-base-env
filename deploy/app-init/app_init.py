@@ -3549,6 +3549,8 @@ def hostops_application_request(operation, resource, delegation_file, request_id
     except RequestError as error:
         code = {403: "HOSTOPS_AUTH_DENIED", 404: "HOSTOPS_PROTOCOL_UNSUPPORTED",
                 409: "HOSTOPS_GENERATION_UNVERIFIED"}.get(error.status, "HOSTOPS_UNAVAILABLE")
+        if error.status == 403 and str(error) == "hostops_delegation_expired":
+            code = "HOSTOPS_DELEGATION_EXPIRED"
         if error.status == 404 and str(error) == "registration_not_found":
             code = "HOSTOPS_REGISTRATION_NOT_FOUND"
         if not read_only and error.status >= 500 and str(error) not in {
