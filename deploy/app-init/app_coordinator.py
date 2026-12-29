@@ -618,9 +618,13 @@ class Coordinator:
         except (OSError, ValueError):
             version_due = False
         # Main moves only after the preview station has a durable acceptance
-        # receipt and the matching open authorization issue. A missing receipt
-        # stays wait_acceptance. Single mode reuses auto_main and does not
-        # read that receipt. This process does not write either record.
+        # receipt and the matching open authorization issue. The same receipt
+        # for the current Preview tip is required before another candidate
+        # replaces that tip. A tip that is already Main has no open Preview
+        # acceptance. A missing receipt stays wait_acceptance. Single mode
+        # reuses auto_main and does not read that receipt. This process does
+        # not write either record.
+        preview_accepted = single or fact_preview == main or self._acceptance_ready(fact_preview, main)
         return self.lane.queue_action({
             "policy": "auto_main" if single else "acceptance",
             "runtime_mode": "single" if single else "",
@@ -638,6 +642,7 @@ class Coordinator:
             "recovery_conflict": False,
             "main_can_fast_forward": main_can_fast_forward,
             "acceptance_ready": False if single else self._acceptance_ready(computed, main),
+            "preview_accepted": preview_accepted,
             "version_due": version_due,
             "pr_open": pr.get("state") != "closed" and pr.get("merged") is not True,
         })

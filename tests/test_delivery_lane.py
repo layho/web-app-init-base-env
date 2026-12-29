@@ -69,7 +69,9 @@ def test_queue_keeps_one_decision_for_both_policies():
     waiting = facts(policy="acceptance", preview=MERGE, receipt_base=MERGE, main_can_fast_forward=True)
     assert delivery_lane.queue_action(waiting) == "wait_acceptance"
     assert delivery_lane.queue_action(facts(
-        policy="acceptance", main_can_fast_forward=False)) == "publish_preview"
+        policy="acceptance", main_can_fast_forward=False)) == "wait_acceptance"
+    assert delivery_lane.queue_action(facts(
+        policy="acceptance", preview_accepted=True, main_can_fast_forward=False)) == "publish_preview"
     assert delivery_lane.queue_action(facts(
         version_due=True, preview_contains_head=True, main_contains_head=True)) == "record_version"
     assert delivery_lane.queue_action(facts(
@@ -297,6 +299,24 @@ def receipt(head, base, merge):
              "description": f"head={head} base={base} merge={merge}"}]
 
 
+def accept_current_preview(tmp_path, monkeypatch, forge, preview, main, dirname):
+    """Plant the owner receipt the coordinator reads. The test does not publish."""
+    station = tmp_path / dirname
+    receipt_dir = station / "logs" / "release-acceptance"
+    receipt_dir.mkdir(parents=True)
+    fd = os.open(receipt_dir / (preview + ".json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(json.dumps({"issue": 90, "decision": "accepted"}))
+    forge.issues.append({
+        "number": 90, "state": "open",
+        "title": "[BASE-ACCEPTANCE " + preview + "]",
+        "body": "[BASE_ACCEPTANCE] " + json.dumps(
+            {"schema": 1, "candidate_sha": preview, "expected_main_sha": main},
+            sort_keys=True, separators=(",", ":")),
+    })
+    monkeypatch.setattr(app_coordinator, "_checkouts_for", lambda _repo: [station])
+
+
 def test_stale_candidate_keeps_both_histories_and_a_restart_does_not_repeat(tmp_path, monkeypatch):
     monkeypatch.setattr(delivery_lane, "LOCK_ROOT", tmp_path / "locks")
     work, origin = repository(tmp_path, "hunter")
@@ -359,6 +379,10 @@ def test_publish_moves_preview_and_main_together(tmp_path, monkeypatch):
         "head": {"sha": business, "ref": "agent/business"},
         "base": {"ref": "preview", "sha": preview},
     })
+    accept_current_preview(
+        tmp_path, monkeypatch, forge, preview,
+        git(origin, "rev-parse", "refs/heads/main").stdout.strip(),
+        "layho--publish-preview")
     coord = coordinator(tmp_path, origin, forge)
     commands = []
     original = coord.git
@@ -368,26 +392,63 @@ def test_publish_moves_preview_and_main_together(tmp_path, monkeypatch):
         return original(args, cwd=cwd, env=env)
 
     coord.git = record
+    accepted_tip = preview
     main_before = git(origin, "rev-parse", "refs/heads/main").stdout.strip()
     coord.tick()
     assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == built
-    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main_before
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == accepted_tip
+    assert accepted_tip != main_before
     assert git(origin, "show", built + ":business.txt").stdout == "biz-kept\n"
     assert git(origin, "show", built + ":upgrade.txt").stdout == "v0810\n"
     pushed = [args for args in commands if "push" in args]
     assert pushed and all("--atomic" not in args for args in pushed)
     assert all("--force" not in args and "--force-with-lease" not in args for args in commands)
-    assert any(arg.endswith(":refs/heads/preview") for args in pushed for arg in args)
-    assert not any(arg.endswith(":refs/heads/main") for args in pushed for arg in args)
+    refs = [arg for args in pushed for arg in args if arg.endswith(":refs/heads/preview") or arg.endswith(":refs/heads/main")]
+    assert accepted_tip + ":refs/heads/main" in refs
+    assert built + ":refs/heads/preview" in refs
+    assert built + ":refs/heads/main" not in refs
     published_head = git(origin, "rev-parse", "refs/heads/agent/business").stdout.strip()
     coordinator(tmp_path, origin, forge).tick()
     assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == built
-    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main_before
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == accepted_tip
     assert git(origin, "rev-parse", "refs/heads/agent/business").stdout.strip() == published_head
     merged = [call for call in forge.calls if call[0] == "POST" and str(call[1]).endswith("/merge")]
     assert len(merged) == 1 and merged[0][2]["do"] == "manually-merged"
     assert merged[0][2]["merge_commit_id"] == built
     assert forge.prs[0]["state"] == "closed"
+
+
+def test_unaccepted_preview_tip_does_not_receive_the_next_candidate(tmp_path, monkeypatch):
+    monkeypatch.setattr(delivery_lane, "LOCK_ROOT", tmp_path / "locks")
+    work, origin = repository(tmp_path, "unaccepted")
+    git(work, "checkout", "-q", "main")
+    commit(work, "upgrade.txt", "v0810\n", "v0810")
+    git(work, "push", "-q", "origin", "main")
+    git(work, "checkout", "-q", "preview")
+    git(work, "merge", "--no-ff", "-q", "-m", "take upgrade", "main")
+    git(work, "push", "-q", "origin", "preview")
+    git(work, "checkout", "-q", "-b", "agent/business", "preview")
+    business = commit(work, "business.txt", "biz-kept\n", "business")
+    git(work, "push", "-q", "origin", "agent/business")
+    preview = git(origin, "rev-parse", "refs/heads/preview").stdout.strip()
+    main_before = git(origin, "rev-parse", "refs/heads/main").stdout.strip()
+    merge = load_merge()
+    folder = tmp_path / "calc"
+    git(folder, "init", "--bare", "-q")
+    git(folder, "fetch", "-q", str(origin), "refs/heads/preview:refs/heads/preview",
+        business + ":refs/heads/head")
+    built = merge.deterministic_merge(folder, preview, business)
+    forge = Forge(origin)
+    forge.statuses[business] = receipt(business, preview, built)
+    forge.prs.append({
+        "number": 35, "draft": False, "title": "[V0.1.1] test",
+        "head": {"sha": business, "ref": "agent/business"},
+        "base": {"ref": "preview", "sha": preview},
+    })
+    coordinator(tmp_path, origin, forge).tick()
+    assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == preview
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main_before
+    assert built and built != preview
 
 
 def test_accepted_preview_tip_fast_forwards_main_after_the_pull_closes(tmp_path, monkeypatch):
@@ -417,12 +478,15 @@ def test_accepted_preview_tip_fast_forwards_main_after_the_pull_closes(tmp_path,
         "base": {"ref": "preview", "sha": preview},
     })
     main_before = git(origin, "rev-parse", "refs/heads/main").stdout.strip()
+    accepted_tip = preview
+    accept_current_preview(
+        tmp_path, monkeypatch, forge, preview, main_before, "layho--accepted-preview")
     coordinator(tmp_path, origin, forge).tick()
     assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == built
-    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main_before
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == accepted_tip
     station = tmp_path / "layho--accepted-preview"
     receipt_dir = station / "logs" / "release-acceptance"
-    receipt_dir.mkdir(parents=True)
+    receipt_dir.mkdir(parents=True, exist_ok=True)
     payload = json.dumps({"issue": 91, "decision": "accepted", "at": "2026-12-21T00:00:00+00:00"})
     fd = os.open(receipt_dir / (built + ".json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -436,9 +500,9 @@ def test_accepted_preview_tip_fast_forwards_main_after_the_pull_closes(tmp_path,
     forge.issues.append(issue)
     monkeypatch.setattr(app_coordinator, "_checkouts_for", lambda _repo: [station])
     coordinator(tmp_path, origin, forge).tick()
-    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main_before
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == accepted_tip
     issue["body"] = "[BASE_ACCEPTANCE] " + json.dumps(
-        {"schema": 1, "candidate_sha": built, "expected_main_sha": main_before},
+        {"schema": 1, "candidate_sha": built, "expected_main_sha": accepted_tip},
         sort_keys=True, separators=(",", ":"))
     coordinator(tmp_path, origin, forge).tick()
     assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == built

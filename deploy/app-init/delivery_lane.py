@@ -91,9 +91,13 @@ def queue_action(facts):
     fresh = sha(receipt_head) and receipt_head == head and sha(receipt_merge) and receipt_merge == computed
     if not fresh:
         return "wait_test"
-    # Preview receives the tested candidate. Main moves only when this call
-    # already carries the acceptance authorization, and only as a fast-forward.
+    # Preview receives the tested candidate only when the current Preview tip
+    # is already accepted or is the same commit as Main. Main still moves only
+    # when this call carries that candidate's acceptance authorization.
+    # auto_main has no acceptance receipt. A missing fact fails closed.
     if preview != computed:
+        if policy == "acceptance" and facts.get("preview_accepted") is not True:
+            return "wait_acceptance"
         if policy == "auto_main" and not facts.get("main_can_fast_forward"):
             return "recover_merge"
         return "publish_preview"
