@@ -76,7 +76,8 @@ RESERVED_SHA256 = {
     # 2026-12-21: generated apps copy application_root.py with the page modules.
     # 2026-12-21: a new derived app records runtime_mode single and does not provision Preview.
     # 2026-12-29: generated apps copy agent_branch_link.py with those page modules.
-    "deploy/app-init/app_init.py": "8ac8175b276a61e067bda32f603169a35a8215619140b064ac42cc040f4aabfe",
+    # 2026-12-29: generated apps copy the page-overlay contract used by /api/health.
+    "deploy/app-init/app_init.py": "e381c855e694a25d9ac52c7b854f99ea22ffefc62111eb74540b5acc6c4b2da4",
     # 2026-12-13: persist generation-scoped lifecycle operation sets and restore history.
     "deploy/app-init/application_resources.py": "616d24fb759c2c579af554bb0352394cba46170a47f16e4a1be9cf49b5c06b28",
     # 2026-12-14: adopt manage.sh when the app only kept its own label, port, and origin.
