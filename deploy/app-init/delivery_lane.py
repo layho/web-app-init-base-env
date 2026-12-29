@@ -60,11 +60,15 @@ def queue_action(facts):
     # the same request again after this queue moved Preview and Main.
     if facts.get("preview_contains_head") and facts.get("main_contains_head"):
         return "done"
-    # Single mode never retargets or rebuilds a request that is still based
-    # on Preview. Those open requests stay where they are.
+    # Single mode does not rebuild a request that is still based on Preview.
+    # An upgrade, or a head that does not contain the current Main, stays
+    # where it is. A business head that already contains Main is retargeted
+    # onto Main by the coordinator. Nothing here edits the pull request.
     single = facts.get("runtime_mode") == "single"
     if single and facts.get("base_ref") != "main":
-        return "wait_test"
+        if facts.get("upgrade") or not facts.get("contains_main"):
+            return "wait_test"
+        return "retarget_main"
     if facts.get("upgrade") and facts.get("base_ref") != "preview" and not single:
         return "retarget_preview"
     if facts.get("base_ref") != "preview" and not single:

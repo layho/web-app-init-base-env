@@ -40,8 +40,10 @@ def facts(**over):
     return base
 
 
-def test_single_runtime_skips_preview_bases_and_publishes_from_main():
-    assert delivery_lane.queue_action(facts(runtime_mode="single", base_ref="preview")) == "wait_test"
+def test_single_runtime_retargets_a_main_ancestor_and_holds_the_rest():
+    assert delivery_lane.queue_action(facts(runtime_mode="single", base_ref="preview")) == "retarget_main"
+    assert delivery_lane.queue_action(facts(
+        runtime_mode="single", base_ref="preview", contains_main=False)) == "wait_test"
     assert delivery_lane.queue_action(facts(
         runtime_mode="single", base_ref="preview", upgrade=True)) == "wait_test"
     assert delivery_lane.queue_action(facts(upgrade=True, base_ref="main")) == "retarget_preview"
@@ -961,6 +963,124 @@ def test_single_runtime_does_not_retarget_or_publish_a_preview_request(tmp_path,
     assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main
     assert git(origin, "rev-parse", "refs/heads/base-upgrade/" + ("a" * 40)).stdout.strip() == business
     assert not any(call[0] == "PATCH" for call in forge.calls)
+
+
+def test_single_runtime_retargets_a_business_preview_request_that_contains_main(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(delivery_lane, "LOCK_ROOT", tmp_path / "locks")
+    work, origin = repository(tmp_path, "retarget-main")
+    git(work, "checkout", "-q", "-b", "agent/business", "main")
+    business = commit(work, "business.txt", "biz-kept\n", "business")
+    git(work, "push", "-q", "origin", "agent/business")
+    main = git(origin, "rev-parse", "refs/heads/main").stdout.strip()
+    preview = git(origin, "rev-parse", "refs/heads/preview").stdout.strip()
+    forge = Forge(origin)
+    forge.prs.append({
+        "number": 47, "draft": False, "title": "single delivery",
+        "head": {"sha": business, "ref": "agent/business"},
+        "base": {"ref": "preview", "sha": preview},
+    })
+    coord = coordinator(tmp_path, origin, forge)
+    coord._runtime_mode_override = "single"
+    coord.tick()
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main
+    assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == preview
+    assert git(origin, "rev-parse", "refs/heads/agent/business").stdout.strip() == business
+    assert forge.prs[0]["base"]["ref"] == "main"
+    assert ("PATCH", "/pulls/47", {"base": "main"}) in forge.calls
+    assert "retargeted 47" in capsys.readouterr().out
+    assert "published" not in capsys.readouterr().out
+
+
+def test_single_runtime_leaves_a_preview_request_that_misses_main(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(delivery_lane, "LOCK_ROOT", tmp_path / "locks")
+    work, origin = repository(tmp_path, "hold-preview")
+    git(work, "checkout", "-q", "-b", "agent/business", "main")
+    business = commit(work, "business.txt", "biz-kept\n", "business")
+    git(work, "push", "-q", "origin", "agent/business")
+    git(work, "checkout", "-q", "main")
+    commit(work, "upgrade.txt", "later\n", "later")
+    git(work, "push", "-q", "origin", "main")
+    main = git(origin, "rev-parse", "refs/heads/main").stdout.strip()
+    preview = git(origin, "rev-parse", "refs/heads/preview").stdout.strip()
+    forge = Forge(origin)
+    forge.prs.append({
+        "number": 3, "draft": False, "title": "older business",
+        "head": {"sha": business, "ref": "agent/business"},
+        "base": {"ref": "preview", "sha": preview},
+    })
+    coord = coordinator(tmp_path, origin, forge)
+    coord._runtime_mode_override = "single"
+    coord.tick()
+    assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main
+    assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == preview
+    assert git(origin, "rev-parse", "refs/heads/agent/business").stdout.strip() == business
+    assert forge.prs[0]["base"]["ref"] == "preview"
+    assert not any(call[0] == "PATCH" for call in forge.calls)
+    assert "retargeted" not in capsys.readouterr().out
+    assert "published" not in capsys.readouterr().out
+
+
+def test_bridge_checkout_grant_is_limited_to_a_private_main_checkout(tmp_path, monkeypatch):
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    parent = tmp_path / "app-init"
+    checkout = parent / "layho--example"
+    checkout.mkdir(parents=True)
+    checkout.chmod(0o700)
+    parent.chmod(0o700)
+    meta = checkout / ".app-init.json"
+    meta.write_text("{}\n")
+    meta.chmod(0o600)
+    calls = []
+
+    def run(args, **_kwargs):
+        calls.append(args)
+        if args[0] == "/bin/ls":
+            return subprocess.CompletedProcess(args, 0, stdout="")
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(app_coordinator.subprocess, "run", run)
+    app_coordinator.grant_bridge_checkout(checkout)
+    granted = [args for args in calls if args[:2] == ["/bin/chmod", "+a"]]
+    assert ["user:_basepreview allow search", str(parent)] == [granted[0][2], granted[0][3]]
+    assert ["user:_basepreview allow search", str(checkout)] == [granted[1][2], granted[1][3]]
+    assert ["user:_basepreview allow read", str(meta)] == [granted[2][2], granted[2][3]]
+    assert len(granted) == 3
+
+    calls.clear()
+
+    def listed(args, **_kwargs):
+        calls.append(args)
+        if args[0] == "/bin/ls":
+            right = "read" if str(meta) == args[-1] else "search"
+            return subprocess.CompletedProcess(args, 0, stdout=" 0: user:_basepreview allow " + right + "\n")
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(app_coordinator.subprocess, "run", listed)
+    app_coordinator.grant_bridge_checkout(checkout)
+    assert not any(args[:2] == ["/bin/chmod", "+a"] for args in calls)
+
+    open_checkout = tmp_path / "app-init" / "already-open"
+    open_checkout.mkdir()
+    open_checkout.chmod(0o755)
+    open_meta = open_checkout / ".app-init.json"
+    open_meta.write_text("{}\n")
+    open_meta.chmod(0o644)
+    parent.chmod(0o755)
+    calls.clear()
+    monkeypatch.setattr(app_coordinator.subprocess, "run", run)
+    app_coordinator.grant_bridge_checkout(open_checkout)
+    assert calls == []
+
+    linked = tmp_path / "app-init" / "linked"
+    linked.symlink_to(checkout)
+    calls.clear()
+    app_coordinator.grant_bridge_checkout(linked)
+    assert calls == []
+    assert app_coordinator.bridge_search_blocked(0o700) is True
+    assert app_coordinator.bridge_search_blocked(0o750) is False
+    assert app_coordinator.bridge_read_blocked(0o600) is True
+    assert app_coordinator.bridge_read_blocked(0o644) is False
+    assert app_coordinator._bridge_ace_present(" 0: user:_basepreview allow readattr\n", "read") is False
 
 
 def test_installed_single_publishes_main_without_a_preview_ref(tmp_path, monkeypatch, capsys):

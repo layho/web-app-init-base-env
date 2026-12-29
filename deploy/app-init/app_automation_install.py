@@ -168,6 +168,17 @@ def install(args):
             os.chmod(base_helper, 0o700)
             os.chown(base_helper, BASE_PREVIEW.pw_uid, BASE_PREVIEW.pw_gid)
 
+    # The project bridge reads runtime_mode before it creates a workspace.
+    # Grant that read on the Main checkout first, so a new app does not stop
+    # in permission_denied. The coordinator repeats this for apps already
+    # installed. The checkout ACL is non-recursive and does not change mode.
+    checkout = Path(LAYHO.pw_dir) / "Projects" / "app-init" / repository.replace("/", "--")
+    try:
+        import app_coordinator
+        app_coordinator.grant_bridge_checkout(checkout)
+    except (ImportError, OSError):
+        pass
+
     # Workspace must be visible to both the project bridge and executors.
     root = WORKSPACES / project
     preview = root / "preview"

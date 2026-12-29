@@ -110,8 +110,10 @@
   ],
   "deploy/app-init/app_coordinator.py": [
     "completed = subprocess.run([\"/bin/ps\", \"-p\", str(int(pid_text)), \"-o\", \"uid=,command=\"], text=True, capture_output=True, timeout=5, check=False)",
+    "listed = subprocess.run([\"/bin/ls\", \"-lde\", str(path)], text=True, capture_output=True, timeout=5, check=False)",
     "os.execv(sys.executable, [sys.executable, *sys.argv])",
-    "return subprocess.run([\"git\", *args], cwd=cwd, text=True, capture_output=True,"
+    "return subprocess.run([\"git\", *args], cwd=cwd, text=True, capture_output=True,",
+    "subprocess.run([\"/bin/chmod\", \"+a\", entry, str(path)], text=True, capture_output=True, timeout=5, check=False)"
   ],
   "deploy/app-init/app_init.py": [
     "access = subprocess.run([\"git\", \"-C\", root, \"ls-remote\", \"origin\", f\"refs/heads/{track}\"],",
