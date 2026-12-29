@@ -148,6 +148,7 @@ function OperationTable({ records, loading, onDetails }: { records: Operation[];
 type RefreshProps = { loading: boolean; onRefresh: () => void }
 
 function acceptanceTag(release: ReleaseNote) {
+  if (release.acceptance_status === 'deployed') return <Tag color="success">已正式部署</Tag>
   if (release.acceptance_status === 'accepted') return <Tag color="success">验收已通过</Tag>
   if (release.acceptance_required) return <Tag color="warning">需要验收</Tag>
   if (release.acceptance_status === 'observed') return <Tag color="success">已有使用反馈</Tag>

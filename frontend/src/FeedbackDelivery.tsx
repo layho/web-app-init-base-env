@@ -17,7 +17,7 @@ export type Delivery = {
   observed_head?: string | null
   executor: { name: string | null; reported_actor?: string | null; mode: string; running: boolean | null; last_run_at: string | null
     next_run_at: string | null; schedule_source: string | null }
-  evidence: { issue: number | null; pr: number | null; related_prs?: Array<{number: number; head_sha?: string | null; test_state?: string | null; merge_state?: string | null}>; head_sha: string | null; merge_sha: string | null }
+  evidence: { issue: number | null; pr: number | null; actions_run?: number | null; related_prs?: Array<{number: number; head_sha?: string | null; test_state?: string | null; merge_state?: string | null}>; head_sha: string | null; merge_sha: string | null }
   last_verified_at: string | null
   stale: boolean
   phase_text?: string | null
@@ -113,6 +113,7 @@ export function FeedbackDelivery({delivery, issueBase}: {delivery?: Delivery; is
         </Space>}
         {delivery.evidence.head_sha && <Typography.Text copyable>开发 HEAD：{delivery.evidence.head_sha}</Typography.Text>}
         {delivery.evidence.merge_sha && <Typography.Text copyable>合并 SHA：{delivery.evidence.merge_sha}</Typography.Text>}
+        {delivery.evidence.actions_run ? <Typography.Text>精确候选 #{delivery.evidence.actions_run}</Typography.Text> : null}
       </Space>
     </Card>
   </Space>
