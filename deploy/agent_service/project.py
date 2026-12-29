@@ -1132,7 +1132,10 @@ class Project:
                 # Executor-owned loose object buckets can be read-only for
                 # this bridge. Retain the trusted fetch in Git's pack directory
                 # instead of unpacking into those existing buckets.
-                git(checkout, "fetch", "--keep", "--no-tags", "--", staging, ref + ":" + ref)
+                # Import only this repository's exact ref. Fetch's default
+                # on-demand submodule discovery reads the executor's index.
+                git(checkout, "fetch", "--keep", "--no-tags", "--no-recurse-submodules",
+                    "--", staging, ref + ":" + ref)
         self.call("execution/integrate", {"id": job["id"], "base": base})
 
     def _queue_successor_outside_preview(self, execution_id, task, checked, pr_sha, preview):

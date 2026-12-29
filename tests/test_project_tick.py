@@ -153,7 +153,9 @@ def test_finished_preview_slot_is_acknowledged_before_the_next_check():
     assert ("macci/published", {"merge": merge}) in calls
 
 
-def test_delivered_draft_outside_preview_requests_one_integration(tmp_path):
+def test_delivered_draft_outside_preview_requests_one_integration(tmp_path, monkeypatch):
+    from deploy.agent_service import project as bridge
+
     project = Project.__new__(Project)
 
     @contextmanager
@@ -189,6 +191,20 @@ def test_delivered_draft_outside_preview_requests_one_integration(tmp_path):
     blocked_bucket = checkout / ".git" / "objects" / blob[:2]
     blocked_bucket.mkdir(exist_ok=True)
     blocked_bucket.chmod(0o555)
+    # Git's on-demand submodule discovery otherwise opens the index, even
+    # when the bridge requests only one ref from its local staging repository.
+    index = checkout / ".git" / "index"
+    subprocess.run(["/usr/bin/git", "-C", str(checkout), "read-tree", "HEAD"], check=True)
+    index.chmod(0o000)
+    fetched = []
+    original_git = bridge.git
+
+    def observe_git(path, *args):
+        if path == checkout and args[:1] == ("fetch",):
+            fetched.append(args)
+        return original_git(path, *args)
+
+    monkeypatch.setattr(bridge, "git", observe_git)
     calls = []
 
     def call(endpoint, data=None):
@@ -224,7 +240,9 @@ def test_delivered_draft_outside_preview_requests_one_integration(tmp_path):
         assert project.tick() is None
         assert list((checkout / ".git" / "objects" / "pack").glob("*.pack"))
         assert not (blocked_bucket / blob[2:]).exists()
+        assert len(fetched) == 1 and "--no-recurse-submodules" in fetched[0]
     finally:
+        index.chmod(0o644)
         blocked_bucket.chmod(0o755)
     assert ("execution/integrate", {"id": 21, "base": preview}) in calls
     stored = subprocess.check_output(

@@ -35,6 +35,8 @@
 
 应用自动化工作区为项目桥保留对执行器新建 Git 文件的继承读取权限，并且仍按应用隔离。已有工作区不改写历史 ACL。项目桥读取已检查提交所需的 Git 证据失败时，保留原执行和提交并报告发布阻塞。
 
+项目桥导入已核准的 Preview 引用时保留 Git pack，并关闭该次 fetch 的子模块递归。引用导入只更新当前仓库的对象和集成引用，无需读取由执行器管理的工作树索引。后续 Agent 集成和精确候选测试沿用原有流程。
+
 ## 已实现的本机操作契约
 
 请求以版本 `schema=2`、`request_id`、`correlation_id`、`operation`、`app_id`、`environment`、`generation`、`resource_id`、`policy_revision` 提交。`service.status` 接受登记的 `web`、`db`、`updater`、`feedback`。ID 来源为 #513 应用登记的规范仓库名摘要；服务标签由服务端派生。拒绝多余、重复和不合类型的字段。失败返回稳定错误码。查询只返回有界状态、退出码和 PID，调用者身份由连接取得。
