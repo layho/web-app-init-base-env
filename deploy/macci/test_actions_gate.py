@@ -1,6 +1,7 @@
 """Isolated Gitea Actions gate. These tests never contact a forge."""
 import base64
 import hashlib
+import json
 import os
 from pathlib import Path
 from unittest.mock import patch
@@ -21,6 +22,18 @@ def _enable(monkeypatch, preview="c4-macci-full-base", main="c4-macci-full-main"
     monkeypatch.setenv("MACCI_ISOLATED_REPO", m.ISOLATED_REPO)
     monkeypatch.setenv("MACCI_ISOLATED_PREVIEW", preview)
     monkeypatch.setenv("MACCI_ISOLATED_MAIN", main)
+
+
+def _foundation(monkeypatch):
+    monkeypatch.setenv("MACCI_FORGE_API", m.ISOLATED_ORIGIN)
+    monkeypatch.setenv("MACCI_ISOLATED_REPO", m.FOUNDATION_REPO)
+    monkeypatch.delenv("MACCI_ISOLATED_PREVIEW", raising=False)
+    monkeypatch.delenv("MACCI_ISOLATED_MAIN", raising=False)
+
+
+def _release_notes(version, required=True):
+    raw = json.dumps([{"version": version, "acceptance_required": required}]).encode()
+    return {"encoding": "base64", "content": base64.b64encode(raw).decode()}
 
 
 def _description(**overrides):
@@ -436,11 +449,13 @@ def test_foundation_merge_signals_the_production_updater(monkeypatch):
         return ""
 
     with patch.object(m, "authorization", return_value=(HEAD, BASE, MERGE, "owner-continuous-preview")), \
+            patch.object(m, "preview_frozen", return_value=False) as frozen, \
             patch.object(m, "git", side_effect=git), \
             patch.object(merge_refresh, "deterministic_merge", return_value=MERGE), \
             patch.object(m, "api", return_value={"commit": {"sha": MERGE}}), \
             patch.object(m, "request_preview_update", return_value=True) as signal:
         assert m.merge_one("token", 14) is True
+    assert frozen.call_count == 2
     assert signal.call_count == 1
     pushes = [args for args in calls if args and args[0] == "push"]
     assert pushes == [("push", "--porcelain",
@@ -448,6 +463,118 @@ def test_foundation_merge_signals_the_production_updater(monkeypatch):
                        MERGE + ":refs/heads/preview")]
     assert all(m.REMOTE not in args for args in calls)
     assert all("token" not in " ".join(str(part) for part in args) for args in calls)
+
+
+def _candidate_git(calls):
+    def git(folder, *args, accepted_timeout=None):
+        calls.append(args)
+        if args[:3] == ("show", "-s", "--format=%H %P"):
+            return f"{MERGE} {BASE} {HEAD}"
+        if args[:2] == ("rev-parse", "refs/macci/base"):
+            return BASE
+        if args[:2] == ("rev-parse", "refs/macci/head"):
+            return HEAD
+        return ""
+
+    return git
+
+
+@pytest.mark.parametrize("case", ["publishing", "unaccepted"])
+def test_foundation_merge_holds_unaccepted_or_publishing_preview(monkeypatch, capsys, case):
+    _foundation(monkeypatch)
+    preview, main = "e" * 40, "f" * 40
+    calls = []
+
+    def api(token, path):
+        if path == "/branches/preview":
+            return {"commit": {"sha": preview}}
+        if path == "/branches/main":
+            return {"commit": {"sha": main}}
+        if path.startswith("/contents/app/release_notes.json?ref="):
+            sha = path.rsplit("=", 1)[1]
+            version = "0.8.11" if case == "publishing" and sha == preview else "0.8.10"
+            return _release_notes(version)
+        if case == "unaccepted" and path in {"/git/commits/" + main, "/git/commits/" + preview}:
+            return {"sha": path.rsplit("/", 1)[1], "tree": {"sha": TREE},
+                    "parents": [], "message": "not a publication merge"}
+        raise AssertionError(path)
+
+    with patch.object(m, "authorization", return_value=(HEAD, BASE, MERGE, "owner-continuous-preview")), \
+            patch.object(m, "git", side_effect=_candidate_git(calls)), \
+            patch.object(m, "api", side_effect=api), \
+            patch.object(m, "request_preview_update", side_effect=AssertionError("production signal")):
+        assert m.merge_one("token", 14) is False
+    assert calls == []
+    assert "PR #14: preview gate blocked: acceptance_freeze" in capsys.readouterr().out
+
+
+def test_foundation_merge_rechecks_freeze_before_the_push(monkeypatch, capsys):
+    _foundation(monkeypatch)
+    calls = []
+    with patch.object(m, "authorization", return_value=(HEAD, BASE, MERGE, "owner-continuous-preview")), \
+            patch.object(m, "preview_frozen", side_effect=[False, True]), \
+            patch.object(m, "git", side_effect=_candidate_git(calls)), \
+            patch.object(merge_refresh, "deterministic_merge", return_value=MERGE), \
+            patch.object(m, "api", return_value={"commit": {"sha": MERGE}}), \
+            patch.object(m, "request_preview_update", side_effect=AssertionError("production signal")):
+        assert m.merge_one("token", 14) is False
+    assert any(args and args[0] == "fetch" for args in calls)
+    assert not any(args and args[0] == "push" for args in calls)
+    assert "PR #14: preview gate blocked: acceptance_freeze" in capsys.readouterr().out
+
+
+def test_foundation_recovery_still_rebuilds_while_preview_is_held(monkeypatch):
+    _foundation(monkeypatch)
+    preview, main, old, rebuilt = "e" * 40, "f" * 40, "1" * 40, "9" * 40
+    calls = []
+
+    def git(folder, *args, accepted_timeout=None):
+        calls.append(args)
+        if args[:2] == ("rev-parse", "refs/recover/preview"):
+            return preview
+        if args[:2] == ("rev-parse", "refs/recover/main"):
+            return main
+        if args[:2] == ("rev-parse", "refs/recover/head"):
+            return HEAD
+        # The head is not already on Preview or Main. A zero status would look done.
+        if args[:2] == ("merge-base", "--is-ancestor") and args[2] == HEAD:
+            raise m.subprocess.CalledProcessError(1, args)
+        return ""
+
+    def api(token, path):
+        if path == "/branches/preview":
+            return {"commit": {"sha": preview}}
+        if path == "/branches/main":
+            return {"commit": {"sha": main}}
+        if path == "/commits/" + HEAD + "/statuses?per_page=100":
+            return [{"context": m.ACTIONS_CONTEXT, "state": "success",
+                     "created_at": "2026-12-29T00:00:00+08:00",
+                     "description": f"head={HEAD} base={old} merge={MERGE}"}]
+        raise AssertionError(path)
+
+    folder = str(Path(m.__file__).resolve().parents[1] / "app-init")
+    import sys
+    if folder not in sys.path:
+        sys.path.append(folder)
+    import delivery_lane
+
+    class Lane:
+        queue_action = staticmethod(delivery_lane.queue_action)
+
+        @staticmethod
+        def combine(run, head, baselines):
+            return rebuilt, []
+
+    pr = {"number": 14, "head": {"sha": HEAD, "ref": "codex/candidate"}}
+    with patch.object(m, "api", side_effect=api), \
+            patch.object(m, "git", side_effect=git), \
+            patch.object(m, "_delivery_lane", return_value=Lane), \
+            patch.object(m, "preview_frozen", side_effect=AssertionError("recovery reads the freeze")):
+        assert m.recover_stale_candidate("token", pr) is True
+    pushes = [args for args in calls if args and args[0] == "push"]
+    assert pushes == [("push", m.ISOLATED_ORIGIN + "/" + m.FOUNDATION_REPO + ".git",
+                       rebuilt + ":refs/heads/codex/candidate")]
+    assert all("--force" not in args and "--force-with-lease" not in args for args in pushes)
 
 
 def test_isolated_fetch_keeps_the_token_out_of_argv(monkeypatch, tmp_path):

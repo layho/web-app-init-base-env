@@ -1536,12 +1536,31 @@ def request_preview_update():
         return False
 
 
+def _foundation_preview_held(token, number):
+    """Hold only the foundation Preview tip while it is unaccepted or publishing.
+
+    preview_frozen already means a newer release than main, or the same release
+    still waiting for its official preview-to-main publication. GitHub continuous
+    preview, the isolated contract drill, and single-environment auto_main do not
+    use this publisher path. recover_stale_candidate rebuilds the candidate branch
+    and does not call this.
+    """
+    if not foundation_gitea():
+        return False
+    if not preview_frozen(token):
+        return False
+    gate_block(number, "acceptance_freeze")
+    return True
+
+
 def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
     mode = forge_mode()
     gate = authorization(token, number)
     if gate is None:
         return False
     head, base, merge, required = gate
+    if _foundation_preview_held(token, number):
+        return False
     release = _CANDIDATE_RELEASES.pop((number, head, base, merge), None) if mode != "github" else None
     with TemporaryDirectory(prefix="macci-preview-") as folder:
         git(folder, "init", "--bare")
@@ -1597,6 +1616,8 @@ def merge_one(token, number, dry_run=False, journal=None, managed_queue=False):
             # prepare() records PENDING. A push that never starts must not, or
             # reconcile blocks every later advance while preview is still the base.
             print(f"PR #{number}: push deferred; shared budget cannot finish it", flush=True)
+            return False
+        if _foundation_preview_held(token, number):
             return False
         # Admit this push once. prepare() can block on sqlite; a second check
         # after that row exists would leave PENDING with no child to reconcile.
