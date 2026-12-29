@@ -90,6 +90,14 @@ def test_delivery_timeline_uses_the_branch_receipt_and_the_exact_candidate_run()
     shown = feedback_delivery.present_single_runtime(row, "single")
     assert all(step["key"] != "accepted" for step in shown["steps"])
     assert feedback_delivery.chain_surface(shown, runtime="single")["phase_text"] == "已正式部署"
+    unfinished = {"steps": [
+        {"key": "tests", "state": "failed"},
+        {"key": "deployed", "state": "pending"},
+        {"key": "accepted", "state": "pending"},
+    ], "current_stage": "failed"}
+    kept = feedback_delivery.present_single_runtime(unfinished, "single")
+    assert any(step["key"] == "accepted" and step["state"] == "pending" for step in kept["steps"])
+    assert kept["current_stage"] == "failed"
 
 
 def test_actions_run_number_reads_only_the_exact_candidate_description():

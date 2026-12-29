@@ -250,15 +250,19 @@ def present_single_runtime(delivery, runtime):
     """
     if runtime != "single" or not isinstance(delivery, dict):
         return delivery
+    raw = delivery.get("steps") or []
+    deployed = next((step for step in raw if isinstance(step, dict) and step.get("key") == "deployed"), None)
+    deployed_ok = isinstance(deployed, dict) and deployed.get("state") == "complete"
     steps = []
-    for step in delivery.get("steps") or []:
-        if isinstance(step, dict) and step.get("key") == "accepted" and step.get("state") != "failed":
+    for step in raw:
+        # A failed or unfinished chain still shows that closing the issue is
+        # not acceptance. Hide the wait only after deploy evidence exists.
+        if (deployed_ok and isinstance(step, dict) and step.get("key") == "accepted"
+                and step.get("state") != "failed"):
             continue
         steps.append(step)
     result = {**delivery, "steps": steps}
-    deployed = next((step for step in steps if isinstance(step, dict) and step.get("key") == "deployed"), None)
-    if (result.get("current_stage") in {"accepted", "published"}
-            and isinstance(deployed, dict) and deployed.get("state") == "complete"):
+    if result.get("current_stage") in {"accepted", "published"} and deployed_ok:
         result["current_stage"] = "complete"
     return result
 
