@@ -1129,7 +1129,10 @@ class Project:
                     self.forge.remote, "refs/heads/preview:" + ref)
                 if git(staging, "rev-parse", ref) != base:
                     return
-                git(checkout, "fetch", "--no-tags", "--", staging, ref + ":" + ref)
+                # Executor-owned loose object buckets can be read-only for
+                # this bridge. Retain the trusted fetch in Git's pack directory
+                # instead of unpacking into those existing buckets.
+                git(checkout, "fetch", "--keep", "--no-tags", "--", staging, ref + ":" + ref)
         self.call("execution/integrate", {"id": job["id"], "base": base})
 
     def _queue_successor_outside_preview(self, execution_id, task, checked, pr_sha, preview):

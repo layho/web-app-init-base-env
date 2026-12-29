@@ -178,9 +178,17 @@ def test_delivered_draft_outside_preview_requests_one_integration(tmp_path):
     subprocess.run(["/usr/bin/git", "-C", str(seed), "init", "-q"], check=True)
     subprocess.run(["/usr/bin/git", "-C", str(seed), "config", "user.email", "t@t"], check=True)
     subprocess.run(["/usr/bin/git", "-C", str(seed), "config", "user.name", "t"], check=True)
-    subprocess.run(["/usr/bin/git", "-C", str(seed), "commit", "--allow-empty", "-qm", "preview"], check=True)
+    (seed / "README.md").write_text("A real preview change\n")
+    subprocess.run(["/usr/bin/git", "-C", str(seed), "add", "README.md"], check=True)
+    subprocess.run(["/usr/bin/git", "-C", str(seed), "commit", "-qm", "preview"], check=True)
     subprocess.run(["/usr/bin/git", "-C", str(seed), "push", "-q", str(remote), "HEAD:refs/heads/preview"], check=True)
     preview = subprocess.check_output(["/usr/bin/git", "--git-dir", str(remote), "rev-parse", "refs/heads/preview"], text=True).strip()
+    blob = subprocess.check_output(
+        ["/usr/bin/git", "-C", str(seed), "rev-parse", "HEAD:README.md"], text=True,
+    ).strip()
+    blocked_bucket = checkout / ".git" / "objects" / blob[:2]
+    blocked_bucket.mkdir(exist_ok=True)
+    blocked_bucket.chmod(0o555)
     calls = []
 
     def call(endpoint, data=None):
@@ -212,7 +220,12 @@ def test_delivered_draft_outside_preview_requests_one_integration(tmp_path):
     project.credential_args = lambda: []
     project.forge = Forge()
     project.forge.remote = str(remote)
-    assert project.tick() is None
+    try:
+        assert project.tick() is None
+        assert list((checkout / ".git" / "objects" / "pack").glob("*.pack"))
+        assert not (blocked_bucket / blob[2:]).exists()
+    finally:
+        blocked_bucket.chmod(0o755)
     assert ("execution/integrate", {"id": 21, "base": preview}) in calls
     stored = subprocess.check_output(
         ["/usr/bin/git", "-C", str(checkout), "rev-parse", integration_ref(preview)], text=True,
