@@ -205,6 +205,42 @@ def _actions_candidate(statuses, head):
     return None
 
 
+_ACTIONS_RUN = re.compile(r"\Arun=([0-9]{1,20}) job=exact-candidate ")
+
+
+def actions_run_number(description):
+    """Run id written by delivery-ci, or None when the description has none."""
+    if not isinstance(description, str):
+        return None
+    match = _ACTIONS_RUN.match(description)
+    if match is None:
+        return None
+    number = int(match.group(1))
+    if number <= 0 or number > 1_000_000_000:
+        return None
+    return number
+
+
+def _stamp_actions_run(test, description):
+    if not isinstance(test, dict):
+        return test
+    number = actions_run_number(description)
+    if number is None:
+        test["actions_run_checked"] = True
+    else:
+        test["actions_run"] = number
+    return test
+
+
+def _actions_run_recorded(test):
+    if not isinstance(test, dict):
+        return False
+    number = test.get("actions_run")
+    if type(number) is int and not isinstance(number, bool):
+        return True
+    return test.get("actions_run_checked") is True
+
+
 def _actions_evidence(statuses, base):
     """Current Gitea Actions receipt. None when this forge has no such status."""
     rows = _actions_rows(statuses)
@@ -217,6 +253,7 @@ def _actions_evidence(statuses, base):
     result = {"state": shown, "started_at": None, "finished_at": item.get("created_at"),
               "duration_seconds": None,
               "tested_merge": binding[2] if valid_sha(binding[2]) else None}
+    _stamp_actions_run(result, item.get("description"))
     if state == "success":
         result["phase"] = "passed"
     elif state == "pending":
@@ -803,7 +840,8 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None, ref_s
                 and old.get("github_updated_at") == pr.get("updated_at")
                 and pr.get("updated_at") and old.get("base") == base
                 and cached_test.get("state") == "success"
-                and (not gitea or cached_test.get("delivery_evidence") is True)):
+                and (not gitea or (cached_test.get("delivery_evidence") is True
+                                   and _actions_run_recorded(cached_test)))):
             # Historical success is display evidence, never merge authority.
             # Gitea reuses it only after this head's exact-candidate stamp is stored.
             rows.append({**old, "observed_at": observed_at, "title": str(pr.get("title", ""))[:300],
@@ -866,6 +904,7 @@ def collect(github, repo=None, branch=None, *, cached=None, listings=None, ref_s
                         "phase": "passed",
                         "tested_merge": binding[2] if valid_sha(binding[2]) else None,
                         "delivery_evidence": True}
+                _stamp_actions_run(test, item.get("description"))
         elif gitea and merged and test.get("state") == "success" and test.get("delivery_evidence") is not True:
             # The receipt base still matches. Record that this head owns the
             # newest success so a later rebuild can rebind. An older success,

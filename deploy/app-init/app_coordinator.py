@@ -35,15 +35,17 @@ _RECEIPT = re.compile(r"\bhead=([0-9a-f]{40}) base=([0-9a-f]{40}) merge=([0-9a-f
 _REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,160}\Z")
 _WIP = re.compile(r"(?i)^(?:wip\s*[:：]|draft\b)")
 _PRIORITY = {"record_version": 0, "reconcile_merged": 1, "publish_main": 2,
-             "publish_preview": 3, "recover_merge": 4, "retarget_preview": 5, "repair": 6}
+             "publish_preview": 3, "recover_merge": 4, "retarget_main": 5,
+             "retarget_preview": 6, "repair": 7}
 _ACT = {"record_version", "reconcile_merged", "publish_main", "publish_preview",
-        "recover_merge", "retarget_preview", "repair"}
+        "recover_merge", "retarget_main", "retarget_preview", "repair"}
 _FOUNDATION = "layho/web-app-init-base-env"
 # Page modules the running checkout does not receive until an accepted main
 # upgrade. app/main.py stays in the checkout so the site title is unchanged.
 # app/operations.py stays too: generated apps rewrite its updater label.
 PAGE_MODULES = (
     "app/application_root.py",
+    "app/agent_branch_link.py",
     "app/pr_tracking.py",
     "app/feedback_delivery.py",
     "app/feedback_queue.py",
@@ -60,6 +62,7 @@ import sys
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "foundation-page-overlay"))
 _FILES = {
     "app.application_root": "app/application_root.py",
+    "app.agent_branch_link": "app/agent_branch_link.py",
     "app.pr_tracking": "app/pr_tracking.py",
     "app.feedback_delivery": "app/feedback_delivery.py",
     "app.feedback_queue": "app/feedback_queue.py",
@@ -309,6 +312,77 @@ def _checkouts_for(repository):
     return found
 
 
+def bridge_search_blocked(mode):
+    """True when neither the group nor other may search this directory."""
+    return (mode & 0o011) == 0
+
+
+def bridge_read_blocked(mode):
+    """True when neither the group nor other may read this file."""
+    return (mode & 0o044) == 0
+
+
+def _bridge_ace_present(text, right):
+    if not isinstance(text, str) or right not in {"search", "read"}:
+        return False
+    for line in text.splitlines():
+        if "user:_basepreview allow " not in line:
+            continue
+        rights = line.split("allow ", 1)[-1].replace(" ", "").split(",")
+        if right in rights:
+            return True
+    return False
+
+
+def _can_grant(info):
+    euid = os.geteuid()
+    return euid == 0 or info.st_uid == euid
+
+
+def _grant_ace(path, entry, right):
+    listed = subprocess.run(["/bin/ls", "-lde", str(path)], text=True, capture_output=True, timeout=5, check=False)
+    if listed.returncode != 0 or _bridge_ace_present(listed.stdout, right):
+        return
+    subprocess.run(["/bin/chmod", "+a", entry, str(path)], text=True, capture_output=True, timeout=5, check=False)
+
+
+def grant_bridge_checkout(checkout):
+    """Let the project bridge stat a private Main checkout and read its mode.
+
+    The bridge runs as _basepreview and creates its workspace only after it
+    can read runtime_mode. A mode 0700 checkout owned by the app account
+    hides that file. This adds one non-recursive search ACE on the checkout
+    and its app-init parent, and one read ACE on .app-init.json. It does not
+    change mode bits, follow a symlink, or grant write. Pytest does not touch
+    the host. A failure leaves the checkout unchanged.
+    """
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    try:
+        checkout = Path(checkout)
+        if not checkout.is_absolute() or checkout.is_symlink():
+            return
+        info = checkout.lstat()
+        meta = checkout / ".app-init.json"
+        meta_info = meta.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or meta.is_symlink()
+                or not stat.S_ISREG(meta_info.st_mode) or not _can_grant(info)
+                or not _can_grant(meta_info)):
+            return
+        parent = checkout.parent
+        parent_info = parent.lstat()
+        if (parent.name == "app-init" and not parent.is_symlink()
+                and stat.S_ISDIR(parent_info.st_mode) and _can_grant(parent_info)
+                and bridge_search_blocked(parent_info.st_mode)):
+            _grant_ace(parent, "user:_basepreview allow search", "search")
+        if bridge_search_blocked(info.st_mode):
+            _grant_ace(checkout, "user:_basepreview allow search", "search")
+        if bridge_read_blocked(meta_info.st_mode):
+            _grant_ace(meta, "user:_basepreview allow read", "read")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return
+
+
 def _restart_verified_web(checkout):
     """Signal only the pid whose live command is this checkout's uvicorn."""
     pid_path = Path(checkout) / "logs" / "web.pid"
@@ -452,6 +526,7 @@ class Coordinator:
         for checkout in checkouts:
             if checkout.name.endswith("-preview"):
                 continue
+            grant_bridge_checkout(checkout)
             try:
                 meta = json.loads((checkout / ".app-init.json").read_text(encoding="utf-8"))
             except (OSError, ValueError, TypeError):
@@ -767,6 +842,13 @@ class Coordinator:
             merged = self._record_existing_merge(number, published, head)
             closed = isinstance(merged, dict) and (merged.get("merged") is True or merged.get("state") == "closed")
             print(("reconciled " if closed else "deferred ") + str(number), flush=True)
+            return
+        if action == "retarget_main":
+            if not self._publishes_main_only(folder, head):
+                return
+            updated = self.api("PATCH", "/pulls/" + str(number), {"base": "main"})
+            base = ((updated or {}).get("base") or {}).get("ref")
+            print(("retargeted " if base == "main" else "deferred ") + str(number), flush=True)
             return
         if action == "retarget_preview":
             if self._publishes_main_only(folder, head):

@@ -1027,7 +1027,9 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
     progress = feedback_progress.load_cache()
     pr_cache = pr_tracking.snapshot() if pr_tracking.enabled() else {"prs": []}
     prs = pr_cache.get("prs", []) if not pr_cache.get("stale") else []
-    execution = feedback_queue.execution_evidence()
+    from . import agent_branch_link
+    execution = agent_branch_link.annotate_from_activity(feedback_queue.execution_evidence(), prs)
+    runtime = pr_tracking.runtime_mode()
     try:
         gitea_feedback = release_acceptance.forge_provider() == "gitea"
     except (OSError, ValueError, TypeError):
@@ -1118,13 +1120,14 @@ def list_feedback(response: Response, db: Session = Depends(get_db)):
                 extra = {"phase_text": "待 Agent 领取",
                          "executor_label": "等待 Agent 领取",
                          "next_trigger_label": "Agent poller 约每 60 秒轮询"}
-        delivery = {**feedback_delivery.timeline(feedback, prs), **extra}
+        delivery = feedback_delivery.present_single_runtime(
+            {**feedback_delivery.timeline(feedback, prs), **extra}, runtime)
         if extra.get("issue_state_stale"):
             feedback["issue_state_stale"] = True
             feedback["sync_error"] = feedback_status.get("sanitized_error") or "IssueStateStale"
         # Chain evidence replaces the coarse execution hint. Failures win
         # over "waiting for the next stage", including when the issue is closed.
-        delivery.update(feedback_delivery.chain_surface(delivery))
+        delivery.update(feedback_delivery.chain_surface(delivery, runtime=runtime))
         steps = {row["key"]: row["state"] for row in delivery.get("steps", [])}
         # The feedback table reads the top-level summary fields, not the
         # nested delivery object. Keep them derived from the same evidence.
@@ -1510,6 +1513,13 @@ def release_notes(response: Response):
             and isinstance(result["releases"][0], dict)
             and result["releases"][0].get("version") == result.get("version")):
         result["releases"][0] = {**result["releases"][0], "acceptance_status": "accepted"}
+    if pr_tracking.runtime_mode() == "single":
+        from . import agent_branch_link
+        try:
+            deploy_state = operations.deploy_status(current_running_sha).get("state")
+        except (OSError, ValueError, TypeError, KeyError):
+            deploy_state = None
+        result = agent_branch_link.mark_deployed_release(result, deploy_state)
     if stale:
         if release_status.get("sanitized_error") == "SnapshotExpired":
             stale_reason = "发布状态快照已过期；已保留上次结果，等待后台同步"
