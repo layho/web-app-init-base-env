@@ -483,6 +483,62 @@ def test_github_polling_leaves_cursor_at_last_success_and_filters_ineligible_row
     assert len(events) == 1 and events[0]["external_id"] == "42"
 
 
+def test_gitea_preview_demand_repeat_enqueues_once_and_claims_once(service, monkeypatch):
+    import sqlite3
+    from datetime import datetime, timezone
+
+    from deploy.agent_service.github import poll
+
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.setenv("APP_FORGE_BASE_URL", "http://127.0.0.1:3000/api/v1")
+    call, provision, _, _, socket, _ = service
+    repo = "layho/xz-ti-hunter"
+    app = provision("hunter", "preview", repo)
+    call("source", project="hunter", source="preview-demand", kind="gitea", location=repo,
+         scope="preview-demand", environment="preview")
+    call("execution/automatic", project="hunter", environment="preview", enabled=True)
+    call("resources", account="hunter-acct", concurrency=1)
+    call("resources", agent="hunter-exec", vendor="codex", account="hunter-acct",
+         model=None, effort=None, enabled=True)
+    executor = call("execution/credential", agent="hunter-exec", enabled=True)["token"]
+    call("execution/grant", project="hunter", environment="preview", agent="hunter-exec", enabled=True)
+    issue = {"number": 44, "state": "open", "title": "闭环", "body": "requirements",
+             "updated_at": "2026-12-28T06:39:00Z", "labels": [{"name": "preview-demand"}],
+             "pull_request": None, "user": {"login": "layho"}}
+    queries = []
+
+    def same_page(location, query, _token):
+        assert location == repo
+        assert query["labels"] == "preview-demand" and query["state"] == "open"
+        queries.append(dict(query))
+        return [dict(issue)], False
+
+    first = datetime(2026, 12, 28, 6, 55, 6, tzinfo=timezone.utc)
+    second = datetime(2026, 12, 28, 6, 55, 16, tzinfo=timezone.utc)
+    assert poll(socket, app, fetch=same_page, clock=lambda: first) == {"preview-demand": 1}
+    assert poll(socket, app, fetch=same_page, clock=lambda: second) == {"preview-demand": 1}
+    assert queries[0].get("since") is None
+    assert queries[1]["since"] == "2026-12-28T06:53:06Z"
+    events = call("events", token=app)["events"]
+    assert len(events) == 1 and events[0]["external_id"] == "44"
+    assert events[0]["source"] == "preview-demand"
+    assert "login" not in events[0]["payload"]
+    with sqlite3.connect(socket.parent / "state" / "state.sqlite3") as db:
+        tasks = db.execute(
+            "SELECT COUNT(*) FROM source_tasks WHERE external_id='44'").fetchone()[0]
+        jobs = db.execute(
+            "SELECT trigger FROM executions WHERE project='hunter'").fetchall()
+    assert tasks == 1
+    assert jobs == [("development",)]
+    claimed = ipc(socket, "/v1/execution/claim", token=executor, data={})["assignment"]
+    assert claimed["task"] == events[0]["task"]
+    again = ipc(socket, "/v1/execution/claim", token=executor, data={})
+    assert again["assignment"] is None
+    leased = [row for row in call("execution/activity", token=app)["executions"]
+              if row["state"] == "leased"]
+    assert len(leased) == 1 and leased[0]["id"] == claimed["id"]
+
+
 def test_explicit_feedback_mirror_mapping_stays_in_project(service):
     call, provision, _, _, _, _ = service
     token = provision("app", "preview", "example/a")
