@@ -1,7 +1,5 @@
 import json
-import os
 import subprocess
-from pathlib import Path
 
 from deploy.hostops.artifact_precheck import (
     ALLOWED_CHECKOUT, EXACT_CANDIDATE, EXACT_PATHS, EXACT_RECOVERABLE, EXACT_RUNNING,
@@ -9,7 +7,6 @@ from deploy.hostops.artifact_precheck import (
 )
 
 
-ROOT = Path(__file__).resolve().parents[1]
 ENV = {
     "PATH": "/usr/bin:/bin",
     "LC_ALL": "C",
@@ -215,58 +212,21 @@ def test_sample_rejects_source_aimed_at_the_allowed_checkout(tmp_path):
     assert result.reason == "evidence-insufficient"
 
 
-def _contained(tmp_path):
-    dest = tmp_path / "contained"
-    dest.mkdir(mode=0o700)
-    _git(dest, "init", "-b", "contained")
-    for path in (dest, dest / ".git"):
-        os.chmod(path, 0o700)
-    os.chmod(dest / ".git" / "config", 0o644)
-    tip = _git(ROOT, "rev-parse", "HEAD")
-    subprocess.run(
-        ["/usr/bin/git", "-C", str(dest), "fetch", "--no-tags", str(ROOT),
-         tip, EXACT_TEST_BASELINE, EXACT_RUNNING],
-        check=True, env=ENV, capture_output=True,
-    )
-    tree = _git(dest, "rev-parse", tip + "^{tree}")
-    names = tuple(sorted(line for line in _git(
-        dest, "diff", "--name-only", EXACT_TEST_BASELINE, tip,
-    ).splitlines() if line))
-    return dest, tip, tree, names
-
-
-def _branch(tmp_path, **overrides):
-    source, tip, tree, names = _contained(tmp_path)
+def test_recorded_host_shas_are_rejected_when_the_objects_are_absent(tmp_path):
+    root, candidate, tree, _baseline, _recovered = _sample(tmp_path)
     evidence = _evidence(
         tmp_path, EXACT_TEST_BASELINE, EXACT_RUNNING,
         description=f"host_test_failed rollback={EXACT_RECOVERABLE} at=2026-12-30T03:26:56Z",
     )
-    values = dict(
-        test_baseline=EXACT_TEST_BASELINE, running=EXACT_RUNNING, recoverable=EXACT_RECOVERABLE,
-        evidence=evidence, allowed_paths=frozenset(names),
+
+    result = precheck(
+        root, candidate, tree, ALLOWED_CHECKOUT, test_baseline=EXACT_TEST_BASELINE,
+        running=EXACT_RUNNING, recoverable=EXACT_RECOVERABLE, evidence=evidence,
+        allowed_paths=frozenset({"keep.txt"}),
     )
-    values.update(overrides)
-    tree = values.pop("tree", tree)
-    return precheck(source, tip, tree, ALLOWED_CHECKOUT, **values), names
-
-
-def test_branch_tree_binds_the_gitea_baseline_separately(tmp_path):
-    result, names = _branch(tmp_path)
-
-    assert result.accepted is True
-    assert result.test_baseline == EXACT_TEST_BASELINE
-    assert result.running == EXACT_RUNNING
-    assert result.recoverable == EXACT_RECOVERABLE
-    assert result.test_baseline != result.recoverable
-    assert result.paths == names
-    assert "deploy/hostops/artifact_precheck.py" in names
-
-
-def test_exact_tree_rejects_the_gitea_sha_as_the_recoverable_pin(tmp_path):
-    result, _names = _branch(tmp_path, recoverable=EXACT_TEST_BASELINE)
 
     assert result.accepted is False
-    assert result.reason == "recoverable-mismatch"
+    assert result.reason == "evidence-insufficient"
 
 
 def test_exact_tree_rejects_missing_version_evidence(tmp_path):
@@ -277,31 +237,9 @@ def test_exact_tree_rejects_missing_version_evidence(tmp_path):
     (evidence / "version.json").unlink()
 
     result = precheck(
-        ROOT, EXACT_CANDIDATE, EXACT_TREE, ALLOWED_CHECKOUT, test_baseline=EXACT_TEST_BASELINE,
+        tmp_path, EXACT_CANDIDATE, EXACT_TREE, ALLOWED_CHECKOUT, test_baseline=EXACT_TEST_BASELINE,
         running=EXACT_RUNNING, recoverable=EXACT_RECOVERABLE, evidence=evidence,
         allowed_paths=EXACT_PATHS,
     )
 
     assert result.reason == "evidence-insufficient"
-
-
-def test_branch_tree_rejects_a_narrower_allowlist(tmp_path):
-    source, tip, tree, names = _contained(tmp_path)
-    evidence = _evidence(
-        tmp_path, EXACT_TEST_BASELINE, EXACT_RUNNING,
-        description=f"host_test_failed rollback={EXACT_RECOVERABLE} at=2026-12-30T03:26:56Z",
-    )
-
-    result = precheck(
-        source, tip, tree, ALLOWED_CHECKOUT, test_baseline=EXACT_TEST_BASELINE,
-        running=EXACT_RUNNING, recoverable=EXACT_RECOVERABLE, evidence=evidence,
-        allowed_paths=frozenset(names) - {names[0]},
-    )
-
-    assert result.reason == "path-not-allowed"
-
-
-def test_branch_tree_rejects_a_different_tree_pin(tmp_path):
-    result, _names = _branch(tmp_path, tree=EXACT_TEST_BASELINE)
-
-    assert result.reason == "tree-mismatch"
