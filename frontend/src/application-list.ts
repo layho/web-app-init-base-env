@@ -1,0 +1,76 @@
+export const NOT_COLLECTED = '未采集'
+
+export type ApplicationRow = {
+  project: string
+  repository: string
+  environment: string
+  enrolled: number
+  suspended?: number
+  domain?: string | null
+  app_version?: string | null
+  foundation_version?: string | null
+  running_sha?: string | null
+  current_task?: string | null
+  observed_at?: string | null
+}
+
+export type GrantRow = { project: string; environment: string; agent: string }
+
+export type ApplicationStatus = 'suspended' | 'pending' | 'enrolled'
+
+export function collected(value: unknown) {
+  return typeof value === 'string' && value.trim() ? value.trim() : NOT_COLLECTED
+}
+
+export function applicationStatus(row: ApplicationRow): ApplicationStatus {
+  if (row.suspended) return 'suspended'
+  if (row.enrolled) return 'enrolled'
+  return 'pending'
+}
+
+export function applicationStatusLabel(status: ApplicationStatus) {
+  if (status === 'suspended') return '已停用'
+  if (status === 'enrolled') return '已登记'
+  return '待登记'
+}
+
+export function applicationAgents(row: ApplicationRow, grants: readonly GrantRow[]) {
+  return grants
+    .filter(grant => grant.project === row.project && grant.environment === row.environment)
+    .map(grant => grant.agent)
+}
+
+export function filterApplications<T extends ApplicationRow>(
+  rows: readonly T[],
+  grants: readonly GrantRow[],
+  query: string,
+  status: 'all' | ApplicationStatus,
+) {
+  const needle = query.trim().toLowerCase()
+  return rows.filter(row => {
+    if (status !== 'all' && applicationStatus(row) !== status) return false
+    if (!needle) return true
+    const haystack = [row.project, row.repository, row.environment, ...applicationAgents(row, grants)]
+      .join('\n')
+      .toLowerCase()
+    return haystack.includes(needle)
+  })
+}
+
+export function applicationDetailFacts(row: ApplicationRow, grants: readonly GrantRow[]) {
+  return {
+    project: row.project,
+    repository: row.repository,
+    environment: row.environment,
+    domain: collected(row.domain),
+    appVersion: collected(row.app_version),
+    foundationVersion: collected(row.foundation_version),
+    runningSha: collected(row.running_sha),
+    currentTask: collected(row.current_task),
+    observedAt: collected(row.observed_at),
+    status: applicationStatusLabel(applicationStatus(row)),
+    scheduling: row.suspended ? '已停用' : '启用',
+    enrolled: row.enrolled ? '已登记' : '待登记',
+    agents: applicationAgents(row, grants),
+  }
+}

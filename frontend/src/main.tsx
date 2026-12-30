@@ -979,7 +979,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
         </Space>
       ) : page === 'applications' ? (
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
-          <header className="foundation-page-head"><span className="foundation-eyebrow">APPLICATIONS / 应用</span><h1>应用管理</h1><p>登记、授权、停用和删除使用当前 Agent 服务里的应用列表。</p></header>
+          <header className="foundation-page-head"><span className="foundation-eyebrow">APPLICATIONS / 应用</span><h1>应用管理</h1><p>搜索、状态和详情使用当前授权接口里的应用、仓库、环境和授权实例。域名或版本没有返回时显示未采集。</p></header>
           {showApplications && <AgentPool section="applications" api={{
             pool: signal => api('/api/hostops/v1/agent-pool', {signal}),
             save: change => api('/api/hostops/v1/agent-pool', {method:'POST', body:JSON.stringify(change)}, session.csrf_token),

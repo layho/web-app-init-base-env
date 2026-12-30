@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { RobotOutlined } from '@ant-design/icons'
-import { Alert, Button, Card, Drawer, Empty, Form, Input, InputNumber, Modal, Select, Space, Switch, Table, Tag, Typography } from 'antd'
+import { Alert, Button, Card, Descriptions, Drawer, Empty, Form, Input, InputNumber, Modal, Select, Space, Switch, Table, Tag, Typography } from 'antd'
+import { applicationDetailFacts, applicationStatus, applicationStatusLabel, filterApplications } from './application-list.ts'
 
 type Environment = 'preview' | 'main' | 'standalone'
 type Account = { id: string; concurrency: number }
@@ -190,6 +191,9 @@ export function AgentPool({api, section}: {api: AgentPoolApi | ApplicationAgentA
   const [detailId, setDetailId] = useState<number | null>(null)
   const [dragAgent, setDragAgent] = useState('')
   const [loaded, setLoaded] = useState(false)
+  const [applicationQuery, setApplicationQuery] = useState('')
+  const [applicationStatusFilter, setApplicationStatusFilter] = useState<'all' | 'enrolled' | 'pending' | 'suspended'>('all')
+  const [applicationDetail, setApplicationDetail] = useState<Application | null>(null)
   useEffect(() => {
     const stop = new AbortController()
     const refresh = () => {
@@ -334,6 +338,13 @@ export function AgentPool({api, section}: {api: AgentPoolApi | ApplicationAgentA
   </>
   const ranked = orderedAgents()
   const detail = project?.executions.find(item => item.id === detailId) ?? null
+  const applicationRows = pool && section === 'applications'
+    ? filterApplications(pool.applications, pool.grants, applicationQuery, applicationStatusFilter)
+    : pool?.applications ?? []
+  const liveDetail = section === 'applications' && pool && applicationDetail
+    ? pool.applications.find(row => row.project === applicationDetail.project && row.environment === applicationDetail.environment) ?? null
+    : null
+  const detailFacts = liveDetail && pool ? applicationDetailFacts(liveDetail, pool.grants) : null
   return <Space direction="vertical" size="middle" style={{width: '100%'}}>
     {!pool && !project && loaded && <Alert type="info" message="当前实例尚未连接已授权的 Agent 服务" />}
     {notice && <Alert type="success" showIcon message={notice} closable onClose={()=>setNotice('')}/>}
@@ -392,7 +403,31 @@ export function AgentPool({api, section}: {api: AgentPoolApi | ApplicationAgentA
         ]}/>
       </Card>
       </>}
-      <Card title="应用授权" size="small" extra={<Button disabled={saving} onClick={()=>openEditor('application')}>登记应用</Button>}>
+      {section === 'applications' ? <Card title="应用列表" size="small" extra={<Button disabled={saving} onClick={()=>openEditor('application')}>登记应用</Button>}>
+        <Space wrap style={{marginBottom:12}}>
+          <Input allowClear aria-label="搜索应用" placeholder="搜索名称、仓库或授权实例" value={applicationQuery} onChange={event=>setApplicationQuery(event.target.value)} style={{width:280}}/>
+          <Select aria-label="应用状态" value={applicationStatusFilter} onChange={setApplicationStatusFilter} style={{width:140}} options={[
+            {value:'all', label:'全部状态'},
+            {value:'enrolled', label:'已登记'},
+            {value:'pending', label:'待登记'},
+            {value:'suspended', label:'已停用'},
+          ]}/>
+          <Typography.Text type="secondary">{applicationRows.length === pool.applications.length ? `共 ${applicationRows.length} 个应用` : `显示 ${applicationRows.length} 个，全部 ${pool.applications.length} 个`}</Typography.Text>
+        </Space>
+        <Table<Application> size="small" rowKey={row=>row.project+'/'+row.environment} scroll={{x:980}} dataSource={applicationRows} pagination={false}
+          locale={{emptyText: pool.applications.length ? '没有匹配的应用' : '暂无应用'}}
+          onRow={row => ({onClick: () => setApplicationDetail(row), style: {cursor: 'pointer'}})}
+          columns={[
+            {title:'应用', render:(_,row)=>{const facts=applicationDetailFacts(row, pool.grants);return <Space direction="vertical" size={0}><span>{facts.project}</span><Typography.Text type="secondary">域名 {facts.domain}</Typography.Text></Space>}},
+            {title:'仓库', dataIndex:'repository'},
+            {title:'环境', dataIndex:'environment'},
+            {title:'状态', render:(_,row)=><Tag>{applicationStatusLabel(applicationStatus(row))}</Tag>},
+            {title:'授权实例', render:(_,row)=>{const agents=applicationDetailFacts(row, pool.grants).agents;return agents.length?agents.join('、'):'未授权'}},
+            {title:'应用版本', render:(_,row)=>applicationDetailFacts(row, pool.grants).appVersion},
+            {title:'基座版本', render:(_,row)=>applicationDetailFacts(row, pool.grants).foundationVersion},
+            {title:'操作', render:(_,row)=><Button size="small" autoInsertSpace={false} onClick={event=>{event.stopPropagation();setApplicationDetail(row)}}>详情</Button>},
+          ]}/>
+      </Card> : <Card title="应用授权" size="small" extra={<Button disabled={saving} onClick={()=>openEditor('application')}>登记应用</Button>}>
         <Table<Application> size="small" rowKey={row=>row.project+'/'+row.environment} scroll={{x:740}} dataSource={pool.applications} pagination={false} columns={[
           {title:'应用',dataIndex:'project'},{title:'仓库',dataIndex:'repository'},{title:'环境',dataIndex:'environment'},{title:'登记',dataIndex:'enrolled',render:v=>v?'已登记':'待登记'},
           {title:'调度',dataIndex:'suspended',render:value=>value?<Tag>已停用</Tag>:<Tag color="success">启用</Tag>},
@@ -405,7 +440,26 @@ export function AgentPool({api, section}: {api: AgentPoolApi | ApplicationAgentA
             </>}
           </Space>},
         ]}/>
-      </Card>
+      </Card>}
+      {detailFacts && <Drawer title="应用详情" width="min(460px,100vw)" open onClose={()=>setApplicationDetail(null)}>
+        <Space direction="vertical" size="middle" style={{width:'100%'}}>
+          <Alert type="info" showIcon message="域名、版本、当前任务和最近观测没有出现在当前授权接口里时，显示未采集。"/>
+          <Descriptions column={1} size="small">
+            <Descriptions.Item label="名称">{detailFacts.project}</Descriptions.Item>
+            <Descriptions.Item label="域名">{detailFacts.domain}</Descriptions.Item>
+            <Descriptions.Item label="仓库">{detailFacts.repository}</Descriptions.Item>
+            <Descriptions.Item label="环境">{detailFacts.environment}</Descriptions.Item>
+            <Descriptions.Item label="状态">{detailFacts.status}</Descriptions.Item>
+            <Descriptions.Item label="调度">{detailFacts.scheduling}</Descriptions.Item>
+            <Descriptions.Item label="授权实例">{detailFacts.agents.length ? detailFacts.agents.join('、') : '未授权'}</Descriptions.Item>
+            <Descriptions.Item label="应用版本">{detailFacts.appVersion}</Descriptions.Item>
+            <Descriptions.Item label="基座版本">{detailFacts.foundationVersion}</Descriptions.Item>
+            <Descriptions.Item label="运行 SHA">{detailFacts.runningSha}</Descriptions.Item>
+            <Descriptions.Item label="当前任务">{detailFacts.currentTask}</Descriptions.Item>
+            <Descriptions.Item label="最近观测">{detailFacts.observedAt}</Descriptions.Item>
+          </Descriptions>
+        </Space>
+      </Drawer>}
       {section !== 'applications' && <Card title="任务来源" size="small" extra={<Space wrap><Button disabled={saving} onClick={()=>openEditor('github_budget')}>接口凭据绑定</Button><Button disabled={saving} onClick={()=>openEditor('source')}>添加来源</Button></Space>}>
         <Table<Source> size="small" rowKey={row=>[row.project,row.environment,row.id].join('/')} scroll={{x:1280}} dataSource={pool.sources} pagination={false} columns={[
           {title:'应用 / 环境',render:(_,row)=>[row.project,row.environment].join(' / ')},{title:'来源',dataIndex:'id'},
