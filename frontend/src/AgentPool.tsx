@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { RobotOutlined } from '@ant-design/icons'
 import { Alert, Button, Card, Descriptions, Drawer, Empty, Form, Input, InputNumber, Modal, Select, Space, Switch, Table, Tag, Typography } from 'antd'
-import { applicationAuthorizationStats, applicationDetailFacts, applicationRegisterChange, applicationRegisterFailure, applicationStatus, applicationStatusLabel, boundLifecycleFact, filterApplications, lifecycleSummaryFact, type LifecycleFactBinding } from './application-list.ts'
+import { applicationAuthorizationStats, applicationDetailFacts, applicationRegisterChange, applicationRegisterFailure, applicationStatus, applicationStatusLabel, boundLifecycleFact, filterApplications, lifecycleSummaryFact, NOT_COLLECTED, type LifecycleFactBinding } from './application-list.ts'
 
 type Environment = 'preview' | 'main' | 'standalone'
 type Account = { id: string; concurrency: number }
@@ -470,8 +470,8 @@ export function AgentPool({api, section}: {api: AgentPoolApi | ApplicationAgentA
           <Typography.Text>已登记 {authorizationStats.enrolled}</Typography.Text>
           <Typography.Text>待登记 {authorizationStats.pending}</Typography.Text>
           <Typography.Text>已停用 {authorizationStats.suspended}</Typography.Text>
-          <Typography.Text>在线 {authorizationStats.online}</Typography.Text>
-          <Typography.Text type="secondary">只统计当前授权列表。未知不计为在线。</Typography.Text>
+          <Typography.Text>在线 {authorizationStats.online === null ? NOT_COLLECTED : authorizationStats.online}</Typography.Text>
+          <Typography.Text type="secondary">只统计当前授权列表。在线没有证据时显示未采集。</Typography.Text>
         </Space>}
         <Space wrap style={{marginBottom:12}}>
           <Input allowClear aria-label="搜索应用" placeholder="搜索名称、仓库或授权实例" value={applicationQuery} onChange={event=>setApplicationQuery(event.target.value)} style={{width:280}}/>

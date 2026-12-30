@@ -35,14 +35,14 @@ export function applicationStatusLabel(status: ApplicationStatus) {
 }
 
 export function applicationAuthorizationStats(rows: readonly ApplicationRow[]) {
-  const counts = {total: rows.length, enrolled: 0, pending: 0, suspended: 0, online: 0}
+  const counts = {total: rows.length, enrolled: 0, pending: 0, suspended: 0, online: null as number | null}
   for (const row of rows) {
     const status = applicationStatus(row)
     if (status === 'enrolled') counts.enrolled += 1
     else if (status === 'suspended') counts.suspended += 1
     else counts.pending += 1
   }
-  // The authorization list has no verified online state. Unknown stays out of online.
+  // The authorization list never carries an online observation, so online stays uncollected.
   return counts
 }
 

@@ -30,12 +30,20 @@ test('authorization status comes from enrolled and suspended', () => {
   assert.equal(applicationStatus(rows[2]), 'suspended')
 })
 
-test('authorization stats use only enrolled and suspended, and unknown is not online', () => {
+test('authorization stats leave online uncollected for an empty list', () => {
+  assert.deepEqual(applicationAuthorizationStats([]), {total: 0, enrolled: 0, pending: 0, suspended: 0, online: null})
+})
+
+test('authorization stats count a partial list and leave online uncollected', () => {
   const stats = applicationAuthorizationStats([
-    ...rows,
+    rows[0],
     {...rows[1], enrolled: 1, suspended: 1, domain: null, app_version: '', foundation_version: null},
   ])
-  assert.deepEqual(stats, {total: 4, enrolled: 1, pending: 1, suspended: 2, online: 0})
+  assert.deepEqual(stats, {total: 2, enrolled: 0, pending: 1, suspended: 1, online: null})
+})
+
+test('authorization stats count a complete registration list and leave online uncollected', () => {
+  assert.deepEqual(applicationAuthorizationStats(rows), {total: 3, enrolled: 1, pending: 1, suspended: 1, online: null})
 })
 
 test('search uses project, repository, environment, and granted agents', () => {
