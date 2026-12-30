@@ -372,3 +372,203 @@ def test_vault_deployed_secret_is_the_channel_credential(db, tmp_path, monkeypat
     # Only the vault-owned consumer file exists; the vault keeps the single copy.
     secrets_dir = state / "notification-secrets"
     assert [item.name for item in secrets_dir.iterdir()] == [consumer.name]
+
+
+def _local_cert(directory):
+    import subprocess
+    cert, key = directory / "cert.pem", directory / "key.pem"
+    subprocess.check_call([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", str(key), "-out", str(cert), "-days", "1",
+        "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return cert, key
+
+
+class _MailSink:
+    """Loopback SMTP receiver. Implicit mode speaks TLS before the greeting."""
+
+    def __init__(self, cert, key, implicit):
+        import socket
+        import ssl
+        import threading
+        self.rcpts = []
+        self.messages = []
+        self.auth_after_tls = None
+        self.tls_error = None
+        server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_ctx.load_cert_chain(str(cert), str(key))
+        self._ctx = server_ctx
+        self._implicit = implicit
+        sock = socket.socket()
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        sock.settimeout(5)
+        self.port = sock.getsockname()[1]
+        self._sock = sock
+        self.done = threading.Event()
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        import ssl
+        try:
+            conn, _ = self._sock.accept()
+            conn.settimeout(5)
+            try:
+                self._talk(conn)
+            except ssl.SSLError as error:
+                self.tls_error = error.reason if getattr(error, "reason", None) else type(error).__name__
+            finally:
+                conn.close()
+        finally:
+            self._sock.close()
+            self.done.set()
+
+    def _talk(self, conn):
+        tls = False
+        if self._implicit:
+            conn = self._ctx.wrap_socket(conn, server_side=True)
+            tls = True
+        pending = b""
+
+        def line():
+            nonlocal pending, conn
+            while b"\n" not in pending:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return ""
+                pending += chunk
+            raw, pending = pending.split(b"\n", 1)
+            return raw.decode("utf-8", "replace").rstrip("\r")
+
+        def say(text):
+            conn.sendall((text + "\r\n").encode())
+
+        say("220 temp.invalid ESMTP")
+        while True:
+            command = line()
+            if not command:
+                return
+            upper = command.upper()
+            if upper.startswith("EHLO") or upper.startswith("HELO"):
+                say("250-temp.invalid")
+                if not tls:
+                    say("250-STARTTLS")
+                say("250 AUTH PLAIN")
+            elif upper == "STARTTLS":
+                say("220 ready")
+                conn = self._ctx.wrap_socket(conn, server_side=True)
+                tls = True
+                pending = b""
+            elif upper.startswith("AUTH"):
+                self.auth_after_tls = tls
+                say("235 ok")
+            elif upper.startswith("MAIL FROM"):
+                say("250 ok")
+            elif upper.startswith("RCPT TO"):
+                self.rcpts.append(command.split(":", 1)[-1].strip("<> "))
+                say("250 ok")
+            elif upper == "DATA":
+                say("354 go")
+                body = []
+                while True:
+                    item = line()
+                    if item == ".":
+                        break
+                    body.append(item)
+                self.messages.append("\n".join(body))
+                say("250 queued")
+            elif upper == "QUIT":
+                say("221 bye")
+                return
+            else:
+                say("250 ok")
+
+
+def test_port_465_delivers_over_implicit_tls_and_other_ports_still_starttls(tmp_path, monkeypatch):
+    import socket
+    import ssl
+    cert, key = _local_cert(tmp_path)
+
+    def trusted():
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.load_verify_locations(str(cert))
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        return ctx
+
+    monkeypatch.setattr(c.ssl, "create_default_context", trusted)
+    implicit = _MailSink(cert, key, True)
+    real = c.smtplib.socket.create_connection
+
+    def redirect(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+        host, port = address
+        if port == 465:
+            address = (host, implicit.port)
+        return real(address, timeout, source_address)
+
+    monkeypatch.setattr(c.smtplib.socket, "create_connection", redirect)
+    c.smtp_send("127.0.0.1", 465, "notify@example.com", "temp-secret",
+                "notify@example.com", ["ops@example.com"], "基座通知测试", "中文正文")
+    assert implicit.done.wait(5)
+    assert implicit.rcpts == ["ops@example.com"]
+    assert implicit.auth_after_tls is True
+    assert any("中文正文" in item for item in implicit.messages)
+
+    starttls = _MailSink(cert, key, False)
+    c.smtp_send("127.0.0.1", starttls.port, "notify@example.com", "temp-secret",
+                "notify@example.com", ["ops@example.com"], "基座通知测试", "中文正文")
+    assert starttls.done.wait(5)
+    assert starttls.rcpts == ["ops@example.com"]
+    assert starttls.auth_after_tls is True
+    assert any("中文正文" in item for item in starttls.messages)
+
+
+def test_manual_smtp_test_sends_one_complete_recipient(db, tmp_path, monkeypatch):
+    import socket
+    import ssl
+    database, web, other = db
+    with pytest.raises(c.ChannelError, match="invalid smtp recipients"):
+        c.smtp_message("notify@example.com", "notify@example.com", "基座通知测试", "正文")
+    cert, key = _local_cert(tmp_path)
+    real = c.smtplib.socket.create_connection
+    target = {}
+
+    def redirect(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+        host, port = address
+        if port == 465:
+            address = (host, target["port"])
+        return real(address, timeout, source_address)
+
+    monkeypatch.setattr(c.smtplib.socket, "create_connection", redirect)
+    rejected = _MailSink(cert, key, True)
+    target["port"] = rejected.port
+    with pytest.raises(ssl.SSLError, match="CERTIFICATE_VERIFY_FAILED"):
+        c.smtp_send("127.0.0.1", 465, "notify@example.com", "temp-secret",
+                    "notify@example.com", ["notify@example.com"], "基座通知测试", "正文")
+    assert rejected.done.wait(5)
+    assert rejected.rcpts == [] and rejected.messages == []
+    assert rejected.tls_error == "TLSV1_ALERT_UNKNOWN_CA"
+
+    def trusted():
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.load_verify_locations(str(cert))
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        return ctx
+
+    monkeypatch.setattr(c.ssl, "create_default_context", trusted)
+    accepted = _MailSink(cert, key, True)
+    target["port"] = accepted.port
+    c.register(database, web, "smtp", "企业邮箱", {
+        "host": "127.0.0.1", "port": 465, "username": "notify@example.com",
+        "from": "notify@example.com", "recipients": ["ops@example.com"]})
+    c.write_secret(Path(os.environ["NOTIFY_STATE_DIR"]), "web", "preview", "smtp", "temp-secret")
+    result = c.test_send(database, web, "smtp")
+    assert result == {"channel": "smtp", "result": "sent", "verified": "verified"}
+    assert accepted.done.wait(5)
+    assert accepted.rcpts == ["notify@example.com"]
+    assert accepted.auth_after_tls is True
+    assert any("To: notify@example.com" in item for item in accepted.messages)
+    assert all("n, o, t" not in item for item in accepted.messages)

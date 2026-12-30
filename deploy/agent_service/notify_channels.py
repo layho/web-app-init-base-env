@@ -518,27 +518,46 @@ class AmbiguousDelivery(ChannelError):
     """The request may have reached the provider; the result is unknown."""
 
 
+def _smtp_recipients(recipients):
+    """A bare string is one address, never a sequence of characters."""
+    if isinstance(recipients, str):
+        raise ChannelError("invalid smtp recipients")
+    if (not isinstance(recipients, (list, tuple)) or not recipients
+            or not all(isinstance(item, str) and item and "@" in item for item in recipients)):
+        raise ChannelError("invalid smtp recipients")
+    return list(recipients)
+
+
 def smtp_message(sender, recipients, subject, body):
     from email.message import EmailMessage
+    addresses = _smtp_recipients(recipients)
     message = EmailMessage()
     message["From"] = sender
-    message["To"] = ", ".join(recipients)
+    message["To"] = ", ".join(addresses)
     message["Subject"] = subject
     message.set_content(body)
     return message
 
 
 def smtp_send(host, port, username, password, sender, recipients, subject, body):
-    message = smtp_message(sender, recipients, subject, body)
-    server = smtplib.SMTP(host, port, timeout=30)
+    """Port 465 speaks TLS from the first byte. Every other port must STARTTLS
+    before AUTH, and a failed upgrade does not fall back to cleartext."""
+    addresses = _smtp_recipients(recipients)
+    message = smtp_message(sender, addresses, subject, body)
+    context = ssl.create_default_context()
+    if port == 465:
+        server = smtplib.SMTP_SSL(host, port, timeout=30, context=context)
+    else:
+        server = smtplib.SMTP(host, port, timeout=30)
     try:
-        server.starttls(context=ssl.create_default_context())
+        if port != 465:
+            server.starttls(context=context)
         server.login(username, password)
     except Exception:
         server.close()
         raise
     try:
-        server.sendmail(sender, list(recipients), message.as_bytes())
+        server.sendmail(sender, addresses, message.as_bytes())
     except (ConnectionError, TimeoutError, OSError) as error:
         raise AmbiguousDelivery(f"smtp result unknown: {type(error).__name__}") from error
     except Exception as error:
@@ -755,7 +774,7 @@ def test_send(db, principal, channel, instance_id=None):
         password = read_secret(state, principal.project, principal.environment, "smtp",
                                row["id"])
         smtp_send(config["host"], config["port"], config["username"], password,
-                  config["from"], config["username"], "基座通知测试",
+                  config["from"], [config["username"]], "基座通知测试",
                   "这是一条手动测试通知，用于验证渠道配置。")
     elif channel == "wecom":
         key = read_secret(state, principal.project, principal.environment, "wecom", row["id"])
