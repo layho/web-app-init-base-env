@@ -1284,6 +1284,42 @@ def test_web_pool_actions_and_exact_acceptance_use_scoped_service_tokens(service
     assert client.get("/api/hostops/v1/hosts").status_code == 403
 
 
+def test_web_application_register_lists_and_control_round_trip(service, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app import auth
+    from app.main import app as web
+
+    _, _, _, _, socket, _ = service
+    monkeypatch.setattr(auth, "authorize_session", lambda *_: "admin")
+    monkeypatch.setenv("BASE_AGENT_SOCKET", str(socket))
+    monkeypatch.setenv("BASE_AGENT_CONTROLLER_TOKEN_FILE", str(socket.parent / "controller"))
+    client = TestClient(web)
+    route = "/api/hostops/v1/agent-pool"
+    created = client.post(route, json={"action": "application", "values": {
+        "project": "demo", "environment": "preview", "repository": "example/demo"}})
+    assert created.status_code == 200
+    row = next(item for item in created.json()["applications"] if item["project"] == "demo")
+    assert (row["repository"], row["environment"], row["enrolled"], row["suspended"]) == (
+        "example/demo", "preview", 0, 0)
+    disabled = client.post(route, json={"action": "application_control", "values": {
+        "project": "demo", "environment": "preview", "action": "disable"}})
+    assert disabled.status_code == 200
+    row = next(item for item in disabled.json()["applications"] if item["project"] == "demo")
+    assert row["suspended"] == 1
+    enabled = client.post(route, json={"action": "application_control", "values": {
+        "project": "demo", "environment": "preview", "action": "enable"}})
+    assert enabled.status_code == 200
+    row = next(item for item in enabled.json()["applications"] if item["project"] == "demo")
+    assert row["suspended"] == 0
+    removed = client.post(route, json={"action": "application_control", "values": {
+        "project": "demo", "environment": "preview", "action": "remove"}})
+    assert removed.status_code == 200
+    assert all(item["project"] != "demo" for item in removed.json()["applications"])
+    assert any(item["action"] == "application-remove" and item["project"] == "demo"
+               for item in removed.json()["registration_audit"])
+
+
 def test_feedback_activity_returns_only_the_registered_preview_issue_and_candidate(service):
     call, provision, *_ = service
     repo = "layho/web-app-init-base-env"

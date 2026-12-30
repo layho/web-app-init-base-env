@@ -36,13 +36,14 @@ export function WorkspaceShell<Key extends string>({
     rail.addEventListener('change',update);mobile.addEventListener('change',update);compact.addEventListener('change',update);update()
     return()=>{rail.removeEventListener('change',update);mobile.removeEventListener('change',update);compact.removeEventListener('change',update)}
   },[])
+  const systemNavigationKeys = ["applications", "hostops", "network", "settings"]
   const visibleNavigation=navigation.filter(item=>!item.hidden)
   const pageTitle=visibleNavigation.find(item=>item.key===activePage)?.label
   const appModuleItems=visibleNavigation.filter(item=>String(item.key).startsWith('app-module-'))
   const appModuleChildren=appModuleItems.length?appModuleItems.map(item=>({...item,title:item.label})):[{key:'__app-modules-empty',label:'暂无业务模块',disabled:true}]
   const nav=(collapsed:boolean)=><nav aria-label="主导航"><Menu className="workspace-menu" mode="inline"
     inlineCollapsed={collapsed} selectedKeys={[activePage]}
-    items={[{type:"group",label:collapsed?null:"工作空间",children:visibleNavigation.filter(item=>!["hostops","network","settings"].includes(item.key)&&!String(item.key).startsWith('app-module-')).map(item=>({...item,title:item.label}))},{type:"group",label:collapsed?null:"业务模块",children:appModuleChildren},{type:"group",label:collapsed?null:"系统管理",children:visibleNavigation.filter(item=>["hostops","network","settings"].includes(item.key)).map(item=>({...item,title:item.label}))}]}
+    items={[{type:"group",label:collapsed?null:"工作空间",children:visibleNavigation.filter(item=>!systemNavigationKeys.includes(item.key)&&!String(item.key).startsWith('app-module-')).map(item=>({...item,title:item.label}))},{type:"group",label:collapsed?null:"业务模块",children:appModuleChildren},{type:"group",label:collapsed?null:"系统管理",children:visibleNavigation.filter(item=>systemNavigationKeys.includes(item.key)).map(item=>({...item,title:item.label}))}]}
     onClick={({key})=>{const item=visibleNavigation.find(page=>page.key===key);if(item){setMobileOpen(false);onNavigate(item.key)}}}/></nav>
   return <Layout className="workspace-shell">
     <Sider className="workspace-sider" theme="light" width={medium?198:222} collapsedWidth={66} collapsed={narrow} trigger={null}>

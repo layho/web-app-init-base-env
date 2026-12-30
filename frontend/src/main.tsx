@@ -110,6 +110,7 @@ const navigation = [
   { key: 'releases', label: '更新记录', icon: <HistoryOutlined /> },
   { key: 'logs', label: '运行诊断', icon: <ProfileOutlined />, hidden: true },
   { key: 'agents', label: 'Agent 管理', icon: <RobotOutlined /> },
+  { key: 'applications', label: '应用管理', icon: <ClusterOutlined /> },
   { key: 'hostops', label: '宿主机管理', icon: <CloudDownloadOutlined /> },
   { key: 'network', label: '网络管理', icon: <ApiOutlined /> },
   { key: 'notifications', label: '通知中心', icon: <BellOutlined /> },
@@ -270,8 +271,9 @@ function App({preference,onThemeChange}:AppearanceProps) {
     window.location.hash === '#hostops' || /^\/hostops\/?$/.test(window.location.pathname) ? 'hostops' : 'workspace')
   const showHostOps = capabilities?.host_management === true || capabilities?.host_diagnostics === true
   const showGitHubBudget = capabilities?.application_agent === true || capabilities?.host_management === true
+  const showApplications = capabilities?.host_management === true
   const activeAgentTab = (agentTab === 'project' && capabilities?.application_agent === true) || (agentTab === 'pool' && capabilities?.host_management === true) ? agentTab : 'overview'
-  const page = (requestedPage === 'hostops' && !showHostOps) || (requestedPage === 'network' && !showGitHubBudget) ? 'workspace' : requestedPage
+  const page = (requestedPage === 'hostops' && !showHostOps) || (requestedPage === 'network' && !showGitHubBudget) || (requestedPage === 'applications' && !showApplications) ? 'workspace' : requestedPage
   const [records, setRecords] = useState<Feedback[]>([])
   const [feedbackOpen, setFeedbackOpen] = useState(false)
   const [draftId,setDraftId]=useState<number|null>(null)
@@ -387,7 +389,8 @@ function App({preference,onThemeChange}:AppearanceProps) {
       }
     }
     if (capabilities && !showGitHubBudget && requestedPage === 'network') setPage('workspace')
-  }, [capabilities, showHostOps, showGitHubBudget, requestedPage])
+    if (capabilities && !showApplications && requestedPage === 'applications') setPage('workspace')
+  }, [capabilities, showHostOps, showGitHubBudget, showApplications, requestedPage])
   useEffect(() => {
     let active = true
     api<AppBranding>('/api/branding').then(data => { if(active) setBranding(data) }).catch(() => {})
@@ -751,7 +754,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
   }, [session])
 
   function navigate(key: Page) {
-    if ((key === 'hostops' && !showHostOps) || (key === 'network' && !showGitHubBudget)) key = 'workspace'
+    if ((key === 'hostops' && !showHostOps) || (key === 'network' && !showGitHubBudget) || (key === 'applications' && !showApplications)) key = 'workspace'
     if (key !== 'hostops' && (window.location.hash === '#hostops' || /^\/hostops\/?$/.test(window.location.pathname))) {
       window.history.replaceState(null, '', '/' + window.location.search)
     }
@@ -776,7 +779,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
       brandMark="应用"
       username={session.username}
       activePage={page}
-      navigation={navigation.filter(item => (item.key !== 'hostops' || showHostOps) && (item.key !== 'network' || showGitHubBudget))}
+      navigation={navigation.filter(item => (item.key !== 'hostops' || showHostOps) && (item.key !== 'network' || showGitHubBudget) && (item.key !== 'applications' || showApplications))}
       onNavigate={navigate}
       searchTasks={developmentTasks?.tasks??[]}
       searchStale={displayedTasks?.stale??true}
@@ -973,6 +976,14 @@ function App({preference,onThemeChange}:AppearanceProps) {
             {title:'模式', dataIndex:'modes', render:(modes:string[])=>modes.map(mode => mode==='proxy'?'代理':mode==='direct'?'直连':'观察').join(' / ')},
             {title:'直连', dataIndex:'direct', render:(value?:string)=>value==='diagnosis'?'仅显式只读诊断':'—'},
           ]}/></Card>}
+        </Space>
+      ) : page === 'applications' ? (
+        <Space direction="vertical" size="middle" style={{width:'100%'}}>
+          <header className="foundation-page-head"><span className="foundation-eyebrow">APPLICATIONS / 应用</span><h1>应用管理</h1><p>登记、授权、停用和删除使用当前 Agent 服务里的应用列表。</p></header>
+          {showApplications && <AgentPool section="applications" api={{
+            pool: signal => api('/api/hostops/v1/agent-pool', {signal}),
+            save: change => api('/api/hostops/v1/agent-pool', {method:'POST', body:JSON.stringify(change)}, session.csrf_token),
+          }} />}
         </Space>
       ) : page === 'hostops' ? (
         <HostOpsPage canManage={capabilities?.host_management === true} load={signal => api('/api/hostops/v1/hosts', {signal})} resources={signal => api('/api/hostops/v1/resources', {signal})} serviceApi={{

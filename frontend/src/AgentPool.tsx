@@ -170,7 +170,7 @@ export function AgentProjectStatus({load}: {load: ApplicationAgentApi['project']
   </Card><Drawer title="Agent 会话与执行事件" width="min(460px,100vw)" open={selectedExecution!==null} onClose={()=>setSelectedExecution(null)}>{current?<Space direction="vertical" size="middle" style={{width:'100%'}}><Typography.Text strong>{current.title || current.task}</Typography.Text><Typography.Text>执行 ID：{current.id}</Typography.Text><Typography.Text>Agent：{current.agent??'未分配'}</Typography.Text><Typography.Text copyable={Boolean(current.session)}>Session：{current.session??'未记录'}</Typography.Text><Tag color={postureColor(current)}>{postureText(current)}</Tag><ExecutionFacts row={current}/><Typography.Text type="secondary">仅展示当前应用实际执行事件，不等同于 CLI 完整日志。</Typography.Text>{current.progress_summary&&<Typography.Text>开发检查点：{current.progress_summary}</Typography.Text>}{(current.timeline?.length?current.timeline:project.logs.filter(l=>l.execution===current.id)).length?(current.timeline?.length?current.timeline:project.logs.filter(l=>l.execution===current.id)).map((l,index)=><Card key={(l.sequence??index)+'-'+l.timestamp} size="small"><Typography.Text>{reasons[l.stage]??l.stage}</Typography.Text><div><Typography.Text type="secondary">{new Date(l.timestamp*1000).toLocaleString('zh-CN',{hour12:false})}</Typography.Text></div></Card>):<Empty description="暂无本次执行事件"/>}</Space>:<Empty description="当前快照未包含该执行记录"/>}</Drawer></div>
 }
 
-export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
+export function AgentPool({api, section}: {api: AgentPoolApi | ApplicationAgentApi; section?: 'applications'}) {
   const latest = useRef(api)
   latest.current = api
   const [pool, setPool] = useState<Pool | null>(null)
@@ -339,6 +339,7 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
     {notice && <Alert type="success" showIcon message={notice} closable onClose={()=>setNotice('')}/>}
     {error && <Alert type="error" showIcon message={error} closable onClose={()=>setError('')}/>}
     {pool && <>
+      {section !== 'applications' && <>
       <Card title="宿主与账户并发" size="small" extra={<Button disabled={saving} onClick={()=>openEditor('capacity',{concurrency:pool.concurrency})}>调整宿主并发</Button>}>
         <Space wrap><Tag>宿主并发 {pool.concurrency}</Tag><Typography.Text type="secondary">账户与宿主并发共同限制任务执行数量。</Typography.Text></Space>
         <Table<Account> size="small" rowKey="id" scroll={{x:420}} dataSource={pool.accounts} pagination={false} columns={[
@@ -390,6 +391,7 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
           {title:'操作',render:(_,row)=>{const values={agent:row.id,vendor:row.vendor,account:row.account,model:row.model,effort:row.effort,enabled:Boolean(row.enabled)};return <Space wrap><Button size="small" disabled={saving} onClick={()=>openEditor('agent',values,['agent'])}>编辑</Button><Button size="small" disabled={saving} onClick={()=>openEditor('agent',{...values,enabled:!row.enabled},['agent'])}>{row.enabled?'停用':'启用'}</Button></Space>}},
         ]}/>
       </Card>
+      </>}
       <Card title="应用授权" size="small" extra={<Button disabled={saving} onClick={()=>openEditor('application')}>登记应用</Button>}>
         <Table<Application> size="small" rowKey={row=>row.project+'/'+row.environment} scroll={{x:740}} dataSource={pool.applications} pagination={false} columns={[
           {title:'应用',dataIndex:'project'},{title:'仓库',dataIndex:'repository'},{title:'环境',dataIndex:'environment'},{title:'登记',dataIndex:'enrolled',render:v=>v?'已登记':'待登记'},
@@ -404,7 +406,7 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
           </Space>},
         ]}/>
       </Card>
-      <Card title="任务来源" size="small" extra={<Space wrap><Button disabled={saving} onClick={()=>openEditor('github_budget')}>接口凭据绑定</Button><Button disabled={saving} onClick={()=>openEditor('source')}>添加来源</Button></Space>}>
+      {section !== 'applications' && <Card title="任务来源" size="small" extra={<Space wrap><Button disabled={saving} onClick={()=>openEditor('github_budget')}>接口凭据绑定</Button><Button disabled={saving} onClick={()=>openEditor('source')}>添加来源</Button></Space>}>
         <Table<Source> size="small" rowKey={row=>[row.project,row.environment,row.id].join('/')} scroll={{x:1280}} dataSource={pool.sources} pagination={false} columns={[
           {title:'应用 / 环境',render:(_,row)=>[row.project,row.environment].join(' / ')},{title:'来源',dataIndex:'id'},
           {title:'类型',dataIndex:'kind',render:value=>sourceKinds.find(item=>item.value===value)?.label??value},
@@ -428,7 +430,7 @@ export function AgentPool({api}: {api: AgentPoolApi | ApplicationAgentApi}) {
         {pool.registration_audit && pool.registration_audit.length>0 && <Table<Audit> size="small" title={()=>'登记审计'} rowKey={row=>[row.at,row.project,row.subject,row.action].join('/')} dataSource={pool.registration_audit} pagination={false} columns={[
           {title:'时间',dataIndex:'at'},{title:'应用',render:(_,row)=>row.project+' / '+row.environment},{title:'对象',dataIndex:'subject'},{title:'动作',dataIndex:'action'},{title:'记录',dataIndex:'detail'},
         ]}/>}
-      </Card>
+      </Card>}
     </>}
     <Drawer title={commandLabels[command]??'Agent 配置'} width="min(460px,100vw)" open={Boolean(editor)} onClose={()=>{if(!saving)setEditor(null)}} maskClosable={!saving} keyboard={!saving} closable={!saving}>
       {!pool&&<Alert type="warning" message="资源池暂不可用，配置不可提交。"/>}
