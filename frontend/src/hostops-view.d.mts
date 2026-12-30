@@ -8,5 +8,7 @@ export function resourceCards(sample?: unknown): {
   localIp: string
   publicIp: string
   note: string
+  expired: boolean
   cards: {label: string; value: string; percent: number | null; detail: string; failed: boolean}[]
 }
+export function nextResourceView(current: ReturnType<typeof resourceCards> | null, outcome: {sample?: unknown; error?: string}): ReturnType<typeof resourceCards>
