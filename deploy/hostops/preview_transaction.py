@@ -210,7 +210,7 @@ class PreviewTransaction:
             with db:
                 db.execute("INSERT INTO deploy VALUES (?, ?, ?, ?, ?)",
                            (operation, binding, expected, before.running_sha, "DISPATCHED"))
-            success = self.service.update(expected)
+            success = self.service.update(expected, token)
             after = self.service.observe()
             if success and self._healthy(after, expected) and self.service.checkout_sha() == expected:
                 state = "COMMITTED"
@@ -251,19 +251,25 @@ class PreviewUpdater:
         )
         return result.stdout.strip()
 
-    def update(self, sha):
+    def update(self, sha, dispatch):
         if sys.platform != self.platform or self.root.is_symlink():
             raise ValueError("A dedicated Preview checkout is required")
+        if not isinstance(dispatch, str) or not dispatch:
+            raise ValueError("Preview dispatch token is required")
         script = self.root / "deploy/macmini/manage.sh"
         if script.is_symlink() or script.resolve() != script:
             raise ValueError("Unsafe Preview updater path")
         command = ["/bin/bash", str(script), "update-preview-exact", sha]
         if self.fault == "reject_healthy_switch":
             command.append("--reject-healthy-switch")
+        # The token is given only to this child. A sibling update does not inherit it.
         result = subprocess.run(
             command,
             cwd=self.root, stdin=subprocess.DEVNULL,
-            env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin", "APP_INIT_SYSTEM_SERVICE": "1"},
+            env={
+                "HOME": str(Path.home()), "PATH": "/usr/bin:/bin",
+                "APP_INIT_SYSTEM_SERVICE": "1", "PREVIEW_RETRY_DISPATCH": dispatch,
+            },
         )
         return result.returncode == 0
 

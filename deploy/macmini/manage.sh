@@ -743,9 +743,10 @@ control_journal() {
   test -x "$adapter" || { echo "BLOCKED: control journal adapter is missing" >&2; return 2; }
   V060_JOINT_CALLER=manage.sh "$adapter" "${1:-status}"
 }
-# A retry is the open lease for this root-owned approval. Any other result
-# leaves the held SHA in place and does not enter the update gates.
+# Only the child that received this approval's dispatch token can consume the
+# lease. Any other update leaves the held SHA in place.
 retry_authorized() {
+  test -n "${PREVIEW_RETRY_DISPATCH:-}" || return 1
   python3 -m deploy.hostops.preview_execute verify-retry "$1"
 }
 preview_exact_target() {

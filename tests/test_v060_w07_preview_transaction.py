@@ -37,8 +37,9 @@ def deployment(tmp_path):
 def test_dispatch_persists_before_effect_and_duplicates_do_not_dispatch(deployment):
     executor, service, request = deployment
 
-    def switch(sha):
+    def switch(sha, dispatch):
         assert sha == NEW
+        assert dispatch == request["token"]
         with pytest.raises(PreviewBusy):
             executor._deploy(**request)
         service.observe.return_value = PreviewObservation(True, True, NEW)
@@ -48,7 +49,7 @@ def test_dispatch_persists_before_effect_and_duplicates_do_not_dispatch(deployme
     service.update.side_effect = switch
     assert executor._deploy(**request) == "COMMITTED"
     assert executor._deploy(**request) == "COMMITTED"
-    service.update.assert_called_once_with(NEW)
+    service.update.assert_called_once_with(NEW, request["token"])
 
 
 def test_failed_switch_requires_restored_checkout_for_rollback(deployment):
@@ -115,7 +116,7 @@ def test_issued_lease_dispatches_and_recovers_without_replay(deployment):
     assert executor.recover() == []
     service.quiescent.return_value = True
     assert executor.execute(**params) == "COMMITTED"
-    service.update.assert_called_once_with(NEW)
+    service.update.assert_called_once_with(NEW, token)
 
 
 def test_local_entry_uses_server_manifest_and_never_accepts_request_principal(tmp_path, monkeypatch):
@@ -271,21 +272,45 @@ def test_preview_execute_retry_uses_one_lease_and_a_failed_dispatch_closes(tmp_p
     service.observe.return_value = PreviewObservation(True, True, OLD)
     service.checkout_sha.return_value = OLD
 
-    def update(sha):
-        captured["during"] = preview_execute.retry_is_authorized(sha)
-        captured["wrong"] = preview_execute.retry_is_authorized("f" * 40)
+    def update(sha, dispatch):
+        from threading import Thread
+        captured["dispatch"] = dispatch
+        captured["during"] = preview_execute.retry_is_authorized(sha, dispatch)
+        captured["ordinary"] = preview_execute.retry_is_authorized(sha, "")
+        captured["other"] = preview_execute.retry_is_authorized(sha, "other-exact-update")
+        captured["wrong_sha"] = preview_execute.retry_is_authorized("f" * 40, dispatch)
+        found = []
+
+        def check(label, presented):
+            found.append((label, preview_execute.retry_is_authorized(sha, presented)))
+
+        threads = [
+            Thread(target=check, args=("ordinary", "")),
+            Thread(target=check, args=("other", "other-exact-update")),
+            Thread(target=check, args=("dispatched", dispatch)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        captured["concurrent"] = found
         return False
 
     service.update.side_effect = update
     monkeypatch.setattr(preview_execute, "LinuxPreviewService", lambda **kwargs: service)
     monkeypatch.setattr(preview_execute, "MacOSPreviewService", lambda **kwargs: service)
-    assert preview_execute.retry_is_authorized(NEW) is False
+    assert preview_execute.retry_is_authorized(NEW, "not-dispatched") is False
     assert preview_execute.main([]) == 1
     assert captured["principal"] == f"preview-operator:{os.getuid()}"
     assert captured["during"] is True
-    assert captured["wrong"] is False
-    assert preview_execute.retry_is_authorized(NEW) is False
-    service.update.assert_called_once_with(NEW)
+    assert captured["ordinary"] is False
+    assert captured["other"] is False
+    assert captured["wrong_sha"] is False
+    assert sorted(captured["concurrent"]) == [
+        ("dispatched", True), ("ordinary", False), ("other", False),
+    ]
+    assert preview_execute.retry_is_authorized(NEW, captured["dispatch"]) is False
+    service.update.assert_called_once_with(NEW, captured["dispatch"])
     with pytest.raises(PreviewBusy, match="already issued"):
         preview_execute.main([])
     digest["value"] = "digest-2"
@@ -320,7 +345,8 @@ def test_ordinary_dispatch_does_not_authorize_a_held_sha(tmp_path, monkeypatch):
     service.observe.side_effect = [PreviewObservation(True, True, OLD), PreviewObservation(True, True, NEW)]
     service.checkout_sha.side_effect = [OLD, NEW]
     seen = []
-    service.update.side_effect = lambda sha: seen.append(preview_execute.retry_is_authorized(sha)) or True
+    service.update.side_effect = lambda sha, dispatch: seen.append(
+        preview_execute.retry_is_authorized(sha, dispatch)) or True
     monkeypatch.setattr(preview_execute, "LinuxPreviewService", lambda **kwargs: service)
     monkeypatch.setattr(preview_execute, "MacOSPreviewService", lambda **kwargs: service)
     assert preview_execute.main([]) == 0

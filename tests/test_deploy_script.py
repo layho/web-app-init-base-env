@@ -918,11 +918,23 @@ ROOT=$PWD
 LOCK=$ROOT/.webapp-deploy.lock
 TRACK_BRANCH=main
 assert_main() { :; }
-load_env() { :; }
+load_env() {
+  local preview_socket='%2Fprivate%2Ftmp%2Fcom.layho.basepreview'
+  if [[ "$OSTYPE" == linux* ]]; then preview_socket='%2Frun%2Fbasepreview-postgres'; fi
+  DATABASE_URL="postgresql+psycopg://app_owner@/postgres?host=$preview_socket"
+}
+preview_exact_target() { return 0; }
 log() { :; }
 dependencies() { printf '%s\n' dependencies >> gates; }
 check_schema() { printf '%s\n' schema >> gates; }
-test_app() { printf '%s\n' test >> gates; test "${fail_test:-0}" = 0; }
+test_app() {
+  printf '%s\n' test >> gates
+  if test "${block_test:-0}" = 1; then
+    touch authorized-in-gate
+    while test ! -e release-gate; do sleep 0.05; done
+  fi
+  test "${fail_test:-0}" = 0
+}
 build() {
   printf '%s\n' build >> gates
   mkdir -p frontend/dist.next
@@ -933,15 +945,15 @@ health() { printf '%s\n' health >> gates; }
 health_once() { return 0; }
 commit_dependencies() { :; }
 restore_dependencies() { return 0; }
-verify_mode=deny
+secret=dispatch-token-for-this-update
 fail_test=0
+block_test=0
 python3() {
-  printf '%s\n' "$*" >> python-calls
-  if test "$1" = -m && test "$2" = deploy.hostops.preview_execute && test "$3" = verify-retry && test "$4" = "$new"; then
-    test "$verify_mode" = allow
-    return
-  fi
-  return 1
+  printf '%s\n' "${PREVIEW_RETRY_DISPATCH:-unset} $*" >> python-calls
+  test "$1" = -m && test "$2" = deploy.hostops.preview_execute && test "$3" = verify-retry && test "$4" = "$new" || return 1
+  test "${PREVIEW_RETRY_DISPATCH:-}" = "$secret" || return 1
+  test ! -e dispatch-used || return 1
+  : > dispatch-used
 }
 mkdir "$LOCK"
 set +e
@@ -959,28 +971,81 @@ rc=$?
 set -e
 test "$rc" = 0
 test "$(git rev-parse HEAD)" = "$old"
-grep -q -- "-m deploy.hostops.preview_execute verify-retry $new" python-calls
+test ! -e python-calls
 test ! -s gates
 test "$(cat .webapp-failed-sha)" = "$new"
 grep -q "$(printf '\tupdate_held\t%s' "$new")" logs/operations.tsv
-verify_mode=allow
+set +e
+(set -e; PREVIEW_RETRY_DISPATCH=wrong-exact update "$new")
+rc=$?
+set -e
+test "$rc" = 0
+test "$(git rev-parse HEAD)" = "$old"
+grep -q -- "wrong-exact -m deploy.hostops.preview_execute verify-retry $new" python-calls
+test ! -e dispatch-used
+test ! -s gates
+test "$(cat .webapp-failed-sha)" = "$new"
+rm -f python-calls
 fail_test=1
 : > gates
 set +e
-(set -e; update)
+(set -e; PREVIEW_RETRY_DISPATCH=$secret update)
 rc=$?
 set -e
 test "$rc" = 1
+test -e dispatch-used
 test "$(cat gates)" = "$(printf '%s\n' dependencies schema test)"
 test "$(cat .webapp-failed-sha)" = "$new"
 test "$(git rev-parse HEAD)" = "$old"
-fail_test=0
 : > gates
-(set -e; update)
-test "$(cat gates)" = "$(printf '%s\n' dependencies schema test build restart health)"
-test ! -e .webapp-failed-sha
-test "$(git rev-parse HEAD)" = "$new"
-grep -q "$(printf '\tupdate_ok\t%s' "$new")" logs/operations.tsv
+set +e
+(set -e; PREVIEW_RETRY_DISPATCH=$secret update)
+rc=$?
+set -e
+test "$rc" = 0
+test ! -s gates
+test "$(cat .webapp-failed-sha)" = "$new"
+test "$(git rev-parse HEAD)" = "$old"
+rm -f dispatch-used gates python-calls authorized-in-gate release-gate
+fail_test=1
+block_test=1
+set +e
+PREVIEW_RETRY_DISPATCH=$secret fail_test=1 block_test=1 update >auth.out 2>&1 &
+auth_pid=$!
+ready=0
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+  if test -e authorized-in-gate; then ready=1; break; fi
+  sleep 0.05
+done
+test "$ready" = 1 || exit 1
+(unset PREVIEW_RETRY_DISPATCH; set -e; update >ordinary.out 2>&1) &
+ordinary_pid=$!
+(set -e; PREVIEW_RETRY_DISPATCH=other-exact update "$new" >other.out 2>&1) &
+other_pid=$!
+wait "$ordinary_pid"
+ordinary_rc=$?
+wait "$other_pid"
+other_rc=$?
+test "$ordinary_rc" = 0 || exit 1
+test "$other_rc" = 75 || exit 1
+test "$(cat .webapp-failed-sha)" = "$new" || exit 1
+test "$(cat gates)" = "$(printf '%s\n' dependencies schema test)" || exit 1
+touch release-gate
+wait "$auth_pid"
+auth_rc=$?
+set -e
+test "$auth_rc" = 1
+test "$(cat .webapp-failed-sha)" = "$new"
+test "$(git rev-parse HEAD)" = "$old"
+: > gates
+set +e
+(set -e; PREVIEW_RETRY_DISPATCH=$secret update)
+rc=$?
+set -e
+test "$rc" = 0
+test ! -s gates
+test "$(cat .webapp-failed-sha)" = "$new"
+if grep -q $'\tupdate_ok\t' logs/operations.tsv; then exit 2; fi
 '''
     result = subprocess.run(["bash", "-c", program], cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr

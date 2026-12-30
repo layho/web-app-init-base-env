@@ -4,6 +4,7 @@ import argparse
 from dataclasses import asdict
 import grp
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,8 @@ import sqlite3
 import stat
 import sys
 import time
+
+from app.control_identity.lease import token_hash
 
 from app.control_authz.principal import Principal
 from app.control_joint.preview_authority import DeploymentCandidate, PreviewAuthority, PreviewTarget
@@ -116,7 +119,7 @@ def retry_operation(approval, now):
     return operation
 
 
-def _retry_lease_is_dispatched(digest, operation_id, sha):
+def _retry_lease_is_dispatched(digest, operation_id, sha, dispatch):
     """The open update transaction is the only consume record."""
     root = Path.home() / ".basepreview-transactions"
     try:
@@ -155,9 +158,16 @@ def _retry_lease_is_dispatched(digest, operation_id, sha):
             return False
         run_id = record.get("run_id") if isinstance(record, dict) else None
         generation = record.get("generation") if isinstance(record, dict) else None
+        stored_hash = record.get("token_hash") if isinstance(record, dict) else None
         if (not isinstance(record, dict) or record.get("operation_id") != operation_id
                 or record.get("merge") != sha or not isinstance(run_id, str)
-                or type(generation) is not int):
+                or type(generation) is not int or not isinstance(stored_hash, str)
+                or not isinstance(dispatch, str) or not dispatch):
+            return False
+        try:
+            if not hmac.compare_digest(token_hash(dispatch), stored_hash):
+                return False
+        except (TypeError, ValueError):
             return False
         rows = database.execute(
             "SELECT binding FROM deploy WHERE expected=? AND state='DISPATCHED'", (sha,)
@@ -177,9 +187,11 @@ def _retry_lease_is_dispatched(digest, operation_id, sha):
         database.close()
 
 
-def retry_is_authorized(sha):
-    """True only while this approval's one lease is the dispatched update."""
+def retry_is_authorized(sha, dispatch):
+    """True only for the update call that carries this approval's dispatch token."""
     if not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{40}", sha) is None:
+        return False
+    if not isinstance(dispatch, str) or not dispatch:
         return False
     try:
         approval, digest = read_approval()
@@ -191,7 +203,7 @@ def retry_is_authorized(sha):
             or approval.get("environment") != "preview" or approval.get("repository") != REPOSITORY
             or approval.get("host_id") != host or approval.get("retry", {}).get("failed_sha") != sha):
         return False
-    return _retry_lease_is_dispatched(digest, operation, sha)
+    return _retry_lease_is_dispatched(digest, operation, sha, dispatch)
 
 
 def main(argv=None):
@@ -208,7 +220,7 @@ def main(argv=None):
     if action == "verify-fault":
         return 0 if verify_fault(approval, arguments.sha or "", clock()) else 2
     if action == "verify-retry":
-        return 0 if retry_is_authorized(arguments.sha or "") else 2
+        return 0 if retry_is_authorized(arguments.sha or "", os.environ.get("PREVIEW_RETRY_DISPATCH")) else 2
     if arguments.sha is not None:
         parser.error("A SHA argument is only accepted by verify-fault or verify-retry")
     if (not designated_account(approval)
