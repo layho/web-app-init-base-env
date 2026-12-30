@@ -66,6 +66,27 @@ def test_new_installer_keeps_verified_older_rollback_targets(tmp_path, inventory
     assert (tmp_path / "known-good").readlink() == Path(new)
 
 
+def test_explicit_rollback_uses_only_an_installed_hash_verified_generation(tmp_path, monkeypatch):
+    from deploy.agent_service import install as installer
+
+    monkeypatch.setattr(installer, "ROOT", tmp_path)
+    source = Path(__file__).resolve().parents[1]
+    inventory = tuple(name for name in installer.FILES if not name.endswith("/hostops_lifecycle.py"))
+    prior, files = artifact(source, inventory)
+    for name, body in files.items():
+        target = tmp_path / prior / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(body)
+    assert installer.verified_generation(tmp_path, prior) == files
+    with pytest.raises(ValueError, match="exact installed public Preview generation"):
+        installer.install(source, prior, "macmini-office", public_preview=True, rollback_from="a" * 64)
+    with pytest.raises(ValueError, match="exact currently selected digest"):
+        installer.install(tmp_path / prior, prior, "macmini-office", public_preview=True, rollback_from="unknown")
+    target.write_bytes(target.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="runtime selection cannot be verified"):
+        installer.install(tmp_path / prior, prior, "macmini-office", public_preview=True, rollback_from="a" * 64)
+
+
 def test_socket_writer_migration_restores_the_previous_definition(tmp_path):
     source = Path(__file__).resolve().parents[1]
     new_digest, files = artifact(source)
