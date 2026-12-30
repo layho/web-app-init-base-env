@@ -1,8 +1,10 @@
+import json
 import subprocess
 from pathlib import Path
 
 from deploy.hostops.artifact_precheck import (
-    ALLOWED_CHECKOUT, EXACT_CANDIDATE, EXACT_PATHS, EXACT_ROLLBACK, EXACT_TREE, precheck,
+    ALLOWED_CHECKOUT, EXACT_CANDIDATE, EXACT_PATHS, EXACT_RECOVERABLE, EXACT_RUNNING,
+    EXACT_TEST_BASELINE, EXACT_TREE, precheck,
 )
 
 
@@ -25,131 +27,247 @@ def _git(root, *args):
     ).stdout.strip()
 
 
+def _commit(root, name, body):
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body)
+    _git(root, "add", "--", name)
+    _git(root, "commit", "-m", name)
+
+
 def _sample(tmp_path):
     root = tmp_path / "sample"
     root.mkdir()
     _git(root, "init", "-b", "sample")
-    note = root / "keep.txt"
-    note.write_text("old\n")
-    _git(root, "add", "--", "keep.txt")
-    _git(root, "commit", "-m", "baseline")
-    rollback = _git(root, "rev-parse", "HEAD")
-    note.write_text("new\n")
-    _git(root, "add", "--", "keep.txt")
-    _git(root, "commit", "-m", "candidate")
+    _commit(root, "base.txt", "recovered\n")
+    recovered = _git(root, "rev-parse", "HEAD")
+    _commit(root, "keep.txt", "old\n")
+    baseline = _git(root, "rev-parse", "HEAD")
+    _commit(root, "keep.txt", "new\n")
     candidate = _git(root, "rev-parse", "HEAD")
     tree = _git(root, "rev-parse", "HEAD^{tree}")
-    return root, candidate, tree, rollback
+    return root, candidate, tree, baseline, recovered
 
 
-def test_sample_accepts_matching_pins(tmp_path):
-    root, candidate, tree, rollback = _sample(tmp_path)
+def _evidence(tmp_path, baseline, running, recoverable=None, *, health="ok", build=None, description=None):
+    folder = tmp_path / "evidence"
+    folder.mkdir()
+    recovered = recoverable or running
+    (folder / "version.json").write_text(json.dumps({"running_sha": running}))
+    (folder / "health.json").write_text(json.dumps({"status": health}))
+    (folder / "build-sha.txt").write_text((build if build is not None else running) + "\n")
+    text = description or f"host_test_failed rollback={recovered} at=2026-01-01T00:00:00Z"
+    (folder / "deployment.json").write_text(json.dumps({
+        "context": "macmini/deployment-v1", "state": "failure", "sha": baseline,
+        "description": text, "creator": {"login": "layho"},
+    }))
+    return folder
 
-    result = precheck(root, candidate, tree, ALLOWED_CHECKOUT, rollback, frozenset({"keep.txt"}))
+
+def _accept(root, candidate, tree, baseline, recovered, evidence):
+    return precheck(
+        root, candidate, tree, ALLOWED_CHECKOUT, test_baseline=baseline, running=recovered,
+        recoverable=recovered, evidence=evidence, allowed_paths=frozenset({"keep.txt"}),
+    )
+
+
+def test_sample_binds_baseline_running_and_recoverable_separately(tmp_path):
+    root, candidate, tree, baseline, recovered = _sample(tmp_path)
+    evidence = _evidence(tmp_path, baseline, recovered)
+
+    result = _accept(root, candidate, tree, baseline, recovered, evidence)
 
     assert result.accepted is True
     assert result.reason == "accepted"
+    assert result.test_baseline == baseline
+    assert result.running == recovered
+    assert result.recoverable == recovered
+    assert result.test_baseline != result.recoverable
     assert result.paths == ("keep.txt",)
 
 
-def test_sample_rejects_missing_rollback(tmp_path):
-    root, candidate, tree, _rollback = _sample(tmp_path)
+def test_sample_rejects_missing_health_evidence(tmp_path):
+    root, candidate, tree, baseline, recovered = _sample(tmp_path)
+    evidence = _evidence(tmp_path, baseline, recovered)
+    (evidence / "health.json").unlink()
 
-    result = precheck(root, candidate, tree, ALLOWED_CHECKOUT, "", frozenset({"keep.txt"}))
+    result = _accept(root, candidate, tree, baseline, recovered, evidence)
 
     assert result.accepted is False
     assert result.reason == "evidence-insufficient"
-    assert result.paths == ()
+
+
+def test_sample_rejects_unhealthy_version(tmp_path):
+    root, candidate, tree, baseline, recovered = _sample(tmp_path)
+
+    result = _accept(root, candidate, tree, baseline, recovered,
+                     _evidence(tmp_path, baseline, recovered, health="unavailable"))
+
+    assert result.reason == "health-not-ok"
+
+
+def test_sample_rejects_build_sha_that_disagrees_with_version(tmp_path):
+    root, candidate, tree, baseline, recovered = _sample(tmp_path)
+
+    result = _accept(root, candidate, tree, baseline, recovered,
+                     _evidence(tmp_path, baseline, recovered, build=baseline))
+
+    assert result.reason == "version-mismatch"
+
+
+def test_sample_rejects_test_baseline_used_as_the_rollback_record(tmp_path):
+    root, candidate, tree, baseline, recovered = _sample(tmp_path)
+    evidence = _evidence(
+        tmp_path, baseline, baseline,
+        description=f"host_test_failed rollback={baseline} at=2026-01-01T00:00:00Z",
+    )
+
+    result = precheck(
+        root, candidate, tree, ALLOWED_CHECKOUT, test_baseline=baseline, running=baseline,
+        recoverable=baseline, evidence=evidence, allowed_paths=frozenset({"keep.txt"}),
+    )
+
+    assert result.reason == "baseline-used-as-rollback"
 
 
 def test_sample_rejects_tree_mismatch(tmp_path):
-    root, candidate, _tree, rollback = _sample(tmp_path)
+    root, candidate, _tree, baseline, recovered = _sample(tmp_path)
 
-    result = precheck(root, candidate, rollback, ALLOWED_CHECKOUT, rollback, frozenset({"keep.txt"}))
+    result = _accept(root, candidate, baseline, baseline, recovered, _evidence(tmp_path, baseline, recovered))
 
     assert result.reason == "tree-mismatch"
 
 
 def test_sample_rejects_checkout_outside_allowlist(tmp_path):
-    root, candidate, tree, rollback = _sample(tmp_path)
+    root, candidate, tree, baseline, recovered = _sample(tmp_path)
 
-    result = precheck(root, candidate, tree, "/tmp/other-checkout", rollback, frozenset({"keep.txt"}))
+    result = precheck(
+        root, candidate, tree, "/tmp/other-checkout", test_baseline=baseline, running=recovered,
+        recoverable=recovered, evidence=_evidence(tmp_path, baseline, recovered),
+        allowed_paths=frozenset({"keep.txt"}),
+    )
 
     assert result.reason == "checkout-not-allowed"
 
 
 def test_sample_rejects_path_outside_allowlist(tmp_path):
-    root, candidate, tree, rollback = _sample(tmp_path)
+    root, candidate, tree, baseline, recovered = _sample(tmp_path)
 
-    result = precheck(root, candidate, tree, ALLOWED_CHECKOUT, rollback, frozenset({"other.txt"}))
+    result = precheck(
+        root, candidate, tree, ALLOWED_CHECKOUT, test_baseline=baseline, running=recovered,
+        recoverable=recovered, evidence=_evidence(tmp_path, baseline, recovered),
+        allowed_paths=frozenset({"other.txt"}),
+    )
 
     assert result.reason == "path-not-allowed"
 
 
-def test_sample_rejects_rollback_that_is_not_an_ancestor(tmp_path):
-    root, candidate, tree, _rollback = _sample(tmp_path)
+def test_sample_rejects_baseline_that_is_not_an_ancestor(tmp_path):
+    root, candidate, tree, baseline, recovered = _sample(tmp_path)
     _git(root, "checkout", "--orphan", "side")
     (root / "side.txt").write_text("side\n")
     _git(root, "add", "--", "side.txt")
     _git(root, "commit", "-m", "side")
     side = _git(root, "rev-parse", "HEAD")
 
-    result = precheck(root, candidate, tree, ALLOWED_CHECKOUT, side, frozenset({"keep.txt"}))
+    result = precheck(
+        root, candidate, tree, ALLOWED_CHECKOUT, test_baseline=side, running=recovered,
+        recoverable=recovered, evidence=_evidence(tmp_path, side, recovered),
+        allowed_paths=frozenset({"keep.txt"}),
+    )
 
-    assert result.reason == "rollback-not-baseline"
+    assert result.reason == "baseline-not-ancestor"
 
 
 def test_sample_rejects_malformed_candidate(tmp_path):
-    root, _candidate, tree, rollback = _sample(tmp_path)
+    root, _candidate, tree, baseline, recovered = _sample(tmp_path)
 
-    result = precheck(root, "not-a-sha", tree, ALLOWED_CHECKOUT, rollback, frozenset({"keep.txt"}))
+    result = precheck(
+        root, "not-a-sha", tree, ALLOWED_CHECKOUT, test_baseline=baseline, running=recovered,
+        recoverable=recovered, evidence=_evidence(tmp_path, baseline, recovered),
+        allowed_paths=frozenset({"keep.txt"}),
+    )
 
     assert result.reason == "evidence-insufficient"
 
 
 def test_sample_rejects_empty_diff(tmp_path):
-    root, _candidate, _tree, rollback = _sample(tmp_path)
-    _git(root, "checkout", "--detach", rollback)
+    root, _candidate, _tree, baseline, recovered = _sample(tmp_path)
+    _git(root, "checkout", "--detach", baseline)
     _git(root, "commit", "--allow-empty", "-m", "empty")
     candidate = _git(root, "rev-parse", "HEAD")
     tree = _git(root, "rev-parse", "HEAD^{tree}")
 
-    result = precheck(root, candidate, tree, ALLOWED_CHECKOUT, rollback, frozenset({"keep.txt"}))
+    result = _accept(root, candidate, tree, baseline, recovered, _evidence(tmp_path, baseline, recovered))
 
     assert result.reason == "evidence-insufficient"
 
 
-def test_sample_rejects_source_aimed_at_the_allowed_checkout():
+def test_sample_rejects_source_aimed_at_the_allowed_checkout(tmp_path):
     result = precheck(
-        ALLOWED_CHECKOUT, EXACT_CANDIDATE, EXACT_TREE, ALLOWED_CHECKOUT, EXACT_ROLLBACK, EXACT_PATHS,
+        ALLOWED_CHECKOUT, EXACT_CANDIDATE, EXACT_TREE, ALLOWED_CHECKOUT,
+        test_baseline=EXACT_TEST_BASELINE, running=EXACT_RUNNING, recoverable=EXACT_RECOVERABLE,
+        evidence=tmp_path, allowed_paths=EXACT_PATHS,
     )
 
     assert result.accepted is False
     assert result.reason == "evidence-insufficient"
 
 
-def test_exact_tree_accepts_the_857_candidate():
-    result = precheck(ROOT, EXACT_CANDIDATE, EXACT_TREE, ALLOWED_CHECKOUT, EXACT_ROLLBACK, EXACT_PATHS)
+def _exact(tmp_path, **overrides):
+    evidence = _evidence(
+        tmp_path, EXACT_TEST_BASELINE, EXACT_RUNNING,
+        description=f"host_test_failed rollback={EXACT_RECOVERABLE} at=2026-12-30T03:26:56Z",
+    )
+    values = dict(
+        test_baseline=EXACT_TEST_BASELINE, running=EXACT_RUNNING, recoverable=EXACT_RECOVERABLE,
+        evidence=evidence, allowed_paths=EXACT_PATHS, tree=EXACT_TREE,
+    )
+    values.update(overrides)
+    tree = values.pop("tree")
+    return precheck(ROOT, EXACT_CANDIDATE, tree, ALLOWED_CHECKOUT, **values)
+
+
+def test_exact_tree_keeps_the_gitea_sha_as_the_test_baseline(tmp_path):
+    result = _exact(tmp_path)
 
     assert result.accepted is True
-    assert result.reason == "accepted"
-    assert result.candidate == EXACT_CANDIDATE
-    assert result.tree == EXACT_TREE
-    assert result.rollback == EXACT_ROLLBACK
-    assert result.checkout == ALLOWED_CHECKOUT
+    assert result.test_baseline == EXACT_TEST_BASELINE
+    assert result.running == EXACT_RUNNING
+    assert result.recoverable == EXACT_RECOVERABLE
     assert result.paths == tuple(sorted(EXACT_PATHS))
 
 
-def test_exact_tree_rejects_a_narrower_allowlist():
-    result = precheck(
-        ROOT, EXACT_CANDIDATE, EXACT_TREE, ALLOWED_CHECKOUT, EXACT_ROLLBACK,
-        EXACT_PATHS - {"deploy/macmini/manage.sh"},
+def test_exact_tree_rejects_the_gitea_sha_as_the_recoverable_pin(tmp_path):
+    result = _exact(tmp_path, recoverable=EXACT_TEST_BASELINE)
+
+    assert result.accepted is False
+    assert result.reason == "recoverable-mismatch"
+
+
+def test_exact_tree_rejects_missing_version_evidence(tmp_path):
+    evidence = _evidence(
+        tmp_path, EXACT_TEST_BASELINE, EXACT_RUNNING,
+        description=f"host_test_failed rollback={EXACT_RECOVERABLE} at=2026-12-30T03:26:56Z",
     )
+    (evidence / "version.json").unlink()
+
+    result = precheck(
+        ROOT, EXACT_CANDIDATE, EXACT_TREE, ALLOWED_CHECKOUT, test_baseline=EXACT_TEST_BASELINE,
+        running=EXACT_RUNNING, recoverable=EXACT_RECOVERABLE, evidence=evidence,
+        allowed_paths=EXACT_PATHS,
+    )
+
+    assert result.reason == "evidence-insufficient"
+
+
+def test_exact_tree_rejects_a_narrower_allowlist(tmp_path):
+    result = _exact(tmp_path, allowed_paths=EXACT_PATHS - {"deploy/macmini/manage.sh"})
 
     assert result.reason == "path-not-allowed"
 
 
-def test_exact_tree_rejects_a_different_tree_pin():
-    result = precheck(ROOT, EXACT_CANDIDATE, EXACT_ROLLBACK, ALLOWED_CHECKOUT, EXACT_ROLLBACK, EXACT_PATHS)
+def test_exact_tree_rejects_a_different_tree_pin(tmp_path):
+    result = _exact(tmp_path, tree=EXACT_TEST_BASELINE)
 
     assert result.reason == "tree-mismatch"
