@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { RobotOutlined } from '@ant-design/icons'
 import { Alert, Button, Card, Descriptions, Drawer, Empty, Form, Input, InputNumber, Modal, Select, Space, Switch, Table, Tag, Typography } from 'antd'
-import { applicationDetailFacts, applicationStatus, applicationStatusLabel, filterApplications } from './application-list.ts'
+import { applicationDetailFacts, applicationRegisterChange, applicationRegisterFailure, applicationStatus, applicationStatusLabel, filterApplications } from './application-list.ts'
 
 type Environment = 'preview' | 'main' | 'standalone'
 type Account = { id: string; concurrency: number }
@@ -194,6 +194,8 @@ export function AgentPool({api, section}: {api: AgentPoolApi | ApplicationAgentA
   const [applicationQuery, setApplicationQuery] = useState('')
   const [applicationStatusFilter, setApplicationStatusFilter] = useState<'all' | 'enrolled' | 'pending' | 'suspended'>('all')
   const [applicationDetail, setApplicationDetail] = useState<Application | null>(null)
+  const [addOpen, setAddOpen] = useState(false)
+  const [addError, setAddError] = useState('')
   useEffect(() => {
     const stop = new AbortController()
     const refresh = () => {
@@ -276,6 +278,33 @@ export function AgentPool({api, section}: {api: AgentPoolApi | ApplicationAgentA
       okButtonProps: {danger: title.startsWith('删除')},
       onOk: () => submitControl(change, success),
     })
+  }
+
+  async function registerApplication(values: {project: string; environment: string; repository: string}) {
+    const current = latest.current
+    if (!('save' in current) || !pool || writePending.current) return
+    const change = applicationRegisterChange(values)
+    setAddError('')
+    setNotice('')
+    writePending.current = true
+    revision.current++
+    setSaving(true)
+    try {
+      const next = await current.save(change)
+      setPool(next)
+      const row = next.applications.find(item => item.project === change.values.project && item.environment === change.values.environment)
+      setApplicationQuery('')
+      setApplicationStatusFilter('all')
+      setNotice(row && !row.enrolled
+        ? `${change.values.project} 已写入授权列表，状态保持待登记。这次没有签发安装凭据，也没有启动初始化。`
+        : '授权列表已更新。')
+      setAddOpen(false)
+    } catch (error) {
+      setAddError(applicationRegisterFailure(error instanceof Error ? error.message : ''))
+    } finally {
+      writePending.current = false
+      setSaving(false)
+    }
   }
 
   async function act(change: ProjectAction) {
@@ -403,7 +432,7 @@ export function AgentPool({api, section}: {api: AgentPoolApi | ApplicationAgentA
         ]}/>
       </Card>
       </>}
-      {section === 'applications' ? <Card title="应用列表" size="small" extra={<Button disabled={saving} onClick={()=>openEditor('application')}>登记应用</Button>}>
+      {section === 'applications' ? <Card title="应用列表" size="small" extra={<Button disabled={saving} autoInsertSpace={false} onClick={()=>{setAddError('');setAddOpen(true)}}>添加应用</Button>}>
         <Space wrap style={{marginBottom:12}}>
           <Input allowClear aria-label="搜索应用" placeholder="搜索名称、仓库或授权实例" value={applicationQuery} onChange={event=>setApplicationQuery(event.target.value)} style={{width:280}}/>
           <Select aria-label="应用状态" value={applicationStatusFilter} onChange={setApplicationStatusFilter} style={{width:140}} options={[
@@ -441,6 +470,16 @@ export function AgentPool({api, section}: {api: AgentPoolApi | ApplicationAgentA
           </Space>},
         ]}/>
       </Card>}
+      {section === 'applications' && <Drawer title="添加应用" width="min(460px,100vw)" open={addOpen} onClose={()=>{if(!saving)setAddOpen(false)}} maskClosable={!saving} keyboard={!saving} closable={!saving}>
+        <Form layout="vertical" onFinish={registerApplication} preserve={false} initialValues={{environment:'preview'}} disabled={saving || !pool}>
+          <Alert type="info" showIcon style={{marginBottom:12}} message="只调用当前授权服务的登记接口。登记后状态保持待登记，不签发安装凭据，也不启动初始化。"/>
+          <Form.Item name="project" label="应用标识" rules={[{required:true, whitespace:true}]}><Input autoComplete="off"/></Form.Item>
+          <Form.Item name="environment" label="环境" rules={[{required:true}]}><Select options={environments}/></Form.Item>
+          <Form.Item name="repository" label="仓库" rules={[{required:true, whitespace:true}]}><Input autoComplete="off" placeholder="owner/name"/></Form.Item>
+          {addError && <Alert type="error" showIcon message={addError} style={{marginBottom:12}}/>}
+          <Space><Button htmlType="submit" type="primary" autoInsertSpace={false} loading={saving}>登记</Button><Button autoInsertSpace={false} disabled={saving} onClick={()=>setAddOpen(false)}>取消</Button></Space>
+        </Form>
+      </Drawer>}
       {detailFacts && <Drawer title="应用详情" width="min(460px,100vw)" open onClose={()=>setApplicationDetail(null)}>
         <Space direction="vertical" size="middle" style={{width:'100%'}}>
           <Alert type="info" showIcon message="域名、版本、当前任务和最近观测没有出现在当前授权接口里时，显示未采集。"/>

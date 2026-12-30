@@ -57,6 +57,21 @@ export function filterApplications<T extends ApplicationRow>(
   })
 }
 
+export function applicationRegisterChange(input: {project: string; environment: string; repository: string}) {
+  return {
+    action: 'application' as const,
+    values: {
+      project: input.project.trim(),
+      environment: input.environment,
+      repository: input.repository.trim(),
+    },
+  }
+}
+
+export function applicationRegisterFailure(message: unknown) {
+  return typeof message === 'string' && message.trim() ? message.trim() : '登记没有完成。请核对应用标识、环境和仓库。'
+}
+
 export function applicationDetailFacts(row: ApplicationRow, grants: readonly GrantRow[]) {
   return {
     project: row.project,

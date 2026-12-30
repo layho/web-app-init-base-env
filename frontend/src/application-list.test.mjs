@@ -3,6 +3,8 @@ import test from 'node:test'
 import {readFile} from 'node:fs/promises'
 import {
   applicationDetailFacts,
+  applicationRegisterChange,
+  applicationRegisterFailure,
   applicationStatus,
   filterApplications,
   NOT_COLLECTED,
@@ -64,6 +66,14 @@ test('detail shows collected authorization fields and marks missing domain and v
   assert.equal(present.foundationVersion, NOT_COLLECTED)
 })
 
+test('register change uses only the existing registration fields', () => {
+  const change = applicationRegisterChange({project: ' forge ', environment: 'preview', repository: ' Example/Forge '})
+  assert.deepEqual(change, {action: 'application', values: {project: 'forge', environment: 'preview', repository: 'Example/Forge'}})
+  assert.deepEqual(Object.keys(change.values), ['project', 'environment', 'repository'])
+  assert.equal(applicationRegisterFailure('project repository differs from its registration'), 'project repository differs from its registration')
+  assert.equal(applicationRegisterFailure('  '), '登记没有完成。请核对应用标识、环境和仓库。')
+})
+
 test('application page wires search, status, and read-only detail to the pool API', async () => {
   const pool = await readFile(new URL('./AgentPool.tsx', import.meta.url), 'utf8')
   const main = await readFile(new URL('./main.tsx', import.meta.url), 'utf8')
@@ -79,6 +89,15 @@ test('application page wires search, status, and read-only detail to the pool AP
   assert.ok(drawer.includes('label="域名"') && drawer.includes('label="应用版本"') && drawer.includes('label="基座版本"'))
   assert.ok(!drawer.includes('application_control') && !drawer.includes('停用') && !drawer.includes('删除'))
   const page = main.slice(main.indexOf("page === 'applications'"), main.indexOf("page === 'hostops'"))
+  const registration = pool.slice(pool.indexOf('async function registerApplication'), pool.indexOf('async function act'))
+  assert.ok(registration.includes('applicationRegisterChange(values)'))
+  assert.ok(registration.includes('applicationRegisterFailure'))
+  assert.ok(registration.includes('状态保持待登记'))
+  assert.ok(!registration.includes('application_control') && !registration.includes('lifecycle'))
+  const adder = pool.slice(pool.indexOf('title="添加应用"'), pool.indexOf('title="应用详情"'))
+  assert.ok(adder.includes('registerApplication'))
+  assert.ok(adder.includes('状态保持待登记'))
+  assert.ok(!adder.includes('application_control') && !adder.includes('credential') && !adder.includes('enroll'))
   assert.ok(page.includes('域名或版本没有返回时显示未采集'))
   assert.ok(page.includes("api('/api/hostops/v1/agent-pool', {signal})"))
   assert.ok(page.includes('const showApplications = capabilities?.host_management === true') === false)
