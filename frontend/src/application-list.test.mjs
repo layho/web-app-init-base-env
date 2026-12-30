@@ -7,6 +7,7 @@ import {
   applicationRegisterFailure,
   boundLifecycleFact,
   lifecycleSummaryFact,
+  applicationAuthorizationStats,
   applicationStatus,
   filterApplications,
   NOT_COLLECTED,
@@ -27,6 +28,14 @@ test('authorization status comes from enrolled and suspended', () => {
   assert.equal(applicationStatus(rows[0]), 'pending')
   assert.equal(applicationStatus(rows[1]), 'enrolled')
   assert.equal(applicationStatus(rows[2]), 'suspended')
+})
+
+test('authorization stats use only enrolled and suspended, and unknown is not online', () => {
+  const stats = applicationAuthorizationStats([
+    ...rows,
+    {...rows[1], enrolled: 1, suspended: 1, domain: null, app_version: '', foundation_version: null},
+  ])
+  assert.deepEqual(stats, {total: 4, enrolled: 1, pending: 1, suspended: 2, online: 0})
 })
 
 test('search uses project, repository, environment, and granted agents', () => {

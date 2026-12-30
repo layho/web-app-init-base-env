@@ -34,6 +34,18 @@ export function applicationStatusLabel(status: ApplicationStatus) {
   return '待登记'
 }
 
+export function applicationAuthorizationStats(rows: readonly ApplicationRow[]) {
+  const counts = {total: rows.length, enrolled: 0, pending: 0, suspended: 0, online: 0}
+  for (const row of rows) {
+    const status = applicationStatus(row)
+    if (status === 'enrolled') counts.enrolled += 1
+    else if (status === 'suspended') counts.suspended += 1
+    else counts.pending += 1
+  }
+  // The authorization list has no verified online state. Unknown stays out of online.
+  return counts
+}
+
 export function applicationAgents(row: ApplicationRow, grants: readonly GrantRow[]) {
   return grants
     .filter(grant => grant.project === row.project && grant.environment === row.environment)
