@@ -386,7 +386,7 @@ export function AgentPool({api, section}: {api: AgentPoolApi | ApplicationAgentA
   )
   useEffect(() => {
     const current = latest.current
-    if (section !== 'applications' || !liveDetail || typeof lifecycleGeneration !== 'number' || !current.lifecycleSummary) return
+    if (section !== 'applications' || !liveDetail || typeof lifecycleGeneration !== 'number' || !('lifecycleSummary' in current) || !current.lifecycleSummary) return
     const project = liveDetail.project
     const environment = liveDetail.environment
     const generation = lifecycleGeneration
