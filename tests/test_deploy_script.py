@@ -895,6 +895,97 @@ fi
     assert (root / ".webapp-deploy.lock").is_dir()
 
 
+def test_held_sha_reruns_gates_only_for_the_open_retry(tmp_path):
+    script = SCRIPT.read_text()
+    functions = script[script.index("record_operation() {"):script.index('case "$1" in')]
+    (tmp_path / "functions.sh").write_text(functions)
+    program = r'''
+set -euo pipefail
+git init -q -b main remote
+git -C remote config user.name 'App tests'
+git -C remote config user.email webapp-tests@example.invalid
+git -C remote commit -qm previous --allow-empty
+git clone -q remote local
+git -C remote commit -qm candidate --allow-empty
+cd local
+old=$(git rev-parse HEAD)
+new=$(git -C ../remote rev-parse HEAD)
+mkdir -p frontend/dist logs
+printf previous > frontend/dist/index.html
+printf '%s\n' "$new" > .webapp-failed-sha
+source ../functions.sh
+ROOT=$PWD
+LOCK=$ROOT/.webapp-deploy.lock
+TRACK_BRANCH=main
+assert_main() { :; }
+load_env() { :; }
+log() { :; }
+dependencies() { printf '%s\n' dependencies >> gates; }
+check_schema() { printf '%s\n' schema >> gates; }
+test_app() { printf '%s\n' test >> gates; test "${fail_test:-0}" = 0; }
+build() {
+  printf '%s\n' build >> gates
+  mkdir -p frontend/dist.next
+  printf candidate > frontend/dist.next/index.html
+}
+restart_web() { printf '%s\n' restart >> gates; }
+health() { printf '%s\n' health >> gates; }
+health_once() { return 0; }
+commit_dependencies() { :; }
+restore_dependencies() { return 0; }
+verify_mode=deny
+fail_test=0
+python3() {
+  printf '%s\n' "$*" >> python-calls
+  if test "$1" = -m && test "$2" = deploy.hostops.preview_execute && test "$3" = verify-retry && test "$4" = "$new"; then
+    test "$verify_mode" = allow
+    return
+  fi
+  return 1
+}
+mkdir "$LOCK"
+set +e
+(set -e; update)
+rc=$?
+set -e
+test "$rc" = 0
+test "$(cat .webapp-failed-sha)" = "$new"
+test ! -e python-calls
+test ! -s gates
+rmdir "$LOCK"
+set +e
+(set -e; update)
+rc=$?
+set -e
+test "$rc" = 0
+test "$(git rev-parse HEAD)" = "$old"
+grep -q -- "-m deploy.hostops.preview_execute verify-retry $new" python-calls
+test ! -s gates
+test "$(cat .webapp-failed-sha)" = "$new"
+grep -q "$(printf '\tupdate_held\t%s' "$new")" logs/operations.tsv
+verify_mode=allow
+fail_test=1
+: > gates
+set +e
+(set -e; update)
+rc=$?
+set -e
+test "$rc" = 1
+test "$(cat gates)" = "$(printf '%s\n' dependencies schema test)"
+test "$(cat .webapp-failed-sha)" = "$new"
+test "$(git rev-parse HEAD)" = "$old"
+fail_test=0
+: > gates
+(set -e; update)
+test "$(cat gates)" = "$(printf '%s\n' dependencies schema test build restart health)"
+test ! -e .webapp-failed-sha
+test "$(git rev-parse HEAD)" = "$new"
+grep -q "$(printf '\tupdate_ok\t%s' "$new")" logs/operations.tsv
+'''
+    result = subprocess.run(["bash", "-c", program], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_exact_preview_target_accepts_only_canonical_repository_origins(tmp_path):
     text = SCRIPT.read_text()
     function = text[text.index("preview_exact_target() {"):text.index("\nupdate() {")]

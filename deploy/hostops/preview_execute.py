@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 import sys
 import time
@@ -89,9 +90,113 @@ def verify_fault(approval, sha, now):
             and approval["expires_at"] > now)
 
 
+def retry_operation(approval, now):
+    """Return the operation id from a root-owned retry approval.
+
+    An approval without a retry block is an ordinary deployment. A present
+    block must name one operation and the candidate merge, and it must still
+    be inside the approval expiry.
+    """
+    if "retry" not in approval:
+        return None
+    retry = approval.get("retry")
+    candidate = approval.get("candidate") if isinstance(approval.get("candidate"), dict) else {}
+    operation = retry.get("operation_id") if isinstance(retry, dict) else None
+    failed = retry.get("failed_sha") if isinstance(retry, dict) else None
+    if (not isinstance(retry, dict)
+            or set(retry) != {"schema", "failed_sha", "operation_id", "decision"}
+            or type(retry.get("schema")) is not int or retry.get("schema") != 1
+            or retry.get("decision") != "approved"
+            or not isinstance(operation, str) or re.fullmatch(r"[0-9a-f]{32}", operation) is None
+            or not isinstance(failed, str) or re.fullmatch(r"[0-9a-f]{40}", failed) is None
+            or failed != candidate.get("merge")
+            or type(approval.get("expires_at")) is not int or type(now) is not int
+            or approval["expires_at"] <= now):
+        raise ValueError("Preview retry approval is invalid")
+    return operation
+
+
+def _retry_lease_is_dispatched(digest, operation_id, sha):
+    """The open update transaction is the only consume record."""
+    root = Path.home() / ".basepreview-transactions"
+    try:
+        info = root.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        return False
+    path = root / "deploy.sqlite3"
+    if path.parent != root:
+        return False
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077):
+            return False
+    finally:
+        os.close(fd)
+    try:
+        database = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
+    except sqlite3.Error:
+        return False
+    try:
+        database.execute("PRAGMA query_only=ON")
+        database.execute("PRAGMA trusted_schema=OFF")
+        found = database.execute("SELECT record FROM lease WHERE approval=?", (digest,)).fetchone()
+        if found is None:
+            return False
+        try:
+            record = json.loads(found[0])
+        except ValueError:
+            return False
+        run_id = record.get("run_id") if isinstance(record, dict) else None
+        generation = record.get("generation") if isinstance(record, dict) else None
+        if (not isinstance(record, dict) or record.get("operation_id") != operation_id
+                or record.get("merge") != sha or not isinstance(run_id, str)
+                or type(generation) is not int):
+            return False
+        rows = database.execute(
+            "SELECT binding FROM deploy WHERE expected=? AND state='DISPATCHED'", (sha,)
+        ).fetchall()
+        matched = 0
+        for (binding,) in rows:
+            try:
+                parsed = json.loads(binding)
+            except ValueError:
+                continue
+            if isinstance(parsed, list) and len(parsed) == 5 and parsed[3] == run_id and parsed[4] == generation:
+                matched += 1
+        return matched == 1
+    except sqlite3.Error:
+        return False
+    finally:
+        database.close()
+
+
+def retry_is_authorized(sha):
+    """True only while this approval's one lease is the dispatched update."""
+    if not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{40}", sha) is None:
+        return False
+    try:
+        approval, digest = read_approval()
+        host = read_host_id()
+        operation = retry_operation(approval, int(time.time()))
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    if (operation is None or not designated_account(approval)
+            or approval.get("environment") != "preview" or approval.get("repository") != REPOSITORY
+            or approval.get("host_id") != host or approval.get("retry", {}).get("failed_sha") != sha):
+        return False
+    return _retry_lease_is_dispatched(digest, operation, sha)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", nargs="?", choices=("deploy", "status", "recover", "verify-fault"), default="deploy")
+    parser.add_argument("action", nargs="?", choices=("deploy", "status", "recover", "verify-fault", "verify-retry"), default="deploy")
     parser.add_argument("sha", nargs="?")
     arguments = parser.parse_args(argv)
     action = arguments.action
@@ -102,8 +207,10 @@ def main(argv=None):
     clock = lambda: int(time.time())
     if action == "verify-fault":
         return 0 if verify_fault(approval, arguments.sha or "", clock()) else 2
+    if action == "verify-retry":
+        return 0 if retry_is_authorized(arguments.sha or "") else 2
     if arguments.sha is not None:
-        parser.error("A SHA argument is only accepted by verify-fault")
+        parser.error("A SHA argument is only accepted by verify-fault or verify-retry")
     if (not designated_account(approval)
             or approval["environment"] != "preview" or approval["repository"] != REPOSITORY
             or type(approval["expires_at"]) is not int):
@@ -111,6 +218,7 @@ def main(argv=None):
     fault = approval.get("fault")
     if fault not in (None, "reject_healthy_switch"):
         raise ValueError("Unsupported Preview fault")
+    operation_id = retry_operation(approval, clock())
     target = PreviewTarget(REPOSITORY, "basepreview", approval["host_id"])
     candidate = DeploymentCandidate(**approval["candidate"])
     principal = Principal(
@@ -149,7 +257,7 @@ def main(argv=None):
     if reconciled:
         print(json.dumps({"reconciled": reconciled}))
         return 0
-    run_id, token, generation = executor.issue(candidate)
+    run_id, token, generation = executor.issue(candidate, operation_id=operation_id)
     state = executor.execute(run_id=run_id, token=token, generation=generation, candidate=candidate)
     print(json.dumps({"state": state, "run_id": run_id}))
     return 0 if state in {"COMMITTED", "UNCHANGED"} else 1

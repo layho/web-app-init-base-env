@@ -743,6 +743,11 @@ control_journal() {
   test -x "$adapter" || { echo "BLOCKED: control journal adapter is missing" >&2; return 2; }
   V060_JOINT_CALLER=manage.sh "$adapter" "${1:-status}"
 }
+# A retry is the open lease for this root-owned approval. Any other result
+# leaves the held SHA in place and does not enter the update gates.
+retry_authorized() {
+  python3 -m deploy.hostops.preview_execute verify-retry "$1"
+}
 preview_exact_target() {
   local expected="$1" origin
   [[ "$expected" =~ ^[0-9a-f]{40}$ ]] &&
@@ -831,8 +836,10 @@ update() {
     log "Already at tracked branch SHA $new"; exit 0
   fi
   if test -f .webapp-failed-sha && test "$(cat .webapp-failed-sha)" = "$new"; then
-    record_operation update_held "$new"
-    log "Failed SHA held: $new"; exit 0
+    if ! retry_authorized "$new"; then
+      record_operation update_held "$new"
+      log "Failed SHA held: $new"; exit 0
+    fi
   fi
   UPDATE_FAILURE=update_preflight_failed
   git merge-base --is-ancestor "$old" "$new" || { log 'Non-fast-forward blocked'; exit 1; }

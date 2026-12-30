@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import stat
@@ -74,7 +75,7 @@ class PreviewTransaction:
     def _healthy(observation, sha):
         return observation.service_active and observation.listener_healthy and observation.running_sha == sha
 
-    def issue(self, candidate):
+    def issue(self, candidate, operation_id=None):
         """Issue a one-use lease from the configured server approval authority."""
         if self._approval_resolver is None:
             raise PermissionError("Preview approval authority is unavailable")
@@ -92,6 +93,16 @@ class PreviewTransaction:
                 raise PermissionError("Trusted Preview approval is required")
             if db.execute("SELECT 1 FROM lease WHERE approval=?", (approval,)).fetchone():
                 raise PreviewBusy("Preview approval has already issued a lease")
+            if operation_id is not None:
+                if not isinstance(operation_id, str) or re.fullmatch(r"[0-9a-f]{32}", operation_id) is None:
+                    raise ValueError("Preview retry operation is invalid")
+                for (record,) in db.execute("SELECT record FROM lease"):
+                    try:
+                        stored = json.loads(record)
+                    except ValueError:
+                        continue
+                    if isinstance(stored, dict) and stored.get("operation_id") == operation_id:
+                        raise PreviewBusy("Preview retry operation was already consumed")
             if db.execute("SELECT 1 FROM deploy WHERE state IN ('DISPATCHED', 'UNKNOWN')").fetchone():
                 raise PreviewBusy("Preview deployment requires reconciliation")
             # There can only be one outstanding lease for this fixed host service.
@@ -111,6 +122,8 @@ class PreviewTransaction:
                 "stream_id": principal.stream_id, "phase": "deploy",
                 "subject": phase_subject("deploy", candidate.task_id, candidate.candidate_id),
             }
+            if operation_id is not None:
+                run["operation_id"] = operation_id
             self.authority.verify(
                 run=run, run_id=run_id, token=token, generation=generation, now=now,
                 candidate=candidate, operation="deploy.switch",

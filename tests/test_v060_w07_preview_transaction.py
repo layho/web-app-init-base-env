@@ -228,3 +228,100 @@ def test_local_host_identity_requires_root_owned_readonly_file(tmp_path, monkeyp
     path.chmod(0o644)
     with pytest.raises(PermissionError, match="read-only administrator file"):
         preview_execute.read_host_id()
+
+
+def test_preview_execute_retry_uses_one_lease_and_a_failed_dispatch_closes(tmp_path, monkeypatch):
+    import os
+    from app.control_authz.canonical import candidate_id_for
+    from deploy.hostops import preview_execute
+    from deploy.hostops.preview_preflight import PreviewObservation
+    from deploy.hostops.preview_transaction import PreviewBusy
+
+    os.umask(0o077)
+    task, head, base, merge, tree = "task", "c" * 40, OLD, NEW, "d" * 40
+    candidate = {
+        "task_id": task, "head": head, "base": base, "merge": merge, "tree": tree,
+        "candidate_id": candidate_id_for(preview_execute.REPOSITORY, task, head, base, merge, tree),
+    }
+    operation = "ab" * 16
+    approval = {
+        "executor_uid": os.getuid(), "environment": "preview",
+        "repository": preview_execute.REPOSITORY, "host_id": "host-a", "expires_at": 10**12,
+        "candidate": candidate,
+        "retry": {"schema": 1, "failed_sha": NEW, "operation_id": operation, "decision": "approved"},
+        "author_association": "OWNER", "user": {"login": "layho"},
+    }
+    digest = {"value": "digest-1"}
+    monkeypatch.setattr(preview_execute, "read_approval", lambda: (approval, digest["value"]))
+    monkeypatch.setattr(preview_execute, "read_host_id", lambda: "host-a")
+    monkeypatch.setattr(preview_execute, "designated_account", lambda current: current.get("executor_uid") == os.getuid())
+    monkeypatch.setattr(preview_execute.time, "time", lambda: 100)
+    monkeypatch.setattr(preview_execute.Path, "home", classmethod(lambda cls: tmp_path))
+    captured = {}
+    real = preview_execute.PreviewTransaction
+
+    class Capture(real):
+        def __init__(self, directory, authority, service, **kwargs):
+            captured["principal"] = authority.principal.principal_id
+            super().__init__(directory, authority, service, **kwargs)
+
+    monkeypatch.setattr(preview_execute, "PreviewTransaction", Capture)
+    service = Mock()
+    service.quiescent.return_value = True
+    service.observe.return_value = PreviewObservation(True, True, OLD)
+    service.checkout_sha.return_value = OLD
+
+    def update(sha):
+        captured["during"] = preview_execute.retry_is_authorized(sha)
+        captured["wrong"] = preview_execute.retry_is_authorized("f" * 40)
+        return False
+
+    service.update.side_effect = update
+    monkeypatch.setattr(preview_execute, "LinuxPreviewService", lambda **kwargs: service)
+    monkeypatch.setattr(preview_execute, "MacOSPreviewService", lambda **kwargs: service)
+    assert preview_execute.retry_is_authorized(NEW) is False
+    assert preview_execute.main([]) == 1
+    assert captured["principal"] == f"preview-operator:{os.getuid()}"
+    assert captured["during"] is True
+    assert captured["wrong"] is False
+    assert preview_execute.retry_is_authorized(NEW) is False
+    service.update.assert_called_once_with(NEW)
+    with pytest.raises(PreviewBusy, match="already issued"):
+        preview_execute.main([])
+    digest["value"] = "digest-2"
+    with pytest.raises(PreviewBusy, match="already consumed"):
+        preview_execute.main([])
+
+
+def test_ordinary_dispatch_does_not_authorize_a_held_sha(tmp_path, monkeypatch):
+    import os
+    from app.control_authz.canonical import candidate_id_for
+    from deploy.hostops import preview_execute
+    from deploy.hostops.preview_preflight import PreviewObservation
+
+    os.umask(0o077)
+    task, head, base, merge, tree = "task", "c" * 40, OLD, NEW, "d" * 40
+    approval = {
+        "executor_uid": os.getuid(), "environment": "preview",
+        "repository": preview_execute.REPOSITORY, "host_id": "host-a", "expires_at": 10**12,
+        "candidate": {
+            "task_id": task, "head": head, "base": base, "merge": merge, "tree": tree,
+            "candidate_id": candidate_id_for(preview_execute.REPOSITORY, task, head, base, merge, tree),
+        },
+        "author_association": "OWNER",
+    }
+    monkeypatch.setattr(preview_execute, "read_approval", lambda: (approval, "plain-digest"))
+    monkeypatch.setattr(preview_execute, "read_host_id", lambda: "host-a")
+    monkeypatch.setattr(preview_execute, "designated_account", lambda current: current.get("executor_uid") == os.getuid())
+    monkeypatch.setattr(preview_execute.time, "time", lambda: 100)
+    monkeypatch.setattr(preview_execute.Path, "home", classmethod(lambda cls: tmp_path))
+    service = Mock()
+    service.quiescent.return_value = True
+    service.observe.side_effect = [PreviewObservation(True, True, OLD), PreviewObservation(True, True, NEW)]
+    service.checkout_sha.side_effect = [OLD, NEW]
+    seen = []
+    service.update.side_effect = lambda sha: seen.append(preview_execute.retry_is_authorized(sha)) or True
+    monkeypatch.setattr(preview_execute, "LinuxPreviewService", lambda **kwargs: service)
+    monkeypatch.setattr(preview_execute, "MacOSPreviewService", lambda **kwargs: service)
+    assert preview_execute.main([]) == 0
+    assert seen == [False]
