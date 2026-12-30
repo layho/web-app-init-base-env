@@ -72,6 +72,13 @@ export function applicationRegisterFailure(message: unknown) {
   return typeof message === 'string' && message.trim() ? message.trim() : '登记没有完成。请核对应用标识、环境和仓库。'
 }
 
+export function lifecycleSummaryFact(summary: {code?: string; state?: string} | null, message = '') {
+  if (message === 'stale_generation') return '旧代次'
+  if (message === 'invalid credential' || message === 'credential is out of scope' || message === 'Login required' || message === '当前实例没有宿主管理权限' || message === 'Agent 服务拒绝了当前实例的授权' || message === '当前实例未配置 Agent 服务权限') return '无权限'
+  if (summary?.code === 'ok' && typeof summary.state === 'string' && summary.state.trim()) return summary.state.trim()
+  return '无记录'
+}
+
 export function applicationDetailFacts(row: ApplicationRow, grants: readonly GrantRow[]) {
   return {
     project: row.project,

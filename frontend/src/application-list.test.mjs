@@ -5,6 +5,7 @@ import {
   applicationDetailFacts,
   applicationRegisterChange,
   applicationRegisterFailure,
+  lifecycleSummaryFact,
   applicationStatus,
   filterApplications,
   NOT_COLLECTED,
@@ -74,6 +75,14 @@ test('register change uses only the existing registration fields', () => {
   assert.equal(applicationRegisterFailure('  '), '登记没有完成。请核对应用标识、环境和仓库。')
 })
 
+test('lifecycle summary labels the stored state and the read failures', () => {
+  assert.equal(lifecycleSummaryFact({code: 'ok', state: 'active'}), 'active')
+  assert.equal(lifecycleSummaryFact(null, 'lifecycle_record_missing'), '无记录')
+  assert.equal(lifecycleSummaryFact(null, 'stale_generation'), '旧代次')
+  assert.equal(lifecycleSummaryFact(null, 'invalid credential'), '无权限')
+  assert.equal(lifecycleSummaryFact(null, 'Agent 服务拒绝了当前实例的授权'), '无权限')
+})
+
 test('application page wires search, status, and read-only detail to the pool API', async () => {
   const pool = await readFile(new URL('./AgentPool.tsx', import.meta.url), 'utf8')
   const main = await readFile(new URL('./main.tsx', import.meta.url), 'utf8')
@@ -87,6 +96,7 @@ test('application page wires search, status, and read-only detail to the pool AP
   const drawer = pool.slice(pool.indexOf('title="应用详情"'), pool.indexOf('title="任务来源"'))
   assert.ok(drawer.includes('显示未采集'))
   assert.ok(drawer.includes('label="域名"') && drawer.includes('label="应用版本"') && drawer.includes('label="基座版本"'))
+  assert.ok(drawer.includes('label="生命周期"') && drawer.includes('lifecycleFact'))
   assert.ok(!drawer.includes('application_control') && !drawer.includes('停用') && !drawer.includes('删除'))
   const page = main.slice(main.indexOf("page === 'applications'"), main.indexOf("page === 'hostops'"))
   const registration = pool.slice(pool.indexOf('async function registerApplication'), pool.indexOf('async function act'))
@@ -100,5 +110,6 @@ test('application page wires search, status, and read-only detail to the pool AP
   assert.ok(!adder.includes('application_control') && !adder.includes('credential') && !adder.includes('enroll'))
   assert.ok(page.includes('域名或版本没有返回时显示未采集'))
   assert.ok(page.includes("api('/api/hostops/v1/agent-pool', {signal})"))
+  assert.ok(page.includes('/api/hostops/v1/agent-pool/lifecycle-summary?'))
   assert.ok(page.includes('const showApplications = capabilities?.host_management === true') === false)
 })

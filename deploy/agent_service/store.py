@@ -632,6 +632,29 @@ class Store:
                 raise ServiceError(409, "identity_mismatch")
         return self._lifecycle_response(db, row)
 
+    def lifecycle_summary(self, db, project, env, generation):
+        project, env = identifier(project), environment(env)
+        generation = bounded_integer(generation, 2**63 - 1)
+        if not self._table(db, "application_lifecycle"):
+            raise ServiceError(404, "lifecycle_record_missing")
+        application = db.execute(
+            "SELECT active FROM applications WHERE project=? AND environment=?",
+            (project, env),
+        ).fetchone()
+        current = self._current_lifecycle(db, project, env)
+        if application is None or not application["active"] or current is None:
+            raise ServiceError(404, "lifecycle_record_missing")
+        if int(current["registration_generation"]) != generation:
+            raise ServiceError(409, "stale_generation")
+        return {
+            "project": current["project"],
+            "environment": current["environment"],
+            "registration_generation": int(current["registration_generation"]),
+            "state": current["state"],
+            "updated_at": current["updated_at"],
+            "code": "ok",
+        }
+
     def _lifecycle_operation_row(self, db, identity_value, generation, operation_id, action):
         from . import application_lifecycle
         identity = self._lifecycle_identity(identity_value)

@@ -160,6 +160,17 @@ def pool(request: Request, response: Response, db: Session = Depends(get_db)):
     return call("controller", "pool")
 
 
+@router.get("/lifecycle-summary")
+def lifecycle_summary(project: str, environment: str, registration_generation: int,
+                      request: Request, response: Response, db: Session = Depends(get_db)):
+    verify(request, response, db)
+    return call("controller", "application/lifecycle/summary", {
+        "project": project,
+        "environment": environment,
+        "registration_generation": registration_generation,
+    })
+
+
 @router.post("")
 def update(change: Change, request: Request, response: Response, db: Session = Depends(get_db)):
     verify(request, response, db)

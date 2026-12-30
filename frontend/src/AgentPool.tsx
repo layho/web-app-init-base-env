@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { RobotOutlined } from '@ant-design/icons'
 import { Alert, Button, Card, Descriptions, Drawer, Empty, Form, Input, InputNumber, Modal, Select, Space, Switch, Table, Tag, Typography } from 'antd'
-import { applicationDetailFacts, applicationRegisterChange, applicationRegisterFailure, applicationStatus, applicationStatusLabel, filterApplications } from './application-list.ts'
+import { applicationDetailFacts, applicationRegisterChange, applicationRegisterFailure, applicationStatus, applicationStatusLabel, filterApplications, lifecycleSummaryFact } from './application-list.ts'
 
 type Environment = 'preview' | 'main' | 'standalone'
 type Account = { id: string; concurrency: number }
@@ -23,9 +23,11 @@ type Project = { project: string; repository: string; environment: Environment; 
   logs: {sequence: number; execution: number; stage: string; timestamp: number}[] }
 type ProjectAction = {action: 'accept' | 'run' | 'instruction' | 'control'; values: Record<string, unknown>}
 type Change = { action: 'resources' | 'application' | 'authorization' | 'lifecycle_authorization' | 'source' | 'source_control' | 'application_control' | 'github_budget' | 'scheduling'; values: Record<string, unknown> }
+export type LifecycleSummary = {project: string; environment: string; registration_generation: number; state: string; updated_at: string; code: string}
 export type AgentPoolApi = {
   pool: (signal: AbortSignal) => Promise<Pool>
   save: (change: Change) => Promise<Pool>
+  lifecycleSummary?: (project: string, environment: string, generation: number) => Promise<LifecycleSummary>
 }
 export type ApplicationAgentApi = {
   project: (signal: AbortSignal) => Promise<Project>
@@ -196,6 +198,7 @@ export function AgentPool({api, section}: {api: AgentPoolApi | ApplicationAgentA
   const [applicationDetail, setApplicationDetail] = useState<Application | null>(null)
   const [addOpen, setAddOpen] = useState(false)
   const [addError, setAddError] = useState('')
+  const [lifecycleFact, setLifecycleFact] = useState('无记录')
   useEffect(() => {
     const stop = new AbortController()
     const refresh = () => {
@@ -374,6 +377,19 @@ export function AgentPool({api, section}: {api: AgentPoolApi | ApplicationAgentA
     ? pool.applications.find(row => row.project === applicationDetail.project && row.environment === applicationDetail.environment) ?? null
     : null
   const detailFacts = liveDetail && pool ? applicationDetailFacts(liveDetail, pool.grants) : null
+  const lifecycleGeneration = liveDetail?.lifecycle?.registration_generation
+  useEffect(() => {
+    const current = latest.current
+    if (section !== 'applications' || !liveDetail || typeof lifecycleGeneration !== 'number' || !('lifecycleSummary' in current) || !current.lifecycleSummary) {
+      setLifecycleFact('无记录')
+      return
+    }
+    let active = true
+    current.lifecycleSummary(liveDetail.project, liveDetail.environment, lifecycleGeneration)
+      .then(summary => { if (active) setLifecycleFact(lifecycleSummaryFact(summary)) })
+      .catch(error => { if (active) setLifecycleFact(lifecycleSummaryFact(null, error instanceof Error ? error.message : '')) })
+    return () => { active = false }
+  }, [section, liveDetail, lifecycleGeneration])
   return <Space direction="vertical" size="middle" style={{width: '100%'}}>
     {!pool && !project && loaded && <Alert type="info" message="当前实例尚未连接已授权的 Agent 服务" />}
     {notice && <Alert type="success" showIcon message={notice} closable onClose={()=>setNotice('')}/>}
@@ -489,6 +505,7 @@ export function AgentPool({api, section}: {api: AgentPoolApi | ApplicationAgentA
             <Descriptions.Item label="仓库">{detailFacts.repository}</Descriptions.Item>
             <Descriptions.Item label="环境">{detailFacts.environment}</Descriptions.Item>
             <Descriptions.Item label="状态">{detailFacts.status}</Descriptions.Item>
+            <Descriptions.Item label="生命周期">{lifecycleFact}</Descriptions.Item>
             <Descriptions.Item label="调度">{detailFacts.scheduling}</Descriptions.Item>
             <Descriptions.Item label="授权实例">{detailFacts.agents.length ? detailFacts.agents.join('、') : '未授权'}</Descriptions.Item>
             <Descriptions.Item label="应用版本">{detailFacts.appVersion}</Descriptions.Item>

@@ -983,6 +983,7 @@ function App({preference,onThemeChange}:AppearanceProps) {
           {showApplications && <AgentPool section="applications" api={{
             pool: signal => api('/api/hostops/v1/agent-pool', {signal}),
             save: change => api('/api/hostops/v1/agent-pool', {method:'POST', body:JSON.stringify(change)}, session.csrf_token),
+            lifecycleSummary: (project, environment, generation) => api('/api/hostops/v1/agent-pool/lifecycle-summary?' + new URLSearchParams({project, environment, registration_generation: String(generation)})),
           }} />}
         </Space>
       ) : page === 'hostops' ? (

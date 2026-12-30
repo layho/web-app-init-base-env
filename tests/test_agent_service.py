@@ -1320,6 +1320,77 @@ def test_web_application_register_lists_and_control_round_trip(service, monkeypa
                for item in removed.json()["registration_audit"])
 
 
+def test_registered_application_lifecycle_summary_reads_matching_generation(service, monkeypatch):
+    import sqlite3
+    from uuid import uuid4
+
+    from fastapi.testclient import TestClient
+
+    from app import auth
+    from app.main import app as web
+
+    _, _, _, _, socket, _ = service
+    database = socket.parent / "state" / "state.sqlite3"
+    with sqlite3.connect(database) as db:
+        db.execute("INSERT INTO projects VALUES ('listed', 'example/listed')")
+        db.execute("INSERT INTO applications (project, environment) VALUES ('listed', 'preview')")
+        db.execute("INSERT INTO projects VALUES ('plain', 'example/plain')")
+        db.execute("INSERT INTO applications (project, environment) VALUES ('plain', 'preview')")
+        for generation, state in ((1, "removed"), (2, "active")):
+            db.execute(
+                """INSERT INTO application_lifecycle
+                   (app_id, environment, registration_generation, provider, forge_instance, repository,
+                    project, registration_request_id, state, updated_at)
+                   VALUES (?, 'preview', ?, 'github', 'https://api.github.com', 'example/listed',
+                           'listed', ?, ?, '2026-12-30T00:00:00+00:00')""",
+                ("ab" * 32, generation, str(uuid4()), state),
+            )
+        before = (
+            db.execute("SELECT COUNT(*) FROM application_lifecycle").fetchone()[0],
+            db.execute("SELECT COUNT(*) FROM applications").fetchone()[0],
+            db.execute("SELECT COUNT(*) FROM registration_audit").fetchone()[0],
+        )
+    monkeypatch.setenv("BASE_AGENT_SOCKET", str(socket))
+    monkeypatch.delenv("BASE_AGENT_CONTROLLER_TOKEN_FILE", raising=False)
+    client = TestClient(web)
+    url = "/api/hostops/v1/agent-pool/lifecycle-summary"
+    matched_query = {"project": "listed", "environment": "preview", "registration_generation": 2}
+    assert client.get(url, params=matched_query).status_code == 401
+    monkeypatch.setattr(auth, "authorize_session", lambda *_: "admin")
+    assert client.get(url, params=matched_query).status_code == 503
+    monkeypatch.setenv("BASE_AGENT_CONTROLLER_TOKEN_FILE", str(socket.parent / "controller"))
+    listed = client.get("/api/hostops/v1/agent-pool")
+    assert listed.status_code == 200
+    assert any(row["project"] == "listed" and row["environment"] == "preview" for row in listed.json()["applications"])
+    matched = client.get(url, params=matched_query)
+    assert matched.status_code == 200
+    assert matched.headers["cache-control"] == "no-store"
+    body = matched.json()
+    assert body == {
+        "project": "listed", "environment": "preview", "registration_generation": 2,
+        "state": "active", "updated_at": "2026-12-30T00:00:00+00:00", "code": "ok",
+    }
+    assert "credential" not in matched.text and "token" not in matched.text
+    stale = client.get(url, params={**matched_query, "registration_generation": 1})
+    assert stale.status_code == 409 and stale.json()["detail"] == "stale_generation"
+    missing = client.get(url, params={**matched_query, "project": "plain"})
+    assert missing.status_code == 404 and missing.json()["detail"] == "lifecycle_record_missing"
+    absent = client.get(url, params={**matched_query, "project": "absent"})
+    assert absent.status_code == 404 and absent.json()["detail"] == "lifecycle_record_missing"
+    with pytest.raises(RequestError, match="invalid credential") as missing_token:
+        ipc(socket, "/v1/application/lifecycle/summary", data=matched_query)
+    assert missing_token.value.status == 401
+    with pytest.raises(RequestError, match="invalid credential") as unknown_token:
+        ipc(socket, "/v1/application/lifecycle/summary", token="a" * 43, data=matched_query)
+    assert unknown_token.value.status == 401
+    with sqlite3.connect(database) as db:
+        assert (
+            db.execute("SELECT COUNT(*) FROM application_lifecycle").fetchone()[0],
+            db.execute("SELECT COUNT(*) FROM applications").fetchone()[0],
+            db.execute("SELECT COUNT(*) FROM registration_audit").fetchone()[0],
+        ) == before
+
+
 def test_feedback_activity_returns_only_the_registered_preview_issue_and_candidate(service):
     call, provision, *_ = service
     repo = "layho/web-app-init-base-env"

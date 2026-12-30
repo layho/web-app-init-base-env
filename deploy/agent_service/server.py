@@ -36,6 +36,8 @@ ROUTES = {
         ("identity", "registration_generation", "operation_id", "source", "kind", "location", "scope")),
     ("POST", "/v1/application/lifecycle/status"): (
         "controller", "lifecycle_status", None),
+    ("POST", "/v1/application/lifecycle/summary"): (
+        "controller", "lifecycle_summary", ("project", "environment", "registration_generation")),
     ("POST", "/v1/application/lifecycle/quiesce"): (
         "controller", "lifecycle_quiesce", ("identity", "registration_generation", "operation_id")),
     ("POST", "/v1/application/lifecycle/drain"): (
