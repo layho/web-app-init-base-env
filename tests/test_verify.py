@@ -232,11 +232,15 @@ def test_installed_artifact_matches_installer(tmp_path):
     assert verify._installed_artifact(tmp_path) == artifact(tmp_path)[0]
 
 
-def test_policy_lag_does_not_fail_a_self_consistent_generation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_policy_lag_does_not_fail_a_self_consistent_generation(tmp_path, monkeypatch, legacy):
     import app.verify as verify
 
     generation = tmp_path / "generation"
     _write_release_tree(generation)
+    module = generation / "deploy/agent_service/hostops_lifecycle.py"
+    if legacy:
+        module.unlink()
     digest = verify._installed_artifact(generation)
     named = tmp_path / digest
     generation.rename(named)
@@ -249,6 +253,9 @@ def test_policy_lag_does_not_fail_a_self_consistent_generation(tmp_path, monkeyp
     assert state == "skip"
     assert "has not been synchronized" in detail
     assert repair == ""
+    if not legacy:
+        (named / "deploy/agent_service/hostops_lifecycle.py").unlink()
+        assert verify._runtime_agent_digest(policy, link)[0] == "fail"
 
 
 def test_inconsistent_generation_still_fails_when_policy_differs(tmp_path, monkeypatch):

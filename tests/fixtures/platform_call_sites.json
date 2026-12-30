@@ -92,7 +92,7 @@
     "subprocess.run([str(adapter), \"deploy\", environment, sha], check=True, timeout=300)"
   ],
   "deploy/agent_service/release_upgrade.py": [
-    "completed = subprocess.run(args, check=False, text=True, capture_output=True, timeout=timeout)"
+    "completed = subprocess.run(args, check=False, text=True, capture_output=True, timeout=timeout,"
   ],
   "deploy/agent_service/server.py": [
     "completed = subprocess.run(",
@@ -129,7 +129,6 @@
     "result = subprocess.run(command, cwd=manifest[\"root\"], check=False, timeout=60,",
     "retry = subprocess.run(register, cwd=manifest[\"root\"], check=False, timeout=30,",
     "return subprocess.check_output([*command, *args], text=True, **({\"env\": env} if env is not None else {})).strip()",
-    "return subprocess.run([\"/usr/bin/sudo\", \"-S\", \"-p\", \"\", *args],",
     "return subprocess.run([\"/usr/bin/sudo\", \"-n\", *args], text=True,",
     "return subprocess.run([\"sudo\", *args], text=True, check=False, **options)",
     "subprocess.run(",
@@ -151,6 +150,10 @@
   ],
   "deploy/app-init/maintenance.py": [
     "bootstrapped = subprocess.run([\"/bin/launchctl\", \"bootstrap\", \"system\", str(target)],",
+    "changed = subprocess.run([\"/bin/launchctl\", *command],",
+    "result = subprocess.run(",
+    "result = subprocess.run(",
+    "result = subprocess.run([\"/bin/chmod\", \"-N\", str(path)], capture_output=True, stdin=subprocess.DEVNULL,",
     "result = subprocess.run([\"/bin/launchctl\", \"kickstart\", \"-k\", f\"{domain}/{label}\"],",
     "result = subprocess.run([\"/bin/launchctl\", \"print\", f\"{domain}/{label}\"],",
     "subprocess.run([\"/bin/launchctl\", \"kickstart\", f\"system/{SERVICE_LABEL}\"],"
@@ -171,12 +174,19 @@
     "completed = subprocess.run(",
     "update_result = subprocess.run([sys.executable, \"-B\", str(updater)],"
   ],
+  "deploy/hostops/activate_probe_hostops.py": [
+    "result = subprocess.run(args, capture_output=True, check=False, timeout=timeout, env=ENV, **options)"
+  ],
   "deploy/hostops/diagnostics.py": [
     "result = subprocess.run("
   ],
   "deploy/hostops/install.py": [
     "return subprocess.run([\"/bin/launchctl\",*args],stdin=subprocess.DEVNULL,",
     "return subprocess.run([*spec[\"ProgramArguments\"],\"--once\"],env=env,"
+  ],
+  "deploy/hostops/install_maintenance_entry.py": [
+    "report = subprocess.run(command, capture_output=True, text=True, timeout=3,",
+    "result = subprocess.run(command, capture_output=True, stdin=subprocess.DEVNULL,"
   ],
   "deploy/hostops/preview_observer.py": [
     "cwd = subprocess.check_output(",
