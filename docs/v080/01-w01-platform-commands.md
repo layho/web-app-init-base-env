@@ -89,6 +89,10 @@ test_platform_registry.py 失败。
 
 `app/main.py::deployed_version_metadata` 的 Git 读取通过 `run_git` 固定 argv 执行 `git cat-file -s` 和 `git show`，仅由既有后台同步器预计算；普通 API GET 只读取快照。调用有 2 秒超时、大小上限和 SHA/版本校验，调用点已登记平台基线。
 
+## 新增调用点（预检只读）
+
+`deploy/hostops/artifact_precheck.py` 只有一条 `subprocess.run`。argv 固定为 `/usr/bin/git`，不经 shell。它只执行 `rev-parse`、`cat-file -t`、`merge-base --is-ancestor`、`diff --name-only` 和 `config --list`。没有安装、切换、fetch 或 push。
+
 ## 新增调用点（宿主资源采样）
 
 `app/host_resources.py` 在 Preview Web 进程内每 5 秒只读采集 Mac mini 资源。一条 `subprocess.run` 固定 argv、无 shell、超时 2 秒，只调用 `/usr/sbin/sysctl`、`/usr/bin/vm_stat`、`/usr/sbin/netstat`。CPU 用 libSystem `host_statistics`（本机没有 `kern.cp_time`）。非 Darwin，或发现 `/.dockerenv`、`/run/.containerenv`、容器 cgroup 时拒绝采样，不把容器计数当作宿主。签名心跳里的 `cpu_percent` 仍保持为空。

@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -214,32 +215,55 @@ def test_sample_rejects_source_aimed_at_the_allowed_checkout(tmp_path):
     assert result.reason == "evidence-insufficient"
 
 
-def _exact(tmp_path, **overrides):
+def _contained(tmp_path):
+    dest = tmp_path / "contained"
+    dest.mkdir(mode=0o700)
+    _git(dest, "init", "-b", "contained")
+    for path in (dest, dest / ".git"):
+        os.chmod(path, 0o700)
+    os.chmod(dest / ".git" / "config", 0o644)
+    tip = _git(ROOT, "rev-parse", "HEAD")
+    subprocess.run(
+        ["/usr/bin/git", "-C", str(dest), "fetch", "--no-tags", str(ROOT),
+         tip, EXACT_TEST_BASELINE, EXACT_RUNNING],
+        check=True, env=ENV, capture_output=True,
+    )
+    tree = _git(dest, "rev-parse", tip + "^{tree}")
+    names = tuple(sorted(line for line in _git(
+        dest, "diff", "--name-only", EXACT_TEST_BASELINE, tip,
+    ).splitlines() if line))
+    return dest, tip, tree, names
+
+
+def _branch(tmp_path, **overrides):
+    source, tip, tree, names = _contained(tmp_path)
     evidence = _evidence(
         tmp_path, EXACT_TEST_BASELINE, EXACT_RUNNING,
         description=f"host_test_failed rollback={EXACT_RECOVERABLE} at=2026-12-30T03:26:56Z",
     )
     values = dict(
         test_baseline=EXACT_TEST_BASELINE, running=EXACT_RUNNING, recoverable=EXACT_RECOVERABLE,
-        evidence=evidence, allowed_paths=EXACT_PATHS, tree=EXACT_TREE,
+        evidence=evidence, allowed_paths=frozenset(names),
     )
     values.update(overrides)
-    tree = values.pop("tree")
-    return precheck(ROOT, EXACT_CANDIDATE, tree, ALLOWED_CHECKOUT, **values)
+    tree = values.pop("tree", tree)
+    return precheck(source, tip, tree, ALLOWED_CHECKOUT, **values), names
 
 
-def test_exact_tree_keeps_the_gitea_sha_as_the_test_baseline(tmp_path):
-    result = _exact(tmp_path)
+def test_branch_tree_binds_the_gitea_baseline_separately(tmp_path):
+    result, names = _branch(tmp_path)
 
     assert result.accepted is True
     assert result.test_baseline == EXACT_TEST_BASELINE
     assert result.running == EXACT_RUNNING
     assert result.recoverable == EXACT_RECOVERABLE
-    assert result.paths == tuple(sorted(EXACT_PATHS))
+    assert result.test_baseline != result.recoverable
+    assert result.paths == names
+    assert "deploy/hostops/artifact_precheck.py" in names
 
 
 def test_exact_tree_rejects_the_gitea_sha_as_the_recoverable_pin(tmp_path):
-    result = _exact(tmp_path, recoverable=EXACT_TEST_BASELINE)
+    result, _names = _branch(tmp_path, recoverable=EXACT_TEST_BASELINE)
 
     assert result.accepted is False
     assert result.reason == "recoverable-mismatch"
@@ -261,13 +285,23 @@ def test_exact_tree_rejects_missing_version_evidence(tmp_path):
     assert result.reason == "evidence-insufficient"
 
 
-def test_exact_tree_rejects_a_narrower_allowlist(tmp_path):
-    result = _exact(tmp_path, allowed_paths=EXACT_PATHS - {"deploy/macmini/manage.sh"})
+def test_branch_tree_rejects_a_narrower_allowlist(tmp_path):
+    source, tip, tree, names = _contained(tmp_path)
+    evidence = _evidence(
+        tmp_path, EXACT_TEST_BASELINE, EXACT_RUNNING,
+        description=f"host_test_failed rollback={EXACT_RECOVERABLE} at=2026-12-30T03:26:56Z",
+    )
+
+    result = precheck(
+        source, tip, tree, ALLOWED_CHECKOUT, test_baseline=EXACT_TEST_BASELINE,
+        running=EXACT_RUNNING, recoverable=EXACT_RECOVERABLE, evidence=evidence,
+        allowed_paths=frozenset(names) - {names[0]},
+    )
 
     assert result.reason == "path-not-allowed"
 
 
-def test_exact_tree_rejects_a_different_tree_pin(tmp_path):
-    result = _exact(tmp_path, tree=EXACT_TEST_BASELINE)
+def test_branch_tree_rejects_a_different_tree_pin(tmp_path):
+    result, _names = _branch(tmp_path, tree=EXACT_TEST_BASELINE)
 
     assert result.reason == "tree-mismatch"
