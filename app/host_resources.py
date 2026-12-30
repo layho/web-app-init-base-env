@@ -374,14 +374,17 @@ class Sampler:
                 previous = self._private
             try:
                 public, private = self._collect(previous)
+                reason = None
             except Exception as exc:
                 public = None
                 private = previous
                 reason = f"采样失败：{_err(exc)}"
             with self._lock:
+                # A failed read must not keep the previous success looking current.
                 if public is None:
-                    if self._snapshot is None:
-                        self._snapshot = blank(reason)
+                    failed = blank(reason)
+                    failed["observed_at"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+                    self._snapshot = failed
                 else:
                     self._snapshot = public
                 if isinstance(private, dict):

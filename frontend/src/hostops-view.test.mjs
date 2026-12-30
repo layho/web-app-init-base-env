@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {capabilityLabel,diskView,hostState,resourceCards,serviceCounts,serviceState} from './hostops-view.mjs'
+import {capabilityLabel,diskView,hostState,nextResourceView,resourceCards,serviceCounts,serviceState} from './hostops-view.mjs'
 test('missing and stale heartbeats never render as online',()=>{
   assert.equal(hostState(undefined).color,'default')
   assert.equal(hostState('stale').color,'warning')
@@ -158,6 +158,33 @@ test('resource cards show readings and never stay on 未上报',()=>{
   const noCores = resourceCards({...sample(), cpu: {percent: 12.5, cores: null, error: null}})
   assert.equal(noCores.cards.find(card => card.label === '系统负载').percent, null)
 })
+test('a resource change stays current, a failed request marks those cards expired, and recovery replaces them', () => {
+  const first = nextResourceView(null, {sample: sample()})
+  assert.equal(first.expired, false)
+  assert.equal(first.cards.find(card => card.label === 'CPU 使用率').value, '12.5%')
+  const changed = nextResourceView(first, {sample: {...sample(), cpu: {percent: 40, cores: 10, error: null}}})
+  assert.equal(changed.expired, false)
+  assert.equal(changed.cards.find(card => card.label === 'CPU 使用率').value, '40.0%')
+  assert.equal(changed.observedAt, '2026-12-07T12:00:00Z')
+  const dropped = nextResourceView(changed, {error: '请求失败'})
+  assert.equal(dropped.expired, true)
+  assert.equal(dropped.observedAt, changed.observedAt)
+  const cpu = dropped.cards.find(card => card.label === 'CPU 使用率')
+  assert.equal(cpu.value, '40.0%')
+  assert.equal(cpu.failed, true)
+  assert.ok(cpu.detail.endsWith('已过期'))
+  const repeated = nextResourceView(dropped, {error: '请求失败'})
+  assert.equal(repeated.cards.find(card => card.label === 'CPU 使用率').detail.match(/已过期/g).length, 1)
+  const recovered = nextResourceView(dropped, {sample: {...sample(), observed_at: '2026-12-07T12:00:05Z', cpu: {percent: 7, cores: 10, error: null}}})
+  assert.equal(recovered.expired, false)
+  assert.equal(recovered.observedAt, '2026-12-07T12:00:05Z')
+  assert.equal(recovered.cards.find(card => card.label === 'CPU 使用率').value, '7.0%')
+  assert.equal(recovered.cards.find(card => card.label === 'CPU 使用率').failed, false)
+  const fresh = nextResourceView(null, {error: '请求失败'})
+  assert.equal(fresh.expired, false)
+  assert.ok(fresh.cards.every(card => card.value === '请求失败'))
+})
+
 test('host overview polls the resource cache every five seconds',async()=>{
   const {readFile} = await import('node:fs/promises')
   const host = await readFile(new URL('./HostOpsPage.tsx', import.meta.url), 'utf8')
@@ -166,6 +193,12 @@ test('host overview polls the resource cache every five seconds',async()=>{
   assert.ok(host.includes('15000'))
   assert.ok(host.includes('最后采集'))
   assert.ok(host.includes('resourceCards'))
+  assert.ok(host.includes('nextResourceView(null, {sample})'))
+  assert.ok(host.includes('nextResourceView(current, {error: message})'))
+  assert.ok(host.includes("resourceView.expired ? ' · 已过期' : ''"))
+  assert.ok(host.includes("host?.state === 'stale'"))
+  assert.ok(host.includes('心跳已过期，下列数据为历史快照，并非当前运行证据'))
+  assert.ok(host.includes("item.label==='服务状态' && host?.state==='stale'?' · 历史快照':''"))
   assert.ok(!host.includes('缺少实时资源回执'))
   assert.ok(main.includes("resources={signal => api('/api/hostops/v1/resources', {signal})}"))
 })

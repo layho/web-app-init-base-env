@@ -171,6 +171,57 @@ def test_current_serves_cache_and_does_not_collect_inside_the_call():
         sampler.stop()
 
 
+def test_collection_failure_replaces_the_cached_sample_and_the_next_sample_returns():
+    calls = {"n": 0}
+    entered = threading.Event()
+    release = threading.Event()
+
+    def sample(stamp, percent):
+        row = hr.blank(None)
+        row["blocked"] = None
+        row["observed_at"] = stamp
+        row["cpu"] = {"percent": percent, "cores": 4, "error": None}
+        return row
+
+    def collect(_previous):
+        calls["n"] += 1
+        entered.set()
+        assert release.wait(2)
+        release.clear()
+        if calls["n"] == 1:
+            return sample("2026-12-30T00:00:01Z", 10), {"n": 1}
+        if calls["n"] == 2:
+            raise RuntimeError("disconnected")
+        return sample("2026-12-30T00:00:03Z", 20), {"n": 3}
+
+    sampler = hr.Sampler(interval=0, collect=collect)
+    try:
+        sampler.start()
+        assert entered.wait(1)
+        entered.clear()
+        release.set()
+        assert entered.wait(1)
+        assert sampler.current()["observed_at"] == "2026-12-30T00:00:01Z"
+        assert sampler.current()["cpu"]["percent"] == 10
+        entered.clear()
+        release.set()
+        assert entered.wait(1)
+        failed = sampler.current()
+        assert failed["observed_at"] not in (None, "2026-12-30T00:00:01Z")
+        assert failed["blocked"] == "采样失败：disconnected"
+        assert failed["cpu"]["percent"] is None
+        entered.clear()
+        release.set()
+        assert entered.wait(1)
+        restored = sampler.current()
+        assert restored["observed_at"] == "2026-12-30T00:00:03Z"
+        assert restored["cpu"]["percent"] == 20
+        assert restored["blocked"] is None
+    finally:
+        release.set()
+        sampler.stop()
+
+
 def test_public_ip_cache_refreshes_and_clears_failed_results(monkeypatch):
     addresses = iter(["8.8.4.4", None, "2606:4700:4700::1111"])
     local_ip = "192.168.0.141"

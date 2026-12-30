@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { DashboardOutlined, DatabaseOutlined, HddOutlined, CheckCircleOutlined, ReloadOutlined, LineChartOutlined, ClockCircleOutlined, WifiOutlined } from '@ant-design/icons'
 import { Alert, Button, Card, Descriptions, Drawer, Empty, Flex, Progress, Space, Table, Tabs, Tag, Typography } from 'antd'
-import { capabilityLabel, hostState, resourceCards, serviceCounts, serviceState } from './hostops-view.mjs'
+import { capabilityLabel, hostState, nextResourceView, resourceCards, serviceCounts, serviceState } from './hostops-view.mjs'
 import './hostops.css'
 import { HostOpsTasks } from './HostOpsTasks'
 import type { TaskApi } from './HostOpsTasks'
@@ -73,13 +73,13 @@ export function HostOpsPage({load,resources,taskApi,evidenceApi,serviceApi,canMa
     try {
       const sample = await resourceLoader.current(request.signal)
       if (request.signal.aborted) return
-      setResourceView(resourceCards(sample))
+      setResourceView(nextResourceView(null, {sample}))
       setResourceError('')
     } catch (e) {
       if (!request.signal.aborted) {
         const message = e instanceof Error && e.message ? e.message : '请求失败'
         setResourceError(message)
-        setResourceView(current => current.observedAt ? current : resourceCards({blocked: message}))
+        setResourceView(current => nextResourceView(current, {error: message}))
       }
     } finally {
       if (resourceController.current === request) resourceController.current = null
@@ -140,7 +140,7 @@ export function HostOpsPage({load,resources,taskApi,evidenceApi,serviceApi,canMa
             </Flex> : '未上报', percent: null, failed: false, icon:<CheckCircleOutlined/>, detail:'按服务回执统计'},
           ].map(item=><article key={item.label} className={item.failed ? 'task-kpi task-tone-todo host-resource-failed' : 'task-kpi task-tone-todo'}><span className="task-stat-label"><span>{item.label}</span><span className="task-stat-icon">{item.icon}</span></span>{typeof item.value === 'string' ? <strong>{item.value}</strong> : item.value}{item.percent != null && <Progress percent={item.percent} size="small"/>}<span className={item.failed ? 'task-stat-detail host-resource-detail' : 'task-stat-detail'}>{item.detail}{item.label==='服务状态' && host?.state==='stale'?' · 历史快照':''}</span></article>)}
         </div>
-        <Typography.Text type="secondary">最后采集：{resourceView.observedAt ? new Date(resourceView.observedAt).toLocaleString('zh-CN',{hour12:false}) : '尚未完成'} · {resourceView.note} · 每 5 秒刷新</Typography.Text>
+        <Typography.Text type="secondary">最后采集：{resourceView.observedAt ? new Date(resourceView.observedAt).toLocaleString('zh-CN',{hour12:false}) : '尚未完成'} · {resourceView.note} · 每 5 秒刷新{resourceView.expired ? ' · 已过期' : ''}</Typography.Text>
         <Card size="small" title="宿主连接与系统环境">
           <Flex vertical gap={8}>
             <Space wrap><Typography.Text strong>{host?.host_id??'未连接'}</Typography.Text><Tag color={state.color}>{state.label}</Tag><Typography.Text>{snapshot?.system??'系统未上报'} · {snapshot?.architecture??'架构未上报'}</Typography.Text><Typography.Text type="secondary">心跳年龄：{host?.age_seconds==null?'未上报':host.age_seconds+' 秒'}</Typography.Text></Space>

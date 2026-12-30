@@ -66,6 +66,7 @@ export function resourceCards(sample) {
     localIp: address(sample?.local_ip),
     publicIp: address(sample?.public_ip),
     note: '采集来自本机 macOS 接口，不是 Docker',
+    expired: false,
     cards: [
       card('CPU 使用率', sample?.cpu, cpu => {
         const pct = percentText(cpu.percent)
@@ -106,4 +107,22 @@ export function resourceCards(sample) {
       }),
     ],
   }
+}
+
+export function nextResourceView(current, outcome) {
+  if (outcome && outcome.sample) return {...resourceCards(outcome.sample), expired: false}
+  const message = outcome && typeof outcome.error === 'string' && outcome.error ? outcome.error : '请求失败'
+  if (current && current.observedAt) {
+    if (current.expired) return current
+    return {
+      ...current,
+      expired: true,
+      cards: (current.cards || []).map(card => ({
+        ...card,
+        failed: true,
+        detail: card.detail ? card.detail + ' · 已过期' : '已过期',
+      })),
+    }
+  }
+  return {...resourceCards({blocked: message}), expired: false}
 }
