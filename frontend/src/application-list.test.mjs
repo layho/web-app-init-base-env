@@ -5,6 +5,7 @@ import {
   applicationDetailFacts,
   applicationRegisterChange,
   applicationRegisterFailure,
+  boundLifecycleFact,
   lifecycleSummaryFact,
   applicationStatus,
   filterApplications,
@@ -83,6 +84,19 @@ test('lifecycle summary labels the stored state and the read failures', () => {
   assert.equal(lifecycleSummaryFact(null, 'Agent 服务拒绝了当前实例的授权'), '无权限')
 })
 
+test('lifecycle fact stays on the open project, environment, and generation', () => {
+  const slowA = {project: 'alpha', environment: 'preview', generation: 1, fact: 'alpha-ready'}
+  const openA = {project: 'alpha', environment: 'preview', generation: 1}
+  assert.equal(boundLifecycleFact(openA, slowA), 'alpha-ready')
+  assert.equal(boundLifecycleFact({project: 'beta', environment: 'preview', generation: 1}, slowA), '无记录')
+  assert.equal(boundLifecycleFact({project: 'alpha', environment: 'main', generation: 1}, slowA), '无记录')
+  assert.equal(boundLifecycleFact({project: 'alpha', environment: 'preview', generation: 2}, slowA), '无记录')
+  assert.equal(boundLifecycleFact(null, slowA), '无记录')
+  const nextB = {project: 'beta', environment: 'preview', generation: 2, fact: 'beta-next'}
+  assert.equal(boundLifecycleFact({project: 'beta', environment: 'preview', generation: 2}, nextB), 'beta-next')
+  assert.equal(boundLifecycleFact(openA, nextB), '无记录')
+})
+
 test('application page wires search, status, and read-only detail to the pool API', async () => {
   const pool = await readFile(new URL('./AgentPool.tsx', import.meta.url), 'utf8')
   const main = await readFile(new URL('./main.tsx', import.meta.url), 'utf8')
@@ -97,6 +111,8 @@ test('application page wires search, status, and read-only detail to the pool AP
   assert.ok(drawer.includes('显示未采集'))
   assert.ok(drawer.includes('label="域名"') && drawer.includes('label="应用版本"') && drawer.includes('label="基座版本"'))
   assert.ok(drawer.includes('label="生命周期"') && drawer.includes('lifecycleFact'))
+  assert.ok(pool.includes('boundLifecycleFact('))
+  assert.ok(pool.includes('summary.project === project') && pool.includes('summary.environment === environment') && pool.includes('summary.registration_generation === generation'))
   assert.ok(!drawer.includes('application_control') && !drawer.includes('停用') && !drawer.includes('删除'))
   const page = main.slice(main.indexOf("page === 'applications'"), main.indexOf("page === 'hostops'"))
   const registration = pool.slice(pool.indexOf('async function registerApplication'), pool.indexOf('async function act'))

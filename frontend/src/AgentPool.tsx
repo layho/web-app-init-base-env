@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { RobotOutlined } from '@ant-design/icons'
 import { Alert, Button, Card, Descriptions, Drawer, Empty, Form, Input, InputNumber, Modal, Select, Space, Switch, Table, Tag, Typography } from 'antd'
-import { applicationDetailFacts, applicationRegisterChange, applicationRegisterFailure, applicationStatus, applicationStatusLabel, filterApplications, lifecycleSummaryFact } from './application-list.ts'
+import { applicationDetailFacts, applicationRegisterChange, applicationRegisterFailure, applicationStatus, applicationStatusLabel, boundLifecycleFact, filterApplications, lifecycleSummaryFact, type LifecycleFactBinding } from './application-list.ts'
 
 type Environment = 'preview' | 'main' | 'standalone'
 type Account = { id: string; concurrency: number }
@@ -198,7 +198,7 @@ export function AgentPool({api, section}: {api: AgentPoolApi | ApplicationAgentA
   const [applicationDetail, setApplicationDetail] = useState<Application | null>(null)
   const [addOpen, setAddOpen] = useState(false)
   const [addError, setAddError] = useState('')
-  const [lifecycleFact, setLifecycleFact] = useState('无记录')
+  const [lifecycleBound, setLifecycleBound] = useState<LifecycleFactBinding | null>(null)
   useEffect(() => {
     const stop = new AbortController()
     const refresh = () => {
@@ -378,16 +378,29 @@ export function AgentPool({api, section}: {api: AgentPoolApi | ApplicationAgentA
     : null
   const detailFacts = liveDetail && pool ? applicationDetailFacts(liveDetail, pool.grants) : null
   const lifecycleGeneration = liveDetail?.lifecycle?.registration_generation
+  const lifecycleFact = boundLifecycleFact(
+    liveDetail && typeof lifecycleGeneration === 'number'
+      ? {project: liveDetail.project, environment: liveDetail.environment, generation: lifecycleGeneration}
+      : null,
+    lifecycleBound,
+  )
   useEffect(() => {
     const current = latest.current
-    if (section !== 'applications' || !liveDetail || typeof lifecycleGeneration !== 'number' || !('lifecycleSummary' in current) || !current.lifecycleSummary) {
-      setLifecycleFact('无记录')
-      return
-    }
+    if (section !== 'applications' || !liveDetail || typeof lifecycleGeneration !== 'number' || !current.lifecycleSummary) return
+    const project = liveDetail.project
+    const environment = liveDetail.environment
+    const generation = lifecycleGeneration
     let active = true
-    current.lifecycleSummary(liveDetail.project, liveDetail.environment, lifecycleGeneration)
-      .then(summary => { if (active) setLifecycleFact(lifecycleSummaryFact(summary)) })
-      .catch(error => { if (active) setLifecycleFact(lifecycleSummaryFact(null, error instanceof Error ? error.message : '')) })
+    current.lifecycleSummary(project, environment, generation)
+      .then(summary => {
+        if (!active) return
+        const matches = summary.project === project && summary.environment === environment && summary.registration_generation === generation
+        setLifecycleBound({project, environment, generation, fact: matches ? lifecycleSummaryFact(summary) : '无记录'})
+      })
+      .catch(error => {
+        if (!active) return
+        setLifecycleBound({project, environment, generation, fact: lifecycleSummaryFact(null, error instanceof Error ? error.message : '')})
+      })
     return () => { active = false }
   }, [section, liveDetail, lifecycleGeneration])
   return <Space direction="vertical" size="middle" style={{width: '100%'}}>

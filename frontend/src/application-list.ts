@@ -79,6 +79,22 @@ export function lifecycleSummaryFact(summary: {code?: string; state?: string} | 
   return '无记录'
 }
 
+export type LifecycleFactBinding = {
+  project: string
+  environment: string
+  generation: number
+  fact: string
+}
+
+export function boundLifecycleFact(
+  current: {project: string; environment: string; generation: number} | null,
+  stored: LifecycleFactBinding | null,
+) {
+  if (!current || !stored) return '无记录'
+  if (stored.project !== current.project || stored.environment !== current.environment || stored.generation !== current.generation) return '无记录'
+  return stored.fact
+}
+
 export function applicationDetailFacts(row: ApplicationRow, grants: readonly GrantRow[]) {
   return {
     project: row.project,
