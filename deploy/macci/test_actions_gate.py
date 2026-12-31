@@ -387,6 +387,85 @@ def test_failed_candidate_refresh_is_not_repeated(monkeypatch, tmp_path):
     assert (tmp_path / f"14-{HEAD}-{newer}").is_file()
 
 
+def test_open_task_pr_receipt_recognizes_one_quadruple_without_a_second_request(monkeypatch, tmp_path):
+    """An open task pull reaches the exact-receipt gate through a local double.
+
+    A matching head/base/merge/tree success is the candidate. After the pull
+    head or the Preview baseline moves, that old success is not authorization.
+    Polling the moved baseline again does not send a second rerun.
+    """
+    _enable(monkeypatch)
+    _pin(monkeypatch)
+    monkeypatch.setenv("MACCI_CANDIDATE_REFRESH_DIR", str(tmp_path))
+    preview = "c4-macci-full-base"
+    moved_head, moved_base = "e" * 40, "f" * 40
+    state = {"head": HEAD, "base": BASE}
+    posts = []
+    reasons = []
+    statuses = [_status(creator=None)]
+    block = m.gate_block
+
+    def remember(number, reason):
+        reasons.append(reason)
+        return block(number, reason)
+
+    def pull():
+        return {
+            "state": "open", "draft": False, "mergeable": True, "title": "hunter task receipt",
+            "user": {"login": m.OWNER}, "number": 14,
+            "base": {"ref": preview, "sha": state["base"], "repo": {"full_name": m.ISOLATED_REPO}},
+            "head": {"ref": "agent/task44", "sha": state["head"], "repo": {"full_name": m.ISOLATED_REPO}},
+        }
+
+    def api(token, path):
+        if path == "/pulls/14":
+            return pull()
+        if path == "/branches/" + preview:
+            return {"commit": {"id": state["base"]}}
+        if path.startswith("/compare/"):
+            return {"total_commits": 1, "commits": [{"sha": state["head"]}]}
+        if "/statuses" in path:
+            return list(statuses)
+        if path == "/actions/runs/25/jobs":
+            return _jobs()
+        if path == "/actions/runs/25":
+            return _run()
+        if path.startswith("/git/refs/"):
+            return _ref()
+        if path.startswith("/contents/"):
+            return _contents()
+        if path == "/actions/runs?limit=20":
+            return {"workflow_runs": [{"id": 25, "head_sha": HEAD, "status": "completed"}]}
+        raise AssertionError(path)
+
+    def post(token, origin, path, data=None, method=None):
+        posts.append((path, data, method))
+        return None
+
+    with patch.object(m, "api", side_effect=api), patch.object(m, "gate_block", side_effect=remember), \
+            patch.object(m, "_isolated_merge", return_value=(MERGE, TREE)), \
+            patch("runner.gitea_api", side_effect=post):
+        recognized = m.authorization("token", 14)
+        repeated = m.authorization("token", 14)
+        assert recognized == (HEAD, BASE, MERGE, "owner-continuous-preview")
+        assert repeated == recognized
+        assert posts == []
+        assert reasons == []
+
+        state["head"] = moved_head
+        assert m.authorization("token", 14) is None
+        assert posts == []
+
+        state["head"] = HEAD
+        state["base"] = moved_base
+        assert m.authorization("token", 14) is None
+        assert m.authorization("token", 14) is None
+    assert reasons == ["actions_receipt_candidate_mismatch"] * 3
+    assert posts == [(
+        "/repos/layho/v080-gitea-contract-test/actions/runs/25/rerun", None, "POST")]
+    assert (tmp_path / f"14-{HEAD}-{moved_base}").is_file()
+
+
 def test_actions_receipt_is_unreachable_on_the_github_path(monkeypatch):
     monkeypatch.delenv("MACCI_ISOLATED_REPO", raising=False)
     assert m.actions_receipt_reason([_status()], HEAD, BASE, MERGE, TREE, "token") == "actions_receipt_missing"
