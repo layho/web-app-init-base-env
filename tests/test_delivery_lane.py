@@ -291,10 +291,17 @@ def coordinator(tmp_path, origin, forge):
     return coord
 
 
-def receipt(head, base, merge, tree=None):
-    description = f"head={head} base={base} merge={merge}"
-    if tree:
-        description += f" tree={tree}"
+def receipt(head, base, merge, tree=None, *, repo=None):
+    """Formal delivery-ci description, the same field order as run 864.
+
+    The publisher writes run, job, head, base, merge, and tree. tree=none is
+    the empty substitution, not a second format. Pass the tested tree, or the
+    repo that contains the merge commit.
+    """
+    if tree is None:
+        tree = git(repo, "rev-parse", merge + "^{tree}").stdout.strip()
+    description = (f"run=864 job=exact-candidate head={head} base={base} "
+                   f"merge={merge} tree={tree}")
     return [{"context": "delivery-ci/exact-candidate", "status": "success",
              "created_at": "2026-12-14T00:00:00Z", "description": description}]
 
@@ -313,7 +320,7 @@ def test_stale_candidate_keeps_both_histories_and_a_restart_does_not_repeat(tmp_
     git(work, "merge", "--no-ff", "-q", "-m", "old preview", "agent/business")
     git(work, "push", "-q", "origin", "preview")
     forge = Forge(origin)
-    forge.statuses[business] = receipt(business, old_preview, "a" * 40)
+    forge.statuses[business] = receipt(business, old_preview, "a" * 40, "f" * 40)
     forge.prs.append({
         "number": 35, "draft": False, "title": "[V0.1.1] test",
         "head": {"sha": business, "ref": "agent/business"},
@@ -355,7 +362,7 @@ def test_publish_moves_preview_and_main_together(tmp_path, monkeypatch):
     built = merge.deterministic_merge(folder, preview, business)
     assert built
     forge = Forge(origin)
-    forge.statuses[business] = receipt(business, preview, built)
+    forge.statuses[business] = receipt(business, preview, built, repo=folder)
     forge.prs.append({
         "number": 35, "draft": False, "title": "[V0.1.1] test",
         "head": {"sha": business, "ref": "agent/business"},
@@ -476,6 +483,56 @@ def test_ready_exact_candidate_intent_binds_tested_tree_and_merge(tmp_path, monk
     assert git(held, "rev-parse", "refs/heads/main").stdout.strip() == held_main
 
 
+def test_missing_or_malformed_receipt_fields_do_not_record_an_intent(tmp_path, monkeypatch):
+    """The current publisher description is refused unless every field matches.
+
+    delivery-ci writes run, job, head, base, merge, and tree, and substitutes
+    tree=none when the tree is empty. Run 864 recorded a 40-hex tree. A
+    three-field description is not another supported format, and a newer
+    broken row does not uncover an older exact row.
+    """
+    monkeypatch.setattr(delivery_lane, "LOCK_ROOT", tmp_path / "locks")
+    monkeypatch.setattr(app_coordinator, "_checkouts_for", lambda _repo: [])
+    origin, business, preview, _main, built, tree = _tested_candidate(tmp_path, "fields")
+    forge, coord, intents = _intent_coordinator(tmp_path, origin)
+    forge.prs.append(_task_pull(business, preview))
+    stem = f"run=864 job=exact-candidate head={business} base={preview} merge={built}"
+    exact = stem + f" tree={tree}"
+    broken = [
+        f"head={business} base={preview} merge={built}",
+        stem,
+        stem + " tree=none",
+        stem + " tree=" + ("e" * 39),
+        stem + " tree=" + ("e" * 40) + " extra",
+        stem + " tree=" + ("g" * 40),
+        f"run=864 job=exact-candidate head=none base={preview} merge={built} tree={tree}",
+        f"run=864 job=exact-candidate head={business} base={preview} merge=none tree={tree}",
+    ]
+    for description in broken:
+        forge.statuses[business] = [{
+            "context": "delivery-ci/exact-candidate", "status": "success",
+            "created_at": "2026-12-31T00:00:00Z", "description": description,
+        }]
+        intents.clear()
+        coord.tick()
+        assert intents == [], description
+        assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == preview
+    forge.statuses[business] = [
+        {"context": "delivery-ci/exact-candidate", "status": "success",
+         "created_at": "2026-12-14T00:00:00Z", "description": exact},
+        {"context": "delivery-ci/exact-candidate", "status": "success",
+         "created_at": "2026-12-31T00:00:00Z", "description": stem + " tree=none"},
+    ]
+    coord.tick()
+    assert intents == []
+    forge.statuses[business] = [{
+        "context": "delivery-ci/exact-candidate", "status": "success",
+        "created_at": "2026-12-31T00:00:00Z", "description": exact,
+    }]
+    coord.tick()
+    assert intents == [{"merge": built, "tree": tree, "refs": ["preview"]}]
+
+
 def test_accepted_preview_tip_fast_forwards_main_after_the_pull_closes(tmp_path, monkeypatch):
     monkeypatch.setattr(delivery_lane, "LOCK_ROOT", tmp_path / "locks")
     work, origin = repository(tmp_path, "accepted")
@@ -496,7 +553,7 @@ def test_accepted_preview_tip_fast_forwards_main_after_the_pull_closes(tmp_path,
         business + ":refs/heads/head")
     built = merge.deterministic_merge(folder, preview, business)
     forge = Forge(origin)
-    forge.statuses[business] = receipt(business, preview, built)
+    forge.statuses[business] = receipt(business, preview, built, repo=folder)
     forge.prs.append({
         "number": 35, "draft": False, "title": "[V0.1.1] test",
         "head": {"sha": business, "ref": "agent/business"},
@@ -550,7 +607,7 @@ def test_unfetchable_head_does_not_block_the_other_request(tmp_path, monkeypatch
         business + ":refs/heads/head")
     built = merge.deterministic_merge(folder, preview, business)
     forge = Forge(origin)
-    forge.statuses[business] = receipt(business, preview, built)
+    forge.statuses[business] = receipt(business, preview, built, repo=folder)
     forge.prs.append({
         "number": 1, "draft": False, "title": "other",
         "head": {"sha": other, "ref": "agent/other"},
@@ -589,7 +646,7 @@ def test_main_move_during_the_test_rebuilds_instead_of_publishing(tmp_path, monk
     git(work, "push", "-q", "origin", "main")
     moved = git(origin, "rev-parse", "refs/heads/main").stdout.strip()
     forge = Forge(origin)
-    forge.statuses[business] = receipt(business, preview, "b" * 40)
+    forge.statuses[business] = receipt(business, preview, "b" * 40, "f" * 40)
     forge.prs.append({
         "number": 36, "draft": False, "title": "feature",
         "head": {"sha": business, "ref": "agent/business"},
@@ -620,7 +677,7 @@ def test_preview_without_main_resumes_after_restart(tmp_path, monkeypatch):
     git(origin, "fetch", "-q", str(folder), "refs/heads/built:refs/heads/preview")
     main_before = git(origin, "rev-parse", "refs/heads/main").stdout.strip()
     forge = Forge(origin)
-    forge.statuses[business] = receipt(business, preview_before, built)
+    forge.statuses[business] = receipt(business, preview_before, built, repo=origin)
     coordinator(tmp_path, origin, forge).tick()
     assert git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main_before
     assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == built
@@ -641,7 +698,7 @@ def test_conflict_opens_one_repair_and_rejected_push_is_not_forced(tmp_path, mon
     git(work, "push", "-q", "origin", "main")
     preview = git(origin, "rev-parse", "refs/heads/preview").stdout.strip()
     forge = Forge(origin)
-    forge.statuses[business] = receipt(business, preview, "c" * 40)
+    forge.statuses[business] = receipt(business, preview, "c" * 40, "f" * 40)
     forge.prs.append({
         "number": 37, "draft": False, "title": "feature",
         "head": {"sha": business, "ref": "agent/business"},
@@ -693,7 +750,7 @@ def test_two_applications_publish_in_parallel(tmp_path, monkeypatch):
             "refs/heads/preview:refs/heads/preview", business + ":refs/heads/head")
         built = merge.deterministic_merge(folder, preview, business)
         forge = Forge(origin)
-        forge.statuses[business] = receipt(business, preview, built)
+        forge.statuses[business] = receipt(business, preview, built, repo=folder)
         forge.prs.append({
             "number": 1, "draft": False, "title": "feature",
             "head": {"sha": business, "ref": "agent/business"},
@@ -766,7 +823,7 @@ def test_version_note_lands_on_the_request_before_preview_moves(tmp_path, monkey
     preview = git(origin, "rev-parse", "refs/heads/preview").stdout.strip()
     main_before = git(origin, "rev-parse", "refs/heads/main").stdout.strip()
     forge = Forge(origin)
-    forge.statuses[business] = receipt(business, preview, "a" * 40)
+    forge.statuses[business] = receipt(business, preview, "a" * 40, "f" * 40)
     forge.prs.append({
         "number": 35, "draft": False, "state": "open", "title": "[V0.1.1] 测试",
         "head": {"sha": business, "ref": "agent/business"},
@@ -883,7 +940,7 @@ def test_recorded_merge_enables_manual_strategy_without_autodetect(tmp_path, mon
     main_before = git(origin, "rev-parse", "refs/heads/main").stdout.strip()
     forge = Forge(origin)
     forge.allow_manual_merge = False
-    forge.statuses[business] = receipt(business, preview_before, built)
+    forge.statuses[business] = receipt(business, preview_before, built, repo=origin)
     forge.prs.append({
         "number": 35, "draft": False, "state": "open", "title": "[V0.1.1] test",
         "head": {"sha": business, "ref": "agent/business"},
@@ -917,7 +974,7 @@ def test_unrelated_merge_rejection_does_not_change_repo_settings(tmp_path, monke
     origin, business, preview_before, built = delivered(tmp_path, "rejected")
     forge = Forge(origin)
     forge.merge_rejection = _http_error(400, "head commit does not match")
-    forge.statuses[business] = receipt(business, preview_before, built)
+    forge.statuses[business] = receipt(business, preview_before, built, repo=origin)
     forge.prs.append({
         "number": 35, "draft": False, "state": "open", "title": "feature",
         "head": {"sha": business, "ref": "agent/business"},
@@ -969,7 +1026,7 @@ def test_single_runtime_publishes_main_and_leaves_preview(tmp_path, monkeypatch,
     monkeypatch.setattr(delivery_lane, "LOCK_ROOT", tmp_path / "locks")
     _work, origin, business, main, preview, built = _main_request(tmp_path, "single-publish")
     forge = Forge(origin)
-    forge.statuses[business] = receipt(business, main, built)
+    forge.statuses[business] = receipt(business, main, built, repo=tmp_path / "calc")
     forge.prs.append({
         "number": 44, "draft": False, "title": "single baseline",
         "head": {"sha": business, "ref": "agent/business"},
@@ -988,7 +1045,7 @@ def test_main_request_without_runtime_mode_does_not_publish(tmp_path, monkeypatc
     monkeypatch.setattr(delivery_lane, "LOCK_ROOT", tmp_path / "locks")
     _work, origin, business, main, preview, built = _main_request(tmp_path, "legacy-main")
     forge = Forge(origin)
-    forge.statuses[business] = receipt(business, main, built)
+    forge.statuses[business] = receipt(business, main, built, repo=tmp_path / "calc")
     forge.prs.append({
         "number": 44, "draft": False, "title": "single baseline",
         "head": {"sha": business, "ref": "agent/business"},
@@ -1015,7 +1072,7 @@ def test_mode_commit_publishes_main_when_the_receipt_binds_current_main(tmp_path
         business + ":refs/heads/head")
     built = load_merge().deterministic_merge(folder, main, business)
     forge = Forge(origin)
-    forge.statuses[business] = receipt(business, main, built)
+    forge.statuses[business] = receipt(business, main, built, repo=tmp_path / "calc")
     forge.prs.append({
         "number": 50, "draft": False, "title": "single baseline",
         "head": {"sha": business, "ref": "agent/mode"},
@@ -1036,7 +1093,7 @@ def test_single_runtime_does_not_retarget_or_publish_a_preview_request(tmp_path,
     preview = git(origin, "rev-parse", "refs/heads/preview").stdout.strip()
     main = git(origin, "rev-parse", "refs/heads/main").stdout.strip()
     forge = Forge(origin)
-    forge.statuses[business] = receipt(business, preview, "d" * 40)
+    forge.statuses[business] = receipt(business, preview, "d" * 40, "f" * 40)
     forge.prs.append({
         "number": 39, "draft": False, "title": "chore: upgrade foundation",
         "head": {"sha": business, "ref": "base-upgrade/" + ("a" * 40)},
@@ -1174,7 +1231,7 @@ def test_installed_single_publishes_main_without_a_preview_ref(tmp_path, monkeyp
     _work, origin, business, main, _preview, built = _main_request(tmp_path, "no-preview-ref")
     git(origin, "update-ref", "-d", "refs/heads/preview")
     forge = Forge(origin)
-    forge.statuses[business] = receipt(business, main, built)
+    forge.statuses[business] = receipt(business, main, built, repo=tmp_path / "calc")
     forge.prs.append({
         "number": 44, "draft": False, "title": "single baseline",
         "head": {"sha": business, "ref": "agent/business"},

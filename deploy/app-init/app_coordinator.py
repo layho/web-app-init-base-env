@@ -31,8 +31,12 @@ import delivery_lane
 os.environ["TZ"] = "UTC"
 time.tzset()
 
+# delivery-ci writes this whole description. The MacCI gate full-matches it.
+# A missing or non-hex tree is not an older success format.
 _RECEIPT = re.compile(
-    r"\bhead=([0-9a-f]{40}) base=([0-9a-f]{40}) merge=([0-9a-f]{40})(?: tree=([0-9a-f]{40}))?")
+    r"run=([1-9][0-9]{0,11}) job=exact-candidate "
+    r"head=([0-9a-f]{40}) base=([0-9a-f]{40}) merge=([0-9a-f]{40}) "
+    r"tree=([0-9a-f]{40})\Z")
 _REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,160}\Z")
 _WIP = re.compile(r"(?i)^(?:wip\s*[:：]|draft\b)")
 _PRIORITY = {"record_version": 0, "reconcile_merged": 1, "publish_main": 2,
@@ -463,19 +467,19 @@ class Coordinator:
         statuses = self.api("GET", f"/commits/{head}/statuses?limit=50") or []
         if not isinstance(statuses, list):
             return None
-        for item in sorted(statuses, key=lambda row: row.get("created_at") or "", reverse=True):
-            if not isinstance(item, dict):
-                continue
-            state = item.get("status") or item.get("state")
-            if item.get("context") != "delivery-ci/exact-candidate" or state != "success":
-                continue
-            match = _RECEIPT.search(item.get("description") or "")
-            if match and match.group(1) == head:
-                found = {"head": match.group(1), "base": match.group(2), "merge": match.group(3)}
-                if match.group(4):
-                    found["tree"] = match.group(4)
-                return found
-        return None
+        rows = [item for item in statuses
+                if isinstance(item, dict) and item.get("context") == "delivery-ci/exact-candidate"]
+        if not rows:
+            return None
+        latest = max(rows, key=lambda row: row.get("created_at") or "")
+        state = latest.get("status") or latest.get("state")
+        if state != "success":
+            return None
+        match = _RECEIPT.fullmatch(latest.get("description") or "")
+        if match is None or match.group(2) != head:
+            return None
+        return {"run": match.group(1), "head": match.group(2), "base": match.group(3),
+                "merge": match.group(4), "tree": match.group(5)}
 
     def _fetch(self, commits, *, preview=True):
         folder = tempfile.mkdtemp(prefix="app-coordinator-")
@@ -901,11 +905,13 @@ class Coordinator:
                 print("deferred " + str(number) + ": receipt moved", flush=True)
                 return
             receipt_tree = receipt.get("tree")
-            if receipt_tree:
-                shown = self.git(["--git-dir", folder, "rev-parse", built + "^{tree}"])
-                if shown.returncode or (shown.stdout or "").strip() != receipt_tree:
-                    print("deferred " + str(number) + ": receipt tree", flush=True)
-                    return
+            if not self.lane.sha(receipt_tree):
+                print("deferred " + str(number) + ": receipt tree", flush=True)
+                return
+            shown = self.git(["--git-dir", folder, "rev-parse", built + "^{tree}"])
+            if shown.returncode or (shown.stdout or "").strip() != receipt_tree:
+                print("deferred " + str(number) + ": receipt tree", flush=True)
+                return
             if not self._ancestor(folder, expected, built):
                 print("deferred " + str(number) + ": not a fast-forward", flush=True)
                 return
