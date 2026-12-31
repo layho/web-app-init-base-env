@@ -1,5 +1,4 @@
 """Install the retry updater without running it, then exercise the split checkout."""
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -93,6 +92,21 @@ def _install(home, source, runtime, evidence):
     return install_retry_updater(source, runtime, evidence, home=home)
 
 
+def _approve(monkeypatch, source: Path):
+    """Return this head's receipt for every lookup. A descendant head does not match it."""
+    head = subprocess.check_output(
+        ["/usr/bin/git", "-C", str(source), "rev-parse", "HEAD"], text=True, env=GIT).strip()
+    tree = subprocess.check_output(
+        ["/usr/bin/git", "-C", str(source), "rev-parse", "HEAD^{tree}"], text=True, env=GIT).strip()
+    description = (
+        f"run=1 job=exact-candidate head={head} base={EXACT_TEST_BASELINE} "
+        f"merge={head} tree={tree}")
+    row = {"id": 1, "context": "delivery-ci/exact-candidate", "status": "success",
+           "description": description}
+    monkeypatch.setattr("deploy.hostops.retry_install._status_rows", lambda _head: [row])
+    return head, tree
+
+
 def test_install_preserves_sha_and_hold_until_an_authorized_retry(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
@@ -101,18 +115,18 @@ def test_install_preserves_sha_and_hold_until_an_authorized_retry(tmp_path, monk
     evidence = tmp_path / "evidence"
     _evidence(evidence)
     monkeypatch.setattr("pathlib.Path.home", classmethod(lambda cls: home))
+    head, tree = _approve(monkeypatch, source)
     enabled = _install(home, source, runtime, evidence)
     assert enabled["candidate"] == EXACT
     assert enabled["tree"] == EXACT_TREE
-    assert enabled["generation"] != EXACT
-    assert enabled["source"] != enabled["runtime"]
-    for relative, digest in enabled["files"].items():
-        blob = subprocess.check_output(
-            ["/usr/bin/git", "-C", str(source), "cat-file", "blob", f"HEAD:{relative}"], env=GIT,
-        )
-        assert hashlib.sha256(blob).hexdigest() == digest
-        assert Path(enabled["script"]).parents[2].joinpath(relative).read_bytes() == blob
-        assert (source / relative).read_bytes() == blob
+    assert enabled["generation"] == head
+    assert enabled["receipt_head"] == head
+    assert enabled["receipt_tree"] == tree
+    assert enabled["generation_tree"] == tree
+    blob = subprocess.check_output(
+        ["/usr/bin/git", "-C", str(source), "cat-file", "blob", f"{tree}:deploy/macmini/manage.sh"], env=GIT,
+    )
+    assert Path(enabled["script"]).read_bytes() == blob
     assert subprocess.check_output(["/usr/bin/git", "-C", str(runtime), "rev-parse", "HEAD"], text=True, env=GIT).strip() == old
     assert (runtime / ".webapp-failed-sha").read_bytes() == hold
     assert not (runtime / ".webapp-deploy.lock").exists()
@@ -120,6 +134,7 @@ def test_install_preserves_sha_and_hold_until_an_authorized_retry(tmp_path, monk
     with pytest.raises(InstallRefused, match="already-enabled"):
         _install(home, source, runtime, evidence)
     assert (runtime / ".webapp-failed-sha").read_bytes() == hold
+    shutil.move(str(source), tmp_path / "moved-source")
 
     script = Path(enabled["script"]).read_text()
     functions = script[script.index("record_operation() {"):script.index('case "$1" in')]
@@ -185,7 +200,7 @@ test ! -d "$ROOT/.webapp-deploy.lock"
         **GIT,
         "HOME": str(home),
         "PREVIEW_RUNTIME": str(runtime.resolve()),
-        "SOURCE": str(source.resolve()),
+        "SOURCE": str(Path(enabled["script"]).parents[2]),
         "FUNCTIONS": str(tmp_path / "functions.sh"),
         "OLD": old,
         "NEW": new,
@@ -208,7 +223,7 @@ test ! -d "$ROOT/.webapp-deploy.lock"
     assert service.update(new, "dispatch-token-for-this-update") is True
     assert captured["command"][:4] == ["/bin/bash", enabled["script"], "update-preview-exact", new]
     assert captured["env"]["PREVIEW_RUNTIME"] == str(runtime.resolve())
-    assert captured["env"]["PREVIEW_CODE"] == str(source.resolve())
+    assert "PREVIEW_CODE" not in captured["env"]
     assert captured["env"]["PREVIEW_RETRY_DISPATCH"] == "dispatch-token-for-this-update"
     assert Path(captured["cwd"]) == Path(enabled["script"]).parents[2]
     pointer = (runtime / ".git" / "HEAD").read_text().strip()
@@ -245,6 +260,7 @@ def test_wrong_artifact_path_and_failed_install_leave_the_checkout(tmp_path, mon
     def fail_replace(*_args, **_kwargs):
         raise OSError("disk")
 
+    _approve(monkeypatch, source)
     monkeypatch.setattr("deploy.hostops.retry_install.os.replace", fail_replace)
     with pytest.raises(InstallRefused, match="install-failed"):
         _install(home, source, runtime, evidence)
@@ -258,26 +274,64 @@ def test_wrong_artifact_path_and_failed_install_leave_the_checkout(tmp_path, mon
     assert not (runtime / ".webapp-deploy.lock").exists()
 
 
-def test_entry_rejects_a_wrong_or_changed_generation(tmp_path, monkeypatch):
+def test_untested_descendant_and_moved_source_stay_on_the_receipt_tree(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
     runtime, old, new, hold = _runtime(home)
     evidence = tmp_path / "evidence"
     _evidence(evidence)
     monkeypatch.setattr("pathlib.Path.home", classmethod(lambda cls: home))
+    monkeypatch.setattr("deploy.hostops.retry_install._status_rows", lambda _head: [])
     plain = _artifact(tmp_path / "plain", bind=False)
-    with pytest.raises(InstallRefused, match="artifact-invalid"):
+    with pytest.raises(InstallRefused, match="receipt-missing"):
         _install(home, plain, runtime, evidence)
-    drifted = _artifact(tmp_path / "drifted")
-    script = drifted / "deploy/macmini/manage.sh"
-    script.write_bytes(script.read_bytes() + b"\n# drift\n")
-    with pytest.raises(InstallRefused, match="artifact-changed"):
-        _install(home, drifted, runtime, evidence)
-    assert not (home / ".local/share/basepreview-retry-updater/enablement.json").exists()
 
     source = _artifact(tmp_path / "generation")
+    parent = subprocess.check_output(
+        ["/usr/bin/git", "-C", str(source), "rev-parse", "HEAD"], text=True, env=GIT).strip()
+    tree = subprocess.check_output(
+        ["/usr/bin/git", "-C", str(source), "rev-parse", "HEAD^{tree}"], text=True, env=GIT).strip()
+    subprocess.run(
+        ["/usr/bin/git", "-C", str(source), "-c", "user.name=Preview tests",
+         "-c", "user.email=preview-tests@example.invalid",
+         "commit", "-q", "--allow-empty", "-m", "untested"],
+        check=True, env=GIT, capture_output=True)
+    description = (
+        f"run=1 job=exact-candidate head={parent} base={EXACT_TEST_BASELINE} "
+        f"merge={parent} tree={tree}")
+    monkeypatch.setattr(
+        "deploy.hostops.retry_install._status_rows",
+        lambda _head: [{"id": 1, "context": "delivery-ci/exact-candidate", "status": "success",
+                        "description": description}])
+    with pytest.raises(InstallRefused, match="receipt-missing"):
+        _install(home, source, runtime, evidence)
+    assert not (home / ".local/share/basepreview-retry-updater/enablement.json").exists()
+    _git(source, "reset", "-q", "--hard", parent)
+    script = source / "deploy/macmini/manage.sh"
+    script.write_bytes(script.read_bytes() + b"\n# drift\n")
+    os.chmod(source, 0o700)
+    os.chmod(source / ".git", 0o700)
+    os.chmod(source / ".git" / "config", 0o600)
     enabled = _install(home, source, runtime, evidence)
     trusted = Path(enabled["script"])
+    assert b"# drift" not in trusted.read_bytes()
+    assert trusted.read_bytes() == subprocess.check_output(
+        ["/usr/bin/git", "-C", str(source), "cat-file", "blob", f"{tree}:deploy/macmini/manage.sh"], env=GIT)
+    shutil.move(str(source), tmp_path / "moved-source")
+
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        captured["env"] = kwargs.get("env")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr("deploy.hostops.preview_transaction.subprocess.run", fake_run)
+    service = MacOSPreviewService()
+    service.root = runtime.resolve()
+    assert service.update(new, "dispatch-token-for-this-update") is True
+    assert captured["command"][1] == str(trusted)
+    assert "PREVIEW_CODE" not in captured["env"]
     original = trusted.read_bytes()
     trusted.write_bytes(original + b"\n# changed\n")
     os.chmod(trusted, 0o600)
@@ -286,20 +340,9 @@ def test_entry_rejects_a_wrong_or_changed_generation(tmp_path, monkeypatch):
         raise AssertionError("changed artifact was executed")
 
     monkeypatch.setattr("deploy.hostops.preview_transaction.subprocess.run", boom)
-    service = MacOSPreviewService()
-    service.root = runtime.resolve()
     with pytest.raises(ValueError, match="does not match the enabled generation") as caught:
         service.update(new, "dispatch-token-for-this-update")
     assert caught.value.__cause__.reason == "artifact-changed"
-    trusted.write_bytes(original)
-    os.chmod(trusted, 0o600)
-    dependency = source / "deploy/hostops/retry_install.py"
-    saved = dependency.read_bytes()
-    dependency.write_bytes(saved + b"\n# changed\n")
-    with pytest.raises(ValueError, match="does not match the enabled generation") as caught:
-        service.update(new, "dispatch-token-for-this-update")
-    assert caught.value.__cause__.reason == "artifact-changed"
-    dependency.write_bytes(saved)
     (home / ".local/share/basepreview-retry-updater/enablement.json").unlink()
     with pytest.raises(ValueError, match="not enabled") as caught:
         service.update(new, "dispatch-token-for-this-update")

@@ -283,7 +283,6 @@ class PreviewUpdater:
                 "HOME": str(Path.home()), "PATH": "/usr/bin:/bin",
                 "APP_INIT_SYSTEM_SERVICE": "1", "PREVIEW_RETRY_DISPATCH": dispatch,
                 "PREVIEW_RUNTIME": str(self.root.resolve()),
-                "PREVIEW_CODE": str(bound["source"]),
             },
         )
         return result.returncode == 0
