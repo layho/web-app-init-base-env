@@ -291,10 +291,12 @@ def coordinator(tmp_path, origin, forge):
     return coord
 
 
-def receipt(head, base, merge):
+def receipt(head, base, merge, tree=None):
+    description = f"head={head} base={base} merge={merge}"
+    if tree:
+        description += f" tree={tree}"
     return [{"context": "delivery-ci/exact-candidate", "status": "success",
-             "created_at": "2026-12-14T00:00:00Z",
-             "description": f"head={head} base={base} merge={merge}"}]
+             "created_at": "2026-12-14T00:00:00Z", "description": description}]
 
 
 def test_stale_candidate_keeps_both_histories_and_a_restart_does_not_repeat(tmp_path, monkeypatch):
@@ -388,6 +390,90 @@ def test_publish_moves_preview_and_main_together(tmp_path, monkeypatch):
     assert len(merged) == 1 and merged[0][2]["do"] == "manually-merged"
     assert merged[0][2]["merge_commit_id"] == built
     assert forge.prs[0]["state"] == "closed"
+
+
+def _tested_candidate(tmp_path, name):
+    work, origin = repository(tmp_path, name)
+    git(work, "checkout", "-q", "main")
+    commit(work, "upgrade.txt", "v0810\n", "v0810")
+    git(work, "push", "-q", "origin", "main")
+    git(work, "checkout", "-q", "preview")
+    git(work, "merge", "--no-ff", "-q", "-m", "take upgrade", "main")
+    git(work, "push", "-q", "origin", "preview")
+    git(work, "checkout", "-q", "-b", "agent/task44", "preview")
+    business = commit(work, "business.txt", "biz-kept\n", "business")
+    git(work, "push", "-q", "origin", "agent/task44")
+    preview = git(origin, "rev-parse", "refs/heads/preview").stdout.strip()
+    main = git(origin, "rev-parse", "refs/heads/main").stdout.strip()
+    folder = tmp_path / (name + "-calc")
+    git(folder, "init", "--bare", "-q")
+    git(folder, "fetch", "-q", str(origin), "refs/heads/preview:refs/heads/preview",
+        business + ":refs/heads/head")
+    built = load_merge().deterministic_merge(folder, preview, business)
+    tree = git(folder, "rev-parse", built + "^{tree}").stdout.strip()
+    return origin, business, preview, main, built, tree
+
+
+def _intent_coordinator(tmp_path, origin):
+    forge = Forge(origin)
+    coord = coordinator(tmp_path, origin, forge)
+    intents = []
+
+    def capture(folder, commit, refs):
+        shown = coord.git(["--git-dir", folder, "rev-parse", commit + "^{tree}"])
+        intents.append({"merge": commit, "tree": (shown.stdout or "").strip(), "refs": list(refs)})
+        return False
+
+    coord._push_refs = capture
+    return forge, coord, intents
+
+
+def _task_pull(head, base, *, draft=False, state="open", merged=False):
+    return {
+        "number": 44, "draft": draft, "state": state, "merged": merged,
+        "title": "[V0.1.1] test",
+        "head": {"sha": head, "ref": "agent/task44"},
+        "base": {"ref": "preview", "sha": base},
+    }
+
+
+def test_ready_exact_candidate_intent_binds_tested_tree_and_merge(tmp_path, monkeypatch):
+    """Ready exact receipt binds the tested tree and merge. The push stays local and unsent.
+
+    A draft pull, a receipt tree that is not the rebuilt merge, or a tested tip
+    without the acceptance receipt does not record a deployment intent.
+    """
+    monkeypatch.setattr(delivery_lane, "LOCK_ROOT", tmp_path / "locks")
+    monkeypatch.setattr(app_coordinator, "_checkouts_for", lambda _repo: [])
+    origin, business, preview, _main, built, tree = _tested_candidate(tmp_path, "intent")
+    forge, coord, intents = _intent_coordinator(tmp_path, origin)
+    forge.statuses[business] = receipt(business, preview, built, tree)
+    forge.prs.append(_task_pull(business, preview))
+    coord.tick()
+    assert intents == [{"merge": built, "tree": tree, "refs": ["preview"]}]
+    assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == preview
+
+    forge.prs[0] = _task_pull(business, preview, draft=True)
+    intents.clear()
+    coord.tick()
+    assert intents == []
+
+    forge.prs[0] = _task_pull(business, preview)
+    forge.statuses[business] = receipt(business, preview, built, "e" * 40)
+    coord.tick()
+    assert intents == []
+    assert git(origin, "rev-parse", "refs/heads/preview").stdout.strip() == preview
+
+    held, held_business, held_preview, held_main, held_built, held_tree = _tested_candidate(
+        tmp_path, "freeze")
+    git(tmp_path / "freeze-calc", "push", "-q", str(held), held_built + ":refs/heads/preview")
+    held_forge, held_coord, held_intents = _intent_coordinator(tmp_path, held)
+    held_forge.statuses[held_business] = receipt(held_business, held_preview, held_built, held_tree)
+    held_forge.prs.append(_task_pull(held_business, held_preview, state="closed", merged=True))
+    held_coord.tick()
+    assert held_intents == []
+    assert git(held, "rev-parse", "refs/heads/preview").stdout.strip() == held_built
+    assert git(held, "rev-parse", "refs/heads/main").stdout.strip() == held_main
 
 
 def test_accepted_preview_tip_fast_forwards_main_after_the_pull_closes(tmp_path, monkeypatch):
