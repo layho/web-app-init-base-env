@@ -13,6 +13,7 @@ from deploy.hostops.retry_install import BOUND_FILES, InstallRefused, install_re
 
 WORK = Path(__file__).resolve().parents[1]
 EXACT = "39b1b32adb3b1a8614e773f0fc3fa461cddd3a20"
+EXACT_PACK = WORK / "tests" / "fixtures" / "exact-857.pack"
 GIT = {
     "PATH": "/usr/bin:/bin",
     "GIT_CONFIG_NOSYSTEM": "1",
@@ -48,7 +49,12 @@ def _artifact(folder: Path, *, bind: bool = True) -> Path:
     folder.mkdir(mode=0o700)
     os.chmod(folder, 0o700)
     _git(folder, "init", "-q", "-b", "artifact")
-    _git(folder, "fetch", "--no-tags", str(WORK), f"{EXACT}:refs/artifact/857")
+    with EXACT_PACK.open("rb") as stream:
+        subprocess.run(
+            ["/usr/bin/git", "-C", str(folder), "unpack-objects", "-q"],
+            stdin=stream, check=True, env=GIT, capture_output=True,
+        )
+    _git(folder, "update-ref", "refs/artifact/857", EXACT)
     _git(folder, "checkout", "-q", "--detach", "refs/artifact/857")
     if bind:
         for relative in BOUND_FILES:

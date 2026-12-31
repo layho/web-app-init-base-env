@@ -177,6 +177,9 @@
   "deploy/hostops/activate_probe_hostops.py": [
     "result = subprocess.run(args, capture_output=True, check=False, timeout=timeout, env=ENV, **options)"
   ],
+  "deploy/hostops/artifact_precheck.py": [
+    "return subprocess.run("
+  ],
   "deploy/hostops/diagnostics.py": [
     "result = subprocess.run("
   ],
@@ -204,6 +207,10 @@
   "deploy/hostops/preview_transaction.py": [
     "result = subprocess.run(",
     "result = subprocess.run("
+  ],
+  "deploy/hostops/retry_install.py": [
+    "extracted = subprocess.run(",
+    "return subprocess.run("
   ],
   "deploy/hostops/service_recovery.py": [
     "result=subprocess.run([\"/bin/launchctl\",\"kickstart\",target],"
