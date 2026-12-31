@@ -572,3 +572,54 @@ def test_manual_smtp_test_sends_one_complete_recipient(db, tmp_path, monkeypatch
     assert accepted.auth_after_tls is True
     assert any("To: notify@example.com" in item for item in accepted.messages)
     assert all("n, o, t" not in item for item in accepted.messages)
+
+
+def test_macci_failed_delivers_one_complete_recipient_over_tls(db, tmp_path, monkeypatch):
+    """A real macci_failed event reaches the loopback receiver as one address."""
+    import socket
+    import ssl
+    database, web, other = db
+    cert, key = _local_cert(tmp_path)
+    real = c.smtplib.socket.create_connection
+    target = {}
+
+    def redirect(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+        host, port = address
+        if port == 465:
+            address = (host, target["port"])
+        return real(address, timeout, source_address)
+
+    monkeypatch.setattr(c.smtplib.socket, "create_connection", redirect)
+
+    def trusted():
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.load_verify_locations(str(cert))
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        return ctx
+
+    monkeypatch.setattr(c.ssl, "create_default_context", trusted)
+    accepted = _MailSink(cert, key, True)
+    target["port"] = accepted.port
+    c.register(database, web, "smtp", "企业邮箱", {
+        "host": "127.0.0.1", "port": 465, "username": "notify@example.com",
+        "from": "notify@example.com", "recipients": ["ops@example.com"]})
+    c.write_secret(Path(os.environ["NOTIFY_STATE_DIR"]), "web", "preview", "smtp", "temp-secret")
+    n.set_subscription(database, web, "macci_failed", enabled=True, channels=["smtp"])
+    sequence = n.record(database, "web", "preview", "macci_failed", "构建失败",
+                        "候选未通过精确测试", "run:smtp-event", now=int(time.time()))
+    queued = database.execute(
+        "SELECT channel, state FROM notification_outbox WHERE message=?", (sequence,)
+    ).fetchall()
+    assert [(row["channel"], row["state"]) for row in queued] == [("smtp", "pending")]
+    results = c.process_outbox(database, Path(os.environ["NOTIFY_STATE_DIR"]))
+    assert [item[1] for item in results] == ["delivered"]
+    stored = database.execute(
+        "SELECT state FROM notification_outbox WHERE message=?", (sequence,)
+    ).fetchone()
+    assert stored["state"] == "delivered"
+    assert accepted.done.wait(5)
+    assert accepted.rcpts == ["ops@example.com"]
+    assert accepted.auth_after_tls is True
+    assert any("To: ops@example.com" in item for item in accepted.messages)
+    assert all("o, p, s" not in item for item in accepted.messages)
