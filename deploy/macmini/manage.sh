@@ -121,8 +121,12 @@ record_operation() {
 }
 log() { echo "$(date '+%F %T') [web-app] $*"; }
 load_env() {
-  check_private_env "$ROOT/.env" || { log 'Missing or unsafe private .env'; exit 1; }
-  set -a; source .env; set +a
+  local env_root="$ROOT"
+  if test -n "${PREVIEW_RUNTIME:-}"; then
+    env_root="$PREVIEW_RUNTIME"
+  fi
+  check_private_env "$env_root/.env" || { log 'Missing or unsafe private .env'; exit 1; }
+  set -a; source "$env_root/.env"; set +a
   # Only the foundation host opts into the shared privileged credential.
   # Downstream application web services retain their repository-scoped tokens.
   if test "${APP_BASE_PREVIEW:-}" = 1 && test -e "$HOME/.local/share/macmini-github"; then
@@ -745,22 +749,33 @@ control_journal() {
 }
 # Only the child that received this approval's dispatch token can consume the
 # lease. Any other update leaves the held SHA in place.
+preview_module() {
+  if test -n "${PREVIEW_RUNTIME:-}"; then
+    (cd "$ROOT" && python3 -m deploy.hostops.preview_execute "$@")
+  else
+    python3 -m deploy.hostops.preview_execute "$@"
+  fi
+}
 retry_authorized() {
   test -n "${PREVIEW_RETRY_DISPATCH:-}" || return 1
-  python3 -m deploy.hostops.preview_execute verify-retry "$1"
+  preview_module verify-retry "$1"
 }
 preview_exact_target() {
-  local expected="$1" origin
+  local expected="$1" origin checkout="$ROOT"
+  if test -n "${PREVIEW_RUNTIME:-}"; then
+    checkout="$PREVIEW_RUNTIME"
+    test "$ROOT" != "$checkout" || return 1
+  fi
   [[ "$expected" =~ ^[0-9a-f]{40}$ ]] &&
     test "${TRACK_BRANCH:-}" = preview &&
     test "${WEB:-}" = com.layho.basepreview.web &&
     test "${APP_BASE_PREVIEW:-}" = 1 &&
-    test "$ROOT" = "$HOME/web-app-init-base-env-preview" &&
+    test "$checkout" = "$HOME/web-app-init-base-env-preview" &&
     test ! -L "$HOME/web-app-init-base-env-preview" || return 1
-  origin="$(git config --local --get-all remote.origin.url)" || return 1
+  origin="$(git -C "$checkout" config --local --get-all remote.origin.url)" || return 1
   case "$origin" in
     git@github.com:layho/web-app-init-base-env.git|https://github.com/layho/web-app-init-base-env.git|http://127.0.0.1:3000/layho/web-app-init-base-env.git)
-      test "$(git remote get-url origin)" = "$origin"
+      test "$(git -C "$checkout" remote get-url origin)" = "$origin"
       ;;
     *) return 1 ;;
   esac
@@ -776,7 +791,7 @@ update() {
   if test -n "$fault"; then
     test "$fault" = --reject-healthy-switch &&
       preview_exact_target "$expected" &&
-      python3 -m deploy.hostops.preview_execute verify-fault "$expected" ||
+      preview_module verify-fault "$expected" ||
       { log 'Preview fault approval is missing or invalid'; return 2; }
   fi
   if [[ "$OSTYPE" == linux* ]] && test "${TRACK_BRANCH:-}" = preview && test -z "$expected"; then
@@ -929,6 +944,14 @@ case "$1" in
   update-preview-exact)
     { test "$#" = 2 || { test "$#" = 3 && test "$3" = --reject-healthy-switch; }; } &&
       [[ "$2" =~ ^[0-9a-f]{40}$ ]] || exit 2
+    test -n "${PREVIEW_RUNTIME:-}" || exit 2
+    test ! -L "$PREVIEW_RUNTIME" || exit 2
+    PREVIEW_RUNTIME="$(cd "$PREVIEW_RUNTIME" && pwd -P)"
+    test "$PREVIEW_RUNTIME" != "$ROOT" || exit 2
+    test "$PREVIEW_RUNTIME" = "$(cd "$HOME/web-app-init-base-env-preview" && pwd -P)" || exit 2
+    LOCK="$PREVIEW_RUNTIME/.webapp-deploy.lock"
+    mkdir -p "$PREVIEW_RUNTIME/logs"
+    cd "$PREVIEW_RUNTIME"
     update "$2" "${3:-}"
     ;;
   control-journal) control_journal "${2:-status}";;

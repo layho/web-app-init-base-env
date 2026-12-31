@@ -256,19 +256,30 @@ class PreviewUpdater:
             raise ValueError("A dedicated Preview checkout is required")
         if not isinstance(dispatch, str) or not dispatch:
             raise ValueError("Preview dispatch token is required")
-        script = self.root / "deploy/macmini/manage.sh"
+        from deploy.hostops.retry_install import InstallRefused, enabled_script
+        try:
+            script = enabled_script(self.root)
+        except InstallRefused as error:
+            raise ValueError("Preview retry updater is not enabled") from error
         if script.is_symlink() or script.resolve() != script:
             raise ValueError("Unsafe Preview updater path")
+        try:
+            script.resolve().relative_to(self.root.resolve())
+        except ValueError:
+            pass
+        else:
+            raise ValueError("Preview updater code must stay outside the checkout")
         command = ["/bin/bash", str(script), "update-preview-exact", sha]
         if self.fault == "reject_healthy_switch":
             command.append("--reject-healthy-switch")
         # The token is given only to this child. A sibling update does not inherit it.
         result = subprocess.run(
             command,
-            cwd=self.root, stdin=subprocess.DEVNULL,
+            cwd=script.parents[2], stdin=subprocess.DEVNULL,
             env={
                 "HOME": str(Path.home()), "PATH": "/usr/bin:/bin",
                 "APP_INIT_SYSTEM_SERVICE": "1", "PREVIEW_RETRY_DISPATCH": dispatch,
+                "PREVIEW_RUNTIME": str(self.root.resolve()),
             },
         )
         return result.returncode == 0
