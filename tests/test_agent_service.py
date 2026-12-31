@@ -539,6 +539,233 @@ def test_gitea_preview_demand_repeat_enqueues_once_and_claims_once(service, monk
     assert len(leased) == 1 and leased[0]["id"] == claimed["id"]
 
 
+def test_claimed_hunter_task_opens_one_pull_and_a_lost_reply_does_not_open_another(
+        service, tmp_path, monkeypatch):
+    """Claim creates the task branch and one Preview pull. A dropped reply leaves that pull."""
+    import json
+    import shutil
+    import sqlite3
+    import socket
+    import threading
+    from datetime import datetime, timezone
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlsplit
+
+    from deploy.agent_service.codex import Turn
+    from deploy.agent_service.executor import run_once
+    from deploy.agent_service.github import poll
+    from deploy.agent_service.project import Forge, Project, git, task_branch
+
+    call, provision, _, _, service_socket, _ = service
+    repo = "layho/xz-ti-hunter"
+    prefix = f"/api/v1/repos/{repo}"
+    monkeypatch.setenv("APP_FORGE_PROVIDER", "gitea")
+    monkeypatch.delenv("APP_RUNTIME_MODE_OVERRIDE", raising=False)
+    monkeypatch.delenv("APP_FORGE_TOKEN_FILE", raising=False)
+    app = provision("hunter", "preview", repo)
+    call("source", project="hunter", source="preview-demand", kind="gitea", location=repo,
+         scope="preview-demand", environment="preview")
+    call("execution/automatic", project="hunter", environment="preview", enabled=True)
+    call("resources", account="hunter-acct", concurrency=1)
+    call("resources", agent="hunter-exec", vendor="codex", account="hunter-acct",
+         model=None, effort=None, enabled=True)
+    executor = call("execution/credential", agent="hunter-exec", enabled=True)["token"]
+    call("execution/grant", project="hunter", environment="preview", agent="hunter-exec", enabled=True)
+    database = service_socket.parent / "state" / "state.sqlite3"
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    subprocess.run(["/usr/bin/git", "-C", str(seed), "init", "-q", "-b", "preview"], check=True)
+    (seed / "README.md").write_text("preview baseline\n")
+    subprocess.run(["/usr/bin/git", "-C", str(seed), "add", "README.md"], check=True)
+    subprocess.run(["/usr/bin/git", "-C", str(seed), "-c", "user.name=Test",
+                    "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
+                    "commit", "-qm", "preview"], check=True)
+    bare = tmp_path / "preview.git"
+    subprocess.run(["/usr/bin/git", "clone", "--bare", "-q", str(seed), str(bare)], check=True)
+    preview_sha = subprocess.check_output(
+        ["/usr/bin/git", "--git-dir", str(bare), "rev-parse", "refs/heads/preview"], text=True).strip()
+    helper_root = Path("/tmp") / ("p049-" + secrets.token_hex(4))
+    helper = helper_root / "apps" / "hunter-git-credential"
+    helper.parent.mkdir(parents=True, mode=0o700)
+    helper.write_text("#!/bin/sh\n# hunter-forge.token\nexit 0\n")
+    helper.chmod(0o700)
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):
+            return
+
+        def _json(self, code, payload):
+            raw = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _body(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            return json.loads(raw.decode()) if raw else {}
+
+        def do_GET(self):
+            path = urlsplit(self.path).path
+            if path == prefix + "/branches/preview":
+                self._json(200, {"commit": {"sha": self.server.preview_sha}})
+                return
+            if path == prefix + "/pulls":
+                self._json(200, self.server.pulls)
+                return
+            self._json(404, {"message": "missing"})
+
+        def do_POST(self):
+            path = urlsplit(self.path).path
+            body = self._body()
+            if path != prefix + "/pulls":
+                self._json(404, {"message": "missing"})
+                return
+            tip = subprocess.check_output(
+                ["/usr/bin/git", "--git-dir", self.server.bare, "rev-parse",
+                 "refs/heads/" + body["head"]], text=True).strip()
+            pull = {
+                "number": len(self.server.pulls) + 1,
+                "state": "open", "draft": True, "title": body.get("title"),
+                "merge_commit_sha": None,
+                "base": {"ref": body.get("base"), "sha": self.server.preview_sha,
+                         "repo": {"full_name": repo}},
+                "head": {"ref": body.get("head"), "sha": tip, "repo": {"full_name": repo}},
+            }
+            self.server.pulls.append(pull)
+            self.server.posts.append({
+                "path": path, "body": body,
+                "authorization": self.headers.get("Authorization"),
+            })
+            if len(self.server.posts) == 1:
+                self.close_connection = True
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                return
+            self._json(201, pull)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    server.preview_sha = preview_sha
+    server.bare = str(bare)
+    server.pulls = []
+    server.posts = []
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        monkeypatch.setenv("APP_FORGE_BASE_URL", f"http://127.0.0.1:{port}/api/v1")
+        monkeypatch.setenv("APP_FORGE_TOKEN", "fixture-hunter-token")
+        monkeypatch.setenv("BASE_PROJECT_GIT_CREDENTIAL_HELPER", str(helper))
+        issue = {"number": 44, "state": "open", "title": "闭环", "body": "requirements",
+                 "updated_at": "2026-12-28T06:39:00Z", "labels": [{"name": "preview-demand"}],
+                 "pull_request": None, "user": {"login": "layho"}}
+
+        def same_page(location, query, _token):
+            assert location == repo
+            assert query["labels"] == "preview-demand" and query["state"] == "open"
+            return [dict(issue)], False
+
+        opened = datetime(2026, 12, 28, 6, 55, 6, tzinfo=timezone.utc)
+        assert poll(service_socket, app, fetch=same_page, clock=lambda: opened) == {"preview-demand": 1}
+        events = call("events", token=app)["events"]
+        assert len(events) == 1 and events[0]["external_id"] == "44"
+        assert events[0]["payload"]["url"] == f"http://127.0.0.1:{port}/{repo}/issues/44"
+        task = events[0]["task"]
+        with sqlite3.connect(database) as db:
+            pending = db.execute(
+                "SELECT id, project, environment, task, state, trigger FROM executions").fetchall()
+        assert len(pending) == 1
+        execution_id, project_name, environment, pending_task, state, trigger = pending[0]
+        assert (project_name, environment, pending_task, state, trigger) == (
+            "hunter", "preview", task, "pending", "development")
+        forge = Forge(repo)
+        forge.remote = str(bare)
+        workspaces = tmp_path / "workspaces"
+        bridge = Project(service_socket, app, repo, workspaces, forge=forge)
+        checkout = bridge.prepare(task)
+        branch = task_branch(task)
+        assert checkout == bridge.root / task
+        assert git(checkout, "branch", "--show-current") == branch
+        assert git(checkout, "rev-parse", "refs/agent/baseline") == preview_sha
+        assert subprocess.check_output(
+            ["/usr/bin/git", "-C", str(checkout), "remote"], text=True).strip() == ""
+        home = tmp_path / "agent-home"
+        codex_home = tmp_path / "codex-home"
+        home.mkdir()
+        codex_home.mkdir()
+        session = "33333333-3333-3333-3333-333333333333"
+
+        def worker_turn(_binary, worktree, _home, _codex_home, prompt, **options):
+            assert worktree == checkout
+            assert "requirements" in prompt
+            options["on_session"](session)
+            (worktree / "feature.txt").write_text("added\n")
+            return Turn(session, "changed", {})
+
+        result = run_once(
+            service_socket, executor, workspace_root=workspaces, binary=home, home=home,
+            codex_home=codex_home, run_turn=worker_turn,
+            check_command=[sys.executable, "-c",
+                           "from pathlib import Path; assert Path('feature.txt').read_text() == 'added\\n'"])
+        assert result == {"execution": execution_id, "outcome": "completed"}
+        assert ipc(service_socket, "/v1/execution/claim", token=executor, data={})["assignment"] is None
+        head = git(checkout, "rev-parse", "HEAD")
+        assert head != preview_sha
+        assert call("identity", token=app) == {
+            "host": "test-host", "project": "hunter", "environment": "preview", "repository": repo,
+        }
+        job = call("execution/checked", token=app)["jobs"][0]
+        assert job["id"] == execution_id and job["task"] == task and job["checked_head"] == head
+        monkeypatch.setattr("deploy.agent_service.project.verify_ready", lambda *_args, **_kwargs: None)
+        forge.ready = lambda pr, _branch, _head: pr
+        forge.candidate = lambda _pr: {"base": preview_sha}
+        try:
+            published = bridge.publish(job)
+        except OSError:
+            published = bridge.publish(job)
+        assert published is None
+        again = bridge.publish(job)
+        assert again is None
+        assert len(server.posts) == 1 and len(server.pulls) == 1
+        posted = server.posts[0]
+        assert posted["path"] == prefix + "/pulls"
+        assert posted["authorization"] == "token fixture-hunter-token"
+        assert posted["body"]["head"] == branch and posted["body"]["base"] == "preview"
+        assert posted["body"]["title"].startswith("WIP:")
+        opened_pull = server.pulls[0]
+        assert opened_pull["state"] == "open" and opened_pull["draft"] is True
+        assert opened_pull["head"]["ref"] == branch and opened_pull["head"]["sha"] == head
+        assert opened_pull["base"]["ref"] == "preview"
+        assert opened_pull["head"]["repo"]["full_name"] == repo
+        assert opened_pull["base"]["repo"]["full_name"] == repo
+        assert subprocess.check_output(
+            ["/usr/bin/git", "--git-dir", str(bare), "rev-parse", "refs/heads/" + branch],
+            text=True).strip() == head
+        assert subprocess.check_output(
+            ["/usr/bin/git", "--git-dir", str(bare), "for-each-ref", "--format=%(refname)",
+             "refs/heads/agent"], text=True).split() == ["refs/heads/" + branch]
+        with sqlite3.connect(database) as db:
+            bound = db.execute(
+                """SELECT e.id, e.project, e.environment, e.task, e.state, p.repository
+                   FROM executions e JOIN projects p ON p.id = e.project WHERE e.id = ?""",
+                (execution_id,)).fetchone()
+            assert db.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 1
+        assert bound == (execution_id, "hunter", "preview", task, "completed", repo)
+        assert call("execution/checked", token=app)["jobs"] == [job]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        shutil.rmtree(helper_root, ignore_errors=True)
+
+
 def test_explicit_feedback_mirror_mapping_stays_in_project(service):
     call, provision, _, _, _, _ = service
     token = provision("app", "preview", "example/a")
