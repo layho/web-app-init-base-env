@@ -32,7 +32,7 @@ BOUND_FILES = (
     "deploy/hostops/retry_install.py",
 )
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
-_MAX_BYTES = 8_388_608
+_MAX_BYTES = 16_777_216
 _GIT_ENV = {
     "PATH": "/usr/bin:/bin",
     "GIT_CONFIG_NOSYSTEM": "1",
@@ -143,6 +143,31 @@ def verified_updater(runtime, *, home: Path | None = None) -> dict:
 
 def enabled_script(runtime, *, home: Path | None = None) -> Path:
     return verified_updater(runtime, home=home)["script"]
+
+
+def restore_retry_updater(*, home: Path | None = None) -> dict:
+    """Remove this account's enablement and its trusted tree. Leave the runtime alone."""
+    data = _read_enablement(home)
+    tree = data.get("generation_tree")
+    runtime = data.get("runtime")
+    script = data.get("script")
+    if (not isinstance(tree, str) or _SHA.fullmatch(tree) is None
+            or not isinstance(runtime, str) or not isinstance(script, str)):
+        raise InstallRefused("artifact-invalid")
+    root = trusted_root(home)
+    trusted = root / tree
+    manifest = root / f"{tree}.manifest"
+    runtime_path = Path(runtime)
+    script_path = Path(script)
+    if (trusted.is_symlink() or manifest.is_symlink() or script_path.is_symlink()
+            or _inside(trusted, runtime_path) or trusted == runtime_path):
+        raise InstallRefused("path-coupled")
+    if script_path.exists() and not _inside(script_path, trusted):
+        raise InstallRefused("updater-missing")
+    _remove_installed(trusted)
+    _remove_installed(manifest)
+    _remove_installed(enablement_path(home))
+    return {"restored": tree}
 
 
 def _head(source: Path) -> str:
@@ -470,10 +495,24 @@ def _directory(path, reason: str) -> Path:
 
 def _inside(path: Path, parent: Path) -> bool:
     try:
-        path.resolve().relative_to(parent)
+        path.resolve().relative_to(parent.resolve())
     except ValueError:
         return False
     return True
+
+
+def _remove_installed(path: Path) -> None:
+    if path.is_symlink():
+        raise InstallRefused("artifact-invalid")
+    if not path.exists():
+        return
+    try:
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    except OSError as error:
+        raise InstallRefused("install-failed") from error
 
 
 def _discard(staging: Path) -> None:

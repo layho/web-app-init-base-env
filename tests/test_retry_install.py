@@ -370,3 +370,58 @@ def test_untested_descendant_and_moved_source_stay_on_the_receipt_tree(tmp_path,
     assert pointer == old
     assert (runtime / ".webapp-failed-sha").read_bytes() == hold
     assert not (runtime / ".webapp-deploy.lock").exists()
+
+
+def test_admin_command_installs_the_receipt_tree_and_restore_keeps_sha(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    runtime, old, _new, hold = _runtime(home)
+    evidence = tmp_path / "evidence"
+    _evidence(evidence)
+    source = _artifact(tmp_path / "generation")
+    monkeypatch.setattr("pathlib.Path.home", classmethod(lambda cls: home))
+    head, tree = _approve(monkeypatch, source)
+    from deploy.hostops.preview_execute import main
+    assert main(["install-retry", "--source", str(source), "--runtime", str(runtime),
+                 "--evidence", str(evidence)]) == 0
+    enabled = json.loads(capsys.readouterr().out)
+    assert enabled["generation"] == head
+    assert enabled["receipt_tree"] == tree
+    assert enabled["receipt_head"] == head
+    trusted = Path(enabled["script"]).resolve().parents[2]
+    assert subprocess.check_output(
+        ["/usr/bin/git", "-C", str(runtime), "rev-parse", "HEAD"], text=True, env=GIT).strip() == old
+    assert (runtime / ".webapp-failed-sha").read_bytes() == hold
+    assert not (runtime / ".webapp-deploy.lock").exists()
+    loaded = subprocess.run(
+        [sys.executable, "-c",
+         "import inspect, os\n"
+         "from pathlib import Path\n"
+         "import deploy.hostops.preview_execute as execute\n"
+         "import deploy.hostops.preview_transaction as transaction\n"
+         "root = Path(os.environ['TRUSTED']).resolve()\n"
+         "Path(execute.__file__).resolve().relative_to(root)\n"
+         "Path(transaction.__file__).resolve().relative_to(root)\n"
+         "source = inspect.getsource(transaction.PreviewUpdater.update)\n"
+         "assert 'verified_updater' in source\n"
+         "assert 'PREVIEW_CODE' not in source\n"
+         "print(Path(execute.__file__).resolve())\n"],
+        cwd=trusted,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(home), "TRUSTED": str(trusted),
+             "PYTHONPATH": str(trusted), "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True, text=True,
+    )
+    assert loaded.returncode == 0, loaded.stderr
+    assert loaded.stdout.strip() == str((trusted / "deploy/hostops/preview_execute.py").resolve())
+    shutil.move(str(source), tmp_path / "moved-source")
+    assert main(["restore-retry"]) == 0
+    assert not (home / ".local/share/basepreview-retry-updater/enablement.json").exists()
+    assert not trusted.exists()
+    assert subprocess.check_output(
+        ["/usr/bin/git", "-C", str(runtime), "rev-parse", "HEAD"], text=True, env=GIT).strip() == old
+    assert (runtime / ".webapp-failed-sha").read_bytes() == hold
+    assert not (runtime / ".webapp-deploy.lock").exists()
+    with pytest.raises(OSError):
+        main([])
+    assert subprocess.check_output(
+        ["/usr/bin/git", "-C", str(runtime), "rev-parse", "HEAD"], text=True, env=GIT).strip() == old

@@ -1,4 +1,8 @@
-"""Local operator entry for a root-approved, exact Preview deployment."""
+"""Local operator entry for a root-approved, exact Preview deployment.
+
+install-retry and restore-retry are the administrator install pair. They do
+not read the deployment approval and they do not run an update.
+"""
 
 import argparse
 from dataclasses import asdict
@@ -208,10 +212,36 @@ def retry_is_authorized(sha, dispatch):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", nargs="?", choices=("deploy", "status", "recover", "verify-fault", "verify-retry"), default="deploy")
+    parser.add_argument(
+        "action", nargs="?",
+        choices=("deploy", "status", "recover", "verify-fault", "verify-retry",
+                 "install-retry", "restore-retry"),
+        default="deploy",
+    )
     parser.add_argument("sha", nargs="?")
+    parser.add_argument("--source")
+    parser.add_argument("--runtime")
+    parser.add_argument("--evidence")
     arguments = parser.parse_args(argv)
     action = arguments.action
+    if action in {"install-retry", "restore-retry"}:
+        if arguments.sha is not None:
+            parser.error("install-retry and restore-retry do not take a SHA")
+        from deploy.hostops.retry_install import InstallRefused, install_retry_updater, restore_retry_updater
+        try:
+            if action == "restore-retry":
+                if any((arguments.source, arguments.runtime, arguments.evidence)):
+                    parser.error("restore-retry reads only the enablement record")
+                payload = restore_retry_updater()
+            else:
+                if not all((arguments.source, arguments.runtime, arguments.evidence)):
+                    parser.error("install-retry requires --source, --runtime, and --evidence")
+                payload = install_retry_updater(arguments.source, arguments.runtime, arguments.evidence)
+        except InstallRefused as error:
+            print(error.reason, file=sys.stderr)
+            return 2
+        print(json.dumps(payload, sort_keys=True))
+        return 0
     approval, digest = read_approval()
     local_host_id = read_host_id()
     if approval.get("host_id") != local_host_id:
