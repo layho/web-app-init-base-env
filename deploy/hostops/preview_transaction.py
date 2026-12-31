@@ -256,11 +256,14 @@ class PreviewUpdater:
             raise ValueError("A dedicated Preview checkout is required")
         if not isinstance(dispatch, str) or not dispatch:
             raise ValueError("Preview dispatch token is required")
-        from deploy.hostops.retry_install import InstallRefused, enabled_script
+        from deploy.hostops.retry_install import InstallRefused, verified_updater
         try:
-            script = enabled_script(self.root)
+            bound = verified_updater(self.root)
         except InstallRefused as error:
-            raise ValueError("Preview retry updater is not enabled") from error
+            if error.reason == "not-enabled":
+                raise ValueError("Preview retry updater is not enabled") from error
+            raise ValueError("Preview updater artifact does not match the enabled generation") from error
+        script = bound["script"]
         if script.is_symlink() or script.resolve() != script:
             raise ValueError("Unsafe Preview updater path")
         try:
@@ -280,6 +283,7 @@ class PreviewUpdater:
                 "HOME": str(Path.home()), "PATH": "/usr/bin:/bin",
                 "APP_INIT_SYSTEM_SERVICE": "1", "PREVIEW_RETRY_DISPATCH": dispatch,
                 "PREVIEW_RUNTIME": str(self.root.resolve()),
+                "PREVIEW_CODE": str(bound["source"]),
             },
         )
         return result.returncode == 0

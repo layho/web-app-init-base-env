@@ -39,7 +39,15 @@ if [[ "$OSTYPE" == darwin* && "$(/usr/bin/id -un)" == _basepreview ]]; then
 else
   export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 fi
-ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
+if test -n "${PREVIEW_CODE:-}"; then
+  case "$PREVIEW_CODE" in
+    /*) test ! -L "$PREVIEW_CODE" || exit 2 ;;
+    *) exit 2 ;;
+  esac
+  ROOT="$(cd "$PREVIEW_CODE" && pwd -P)" || exit 2
+else
+  ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
+fi
 cd "$ROOT"
 LABEL_PREFIX="com.example.webapp"
 PORT=18080
