@@ -4,16 +4,23 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 import pytest
 
 from deploy.hostops.artifact_precheck import EXACT_RUNNING, EXACT_TEST_BASELINE, EXACT_TREE
-from deploy.hostops.preview_transaction import MacOSPreviewService
+from deploy.hostops.preview_transaction import LinuxPreviewService, MacOSPreviewService
 from deploy.hostops.retry_install import BOUND_FILES, InstallRefused, install_retry_updater
 
 WORK = Path(__file__).resolve().parents[1]
 EXACT = "39b1b32adb3b1a8614e773f0fc3fa461cddd3a20"
 EXACT_PACK = WORK / "tests" / "fixtures" / "exact-857.pack"
+
+
+def _host_service():
+    if sys.platform == "linux":
+        return LinuxPreviewService()
+    return MacOSPreviewService()
 GIT = {
     "PATH": "/usr/bin:/bin",
     "GIT_CONFIG_NOSYSTEM": "1",
@@ -157,7 +164,11 @@ WEB=com.layho.basepreview.web
 APP_BASE_PREVIEW=1
 assert_main() { :; }
 load_env() {
-  DATABASE_URL="postgresql+psycopg://app_owner@/postgres?host=%2Fprivate%2Ftmp%2Fcom.layho.basepreview"
+  if [[ "$OSTYPE" == linux* ]]; then
+    DATABASE_URL="postgresql+psycopg://app_owner@/postgres?host=%2Frun%2Fbasepreview-postgres"
+  else
+    DATABASE_URL="postgresql+psycopg://app_owner@/postgres?host=%2Fprivate%2Ftmp%2Fcom.layho.basepreview"
+  fi
 }
 log() { :; }
 fetch_with_retry() { return 0; }
@@ -224,7 +235,7 @@ test ! -d "$ROOT/.webapp-deploy.lock"
         return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr("deploy.hostops.preview_transaction.subprocess.run", fake_run)
-    service = MacOSPreviewService()
+    service = _host_service()
     service.root = runtime.resolve()
     assert service.update(new, "dispatch-token-for-this-update") is True
     assert captured["command"][:4] == ["/bin/bash", enabled["script"], "update-preview-exact", new]
@@ -333,7 +344,7 @@ def test_untested_descendant_and_moved_source_stay_on_the_receipt_tree(tmp_path,
         return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr("deploy.hostops.preview_transaction.subprocess.run", fake_run)
-    service = MacOSPreviewService()
+    service = _host_service()
     service.root = runtime.resolve()
     assert service.update(new, "dispatch-token-for-this-update") is True
     assert captured["command"][1] == str(trusted)
