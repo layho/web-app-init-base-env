@@ -9,6 +9,7 @@ test. A non-fast-forward push is not retried with force. A conflict opens one
 preview-demand repair task.
 """
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
@@ -37,7 +38,30 @@ _RECEIPT = re.compile(
     r"run=([1-9][0-9]{0,11}) job=exact-candidate "
     r"head=([0-9a-f]{40}) base=([0-9a-f]{40}) merge=([0-9a-f]{40}) "
     r"tree=([0-9a-f]{40})\Z")
+_STATUS_FLOOR = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,160}\Z")
+
+
+def _status_time(row):
+    raw = row.get("created_at") if isinstance(row, dict) else None
+    if not isinstance(raw, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _status_rank(row):
+    """Newest row, matching release_acceptance._latest_actions_status.
+
+    A higher integer status id beats a later clock. Rows without an id stay
+    in timestamp order, so several statuses posted in one second stay ordered
+    by id and an older success cannot hide a newer failure.
+    """
+    ident = row.get("id")
+    return (ident if type(ident) is int else -1, _status_time(row) or _STATUS_FLOOR)
 _WIP = re.compile(r"(?i)^(?:wip\s*[:：]|draft\b)")
 _PRIORITY = {"record_version": 0, "reconcile_merged": 1, "publish_main": 2,
              "publish_preview": 3, "recover_merge": 4, "retarget_main": 5,
@@ -471,7 +495,7 @@ class Coordinator:
                 if isinstance(item, dict) and item.get("context") == "delivery-ci/exact-candidate"]
         if not rows:
             return None
-        latest = max(rows, key=lambda row: row.get("created_at") or "")
+        latest = max(rows, key=_status_rank)
         state = latest.get("status") or latest.get("state")
         if state != "success":
             return None

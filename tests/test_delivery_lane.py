@@ -489,7 +489,9 @@ def test_missing_or_malformed_receipt_fields_do_not_record_an_intent(tmp_path, m
     delivery-ci writes run, job, head, base, merge, and tree, and substitutes
     tree=none when the tree is empty. Run 864 recorded a 40-hex tree. A
     three-field description is not another supported format, and a newer
-    broken row does not uncover an older exact row.
+    broken row does not uncover an older exact row. Several statuses in one
+    second use the acceptance rank: a higher integer id is newer than a later
+    clock, and rows without an id stay in timestamp order.
     """
     monkeypatch.setattr(delivery_lane, "LOCK_ROOT", tmp_path / "locks")
     monkeypatch.setattr(app_coordinator, "_checkouts_for", lambda _repo: [])
@@ -525,6 +527,33 @@ def test_missing_or_malformed_receipt_fields_do_not_record_an_intent(tmp_path, m
     ]
     coord.tick()
     assert intents == []
+    stamp = "2026-12-31T00:00:01Z"
+
+    def status(description, status_id, created_at):
+        return {"id": status_id, "context": "delivery-ci/exact-candidate",
+                "status": "success", "created_at": created_at,
+                "description": description}
+
+    forge.statuses[business] = [
+        status(stem + " tree=none", 8, stamp),
+        status(exact, 7, stamp),
+    ]
+    coord.tick()
+    assert intents == []
+    forge.statuses[business] = [
+        status(exact, 10, stamp),
+        status(stem + " tree=none", 9, stamp),
+    ]
+    coord.tick()
+    assert intents == [{"merge": built, "tree": tree, "refs": ["preview"]}]
+    intents.clear()
+    forge.statuses[business] = [
+        status(stem + " tree=none", 2, "2026-12-31T12:00:00Z"),
+        status(exact, 11, "2026-12-31T07:00:00Z"),
+    ]
+    coord.tick()
+    assert intents == [{"merge": built, "tree": tree, "refs": ["preview"]}]
+    intents.clear()
     forge.statuses[business] = [{
         "context": "delivery-ci/exact-candidate", "status": "success",
         "created_at": "2026-12-31T00:00:00Z", "description": exact,
